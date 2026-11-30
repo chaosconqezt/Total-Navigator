@@ -1,0 +1,22 @@
+[package]
+name = "tn-ui"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+tn-core = { path = "../tn-core" }
+tn-shell = { path = "../tn-shell" }
+gpui-kit = { version = "0.11", optional = true }
+
+[features]
+default = []
+# Сборка слоя GPUI. Тесты ролей и темы идут без неё.
+gui = ["dep:gpui-kit"]
+
+[lib]
+doctest = false

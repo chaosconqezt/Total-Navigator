@@ -1,0 +1,760 @@
+//! Панель: каталог, строки и курсор.
+//!
+//! Одна проекция (инвариант I2): `rows` — единственный список, который читают
+//! рендер, клавиатура и операции. `entries` — то, что пришло из скана, и оно
+//! наружу не отдаётся, чтобы никто не построил вторую копию.
+//!
+//! История принадлежит панели (вкладке), а не окну: у каждой вкладки свой путь
+//! назад и вперёд, как в TC.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use crate::entry::{EntryKind, FileEntry};
+use crate::filter;
+use crate::mask::MaskSet;
+use crate::sort::{compare_entries, extension_of, SortKey, SortSpec};
+
+#[derive(Clone, Debug)]
+pub struct Pane {
+    location: PathBuf,
+    entries: Vec<FileEntry>,
+    rows: Vec<FileEntry>,
+    cursor: usize,
+    /// Верхняя видимая строка. Не выводится из курсора: колесо прокручивает
+    /// список, не двигая курсор (правило TC), но курсор всегда внутри окна.
+    scroll: usize,
+    filter: String,
+    sort: SortSpec,
+    show_hidden: bool,
+    /// Пройденные каталоги; `history_index` — где мы сейчас. Вперёд от индекса
+    /// всегда либо пусто, либо отбрасывается при новом переходе.
+    history: Vec<PathBuf>,
+    history_index: usize,
+    /// Отметки живут по пути, а не по строке: сортировка и фильтр их не сдвигают.
+    marks: HashSet<PathBuf>,
+    /// Откуда тянется диапазон отметок (`Shift+↑/↓`): строка, где диапазон начался.
+    /// Пока диапазон не начат, его началом считается курсор — как в TC.
+    mark_anchor: Option<usize>,
+}
+
+/// Больше 512 шагов назад никто не ходит, а память конечна.
+const HISTORY_LIMIT: usize = 512;
+
+impl Pane {
+    pub fn new(location: PathBuf) -> Self {
+        Self {
+            history: vec![location.clone()],
+            location,
+            entries: Vec::new(),
+            rows: Vec::new(),
+            cursor: 0,
+            scroll: 0,
+            filter: String::new(),
+            sort: SortSpec::default(),
+            show_hidden: false,
+            history_index: 0,
+            marks: HashSet::new(),
+            mark_anchor: None,
+        }
+    }
+
+    pub fn location(&self) -> &Path {
+        &self.location
+    }
+
+    /// Новый каталог без записи в историю: строки и курсор начинаются с чистого листа.
+    /// Так показываются шаг назад/вперёд и перечитывание — индекс истории уже сдвинут.
+    pub fn reset_location(&mut self, location: PathBuf) {
+        self.location = location;
+        self.entries.clear();
+        self.rows.clear();
+        self.cursor = 0;
+    }
+
+    /// Переход пользователя: записывается в историю, «вперёд» отбрасывается.
+    pub fn navigate_to(&mut self, location: PathBuf) {
+        if self.history.get(self.history_index) == Some(&location) {
+            self.reset_location(location);
+            return;
+        }
+        self.history.truncate(self.history_index + 1);
+        self.history.push(location.clone());
+        if self.history.len() > HISTORY_LIMIT {
+            let excess = self.history.len() - HISTORY_LIMIT;
+            self.history.drain(..excess);
+        }
+        self.history_index = self.history.len() - 1;
+        self.reset_location(location);
+    }
+
+    pub fn history(&self) -> &[PathBuf] {
+        &self.history
+    }
+
+    pub fn history_index(&self) -> usize {
+        self.history_index
+    }
+
+    /// Шаг назад: возвращает каталог, который надо показать через `reset_location`.
+    pub fn history_back(&mut self) -> Option<PathBuf> {
+        if self.history_index == 0 {
+            return None;
+        }
+        self.history_index -= 1;
+        self.history.get(self.history_index).cloned()
+    }
+
+    pub fn history_forward(&mut self) -> Option<PathBuf> {
+        if self.history_index + 1 >= self.history.len() {
+            return None;
+        }
+        self.history_index += 1;
+        self.history.get(self.history_index).cloned()
+    }
+
+    /// Данные скана. Курсор сохраняется по пути (I1): после сортировки, фильтра и
+    /// перечитывания пользователь остаётся на том же файле.
+    pub fn set_entries(&mut self, entries: Vec<FileEntry>) {
+        self.entries = entries;
+        // Отметка исчезнувшего файла — призрак: он попал бы в операцию и упал бы там.
+        // Чистим только при замене данных: сортировка и фильтр состав файлов не меняют.
+        let alive: HashSet<PathBuf> = self
+            .entries
+            .iter()
+            .map(|entry| entry.path().to_path_buf())
+            .collect();
+        self.marks.retain(|path| alive.contains(path));
+        self.rebuild(true);
+    }
+
+    /// Дописать партию прочитанного, не теряя места пользователя.
+    ///
+    /// Так выглядит двухфазная выдача: первая партия — экран, следующие
+    /// приходят по мере обхода. Курсор и прокрутка принадлежат пути, поэтому
+    /// после пересортировки они возвращаются на тот же файл, а не на ту же
+    /// строку (I22).
+    pub fn append_entries(&mut self, entries: Vec<FileEntry>) {
+        if entries.is_empty() {
+            return;
+        }
+        let cursor_path = self.rows.get(self.cursor).map(|entry| entry.path().to_path_buf());
+        let scroll = self.scroll;
+        self.entries.extend(entries);
+        self.rebuild(false);
+        if let Some(path) = cursor_path {
+            self.set_cursor_to_path(&path);
+        }
+        // Прокрутку не сбрасываем: список стал длиннее, и «то же место» — это
+        // тот же файл, а не та же строка. За пределы списка её приведёт
+        // `ensure_visible`, у которого есть окно.
+        self.scroll = scroll.min(self.rows.len().saturating_sub(1));
+    }
+
+    pub fn rows(&self) -> &[FileEntry] {
+        &self.rows
+    }
+
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    pub fn cursor_entry(&self) -> Option<&FileEntry> {
+        self.rows.get(self.cursor)
+    }
+
+    pub fn cursor_path(&self) -> Option<&Path> {
+        self.cursor_entry().map(FileEntry::path)
+    }
+
+    /// Верхняя видимая строка.
+    pub fn scroll(&self) -> usize {
+        self.scroll
+    }
+
+    /// Прокрутка колесом (правило TC): окно едет, курсор остаётся на своём файле,
+    /// пока тот виден, и подтягивается за окном, когда иначе уехал бы с экрана.
+    pub fn scroll_by(&mut self, delta: isize, visible: usize) {
+        let rows = self.rows.len();
+        if rows == 0 {
+            self.scroll = 0;
+            return;
+        }
+        let visible = visible.max(1).min(rows);
+        let last_top = rows - visible;
+        let top = (self.scroll as isize + delta).clamp(0, last_top as isize) as usize;
+        self.scroll = top;
+        if self.cursor < top {
+            self.cursor = top;
+        } else if self.cursor >= top + visible {
+            self.cursor = top + visible - 1;
+        }
+    }
+
+    /// Привести окно в порядок: курсор виден, окно не выходит за список.
+    pub fn ensure_visible(&mut self, visible: usize) {
+        let rows = self.rows.len();
+        if rows == 0 {
+            self.scroll = 0;
+            return;
+        }
+        let visible = visible.max(1).min(rows);
+        if self.cursor < self.scroll {
+            self.scroll = self.cursor;
+        } else if self.cursor >= self.scroll + visible {
+            self.scroll = self.cursor + 1 - visible;
+        }
+        let last_top = rows - visible;
+        self.scroll = self.scroll.min(last_top);
+    }
+
+    /// Курсор двигается в пределах строк и не выходит за них.
+    pub fn move_cursor(&mut self, delta: isize) {
+        if self.rows.is_empty() {
+            self.cursor = 0;
+            return;
+        }
+        let last = self.rows.len() - 1;
+        let next = self.cursor as isize + delta;
+        self.cursor = next.clamp(0, last as isize) as usize;
+    }
+
+    pub fn set_cursor(&mut self, row: usize) {
+        if self.rows.is_empty() {
+            self.cursor = 0;
+        } else {
+            self.cursor = row.min(self.rows.len() - 1);
+        }
+    }
+
+    pub fn set_cursor_to_path(&mut self, path: &Path) {
+        if let Some(index) = self.rows.iter().position(|entry| entry.path() == path) {
+            self.cursor = index;
+        }
+    }
+
+    pub fn sort(&self) -> SortSpec {
+        self.sort
+    }
+
+    pub fn set_sort(&mut self, sort: SortSpec) {
+        self.sort = sort;
+        self.rebuild(true);
+    }
+
+    pub fn set_sort_key(&mut self, key: SortKey) {
+        let mut next = self.sort;
+        if next.key == key && key.has_direction() {
+            next.ascending = !next.ascending;
+        } else {
+            next.key = key;
+            next.ascending = true;
+        }
+        self.set_sort(next);
+    }
+
+    pub fn filter(&self) -> &str {
+        &self.filter
+    }
+
+    pub fn set_filter(&mut self, query: String) {
+        self.filter = query;
+        self.rebuild(true);
+    }
+
+    pub fn show_hidden(&self) -> bool {
+        self.show_hidden
+    }
+
+    pub fn set_show_hidden(&mut self, show: bool) {
+        self.show_hidden = show;
+        self.rebuild(true);
+    }
+
+    // ---- Отметки -------------------------------------------------------
+
+    /// Отметить/снять строку под курсором. `..` отметить нельзя: это переход, а не файл.
+    /// Где начался диапазон отметок. `None` — диапазона нет.
+    pub fn mark_anchor(&self) -> Option<usize> {
+        self.mark_anchor
+    }
+
+    /// Отметить диапазон от прежней отметки (или курсора) до новой строки и
+    /// сдвинуть курсор. Отметки диапазона не снимаются: `Shift+↑` после
+    /// `Shift+↓` оставляет отмеченным пройденное, а назад диапазон не сужается —
+    /// так выбор не «мигает» при каждом нажатии.
+    pub fn extend_marks(&mut self, delta: isize) -> usize {
+        if self.rows.is_empty() {
+            return 0;
+        }
+        let anchor = self.mark_anchor.unwrap_or(self.cursor);
+        self.move_cursor(delta);
+        let (low, high) = if anchor <= self.cursor {
+            (anchor, self.cursor)
+        } else {
+            (self.cursor, anchor)
+        };
+        let mut added = 0;
+        for row in low..=high {
+            let Some(entry) = self.rows.get(row) else {
+                continue;
+            };
+            if entry.kind() == EntryKind::Parent {
+                continue;
+            }
+            if self.marks.insert(entry.path().to_path_buf()) {
+                added += 1;
+            }
+        }
+        self.mark_anchor = Some(anchor);
+        added
+    }
+
+    pub fn toggle_mark_at_cursor(&mut self) -> bool {
+        let Some(path) = self.rows.get(self.cursor).map(|entry| {
+            (entry.kind(), entry.path().to_path_buf())
+        }) else {
+            return false;
+        };
+        if path.0 == EntryKind::Parent {
+            return false;
+        }
+        // Отметка `Insert` — тоже начало диапазона: следующий `Shift+↓`
+        // продолжит выбор отсюда, а не от курсора после сдвига.
+        self.mark_anchor = Some(self.cursor);
+        self.toggle_mark_path(&path.1)
+    }
+
+    pub fn toggle_mark_path(&mut self, path: &Path) -> bool {
+        let path = path.to_path_buf();
+        if self.marks.contains(&path) {
+            self.marks.remove(&path);
+            false
+        } else {
+            self.marks.insert(path);
+            true
+        }
+    }
+
+    pub fn set_marked(&mut self, path: &Path, marked: bool) {
+        let path = path.to_path_buf();
+        if marked {
+            self.marks.insert(path);
+        } else {
+            self.marks.remove(&path);
+        }
+    }
+
+    pub fn is_marked(&self, path: &Path) -> bool {
+        self.marks.contains(path)
+    }
+
+    pub fn is_marked_row(&self, row: usize) -> bool {
+        self.rows
+            .get(row)
+            .map(|entry| self.marks.contains(entry.path()))
+            .unwrap_or(false)
+    }
+
+    /// Маска применяется к тому, что видно: скрытые и отфильтрованные строки не задеваются.
+    pub fn mark_mask(&mut self, mask: &str) -> usize {
+        let set = MaskSet::parse(mask);
+        let mut count = 0;
+        for entry in &self.rows {
+            if entry.kind() != EntryKind::Parent
+                && set.matches(entry.display())
+                && self.marks.insert(entry.path().to_path_buf())
+            {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub fn unmark_mask(&mut self, mask: &str) -> usize {
+        let set = MaskSet::parse(mask);
+        let mut count = 0;
+        for entry in &self.rows {
+            if set.matches(entry.display()) && self.marks.remove(entry.path()) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Отметить всё видимое.
+    pub fn mark_all(&mut self) -> usize {
+        self.mark_anchor = None;
+        let mut count = 0;
+        for entry in &self.rows {
+            if entry.kind() != EntryKind::Parent
+                && self.marks.insert(entry.path().to_path_buf())
+            {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub fn clear_marks(&mut self) -> usize {
+        self.mark_anchor = None;
+        let count = self.marks.len();
+        self.marks.clear();
+        count
+    }
+
+    /// Инвертировать видимое: скрытое остаётся как было — его не видно, значит не считается.
+    pub fn invert_marks(&mut self) -> usize {
+        self.mark_anchor = None;
+        let mut count = 0;
+        let paths: Vec<PathBuf> = self
+            .rows
+            .iter()
+            .filter(|entry| entry.kind() != EntryKind::Parent)
+            .map(|entry| entry.path().to_path_buf())
+            .collect();
+        for path in paths {
+            if self.marks.remove(&path) {
+                count += 1;
+            } else {
+                self.marks.insert(path);
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Отметить всё с тем же расширением, что у строки под курсором (Alt+Num +).
+    pub fn mark_same_extension_as_cursor(&mut self) -> usize {
+        let Some(extension) = self
+            .rows
+            .get(self.cursor)
+            .and_then(|entry| extension_of(entry.display()).map(str::to_lowercase))
+        else {
+            return 0;
+        };
+        let mut count = 0;
+        for entry in &self.rows {
+            if entry.kind() == EntryKind::Parent {
+                continue;
+            }
+            let same = extension_of(entry.display())
+                .map(str::to_lowercase)
+                .as_deref()
+                == Some(extension.as_str());
+            if same && self.marks.insert(entry.path().to_path_buf()) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub fn unmark_same_extension_as_cursor(&mut self) -> usize {
+        let Some(extension) = self
+            .rows
+            .get(self.cursor)
+            .and_then(|entry| extension_of(entry.display()).map(str::to_lowercase))
+        else {
+            return 0;
+        };
+        let mut count = 0;
+        for entry in &self.rows {
+            let same = extension_of(entry.display())
+                .map(str::to_lowercase)
+                .as_deref()
+                == Some(extension.as_str());
+            if same && self.marks.remove(entry.path()) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Отмеченные — в порядке строк, а не в порядке салата из `HashSet`.
+    pub fn marked(&self) -> Vec<&FileEntry> {
+        self.rows
+            .iter()
+            .filter(|entry| {
+                entry.kind() != EntryKind::Parent && self.marks.contains(entry.path())
+            })
+            .collect()
+    }
+
+    pub fn marked_count(&self) -> usize {
+        self.rows
+            .iter()
+            .filter(|entry| {
+                entry.kind() != EntryKind::Parent && self.marks.contains(entry.path())
+            })
+            .count()
+    }
+
+    /// Байты отмеченных файлов: каталоги в сумму не входят, их размер считается отдельно.
+    pub fn marked_bytes(&self) -> u64 {
+        self.rows
+            .iter()
+            .filter(|entry| {
+                entry.kind() == EntryKind::File && self.marks.contains(entry.path())
+            })
+            .map(FileEntry::size)
+            .sum()
+    }
+
+    /// Пересобрать проекцию. `keep_cursor` — сохранять позицию по пути.
+    fn rebuild(&mut self, keep_cursor: bool) {
+        let previous = if keep_cursor {
+            self.rows.get(self.cursor).map(|entry| entry.path().to_path_buf())
+        } else {
+            None
+        };
+        let previous_index = self.cursor;
+
+        let mut rows: Vec<FileEntry> = self
+            .entries
+            .iter()
+            .filter(|entry| self.show_hidden || !entry.is_hidden())
+            .filter(|entry| filter::matches(entry.display(), &self.filter))
+            .cloned()
+            .collect();
+
+        rows.sort_by(|a, b| compare_entries(a, b, &self.sort));
+        rows.insert(0, FileEntry::parent_row(&self.location));
+
+
+        self.rows = rows;
+
+        let found = previous
+            .and_then(|path| self.rows.iter().position(|entry| entry.path() == path));
+        self.cursor = match found {
+            Some(index) => index,
+            None => previous_index.min(self.rows.len().saturating_sub(1)),
+        };
+        // Окно прокрутки не должно остаться за концом нового списка.
+        self.scroll = self.scroll.min(self.rows.len().saturating_sub(1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entry::EntryKind;
+
+    fn entry(name: &str) -> FileEntry {
+        FileEntry::new(PathBuf::from("/tmp").join(name), EntryKind::File, 0, None, None)
+    }
+
+    fn dir(name: &str) -> FileEntry {
+        FileEntry::new(PathBuf::from("/tmp").join(name), EntryKind::Dir, 0, None, None)
+    }
+
+    fn pane() -> Pane {
+        let mut pane = Pane::new(PathBuf::from("/tmp"));
+        pane.set_entries(vec![entry("beta.txt"), dir("alpha"), entry("gamma.rs")]);
+        pane
+    }
+
+    /// Панель из `n` файлов: удобно для проверки окна прокрутки.
+    fn long_pane(n: usize) -> Pane {
+        let mut pane = Pane::new(PathBuf::from("/tmp"));
+        let entries: Vec<FileEntry> = (0..n)
+            .map(|index| entry(&format!("f{index:02}.txt")))
+            .collect();
+        pane.set_entries(entries);
+        pane
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_window_and_drags_the_cursor_only_when_it_would_leave_it() {
+        let mut pane = long_pane(20);
+        pane.set_cursor(5);
+        pane.ensure_visible(10);
+        assert_eq!(pane.scroll(), 0, "курсор 5 виден в окне 0..10");
+
+        pane.scroll_by(3, 10);
+        assert_eq!(pane.scroll(), 3, "окно уехало на 3 строки");
+        assert_eq!(pane.cursor(), 5, "курсор всё ещё виден — он не двигался");
+
+        // За край окно не уходит, а курсор подтягивается за ним.
+        pane.scroll_by(1000, 10);
+        assert_eq!(pane.scroll(), 21 - 10, "21 строка с «..», окно в 10");
+        assert_eq!(pane.cursor(), 11, "курсор встал на первую строку окна");
+
+        pane.scroll_by(-1000, 10);
+        assert_eq!(pane.scroll(), 0);
+        assert_eq!(pane.cursor(), 9, "и на последнюю, когда окно ушло наверх");
+    }
+
+    #[test]
+    fn the_window_keeps_the_cursor_visible_by_itself() {
+        let mut pane = long_pane(30);
+        pane.set_cursor(25);
+        pane.ensure_visible(10);
+        assert_eq!(pane.scroll(), 16, "25-я строка видна в окне 16..26");
+        pane.set_cursor(3);
+        pane.ensure_visible(10);
+        assert_eq!(pane.scroll(), 3, "курсор выше окна — окно подтянулось");
+        // Колесо не может уехать так, чтобы курсор оказался вне окна.
+        pane.scroll_by(1000, 10);
+        assert!(pane.cursor() >= pane.scroll());
+        assert!(pane.cursor() < pane.scroll() + 10);
+    }
+
+    #[test]
+    fn a_shorter_list_does_not_leave_the_window_beyond_the_end() {
+        let mut pane = long_pane(30);
+        pane.scroll_by(20, 10);
+        assert_eq!(pane.scroll(), 20);
+        pane.set_entries(vec![entry("only.txt")]);
+        assert_eq!(pane.scroll(), 1, "в списке две строки — окно не дальше второй");
+    }
+
+    #[test]
+    fn parent_row_is_always_first_and_cursor_starts_on_it() {
+        let pane = pane();
+        assert!(pane.rows()[0].is_parent());
+        assert_eq!(pane.cursor(), 0);
+    }
+
+    #[test]
+    fn folders_go_before_files_then_name_order() {
+        let pane = pane();
+        let names: Vec<&str> = pane.rows().iter().map(FileEntry::display).collect();
+        assert_eq!(names, vec!["..", "alpha", "beta.txt", "gamma.rs"]);
+    }
+
+    #[test]
+    fn cursor_stays_on_same_path_after_sort() {
+        let mut pane = pane();
+        pane.set_cursor(2); // beta.txt
+        let path = pane.cursor_path().unwrap().to_path_buf();
+        pane.set_sort(SortSpec { key: SortKey::Size, ascending: false, ..SortSpec::default() });
+        assert_eq!(pane.cursor_path(), Some(path.as_path()));
+    }
+
+    #[test]
+    fn filter_hides_rows_but_keeps_cursor_valid() {
+        let mut pane = pane();
+        pane.set_cursor(3);
+        pane.set_filter("gam".to_string());
+        assert_eq!(pane.rows().len(), 2, ".. и gamma.rs");
+        assert!(pane.cursor() < pane.rows().len());
+    }
+
+    #[test]
+    fn hidden_entries_follow_the_flag() {
+        let mut pane = Pane::new(PathBuf::from("/tmp"));
+        pane.set_entries(vec![entry(".secret"), entry("visible")]);
+        assert_eq!(pane.rows().len(), 2, ".. и visible");
+        pane.set_show_hidden(true);
+        assert_eq!(pane.rows().len(), 3);
+    }
+
+    #[test]
+    fn marks_stay_on_files_after_resort_and_never_on_parent_row() {
+        let mut pane = Pane::new(PathBuf::from("/tmp"));
+        pane.set_entries(vec![
+            FileEntry::new(PathBuf::from("/tmp/a.txt"), EntryKind::File, 10, None, None),
+            FileEntry::new(PathBuf::from("/tmp/b.txt"), EntryKind::File, 20, None, None),
+            FileEntry::new(PathBuf::from("/tmp/c"), EntryKind::Dir, 0, None, None),
+        ]);
+
+        // Курсор на «..» — отметить его нельзя.
+        pane.set_cursor(0);
+        assert!(!pane.toggle_mark_at_cursor());
+        assert_eq!(pane.marked_count(), 0);
+
+        pane.mark_mask("*.txt");
+        assert_eq!(pane.marked_count(), 2);
+        assert_eq!(pane.marked_bytes(), 30);
+
+        // Сортировка по размеру: отметки едут за путями, порядок — порядок строк.
+        pane.set_sort_key(SortKey::Size);
+        let names: Vec<&str> = pane.marked().iter().map(|e| e.display()).collect();
+        assert_eq!(names, vec!["a.txt", "b.txt"]);
+        // Повторное нажатие той же сортировки разворачивает направление.
+        pane.set_sort_key(SortKey::Size);
+        let names: Vec<&str> = pane.marked().iter().map(|e| e.display()).collect();
+        assert_eq!(names, vec!["b.txt", "a.txt"]);
+        assert_eq!(pane.marked_bytes(), 30);
+    }
+
+    #[test]
+    fn mark_of_a_vanished_file_is_dropped_on_rebuild() {
+        let mut pane = Pane::new(PathBuf::from("/tmp"));
+        pane.set_entries(vec![
+            FileEntry::new(PathBuf::from("/tmp/a.txt"), EntryKind::File, 1, None, None),
+            FileEntry::new(PathBuf::from("/tmp/b.txt"), EntryKind::File, 2, None, None),
+        ]);
+        pane.mark_all();
+        assert_eq!(pane.marked_count(), 2);
+
+        // Файл удалили и каталог перечитали: призрачная отметка не должна попасть в операцию.
+        pane.set_entries(vec![FileEntry::new(
+            PathBuf::from("/tmp/a.txt"),
+            EntryKind::File,
+            1,
+            None,
+            None,
+        )]);
+        assert_eq!(pane.marked_count(), 1);
+        assert!(pane.is_marked(Path::new("/tmp/a.txt")));
+        assert!(!pane.is_marked(Path::new("/tmp/b.txt")));
+    }
+
+    #[test]
+    fn invert_touches_only_visible_rows() {
+        let mut pane = Pane::new(PathBuf::from("/tmp"));
+        pane.set_entries(vec![
+            FileEntry::new(PathBuf::from("/tmp/a.txt"), EntryKind::File, 1, None, None),
+            FileEntry::new(PathBuf::from("/tmp/b.txt"), EntryKind::File, 1, None, None),
+            FileEntry::new(PathBuf::from("/tmp/c.log"), EntryKind::File, 1, None, None),
+        ]);
+        pane.set_filter("txt".to_string());
+        pane.mark_all();
+        assert_eq!(pane.marked_count(), 2);
+        pane.invert_marks();
+        assert_eq!(pane.marked_count(), 0, "инверсия видимого сняла видимые, а .log не задела");
+    }
+
+    #[test]
+    fn history_goes_back_forward_and_drops_the_future() {
+        let mut pane = Pane::new(PathBuf::from("/tmp"));
+        pane.navigate_to(PathBuf::from("/tmp/a"));
+        pane.navigate_to(PathBuf::from("/tmp/a/b"));
+        assert_eq!(pane.history_back(), Some(PathBuf::from("/tmp/a")));
+        assert_eq!(pane.history_back(), Some(PathBuf::from("/tmp")));
+        assert_eq!(pane.history_back(), None, "дальше назад идти некуда");
+        assert_eq!(pane.history_forward(), Some(PathBuf::from("/tmp/a")));
+
+        pane.navigate_to(PathBuf::from("/tmp/c"));
+        assert_eq!(pane.history_forward(), None, "новая ветка отбрасывает «вперёд»");
+        assert_eq!(
+            pane.history(),
+            &[
+                PathBuf::from("/tmp"),
+                PathBuf::from("/tmp/a"),
+                PathBuf::from("/tmp/c")
+            ]
+        );
+    }
+
+    #[test]
+    fn history_is_bounded() {
+        let mut pane = Pane::new(PathBuf::from("/tmp/0"));
+        for step in 1..600 {
+            pane.navigate_to(PathBuf::from(format!("/tmp/{step}")));
+        }
+        assert_eq!(pane.history().len(), 512, "история не растёт без предела");
+        assert_eq!(pane.history().last(), Some(&PathBuf::from("/tmp/599")));
+        assert_eq!(pane.history_index(), 511);
+    }
+
+    #[test]
+    fn cursor_does_not_leave_the_list() {
+        let mut pane = pane();
+        pane.move_cursor(-5);
+        assert_eq!(pane.cursor(), 0);
+        pane.move_cursor(99);
+        assert_eq!(pane.cursor(), pane.rows().len() - 1);
+    }
+}

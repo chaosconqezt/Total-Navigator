@@ -1,0 +1,282 @@
+//! Чтение каталогов вне потока интерфейса.
+//!
+//! Панель не имеет права звать `read_dir` сама (I24): на сетевой папке это
+//! замирание окна, а на быстрой — всё равно файловый вызов не на своём месте.
+//! Поэтому чтение идёт в отдельном потоке, а панель получает готовый список.
+//!
+//! Поколения (I3) живут здесь же, но принадлежат оболочке: пул — только труба.
+//! Он не решает, чей ответ свежее, — он возвращает ответ вместе с поколением,
+//! которое было выдано при запросе. Решает оболочка (`Shell::apply_scans`), потому
+//! что только она знает, куда сейчас смотрит панель.
+//!
+//! Скан, который никто не ждёт, — норма: обновление панелей после операции
+//! запрашивается и применяется, когда ответ придёт.
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+
+use tn_core::entry::FileEntry;
+use tn_fs::FsError;
+
+/// Как читается каталог: партиями, `emit(элементы, последняя)`.
+///
+/// По умолчанию — настоящий `tn-fs`; тест подставляет свою функцию, чтобы успеть
+/// уйти с каталога до ответа и проверить поколения, и чтобы партии приходили
+/// тогда, когда их хочет тест, а не тогда, когда успел диск.
+pub type Scanner =
+    Box<dyn Fn(&Path, &mut dyn FnMut(Vec<FileEntry>, bool) -> bool) -> Result<(), FsError> + Send + 'static>;
+
+struct Request {
+    path: PathBuf,
+    epoch: u64,
+}
+
+/// Одна партия прочитанного: `last` — чтение каталога закончено.
+#[derive(Clone, Debug)]
+pub struct Batch {
+    pub entries: Vec<FileEntry>,
+    pub last: bool,
+}
+
+/// Готовый ответ: путь, поколение запроса и партия (или ошибка чтения).
+pub struct Answer {
+    pub path: PathBuf,
+    pub epoch: u64,
+    pub result: Result<Batch, FsError>,
+}
+
+impl Answer {
+    /// Партия целиком — для тестов и для пула.
+    pub fn batch(path: PathBuf, epoch: u64, entries: Vec<FileEntry>, last: bool) -> Self {
+        Self {
+            path,
+            epoch,
+            result: Ok(Batch { entries, last }),
+        }
+    }
+}
+
+pub struct ScanPool {
+    to_worker: Option<Sender<Request>>,
+    from_worker: Receiver<Answer>,
+}
+
+impl Default for ScanPool {
+    fn default() -> Self {
+        Self::new(Box::new(
+            |path: &Path, emit: &mut dyn FnMut(Vec<FileEntry>, bool) -> bool| {
+                tn_fs::scan_dir_batched(path, emit)
+            },
+        ))
+    }
+}
+
+impl ScanPool {
+    pub fn new(scanner: Scanner) -> Self {
+        let (to_worker, requests) = channel::<Request>();
+        let (answers, from_worker) = channel::<Answer>();
+        #[allow(clippy::expect_used)] // отказ на старте обязан быть громким
+        std::thread::Builder::new()
+            .name("tn-scans".to_string())
+            .spawn(move || {
+                // Поток живёт, пока жива оболочка: закроется отправитель — выйдет и он.
+                while let Ok(request) = requests.recv() {
+                    let path = request.path;
+                    let epoch = request.epoch;
+                    // Партии уходят по мере чтения: панель получает первую, не
+                    // дожидаясь конца каталога. Если приёмник закрылся, обход
+                    // прекращается на середине.
+                    let mut emit = |batch: Vec<FileEntry>, last: bool| {
+                        answers
+                            .send(Answer {
+                                path: path.clone(),
+                                epoch,
+                                result: Ok(Batch {
+                                    entries: batch,
+                                    last,
+                                }),
+                            })
+                            .is_ok()
+                    };
+                    if let Err(error) = scanner(&path, &mut emit) {
+                        // Ошибка приходит отдельным ответом и закрывает запрос.
+                        let _ = answers.send(Answer {
+                            path,
+                            epoch,
+                            result: Err(error),
+                        });
+                    }
+                }
+            })
+            // Без потока чтения панели не наполнятся никогда — это отказ на
+            // старте, и он обязан быть громким.
+            .expect("поток чтения каталогов");
+        Self {
+            to_worker: Some(to_worker),
+            from_worker,
+        }
+    }
+
+    /// Попросить прочитать каталог под поколением `epoch`. Ответ придёт в `poll`.
+    pub fn request(&mut self, path: PathBuf, epoch: u64) {
+        if let Some(sender) = &self.to_worker {
+            let _ = sender.send(Request { path, epoch });
+        }
+    }
+
+    /// Забрать один готовый ответ, если он есть.
+    ///
+    /// По одному — потому что кадр окна разбирает партии с бюджетом времени
+    /// (`Shell::tick_budgeted`): каталог в 50 тыс. файлов приносит десятки партий,
+    /// и разбирать их все в одном кадре значит заморозить окно.
+    pub fn poll_one(&mut self) -> Option<Answer> {
+        match self.from_worker.try_recv() {
+            Ok(answer) => Some(answer),
+            Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => None,
+        }
+    }
+
+    /// Забрать всё, что уже прочитано. Не блокируется.
+    pub fn poll(&mut self) -> Vec<Answer> {
+        let mut answers = Vec::new();
+        while let Some(answer) = self.poll_one() {
+            answers.push(answer);
+        }
+        answers
+    }
+}
+
+/// Годится ли ответ: поколение, под которым его просили, всё ещё текущее для панели.
+/// Вынесено отдельной функцией, потому что это и есть правило I3 — его должно быть
+/// видно и легко сломать тестом.
+///
+/// Про путь пул молчит намеренно: при переходе (`cd`) панель переезжает только
+/// в момент применения ответа, поэтому «путь ответа равен пути панели» — правило
+/// оболочки, а не чтения (`Shell::apply_scans`).
+pub fn accepts(answer_epoch: u64, current_epoch: u64) -> bool {
+    answer_epoch == current_epoch
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    fn wait_answer(pool: &mut ScanPool, limit: Duration) -> Vec<Answer> {
+        let start = Instant::now();
+        loop {
+            let answers = pool.poll();
+            if !answers.is_empty() {
+                return answers;
+            }
+            assert!(start.elapsed() < limit, "скан не ответил");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn entry(path: &Path, name: &str) -> FileEntry {
+        FileEntry::new(
+            path.join(name),
+            tn_core::entry::EntryKind::File,
+            1,
+            None,
+            None,
+        )
+    }
+
+    #[test]
+    fn the_answer_comes_back_with_the_generation_it_was_asked_under() {
+        let mut pool = ScanPool::new(Box::new(
+            |path: &Path, emit: &mut dyn FnMut(Vec<FileEntry>, bool) -> bool| {
+                emit(vec![entry(path, "a.txt")], true);
+                Ok(())
+            },
+        ));
+        pool.request(PathBuf::from("/tmp/demo"), 7);
+        let answers = wait_answer(&mut pool, Duration::from_secs(5));
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].epoch, 7, "поколение не теряется по дороге");
+        assert_eq!(answers[0].path, PathBuf::from("/tmp/demo"));
+        let Ok(batch) = &answers[0].result else {
+            panic!("ожидалась партия, пришла ошибка");
+        };
+        assert_eq!(batch.entries.len(), 1);
+        assert!(batch.last, "конец чтения объявлен");
+    }
+
+    #[test]
+    fn batches_come_out_of_the_scanner_one_by_one() {
+        // Двухфазная выдача: первая партия видна сразу, остальные — по мере обхода.
+        let mut pool = ScanPool::new(Box::new(
+            |path: &Path, emit: &mut dyn FnMut(Vec<FileEntry>, bool) -> bool| {
+                emit(vec![entry(path, "first.txt")], false);
+                emit(vec![entry(path, "second.txt")], false);
+                emit(Vec::new(), true);
+                Ok(())
+            },
+        ));
+        pool.request(PathBuf::from("/tmp/many"), 3);
+        let deadline = Instant::now();
+        let mut batches: Vec<(usize, bool)> = Vec::new();
+        while Instant::now().duration_since(deadline) < Duration::from_secs(5) && batches.len() < 3 {
+            for answer in pool.poll() {
+                let Ok(batch) = answer.result else {
+                    panic!("ожидалась партия, пришла ошибка");
+                };
+                batches.push((batch.entries.len(), batch.last));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(batches, vec![(1, false), (1, false), (0, true)], "{batches:?}");
+    }
+
+    #[test]
+    fn a_read_error_arrives_as_an_answer_and_closes_the_request() {
+        let mut pool = ScanPool::new(Box::new(
+            |path: &Path, _emit: &mut dyn FnMut(Vec<FileEntry>, bool) -> bool| {
+                Err(FsError::from_io(
+                    &std::io::Error::new(std::io::ErrorKind::NotFound, "нет"),
+                    path,
+                ))
+            },
+        ));
+        pool.request(PathBuf::from("/tmp/gone"), 1);
+        let answers = wait_answer(&mut pool, Duration::from_secs(5));
+        assert_eq!(answers.len(), 1);
+        assert!(answers[0].result.is_err(), "ошибка не теряется");
+    }
+
+    #[test]
+    fn a_slow_scan_does_not_hold_the_caller() {
+        // Пул не блокирует: запрос ушёл, ответ придёт, когда прочитается.
+        let gate = Arc::new(AtomicBool::new(false));
+        let gate_for_scanner = gate.clone();
+        let mut pool = ScanPool::new(Box::new(
+            move |_: &Path, emit: &mut dyn FnMut(Vec<FileEntry>, bool) -> bool| {
+                while !gate_for_scanner.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                emit(Vec::new(), true);
+                Ok(())
+            },
+        ));
+        pool.request(PathBuf::from("/tmp/slow"), 1);
+        // Пока скан не отпущен, ответов нет — и это не ошибка.
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(pool.poll().is_empty(), "незаконченный скан не отвечает");
+
+        gate.store(true, Ordering::SeqCst);
+        let answers = wait_answer(&mut pool, Duration::from_secs(5));
+        assert_eq!(answers[0].epoch, 1);
+    }
+
+    #[test]
+    fn only_the_current_generation_is_accepted() {
+        // Правило I3 в чистом виде: ответ на прошлое поколение отбрасывается.
+        assert!(accepts(3, 3));
+        assert!(!accepts(2, 3), "старое поколение не применяется");
+        assert!(!accepts(0, 1), "самый первый ответ тоже подчиняется правилу");
+    }
+}

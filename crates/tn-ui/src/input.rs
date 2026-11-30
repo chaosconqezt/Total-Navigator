@@ -1,0 +1,257 @@
+//! Клавиатура окна → строка привязки протокола.
+//!
+//! Здесь нет GPUI: сюда приходит уже разобранное нажатие («F5», `Ctrl`, `Shift`), а
+//! выходит та же строка, что принимает `tn-tui` и `tn-shell::press` — `f5`,
+//! `ctrl-shift-k`, `shift-delete`. Поэтому соответствие «нажатие в окне → команда»
+//! проверяется тестами без дисплея: одна карта привязок на GUI и TUI (`I9`).
+
+/// Что нажали: имя клавиши так, как его даёт платформа, и три модификатора.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Press<'a> {
+    pub key: &'a str,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+}
+
+impl<'a> Press<'a> {
+    pub fn new(key: &'a str, ctrl: bool, alt: bool, shift: bool) -> Self {
+        Self {
+            key,
+            ctrl,
+            alt,
+            shift,
+        }
+    }
+}
+
+/// Имя клавиши платформы → имя, которое понимает `tn_core::keys::Chord::parse`.
+///
+/// Совпадающие имена (`escape`, `up`, `f5`) проходят как есть. Одиночный символ
+/// приводится к нижнему регистру. Всё остальное (`media-play-pause`,
+/// мёртвые клавиши) не привязывается: молча съедать нажатие хуже, чем не услышать.
+fn key_name(key: &str) -> Option<String> {
+    // Пробел — это клавиша, а не пустая строка: `trim` съел бы его целиком, и
+    // `space` в окне не работал бы, хотя в протоколе работает.
+    if key == " " {
+        return Some("space".to_string());
+    }
+    let lowered = key.trim().to_lowercase();
+    if lowered.is_empty() {
+        return None;
+    }
+    let name = match lowered.as_str() {
+        " " | "space" => "space",
+        "escape" | "esc" => "escape",
+        "return" | "enter" => "enter",
+        "tab" => "tab",
+        "backspace" => "backspace",
+        "delete" | "del" => "delete",
+        "insert" | "ins" => "insert",
+        "home" => "home",
+        "end" => "end",
+        "pageup" | "page_up" => "pageup",
+        "pagedown" | "page_down" => "pagedown",
+        "arrowup" | "up" => "up",
+        "arrowdown" | "down" => "down",
+        "arrowleft" | "left" => "left",
+        "arrowright" | "right" => "right",
+        other => {
+            let mut chars = other.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) if c.is_alphanumeric() => return Some(c.to_string()),
+                (Some('+'), None) => "num+",
+                (Some('-'), None) => "num-",
+                (Some('*'), None) => "num*",
+                (Some('/'), None) => "num/",
+                _ => {
+                    let stripped = other.strip_prefix('f')?;
+                    let number: u8 = stripped.parse().ok()?;
+                    if (1..=24).contains(&number) {
+                        return Some(other.to_string());
+                    }
+                    return None;
+                }
+            }
+        }
+    };
+    Some(name.to_string())
+}
+
+/// Строка привязки для `tn-shell`: `ctrl-alt-shift-f5`, `shift-delete`, `num+`.
+///
+/// Порядок модификаторов фиксирован (`KEYS.md` §1.3): иначе `ctrl-shift-k` и
+/// `shift-ctrl-k` были бы разными строками при одном и том же нажатии.
+pub fn chord_text(press: Press<'_>) -> Option<String> {
+    let key = key_name(press.key)?;
+    let mut text = String::new();
+    if press.ctrl {
+        text.push_str("ctrl-");
+    }
+    if press.alt {
+        text.push_str("alt-");
+    }
+    if press.shift {
+        text.push_str("shift-");
+    }
+    text.push_str(&key);
+    Some(text)
+}
+
+/// Сколько миллисекунд второй клик ещё считается «двойным».
+///
+/// Число — привычка платформ (Windows по умолчанию 500 мс, GTK 400); берём
+/// меньшее: случайный двойной клик по чужой строке заметнее, чем медленное
+/// открытие каталога.
+pub const DOUBLE_CLICK_MS: u64 = 400;
+
+/// `Tab` без модификаторов — переключатель панелей.
+///
+/// Проверка отдельной функцией, потому что клавишу приходится ловить в перехвате
+/// до привязок (`Root` вешает `Tab` на переход фокуса): правило «какая клавиша
+/// наша» должно быть видно и проверяться без окна.
+pub fn is_pane_switch(key: &str, control: bool, alt: bool, shift: bool, platform: bool) -> bool {
+    key == "tab" && !control && !alt && !shift && !platform
+}
+
+/// Второй ли это клик по той же строке: тогда строка открывается, как по `Enter`.
+///
+/// `previous_row` — строка прошлого клика, `elapsed_ms` — сколько прошло с него.
+/// Клик по другой строке всегда одиночный, даже если он был мгновенным.
+pub fn is_double_click(previous_row: Option<usize>, row: usize, elapsed_ms: u64) -> bool {
+    previous_row == Some(row) && elapsed_ms <= DOUBLE_CLICK_MS
+}
+
+/// Строка под курсором мыши: `y` — координата внутри списка, `row_height` — высота
+/// строки, `first_visible` — первая нарисованная строка. Клик не должен врать:
+/// попадание вне диапазона возвращает первую/последнюю строку, а не «ничего».
+pub fn click_row(
+    y: f32,
+    row_height: f32,
+    first_visible: usize,
+    visible_rows: usize,
+    total_rows: usize,
+) -> Option<usize> {
+    if total_rows == 0 || row_height <= 0.0 {
+        return None;
+    }
+    let offset = (y / row_height).floor().max(0.0) as usize;
+    let index = first_visible + offset.min(visible_rows.saturating_sub(1));
+    Some(index.min(total_rows - 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tn_core::command::Command;
+    use tn_core::keys::{Chord, KeyMap};
+
+    fn command_for(press: Press<'_>) -> Option<Command> {
+        let text = chord_text(press)?;
+        let chord = Chord::parse(&text)?;
+        KeyMap::default_map().command_for(&chord)
+    }
+
+    #[test]
+    fn tab_is_the_pane_switch_and_shift_tab_is_not() {
+        assert!(is_pane_switch("tab", false, false, false, false));
+        assert!(
+            !is_pane_switch("tab", false, false, true, false),
+            "Shift+Tab — это не переключатель панелей"
+        );
+        assert!(!is_pane_switch("tab", true, false, false, false), "Ctrl+Tab — вкладки");
+        assert!(!is_pane_switch("enter", false, false, false, false));
+    }
+
+    #[test]
+    fn a_second_click_on_the_same_row_opens_it() {
+        // Живая машина: двойной клик по каталогу ничего не открывал — двойного
+        // клика в окне не было вовсе, только одиночный.
+        assert!(is_double_click(Some(3), 3, 0));
+        assert!(is_double_click(Some(3), 3, DOUBLE_CLICK_MS), "на границе — ещё двойной");
+        assert!(
+            !is_double_click(Some(3), 3, DOUBLE_CLICK_MS + 1),
+            "медленный второй клик — уже одиночный"
+        );
+        assert!(
+            !is_double_click(Some(3), 4, 10),
+            "по другой строке — одиночный, даже мгновенный"
+        );
+        assert!(!is_double_click(None, 3, 10), "первый клик двойным не бывает");
+    }
+
+    #[test]
+    fn function_keys_reach_the_same_commands_as_the_tui() {
+        assert_eq!(command_for(Press::new("f5", false, false, false)), Some(Command::Copy));
+        assert_eq!(command_for(Press::new("f8", false, false, false)), Some(Command::Delete));
+        assert_eq!(
+            command_for(Press::new("delete", false, false, true)),
+            Some(Command::DeletePermanent),
+            "Shift+Delete — окончательное удаление"
+        );
+        assert_eq!(
+            command_for(Press::new("f10", false, false, true)),
+            Some(Command::ContextMenu)
+        );
+    }
+
+    #[test]
+    fn the_new_m3_keys_reach_their_commands_in_the_window() {
+        // Отмена, вес каталога и выделение диапазона набираются в окне теми же
+        // строками, что и в протоколе: одна карта привязок на GUI и TUI (I9).
+        assert_eq!(
+            command_for(Press::new("z", true, false, false)),
+            Some(Command::Undo)
+        );
+        assert_eq!(
+            command_for(Press::new(" ", false, false, false)),
+            Some(Command::DirSize),
+            "пробел — размер каталога под курсором"
+        );
+        assert_eq!(
+            command_for(Press::new("down", false, false, true)),
+            Some(Command::MarkDownExtend)
+        );
+        assert_eq!(
+            command_for(Press::new("up", false, false, true)),
+            Some(Command::MarkUpExtend)
+        );
+    }
+
+    #[test]
+    fn letters_with_modifiers_use_the_shared_map() {
+        // «k» с Ctrl и Shift — экран настройки клавиш, как в KEYS.md.
+        assert_eq!(
+            chord_text(Press::new("k", true, false, true)).as_deref(),
+            Some("ctrl-shift-k")
+        );
+        assert_eq!(
+            command_for(Press::new("k", true, false, true)),
+            Some(Command::KeySettings)
+        );
+        // Регистр нажатия не важен: платформа может дать «K».
+        assert_eq!(
+            chord_text(Press::new("K", true, false, true)).as_deref(),
+            Some("ctrl-shift-k")
+        );
+    }
+
+    #[test]
+    fn unbound_and_unknown_keys_are_not_swallowed() {
+        assert_eq!(chord_text(Press::new("media-play-pause", false, false, false)), None);
+        assert_eq!(chord_text(Press::new("", false, false, false)), None);
+        assert_eq!(command_for(Press::new("f24", false, false, false)), None);
+        assert_eq!(command_for(Press::new("pageup", false, false, false)), Some(Command::PageUp));
+    }
+
+    #[test]
+    fn clicking_a_row_lands_inside_the_list_and_the_pane() {
+        // Пять строк по 20 пикселей, видны три начиная с седьмой.
+        assert_eq!(click_row(0.0, 20.0, 7, 3, 100), Some(7));
+        assert_eq!(click_row(41.0, 20.0, 7, 3, 100), Some(9));
+        // Ниже списка — последняя видимая, а не «ничего» и не 101-я.
+        assert_eq!(click_row(500.0, 20.0, 7, 3, 10), Some(9));
+        assert_eq!(click_row(0.0, 20.0, 0, 3, 0), None, "пустой каталог");
+        assert_eq!(click_row(0.0, 0.0, 0, 3, 5), None, "нулевая высота строки");
+    }
+}

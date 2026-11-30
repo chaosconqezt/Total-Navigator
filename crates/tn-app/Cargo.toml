@@ -1,0 +1,24 @@
+[package]
+name = "tn-app"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+tn-core = { path = "../tn-core" }
+tn-shell = { path = "../tn-shell" }
+tn-ui = { path = "../tn-ui" }
+gpui-kit = { version = "0.11", optional = true }
+
+[features]
+# Без фичи окна нет: обычные тесты GPU-стек не собирают.
+gui = ["dep:gpui-kit", "tn-ui/gui"]
+
+[[bin]]
+name = "tn"
+path = "src/main.rs"
+required-features = ["gui"]

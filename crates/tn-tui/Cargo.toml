@@ -1,0 +1,16 @@
+[package]
+name = "tn-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "tn-tui"
+path = "src/main.rs"
+
+[dependencies]
+tn-shell.workspace = true
+tn-core.workspace = true

@@ -1,0 +1,12 @@
+[package]
+name = "tn-shell"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tn-core.workspace = true
+tn-fs.workspace = true

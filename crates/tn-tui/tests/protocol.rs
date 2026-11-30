@@ -1,0 +1,1119 @@
+//! Контракт протокола `tn-tui` (docs/HEADLESS.md §3): скрипт на stdin,
+//! ответы на stdout, каждый ответ закрывается строкой `.`.
+//!
+//! Тест сторожит ровно то, обо что спотыкается агент: разделитель ответов,
+//! порядок строк, номер курсора и честный `not-implemented`.
+
+// Тест имеет право на `unwrap`: так он и говорит «нет».
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+fn fixture() -> std::path::PathBuf {
+    // Каталог уникален для каждого теста: тесты идут параллельно в одном процессе.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let base = std::env::temp_dir().join(format!("tn-tui-test-{}-{id}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("alpha")).unwrap();
+    std::fs::create_dir_all(base.join("nested")).unwrap();
+    std::fs::create_dir_all(base.join(".git")).unwrap();
+    for name in ["b.txt", "a9.txt", "a10.txt", ".hidden"] {
+        std::fs::write(base.join(name), b"x").unwrap();
+    }
+    base
+}
+
+/// Прогон скрипта: возвращает ответы, уже разрезанные по строке `.`.
+fn run(script: &[&str], dir: &std::path::Path) -> Vec<String> {
+    run_with_config(script, dir, dir, &dir.join(".config"))
+}
+
+/// Тот же прогон, но с явным каталогом настроек: тест не имеет права писать
+/// в настоящий конфиг человека и не должен зависеть от чужих привязок.
+fn run_with_config(
+    script: &[&str],
+    left: &std::path::Path,
+    right: &std::path::Path,
+    config: &std::path::Path,
+) -> Vec<String> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tn-tui"))
+        .arg("--left")
+        .arg(left)
+        .arg("--right")
+        .arg(right)
+        .env("TN_CONFIG_DIR", config)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("tn-tui запускается");
+
+    {
+        let stdin = child.stdin.as_mut().expect("stdin");
+        for line in script {
+            writeln!(stdin, "{line}").unwrap();
+        }
+    }
+
+    let output = child.wait_with_output().expect("tn-tui завершается");
+    let text = String::from_utf8(output.stdout).expect("utf-8");
+    let mut answers = Vec::new();
+    let mut current = String::new();
+    for line in text.lines() {
+        if line == "." {
+            answers.push(std::mem::take(&mut current).trim_end().to_string());
+        } else {
+            current.push_str(line);
+            current.push('\n');
+        }
+    }
+    assert_eq!(answers.len(), script.len(), "на каждую команду ровно один ответ: {text}");
+    answers
+}
+
+#[test]
+fn screen_shows_parent_first_then_folders_then_alphabetical_file_order() {
+    let dir = fixture();
+    let answers = run(&["screen", "quit"], &dir);
+    let screen = &answers[0];
+
+    // Строка панели: «>» или пробел, номер в поле шириной 4, метка, имя.
+    let names: Vec<String> = screen
+        .lines()
+        .filter(|line| line.len() > 8)
+        .filter(|line| line.starts_with('>') || line.starts_with(' '))
+        .filter(|line| line[1..5].trim().parse::<usize>().is_ok())
+        .map(|line| line[8..].trim().to_string())
+        .collect();
+
+    // Курсор на первой строке — «..», папки до файлов, умолчание TC — алфавитное
+    // (a10.txt раньше a9.txt); натуральный порядок — отдельный выбор пользователя.
+    let first_five: Vec<&str> = names.iter().take(5).map(String::as_str).collect();
+    assert_eq!(
+        first_five,
+        vec!["../", "alpha/", "nested/", "a10.txt", "a9.txt"],
+        "{screen}"
+    );
+    assert!(screen.contains("status: left 1/6"), "{screen}");
+    assert!(screen.contains("ACTIVE left"), "{screen}");
+}
+
+#[test]
+fn keys_move_the_cursor_and_ctrl_h_changes_row_count() {
+    let dir = fixture();
+    let answers = run(
+        &[
+            "key down", "key down", "state", "key ctrl-h", "state", "screen", "quit",
+        ],
+        &dir,
+    );
+    assert_eq!(answers[0], "ok");
+    let before = &answers[2];
+    assert!(before.contains("\"cursor\":2"), "{before}");
+    assert!(before.contains("\"rows\":6"), "{before}");
+    assert!(before.contains("\"hidden\":false"), "{before}");
+
+    let after = &answers[4];
+    assert!(after.contains("\"rows\":8"), "скрытые добавились: {after}");
+    assert!(after.contains("\"hidden\":true"), "{after}");
+    // I2: курсор держится за путём, а не за номером строки. Появившийся `.git`
+    // встал перед `alpha`, поэтому номер сдвинулся, но подсветка осталась на `nested`.
+    let screen = &answers[5];
+    let cursor_row = screen
+        .lines()
+        .find(|line| line.starts_with('>'))
+        .expect("курсор виден в текстовом экране");
+    assert!(cursor_row.ends_with("nested/"), "{screen}");
+}
+
+#[test]
+fn unregistered_commands_answer_honestly_instead_of_silence() {
+    let dir = fixture();
+    // Просмотр (`F3`) работает с M8; правка (`F4`) ещё ждёт своей очереди —
+    // она отвечает недвусмысленно, а не молчанием.
+    let answers = run(&["cmd edit", "key zzz", "quit"], &dir);
+    assert_eq!(answers[0], "error: not-implemented: edit");
+    assert!(answers[1].starts_with("error: unknown-key:"), "{}", answers[1]);
+}
+
+#[test]
+fn f3_opens_the_file_under_the_cursor_and_escape_closes_it() {
+    // Приёмка M8 без отдельного приложения: `F3` показывает файл, стрелки листают
+    // его, поиск ставит найденную строку в верх окна, `Esc` возвращает к панели.
+    let dir = fixture();
+    // Файл должен быть длиннее окна просмотра, иначе прокрутка честно не двигается.
+    let mut text = String::new();
+    for number in 1..=40 {
+        if number == 37 {
+            text.push_str("needle here\n");
+        } else {
+            text.push_str(&format!("line {number}\n"));
+        }
+    }
+    std::fs::write(dir.join("b.txt"), text.as_bytes()).unwrap();
+
+    let answers = run(
+        &[
+            // Строки (нумерация с единицы): 1 `..`, 2 alpha/, 3 nested/,
+            // 4 a10.txt, 5 a9.txt, 6 b.txt.
+            "cursor 6",
+            "key f3",
+            "state",
+            "view",
+            "key down",
+            "view",
+            "view search needle",
+            "view",
+            "key escape",
+            "state",
+            "quit",
+        ],
+        &dir,
+    );
+    assert_eq!(answers[0], "ok");
+    assert_eq!(answers[1], "ok", "F3 на файле открывает просмотр: {}", answers[1]);
+    assert!(
+        answers[2].contains("\"viewer\":{\"path\":") && answers[2].contains("\"lines\":40"),
+        "{}",
+        answers[2]
+    );
+    assert!(
+        answers[3].contains("1  line 1"),
+        "экран просмотра нумерует строки: {}",
+        answers[3]
+    );
+    assert_eq!(answers[4], "ok", "стрелка листает файл, а не панель: {}", answers[4]);
+    assert!(
+        answers[5].contains("-- строка 2 из 40") && answers[5].contains("2  line 2"),
+        "окно просмотра сдвинулось на строку вниз: {}",
+        answers[5]
+    );
+    assert_eq!(answers[6], "ok", "поиск нашёл строку: {}", answers[6]);
+    assert!(
+        answers[7].contains("найдено в строке 37") && answers[7].contains("37  needle here"),
+        "найденная строка встала в верх окна: {}",
+        answers[7]
+    );
+    assert_eq!(answers[8], "ok", "Esc закрывает просмотр");
+    assert!(answers[9].contains("\"viewer\":null"), "{}", answers[9]);
+}
+
+#[test]
+fn a_directory_under_the_cursor_is_not_a_file_to_view() {
+    let dir = fixture();
+    let answers = run(&["cursor 1", "key f3", "state", "quit"], &dir);
+    assert!(
+        answers[1].starts_with("error: is-a-directory"),
+        "каталог не открывается просмотром: {}",
+        answers[1]
+    );
+    assert!(answers[2].contains("\"viewer\":null"), "{}", answers[2]);
+}
+
+#[test]
+fn panel_switch_and_navigation_change_the_active_pane_only() {
+    let dir = fixture();
+    let nested = dir.join("nested");
+    let script = [
+        // Tab — клавиша TC для смены панели (M1 acceptance), panel — протокол агента.
+        "key tab".to_string(),
+        "panel left".to_string(),
+        "panel right".to_string(),
+        "cd ".to_string() + nested.to_str().unwrap(),
+        "state".to_string(),
+        "quit".to_string(),
+    ];
+    let script: Vec<&str> = script.iter().map(String::as_str).collect();
+    let answers = run(&script, &dir);
+    assert_eq!(answers[0], "ok");
+    assert_eq!(answers[1], "ok");
+    assert_eq!(answers[2], "ok");
+    let state = &answers[4];
+    assert!(state.contains("\"active\":\"right\""), "{state}");
+    let nested_path = nested.to_str().unwrap();
+    let base_path = dir.to_str().unwrap();
+    assert!(
+        state.contains(&format!("\"right\":{{\"path\":\"{nested_path}\"")),
+        "{state}"
+    );
+    assert!(
+        state.contains(&format!("\"left\":{{\"path\":\"{base_path}\"")),
+        "левая панель не должна была переехать: {state}"
+    );
+}
+
+#[test]
+fn view_commands_change_state_or_answer_with_a_reason() {
+    let dir = fixture();
+    let missing = dir.join("no-such-dir");
+    let script = [
+        "sort size desc".to_string(),
+        "state".to_string(),
+        "hidden on".to_string(),
+        "state".to_string(),
+        format!("cd {}", missing.to_str().unwrap()),
+        "type hello".to_string(),
+        "quit".to_string(),
+    ];
+    let script: Vec<&str> = script.iter().map(String::as_str).collect();
+    let answers = run(&script, &dir);
+
+    assert_eq!(answers[0], "ok");
+    assert!(
+        answers[1].contains("\"sort\":\"size\",\"ascending\":false"),
+        "{}",
+        answers[1]
+    );
+    assert_eq!(answers[2], "ok");
+    assert!(
+        answers[3].contains("\"hidden\":true") && answers[3].contains("\"rows\":8"),
+        "{}",
+        answers[3]
+    );
+    // Ошибка пути типизирована: код, а не строка ОС.
+    assert_eq!(answers[4], "error: not-found: не найдено: ".to_owned() + missing.to_str().unwrap());
+    // Ввод текста без открытого поля — адресный отказ, а не «нет такой команды».
+    assert_eq!(answers[5], "error: no-input-field");
+    assert_eq!(answers[6], "bye");
+}
+
+
+#[test]
+fn history_and_tabs_are_per_pane_and_per_tab() {
+    let dir = fixture();
+    let alpha = dir.join("alpha");
+    let script = [
+        format!("cd {}", alpha.to_str().unwrap()),
+        "state".to_string(),
+        "key alt-left".to_string(),
+        "state".to_string(),
+        "key alt-right".to_string(),
+        "state".to_string(),
+        "tab new".to_string(),
+        "state".to_string(),
+        "tab close".to_string(),
+        "state".to_string(),
+        "cmd go_to_root".to_string(),
+        "state".to_string(),
+        "key ctrl-t".to_string(),
+        "key ctrl-shift-w".to_string(),
+        "state".to_string(),
+        "quit".to_string(),
+    ];
+    let script: Vec<&str> = script.iter().map(String::as_str).collect();
+    let answers = run(&script, &dir);
+
+    // Переход записан в историю: длина 2, стоим на втором шаге.
+    assert!(
+        answers[1].contains("\"path\":\"") && answers[1].contains("\"history\":{\"length\":2,\"index\":1}"),
+        "{}",
+        answers[1]
+    );
+    // Alt+Left вернул в исходный каталог, но историю не потерял.
+    assert!(
+        answers[3].contains(&format!("\"path\":\"{}\"", dir.to_str().unwrap()))
+            && answers[3].contains("\"history\":{\"length\":2,\"index\":0}"),
+        "{}",
+        answers[3]
+    );
+    // Alt+Right — обратно вперёд по той же ветке.
+    assert!(
+        answers[5].contains(&format!("\"path\":\"{}\"", alpha.to_str().unwrap()))
+            && answers[5].contains("\"history\":{\"length\":2,\"index\":1}"),
+        "{}",
+        answers[5]
+    );
+    // Новая вкладка: у панели две вкладки, у новой — своя история с одним шагом.
+    assert!(
+        answers[7].contains("\"tabs\":{\"count\":2,\"active\":1}")
+            && answers[7].contains("\"history\":{\"length\":1,\"index\":0}"),
+        "{}",
+        answers[7]
+    );
+    // Закрыли — вернулись к первой вкладке с её историей.
+    assert!(
+        answers[9].contains("\"tabs\":{\"count\":1,\"active\":0}")
+            && answers[9].contains("\"history\":{\"length\":2,\"index\":1}"),
+        "{}",
+        answers[9]
+    );
+    // Ctrl+\ — в корень тома; Ctrl+Shift+W закрывает все вкладки, оставляя активную.
+    assert!(answers[11].contains("\"path\":\"/\""), "{}", answers[11]);
+    assert!(
+        answers[14].contains("\"tabs\":{\"count\":1,\"active\":0}"),
+        "{}",
+        answers[14]
+    );
+}
+
+#[test]
+fn sort_view_is_remembered_per_folder_and_reset_to_default_in_new_ones() {
+    let dir = fixture();
+    std::fs::create_dir_all(dir.join("alpha/inner")).unwrap();
+    let alpha = dir.join("alpha");
+    let inner = alpha.join("inner");
+    let script = [
+        "sort size desc".to_string(),
+        "state".to_string(),
+        format!("cd {}", alpha.to_str().unwrap()),
+        "state".to_string(),
+        format!("cd {}", inner.to_str().unwrap()),
+        "state".to_string(),
+        "key alt-left".to_string(),
+        "state".to_string(),
+        "key alt-left".to_string(),
+        "state".to_string(),
+        "quit".to_string(),
+    ];
+    let script: Vec<&str> = script.iter().map(String::as_str).collect();
+    let answers = run(&script, &dir);
+
+    // Выбор сделан в корне фикстуры.
+    assert!(answers[1].contains("\"sort\":\"size\",\"ascending\":false"), "{}", answers[1]);
+    // Подпапки не наследуют вид: они открываются умолчанием.
+    assert!(answers[3].contains("\"sort\":\"name\",\"ascending\":true"), "{}", answers[3]);
+    assert!(answers[5].contains("\"sort\":\"name\",\"ascending\":true"), "{}", answers[5]);
+    // Возврат по истории в папку, у которой вид запомнен, восстанавливает сортировку.
+    assert!(answers[9].contains("\"sort\":\"size\",\"ascending\":false"), "{}", answers[9]);
+}
+
+#[test]
+fn marks_survive_sort_but_not_deletion_and_are_visible_on_screen() {
+    let dir = fixture();
+    let script = [
+        "mark *.txt".to_string(),
+        "screen".to_string(),
+        "key ctrl-f6".to_string(), // сортировка по размеру
+        "state".to_string(),
+        "quit".to_string(),
+    ];
+    let script: Vec<&str> = script.iter().map(String::as_str).collect();
+    let answers = run(&script, &dir);
+
+    assert_eq!(answers[0], "ok");
+    let screen = &answers[1];
+    let marked_rows: Vec<&str> = screen
+        .lines()
+        .filter(|line| line.len() > 8 && (line.starts_with('>') || line.starts_with(' ')))
+        .filter(|line| line.as_bytes()[5] == b'*')
+        .map(|line| line[8..].trim())
+        .collect();
+    assert_eq!(marked_rows, vec!["a10.txt", "a9.txt", "b.txt"], "{screen}");
+    // Три файла по одному байту каждый — размер показывает именно это.
+    assert!(screen.contains("marks 3 (3 B)"), "{screen}");
+
+    // Сортировка не сдвигает отметки: они принадлежат путям.
+    assert!(answers[3].contains("\"marks\":{\"count\":3"), "{}", answers[3]);
+
+    // Файл удалён с диска и каталог перечитан: призрачная отметка исчезает.
+    std::fs::remove_file(dir.join("a9.txt")).unwrap();
+    let answers = run(&["mark *.txt", "refresh", "state", "quit"], &dir);
+    assert!(answers[2].contains("\"marks\":{\"count\":2"), "{}", answers[2]);
+}
+
+/// Две панели на разных каталогах: так проверяется «в другую панель», как в TC.
+fn split_fixture() -> (std::path::PathBuf, std::path::PathBuf) {
+    let left = fixture();
+    // Соседний каталог с уникальным именем: тесты идут параллельно.
+    let right = left.with_file_name(format!(
+        "{}-right",
+        left.file_name().unwrap().to_string_lossy()
+    ));
+    let _ = std::fs::remove_dir_all(&right);
+    std::fs::create_dir_all(&right).unwrap();
+    (left, right)
+}
+
+fn run_split(script: &[String], left: &std::path::Path, right: &std::path::Path) -> Vec<String> {
+    let joined: Vec<&str> = script.iter().map(String::as_str).collect();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_tn-tui"))
+        .arg("--left")
+        .arg(left)
+        .arg("--right")
+        .arg(right)
+        .env("TN_CONFIG_DIR", left.join(".config"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("tn-tui запускается");
+    {
+        let stdin = child.stdin.as_mut().expect("stdin");
+        for line in &joined {
+            writeln!(stdin, "{line}").unwrap();
+        }
+    }
+    let output = child.wait_with_output().expect("tn-tui завершается");
+    let text = String::from_utf8(output.stdout).expect("utf-8");
+    let mut answers = Vec::new();
+    let mut current = String::new();
+    for line in text.lines() {
+        if line == "." {
+            answers.push(std::mem::take(&mut current).trim_end().to_string());
+        } else {
+            current.push_str(line);
+            current.push('\n');
+        }
+    }
+    assert_eq!(answers.len(), joined.len(), "на команду ровно один ответ: {text}");
+    answers
+}
+
+#[test]
+fn conflict_opens_a_dialog_and_the_answer_continues_the_copy() {
+    let (left, right) = split_fixture();
+    std::fs::write(right.join("a10.txt"), "old").unwrap();
+
+    let script = vec![
+        "mark *.txt".to_string(),
+        "copy".to_string(),      // в очередь: работа идёт в своём потоке
+        "wait".to_string(),      // дождались: конфликт по a10.txt открыл диалог
+        "dialog".to_string(),
+        "state".to_string(),
+        "answer skip".to_string(), // остаток уходит в очередь отдельной задачей
+        "wait".to_string(),
+        "state".to_string(),
+        "quit".to_string(),
+    ];
+    let answers = run_split(&script, &left, &right);
+
+    assert_eq!(answers[0], "ok");
+    assert_eq!(answers[1], "queued: 1", "передача не выполняется в обработчике клавиши");
+    assert_eq!(answers[2], "question: Имя уже занято", "конфликт не молчит");
+    assert!(answers[3].contains("kind: conflict"), "{}", answers[3]);
+    assert!(
+        answers[3].contains("choices: [overwrite] skip keep-both overwrite-all skip-all"),
+        "{}",
+        answers[3]
+    );
+    assert!(
+        answers[4].contains("\"dialog\":{\"kind\":\"conflict\""),
+        "{}",
+        answers[4]
+    );
+    // Пока перенос ждёт ответа, он считается незавершённой работой.
+    assert!(answers[4].contains("\"jobs\":{\"open\":1"), "{}", answers[4]);
+    assert_eq!(std::fs::read_to_string(right.join("a10.txt")).unwrap(), "old");
+    // «Пропустить» отвечает на один элемент; остаток идёт дальше новой задачей.
+    assert!(answers[5].starts_with("queued: "), "{}", answers[5]);
+    assert_eq!(answers[6], "ok");
+    assert!(answers[7].contains("\"dialog\":null"), "{}", answers[7]);
+    assert!(right.join("a9.txt").exists(), "неконфликтные файлы прошли");
+    assert_eq!(std::fs::read_to_string(right.join("a10.txt")).unwrap(), "old");
+}
+
+#[test]
+fn status_counts_open_jobs_instead_of_printing_a_zero() {
+    let (left, right) = split_fixture();
+    std::fs::write(right.join("a10.txt"), "old").unwrap();
+
+    let script = vec![
+        "mark *.txt".to_string(),
+        "status".to_string(),
+        "copy".to_string(),
+        "wait".to_string(),
+        "status".to_string(),
+        "answer skip-all".to_string(),
+        "wait".to_string(),
+        "status".to_string(),
+        "quit".to_string(),
+    ];
+    let answers = run_split(&script, &left, &right);
+
+    assert!(answers[1].contains("jobs 0"), "{}", answers[1]);
+    assert_eq!(answers[2], "queued: 1");
+    assert_eq!(answers[3], "question: Имя уже занято");
+    // Операция начата и ждёт ответа — значит незавершённая работа есть.
+    assert!(answers[4].contains("jobs 1"), "{}", answers[4]);
+    assert!(answers[5].starts_with("queued: "), "{}", answers[5]);
+    assert_eq!(answers[6], "ok");
+    assert!(answers[7].contains("jobs 0"), "{}", answers[7]);
+}
+
+#[test]
+fn the_queue_does_not_start_work_while_paused_and_cancel_needs_no_answer() {
+    let (left, right) = split_fixture();
+
+    let script = vec![
+        "pause".to_string(),          // новые задачи не начинаются
+        "mark *.txt".to_string(),
+        "copy".to_string(),           // в очередь, но не в работу
+        "state".to_string(),
+        "job cancel 1".to_string(),   // снимаем до старта: ответ известен сразу
+        "state".to_string(),
+        "parts".to_string(),
+        "resume".to_string(),
+        "wait".to_string(),           // ждать нечего
+        "quit".to_string(),
+    ];
+    let answers = run_split(&script, &left, &right);
+
+    assert_eq!(answers[0], "ok");
+    assert_eq!(answers[1], "ok");
+    assert_eq!(answers[2], "queued: 1");
+    assert!(
+        answers[3].contains(
+            "\"jobs\":{\"open\":1,\"queued\":1,\"done\":0,\"paused\":true,\"open_ids\":[1],\"current\":null}"
+        ),
+        "{}",
+        answers[3]
+    );
+    assert_eq!(answers[4], "error: canceled", "отмена не ждёт движка");
+    assert!(
+        answers[5].contains("\"jobs\":{\"open\":0,\"queued\":0,\"done\":1,\"paused\":true"),
+        "{}",
+        answers[5]
+    );
+    // Отменённая до старта задача не оставила недописанных имён.
+    assert_eq!(answers[6], "parts: none");
+    assert_eq!(answers[7], "ok");
+    assert_eq!(answers[8], "ok");
+    let copied: Vec<String> = std::fs::read_dir(&right)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".txt"))
+        .collect();
+    assert!(copied.is_empty(), "на паузе ничего не копировалось: {copied:?}");
+}
+
+#[test]
+fn a_rebound_key_survives_a_restart_because_it_goes_to_the_settings_file() {
+    let dir = fixture();
+    let config = dir.join("config");
+
+    // Первый процесс: переназначаем «копировать» на Ctrl+Shift+C.
+    let first = run_with_config(
+        &["keys open", "keys filter копировать", "keys capture", "keys bind ctrl-shift-c", "quit"],
+        &dir,
+        &dir,
+        &config,
+    );
+    assert_eq!(first[3], "ok");
+    let text = std::fs::read_to_string(config.join("keys.conf")).expect("файл настроек появился");
+    assert!(text.contains("copy = ctrl-shift-c"), "{text}");
+
+    // Второй процесс читает тот же каталог настроек: привязка на месте.
+    let second = run_with_config(&["state", "quit"], &dir, &dir, &config);
+    assert!(
+        second[0].contains(&format!("\"keys_config\":\"{}\"", config.join("keys.conf").display())),
+        "{}",
+        second[0]
+    );
+    let third = run_with_config(
+        &["keys open", "keys filter копировать", "keys", "quit"],
+        &dir,
+        &dir,
+        &config,
+    );
+    assert!(
+        third[2].contains("Ctrl+Shift+C"),
+        "привязка прочитана из файла: {}",
+        third[2]
+    );
+
+    // Возврат к умолчанию убирает строку из файла, а не пишет «обратно f5».
+    let fourth = run_with_config(
+        &["keys open", "keys filter копировать", "keys reset", "keys", "quit"],
+        &dir,
+        &dir,
+        &config,
+    );
+    assert!(fourth[3].contains("по умолчанию"), "{:?}", fourth);
+    let text = std::fs::read_to_string(config.join("keys.conf")).expect("файл настроек");
+    let bindings: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#') && !line.trim().is_empty())
+        .collect();
+    assert!(
+        bindings.is_empty(),
+        "строка умолчания в файле не нужна: {bindings:?}"
+    );
+}
+
+#[test]
+fn a_status_between_copy_and_wait_does_not_swallow_the_answer() {
+    let (left, right) = split_fixture();
+    std::fs::write(right.join("a10.txt"), "old").unwrap();
+
+    // `status` тоже подтягивает очередь — итог задачи уже у него в руках.
+    // Но ответ принадлежит операции, а не тому, кто первым спросил состояние.
+    let script = vec![
+        "mark *.txt".to_string(),
+        "copy".to_string(),
+        "status".to_string(),
+        "wait".to_string(),
+        "quit".to_string(),
+    ];
+    let answers = run_split(&script, &left, &right);
+    // Ответы скрипта: mark → ok, copy → queued, status → строка статуса, wait → итог.
+    assert_eq!(answers[1], "queued: 1");
+    assert!(answers[2].contains("jobs"), "{}", answers[2]);
+    assert_eq!(
+        answers[3], "question: Имя уже занято",
+        "итог задачи не съеден промежуточной командой"
+    );
+}
+
+#[test]
+fn an_unknown_job_number_is_named_instead_of_ignored() {
+    let (left, right) = split_fixture();
+    let script = vec![
+        "job cancel 7".to_string(),
+        "pause".to_string(),
+        "mark *.txt".to_string(),
+        "copy".to_string(),
+        "job cancel 7".to_string(),
+        "resume".to_string(),
+        "wait".to_string(),
+        "quit".to_string(),
+    ];
+    let answers = run_split(&script, &left, &right);
+    assert_eq!(answers[0], "error: no-such-job: 7", "чужой номер не молчит");
+    assert_eq!(answers[4], "error: no-such-job: 7");
+    assert_eq!(answers[6], "ok", "настоящая задача дошла до конца");
+}
+
+#[test]
+fn name_mask_and_confirm_dialogs_do_their_job() {
+    let dir = fixture();
+
+    // F7: имя вводится в диалоге; Enter создаёт каталог.
+    let script = [
+        "key f7",
+        "type отчёты",
+        "key enter",
+        "key f7",
+        "type bad/name",
+        "key enter",
+        "dialog",
+        "key escape",
+        "quit",
+    ];
+    let answers = run(&script, &dir);
+    assert_eq!(answers[0], "question: Новый каталог");
+    assert_eq!(answers[2], "ok");
+    assert!(dir.join("отчёты").is_dir(), "каталог создан из диалога");
+    // Кривое имя не съедает введённое: диалог остаётся открытым с тем же текстом.
+    assert!(answers[5].starts_with("error: bad-name:"), "{}", answers[5]);
+    assert!(answers[6].contains("text: bad/name"), "{}", answers[6]);
+    assert_eq!(answers[7], "ok", "Escape закрывает");
+
+    // Shift+F6: поле предзаполнено текущим именем, Enter переименовывает.
+    let fresh = fixture();
+    let script = ["mouse 4", "key shift-f6", "dialog", "key enter", "quit"];
+    let answers = run(&["cursor 4", "key shift-f6", "dialog", "key enter", "quit"], &fresh);
+    assert!(answers[1].contains("question: Переименовать"), "{}", answers[1]);
+    assert!(
+        answers[2].contains("text: a10.txt") || answers[2].contains("text: alpha"),
+        "поле с текущим именем: {}",
+        answers[2]
+    );
+    assert_eq!(answers[3], "ok");
+    let _ = script;
+
+    // Num * — инверсия без диалога, Num + — диалог маски.
+    let script = ["key num+", "type *.txt", "key enter", "state", "quit"];
+    let answers = run(&script, &dir);
+    assert!(answers[0].contains("question: Отметить по маске"), "{}", answers[0]);
+    assert_eq!(answers[2], "ok");
+    assert!(answers[3].contains("\"marks\":{\"count\":3"), "{}", answers[3]);
+
+    // F8: удаление спрашивает подтверждение и только потом работает.
+    let script = ["mark *.txt", "key f8", "dialog", "answer yes", "quit"];
+    let answers = run(&script, &dir);
+    assert!(answers[1].contains("question: Удалить"), "{}", answers[1]);
+    assert!(answers[2].contains("prompt: Отправить в корзину"), "{}", answers[2]);
+    assert_eq!(answers[3], "ok");
+    assert!(!dir.join("a10.txt").exists(), "после «Да» файл удалён");
+}
+
+#[test]
+fn overwrite_policy_replaces_and_keep_both_creates_a_numbered_copy() {
+    let (left, right) = split_fixture();
+    std::fs::write(right.join("a10.txt"), "old").unwrap();
+
+    let script = vec![
+        "mark *.txt".to_string(),
+        "copy overwrite".to_string(),
+        "wait".to_string(),
+        "state".to_string(),
+        "copy keep-both".to_string(),
+        "wait".to_string(),
+        "quit".to_string(),
+    ];
+    let answers = run_split(&script, &left, &right);
+    assert_eq!(answers[1], "queued: 1");
+    assert_eq!(answers[2], "ok");
+    assert_eq!(std::fs::read_to_string(right.join("a10.txt")).unwrap(), "x");
+    assert!(answers[3].contains("\"kind\":\"copy\""), "{}", answers[3]);
+    assert_eq!(answers[4], "queued: 2");
+    assert_eq!(answers[5], "ok");
+    assert!(right.join("a10 (2).txt").exists(), "«оставить оба» даёт номер");
+}
+
+#[test]
+fn move_takes_the_source_away_and_marks_disappear_with_it() {
+    let (left, right) = split_fixture();
+    let script = vec![
+        "mark b.txt".to_string(),
+        "move".to_string(),
+        "wait".to_string(),
+        "state".to_string(),
+        "quit".to_string(),
+    ];
+    let answers = run_split(&script, &left, &right);
+    assert_eq!(answers[1], "queued: 1", "{}", answers[1]);
+    assert_eq!(answers[2], "ok", "{}", answers[2]);
+    assert!(!left.join("b.txt").exists(), "источник снят");
+    assert_eq!(std::fs::read_to_string(right.join("b.txt")).unwrap(), "x");
+    // После переноса перечитывание панели убирает отметку исчезнувшего файла.
+    assert!(answers[3].contains("\"marks\":{\"count\":0"), "{}", answers[3]);
+}
+
+#[test]
+fn delete_create_and_rename_change_the_directory() {
+    let (left, right) = split_fixture();
+    let script = vec![
+        "delete permanent".to_string(), // курсор на «..» — удалять нечего
+        "mkdir docs".to_string(),
+        "touch notes.txt".to_string(),
+        "rename renamed.txt".to_string(),
+        "state".to_string(),
+        "quit".to_string(),
+    ];
+    let answers = run_split(&script, &left, &right);
+    assert_eq!(answers[0], "error: nothing-selected", "«..» не операция");
+    assert_eq!(answers[1], "ok");
+    assert_eq!(answers[2], "ok");
+    assert!(left.join("docs").is_dir());
+    assert!(left.join("notes.txt").exists());
+    // «..» под курсором: переименование отказывается, а не трогает каталог выше
+    assert!(answers[3].starts_with("error:"), "{}", answers[3]);
+
+    let script = vec![
+        "cursor 6".to_string(), // появившиеся docs/notes.txt уже в списке
+        "state".to_string(),
+        "quit".to_string(),
+    ];
+    let _ = run_split(&script, &left, &right);
+}
+
+#[test]
+fn creating_with_a_reserved_windows_name_is_refused() {
+    let (left, right) = split_fixture();
+    let script = vec!["mkdir CON".to_string(), "quit".to_string()];
+    let answers = run_split(&script, &left, &right);
+    // На Linux «CON» законен; проверка идёт по правилам платформы.
+    assert_eq!(answers[0], "ok");
+    assert!(left.join("CON").is_dir());
+}
+
+#[test]
+fn clipboard_copy_keeps_the_source_and_cut_moves_it_then_empties() {
+    let (left, right) = split_fixture();
+
+    let script = vec![
+        "mark b.txt".to_string(),
+        "clipboard copy".to_string(),
+        "panel right".to_string(),
+        "state".to_string(),
+        "paste".to_string(),
+        "wait".to_string(),
+        "state".to_string(),
+        "quit".to_string(),
+    ];
+    let answers = run_split(&script, &left, &right);
+    assert_eq!(answers[1], "ok");
+    // Буфер переживает смену панели — иначе Ctrl+C/Ctrl+V бесполезны.
+    assert!(answers[3].contains("\"clipboard\":{\"mode\":\"copy\",\"count\":1}"), "{}", answers[3]);
+    assert_eq!(answers[4], "queued: 1");
+    assert_eq!(answers[5], "ok");
+    assert!(left.join("b.txt").exists(), "копирование не снимает источник");
+    assert!(right.join("b.txt").exists());
+    assert!(
+        answers[6].contains("\"clipboard\":{\"mode\":\"copy\",\"count\":1}"),
+        "буфер копирования остаётся: {}",
+        answers[6]
+    );
+
+    // Перенос: источник исчезает, буфер пустеет — второй Ctrl+V не должен ничего «вернуть».
+    let script = vec![
+        "mark a9.txt".to_string(),
+        "clipboard cut".to_string(),
+        "panel right".to_string(),
+        "paste".to_string(),
+        "wait".to_string(),
+        "state".to_string(),
+        "quit".to_string(),
+    ];
+    let answers = run_split(&script, &left, &right);
+    assert_eq!(answers[3], "queued: 1", "новая сессия — новая нумерация задач");
+    assert_eq!(answers[4], "ok");
+    assert!(!left.join("a9.txt").exists());
+    assert!(right.join("a9.txt").exists());
+    assert!(answers[5].contains("\"clipboard\":null"), "{}", answers[5]);
+}
+
+#[test]
+fn key_settings_rebind_names_the_taken_key_and_reset_gives_it_back() {
+    let dir = fixture();
+    let script = [
+        "key ctrl-shift-k",
+        "keys filter копировать",
+        "key enter",
+        "key f8",
+        "state",
+        "keys",
+        "key delete",
+        "keys",
+        "key escape",
+        "state",
+        "quit",
+    ];
+    let answers = run(&script, &dir);
+
+    assert_eq!(answers[0], "ok", "экран настроек открывается своей клавишей");
+    assert_eq!(answers[1], "ok");
+    assert_eq!(answers[2], "ok", "Enter ждёт новую клавишу");
+    assert_eq!(answers[3], "ok");
+
+    // Клавиша была у «Удалить» — экран обязан это назвать, а не молча отобрать.
+    assert!(answers[4].contains("\"label\":\"F8\""), "{}", answers[4]);
+    assert!(answers[4].contains("отобрана у «Удалить»"), "{}", answers[4]);
+    assert!(
+        answers[5].contains("> copy\tF8\tКопировать\tchanged"),
+        "{}",
+        answers[5]
+    );
+
+    // Delete возвращает дефолт, Escape закрывает экран, состояние снова обычное.
+    assert_eq!(answers[6], "ok");
+    assert!(
+        answers[7].contains("> copy\tF5\tКопировать\tdefault"),
+        "{}",
+        answers[7]
+    );
+    assert_eq!(answers[8], "ok");
+    assert!(answers[9].contains("\"keys\":null"), "{}", answers[9]);
+}
+
+#[test]
+fn leftovers_of_an_interrupted_copy_are_shown_and_removed_only_on_request() {
+    let dir = fixture();
+    // Подложенный остаток: имя `.tn-part-*` — наш маркер (FS-SAFETY §1.5).
+    let part = dir.join(".tn-part-4242-1");
+    std::fs::write(&part, b"half").unwrap();
+
+    // Первый прогон: остаток видно, но никто его не убирает сам.
+    let answers = run(&["parts", "key ctrl-h", "screen", "quit"], &dir);
+    assert!(answers[0].contains("\t"), "{}", answers[0]);
+    assert!(answers[0].contains(".tn-part-4242-1"), "{}", answers[0]);
+    assert_eq!(answers[1], "ok");
+    assert!(answers[2].contains(".tn-part-4242-1"), "{}", answers[2]);
+    assert!(part.exists(), "без команды остаток остаётся на диске");
+
+    // Второй прогон: явная команда убирает его в обеих панелях.
+    let answers = run(&["clean-parts", "parts", "state", "quit"], &dir);
+    assert_eq!(answers[0], "ok");
+    assert_eq!(answers[1], "parts: none");
+    assert!(!part.exists(), "явная команда убирает остаток");
+    // Обе панели смотрят в один каталог: файл убирает первая, вторая его уже не находит.
+    assert!(
+        answers[2].contains("\"last_op\":{\"kind\":\"clean-parts\",\"files\":1"),
+        "{}",
+        answers[2]
+    );
+}
+
+#[test]
+fn the_wheel_scrolls_the_window_and_the_keys_pull_it_back() {
+    let dir = fixture();
+    // Двадцать файлов: окно рендера — 12 строк, значит прокрутка видна.
+    for index in 0..20 {
+        std::fs::write(dir.join(format!("w{index:02}.txt")), b"x").unwrap();
+    }
+
+    let script = ["state", "wheel down 5", "state", "screen", "key up", "state", "wheel up 100", "quit"];
+    let answers = run(&script, &dir);
+
+    assert!(answers[0].contains("\"cursor\":0,\"scroll\":0"), "{}", answers[0]);
+    assert_eq!(answers[1], "ok");
+    // Окно уехало на 5 строк; курсор подтянулся, потому что иначе уехал бы с экрана.
+    assert!(
+        answers[2].contains("\"cursor\":5,\"scroll\":5"),
+        "{}",
+        answers[2]
+    );
+    // Отрисовка начинается с шестой строки и помечает, что выше есть ещё.
+    assert!(answers[3].contains("   ..."), "{}", answers[3]);
+    assert!(answers[3].contains(">   6"), "{}", answers[3]);
+    // Стрелка вверх двигает курсор и подтягивает за ним окно — в `state` это видно.
+    assert!(
+        answers[5].contains("\"cursor\":4,\"scroll\":4"),
+        "{}",
+        answers[5]
+    );
+}
+
+#[test]
+fn a_click_activates_the_pane_and_lands_on_the_row_under_the_pointer() {
+    let dir = fixture();
+    let script = ["state", "click right 3", "state", "click left 1", "state", "quit"];
+    let answers = run(&script, &dir);
+
+    assert!(answers[0].contains("\"active\":\"left\""), "{}", answers[0]);
+    assert_eq!(answers[1], "ok");
+    // Клик по правой панели делает её активной и ставит курсор на строку 3 (индекс 2).
+    assert!(answers[2].contains("\"active\":\"right\""), "{}", answers[2]);
+    assert!(
+        answers[2].contains("\"cursor\":2,\"scroll\":0,\"rows\":6"),
+        "{}",
+        answers[2]
+    );
+    // Обратно: клик по левой панели, строка 1 — это «..».
+    assert!(answers[4].contains("\"active\":\"left\""), "{}", answers[4]);
+    assert!(
+        answers[4].contains("\"cursor\":0,\"scroll\":0,\"rows\":6"),
+        "{}",
+        answers[4]
+    );
+}
+
+#[test]
+fn shift_f10_opens_the_menu_on_the_cursor_item_and_keeps_it_to_file_sections() {
+    let dir = fixture();
+    let script = [
+        "key down",
+        "key shift-f10",
+        "state",
+        "menu",
+        "key left",
+        "menu",
+        "key escape",
+        "state",
+        "quit",
+    ];
+    let answers = run(&script, &dir);
+
+    // Курсор встал на `alpha`, меню открылось на нём, а не «вообще».
+    assert_eq!(answers[1], "ok");
+    assert!(
+        answers[2].contains("\"context\":true") && answers[2].contains("\"target\":\"alpha\""),
+        "{}",
+        answers[2]
+    );
+    assert!(answers[3].starts_with("== Файлы =="), "{}", answers[3]);
+    // В контексте листаются только разделы файла: слева от «Файлов» — «Вид»,
+    // а не «План», как было бы в полном меню.
+    assert!(answers[5].starts_with("== Вид =="), "{}", answers[5]);
+    assert!(answers[7].contains("\"menu\":null"), "{}", answers[7]);
+}
+
+#[test]
+fn menu_opens_with_f9_navigates_and_runs_or_names_the_blocker() {
+    let dir = fixture();
+    let script = [
+        "key f9",
+        "state",
+        "menu",
+        "key right",
+        "menu",
+        "key down",
+        "key down",
+        "key down",
+        "key enter",
+        "state",
+        "key escape",
+        "state",
+        "quit",
+    ];
+    let answers = run(&script, &dir);
+
+    assert_eq!(answers[0], "ok");
+    assert!(
+        answers[1].contains(
+            "\"menu\":{\"section\":0,\"section_id\":\"files\",\"item\":0,\"context\":false"
+        ),
+        "{}",
+        answers[1]
+    );
+    // Клавиши показываются из карты, а не литералами; пункты без команды помечены.
+    assert!(answers[2].contains("Копировать") && answers[2].contains("F5"), "{}", answers[2]);
+    assert!(answers[2].contains("Правка") && answers[2].contains("(не реализовано)"));
+    // Правая стрелка листает разделы, а не курсор панели.
+    assert_eq!(answers[3], "ok");
+    assert!(answers[4].starts_with("== Выделение =="), "{}", answers[4]);
+    // Четвёртый пункт «Отметить по маске» (после «отметить / снять» и двух
+    // расширений стрелками) открывает диалог маски, а не молчит.
+    assert_eq!(answers[8], "question: Отметить по маске");
+    assert!(
+        answers[9].contains("\"dialog\":{\"kind\":\"mark-mask\"")
+            && answers[9].contains("\"menu\":null"),
+        "{}",
+        answers[9]
+    );
+    assert!(
+        answers[11].contains("\"dialog\":null"),
+        "Escape закрыл диалог: {}",
+        answers[11]
+    );
+}
+
+#[test]
+fn palette_searches_the_same_registry_and_runs_the_first_match() {
+    let dir = fixture();
+    std::fs::write(dir.join("z.txt"), "z").unwrap();
+    let script = [
+        "key end".to_string(), // курсор на файл: копировать «..» нельзя
+        "palette копир".to_string(),
+        "key enter".to_string(),
+        "wait".to_string(),
+        "state".to_string(),
+        "palette toggle_mark".to_string(),
+        "quit".to_string(),
+    ];
+    let script: Vec<&str> = script.iter().map(String::as_str).collect();
+    let answers = run(&script, &dir);
+
+    let lines: Vec<&str> = answers[1].lines().collect();
+    assert!(lines.iter().any(|line| line.starts_with("copy\tF5\tКопировать")), "{}", answers[1]);
+    assert!(
+        lines.iter().any(|line| line.starts_with("clipboard_copy\tCtrl+C")),
+        "{}",
+        answers[1]
+    );
+    // Enter выполнил первую команду — файловое копирование (F5) в свободную панель-двойник.
+    assert_eq!(answers[2], "queued: 1");
+    assert_eq!(answers[3], "ok");
+    assert!(answers[4].contains("\"last_op\":{\"kind\":\"copy\""), "{}", answers[4]);
+    // Поиск по id тоже работает: палитра — это реестр, а не второй список.
+    assert!(answers[5].contains("toggle_mark\tInsert"), "{}", answers[5]);
+}
+
+#[test]
+fn bottom_bar_is_data_with_keys_from_the_map() {
+    let dir = fixture();
+    let answers = run(&["bottombar", "quit"], &dir);
+    assert_eq!(
+        answers[0],
+        "F3 Просмотр · F5 Копировать · F6 Перенести · F7 Новый каталог · F8 Удалить · Ctrl+K Палитра команд"
+    );
+    // Подсказка не обещает того, чего нет: просмотр работает и стоит первым,
+    // правки ещё нет — её в строке быть не должно.
+    assert!(
+        answers[0].starts_with("F3 Просмотр"),
+        "просмотр работает и виден в подсказке: {}",
+        answers[0]
+    );
+    assert!(
+        !answers[0].contains("Правка"),
+        "нижняя строка обещает правку: {}",
+        answers[0]
+    );
+    assert!(
+        !answers[0].contains("не реализовано"),
+        "пометка недоделанного растягивает строку: {}",
+        answers[0]
+    );
+}

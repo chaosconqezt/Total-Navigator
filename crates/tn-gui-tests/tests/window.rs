@@ -1,0 +1,395 @@
+//! То, что видно только в настоящем окне: попадание мыши, клавиши, колесо.
+//!
+//! Каждый тест здесь — уже случившийся баг на живой машине:
+//!
+//! * клик мышью по строке панели ничего не делал (меню при этом работало);
+//! * `Tab` не переключал панели;
+//! * колесо крутило список в обратную сторону.
+//!
+//! Окно поднимается headless (`TestAppContext`): та же раскладка, то же попадание
+//! мыши и тот же разбор клавиш, но без дисплея и GPU. Поэтому тесты идут
+//! отдельным пакетом и в обычный `cargo test` не входят.
+//!
+//! Позиции кликов считаются от размера окна, а не от «магических» пикселей:
+//! тест не знает высоту строки меню и заголовка панели, поэтому проверяет то,
+//! что должно быть верно при любой вёрстке — клик в список двигает курсор,
+//! ниже по экрану — на строку ниже, и хотя бы несколько строк достижимы.
+
+// Тест имеет право на `unwrap`: так он и говорит «нет».
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::path::{Path, PathBuf};
+
+use gpui_kit::{
+    Modifiers, MouseButton, Pixels, ScrollDelta, ScrollEvent, Size, TestAppContext,
+    VisualTestContext, point, px,
+};
+use tn_shell::{Shell, Side};
+use tn_ui::gui::NavigatorRoot;
+
+type Root = gpui_kit::Entity<NavigatorRoot>;
+
+/// Каталог с файлами: имена задают порядок сортировки.
+fn fixture(name: &str, files: usize) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("tn-gui-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("фикстура");
+    for index in 0..files {
+        std::fs::write(dir.join(format!("file-{index:03}.txt")), b"x").expect("файл");
+    }
+    dir
+}
+
+/// Оболочка с уже прочитанным каталогом: тест не должен зависеть от скорости диска.
+fn settled_shell(dir: &Path) -> Shell {
+    let mut shell =
+        Shell::new_at_with_keys(dir, dir, dir.join("keys.conf")).expect("оболочка на фикстуре");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while shell.has_pending_scans() && std::time::Instant::now() < deadline {
+        shell.tick();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(!shell.has_pending_scans(), "каталог так и не прочитался");
+    shell
+}
+
+/// Тема — глобальное состояние: без неё не разрешается ни один цвет.
+fn init(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+}
+
+fn size(cx: &mut VisualTestContext) -> Size<Pixels> {
+    cx.update(|window, _| window.viewport_size())
+}
+
+/// Клик мышью: настоящий `mouse down` и `mouse up` в точку экрана, поэтому
+/// попадание идёт через то же дерево hitbox, что и в живом окне.
+fn click_at(cx: &mut VisualTestContext, x: f32, y: f32) {
+    let position = point(px(x), px(y));
+    cx.simulate_mouse_move(position, None, Modifiers::default());
+    cx.simulate_mouse_down(position, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::default());
+}
+
+/// Прокрутить чтение каталогов так же, как это делает кадр окна: тест не должен
+/// зависеть от того, успел ли рабочий поток между кадрами.
+fn settle(cx: &mut VisualTestContext, root: &Root) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let more = cx.update(|_, app| root.update(app, |root, cx| {
+            let more = root.drain();
+            cx.notify();
+            more
+        }));
+        if !more || std::time::Instant::now() > deadline {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+fn active(cx: &mut VisualTestContext, root: &Root) -> Side {
+    cx.read(|app| root.read(app).shell().active())
+}
+
+/// Курсор панели номером с нуля — так его видит снимок.
+fn cursor_row(cx: &mut VisualTestContext, root: &Root, side: Side) -> usize {
+    cx.read(|app| {
+        root.read(app)
+            .shell()
+            .snapshot(side)
+            .rows
+            .iter()
+            .position(|row| row.cursor)
+            .expect("в панели есть строка под курсором")
+    })
+}
+
+fn scroll_of(cx: &mut VisualTestContext, root: &Root, side: Side) -> usize {
+    cx.read(|app| root.read(app).shell().snapshot(side).scroll)
+}
+
+#[gpui_kit::test]
+fn a_click_in_the_panel_moves_the_cursor_and_lower_means_a_lower_row(cx: &mut TestAppContext) {
+    let dir = fixture("click", 30);
+    init(cx);
+    let (root, cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    cx.run_until_parked();
+
+    let size = size(cx);
+    let x = f32::from(size.width) * 0.25;
+    assert_eq!(cursor_row(cx, &root, Side::Left), 0, "до клика курсор на первой строке");
+
+    // Проходим вниз по левой панели: каждая следующая точка — не выше предыдущей
+    // по списку, и хотя бы три разные строки должны ловиться мышью.
+    let mut reached = Vec::new();
+    let mut y = 40.0;
+    while y < f32::from(size.height) - 60.0 {
+        click_at(cx, x, y);
+        let row = cursor_row(cx, &root, Side::Left);
+        if reached.last() != Some(&row) {
+            reached.push(row);
+        }
+        y += 20.0;
+    }
+
+    assert!(
+        reached.len() >= 10,
+        "мышь должна попадать в строки списка, а попала только в {reached:?}"
+    );
+    // Шаг 20 пикселей — это одна строка: ниже по экрану строка ниже по списку,
+    // и через две строки за один шаг перескочить нельзя.
+    assert!(
+        reached
+            .windows(2)
+            .all(|pair| pair[1] > pair[0] && pair[1] - pair[0] <= 2),
+        "клик попадает в строку под мышью: {reached:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn a_click_on_the_inactive_panel_activates_it_and_moves_its_cursor(cx: &mut TestAppContext) {
+    let dir = fixture("click-right", 20);
+    init(cx);
+    let (root, cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    cx.run_until_parked();
+
+    assert_eq!(active(cx, &root), Side::Left);
+
+    // Правая панель — правая четверть окна.
+    let size = size(cx);
+    click_at(cx, f32::from(size.width) * 0.75, 120.0);
+
+    assert_eq!(active(cx, &root), Side::Right, "клик по панели её активирует");
+    assert!(
+        cursor_row(cx, &root, Side::Right) > 0,
+        "и ставит курсор на строку под мышью, а не на первую"
+    );
+}
+
+#[gpui_kit::test]
+fn the_model_learns_the_window_size_before_it_draws(cx: &mut TestAppContext) {
+    // Модель держала курсор в окне из 12 строк (это окно текстового экрана), а
+    // окно рисовало 40 — на высоком окне курсор уезжал за нижний край. Теперь
+    // число строк приходит из размера окна, и оно явно больше протокольных 12.
+    let dir = fixture("rows", 5);
+    init(cx);
+    let (root, cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    cx.run_until_parked();
+    let rows = cx.read(|app| root.read(app).shell().window_rows());
+    assert!(
+        rows > 12,
+        "окно выше текстового экрана: строк {rows}, а протокол показывает 12"
+    );
+    // И ровно столько строк считается окном прокрутки: клик в нижнюю часть
+    // списка попадает в строку, а не за его пределы.
+    let size = size(cx);
+    let visible_rows = (f32::from(size.height) - 126.0) / 20.0;
+    assert!(
+        (rows as f32 - visible_rows).abs() <= 1.0,
+        "строк {rows} против расчётных {visible_rows}"
+    );
+}
+
+#[gpui_kit::test]
+fn tab_switches_the_active_panel(cx: &mut TestAppContext) {
+    // `Tab` был сломан на живой машине: `Root` из `gpui-base` вешает его на переход
+    // фокуса, и событие не доходило до обработчика клавиш окна. Теперь `Tab` ловится
+    // перехватом до привязок — и этот тест держит то, что видит человек.
+    let dir = fixture("tab", 3);
+    init(cx);
+    let (root, cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    cx.run_until_parked();
+
+    assert_eq!(active(cx, &root), Side::Left);
+    cx.simulate_keystrokes("tab");
+    assert_eq!(active(cx, &root), Side::Right, "Tab — на другую панель");
+    // Ровно одно переключение на нажатие: если клавишу разберут и перехват, и
+    // обработчик `on_key_down`, панель вернётся назад и «Tab не работает».
+    assert_eq!(
+        cx.read(|app| root.read(app).tabs_intercepted()),
+        1,
+        "Tab пришёл перехватом до привязок, и только он его обработал"
+    );
+    cx.simulate_keystrokes("tab");
+    assert_eq!(active(cx, &root), Side::Left, "и обратно");
+    assert_eq!(cx.read(|app| root.read(app).tabs_intercepted()), 2);
+}
+
+#[gpui_kit::test]
+fn the_wheel_moves_the_list_the_way_it_is_turned(cx: &mut TestAppContext) {
+    // Строк больше, чем помещается: иначе прокручивать нечего.
+    let dir = fixture("wheel", 200);
+    init(cx);
+    let (root, cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    cx.run_until_parked();
+    assert_eq!(scroll_of(cx, &root, Side::Left), 0);
+
+    let size = size(cx);
+    let position = point(px(f32::from(size.width) * 0.25), px(120.));
+
+    // Колесо вниз приходит от платформы отрицательным (X11: кнопка 5 → `-3`).
+    cx.simulate_event(ScrollEvent {
+        position,
+        delta: ScrollDelta::Lines(point(0., -3.)),
+        ..Default::default()
+    });
+    assert_eq!(
+        scroll_of(cx, &root, Side::Left),
+        3,
+        "колесо вниз — список едет вниз, а не вверх"
+    );
+
+    // И обратно: колесо вверх возвращает окно к началу.
+    cx.simulate_event(ScrollEvent {
+        position,
+        delta: ScrollDelta::Lines(point(0., 3.)),
+        ..Default::default()
+    });
+    assert_eq!(scroll_of(cx, &root, Side::Left), 0, "колесо вверх — окно назад");
+}
+
+#[gpui_kit::test]
+fn a_double_click_opens_the_folder_under_the_mouse(cx: &mut TestAppContext) {
+    // Живая машина: двойной клик по папке ничего не открывал — в окне был только
+    // одиночный клик, который двигает курсор.
+    let dir = fixture("dbl", 5);
+    std::fs::create_dir_all(dir.join("sub")).expect("подкаталог");
+    init(cx);
+    let (root, cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    cx.run_until_parked();
+
+    let size = size(cx);
+    let x = f32::from(size.width) * 0.25;
+    // Ищем точку, которая попадает в папку (`..` — строка 0, каталоги идут первыми).
+    let mut hit_y = None;
+    let mut y = 40.0;
+    while y < f32::from(size.height) - 60.0 {
+        click_at(cx, x, y);
+        if cursor_row(cx, &root, Side::Left) == 1 {
+            hit_y = Some(y);
+            break;
+        }
+        y += 20.0;
+    }
+    let hit_y = hit_y.expect("строка каталога должна ловиться мышью");
+
+    // Второй клик по той же строке — открыть.
+    click_at(cx, x, hit_y);
+    settle(cx, &root);
+
+    let path = cx.read(|app| {
+        root.read(app)
+            .shell()
+            .pane(Side::Left)
+            .location()
+            .to_path_buf()
+    });
+    assert_eq!(
+        path.file_name().map(|name| name.to_string_lossy().to_string()),
+        Some("sub".to_string()),
+        "двойной клик входит в каталог, а не просто ставит курсор: {}",
+        path.display()
+    );
+}
+
+#[gpui_kit::test]
+fn a_single_click_does_not_enter_the_folder(cx: &mut TestAppContext) {
+    // Обратная сторона: один клик должен остаться «поставить курсор». Иначе
+    // любое выделение мышью проваливалось бы внутрь каталога.
+    let dir = fixture("single", 5);
+    std::fs::create_dir_all(dir.join("sub")).expect("подкаталог");
+    init(cx);
+    let (root, cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    cx.run_until_parked();
+
+    let size = size(cx);
+    let x = f32::from(size.width) * 0.25;
+    let mut y = 40.0;
+    while y < f32::from(size.height) - 60.0 {
+        click_at(cx, x, y);
+        if cursor_row(cx, &root, Side::Left) == 1 {
+            break;
+        }
+        y += 20.0;
+    }
+    settle(cx, &root);
+    let path = cx.read(|app| {
+        root.read(app)
+            .shell()
+            .pane(Side::Left)
+            .location()
+            .to_path_buf()
+    });
+    assert_eq!(
+        path, dir,
+        "один клик остаётся на месте: {}",
+        path.display()
+    );
+}
+
+#[gpui_kit::test]
+fn the_menu_bar_answers_a_click(cx: &mut TestAppContext) {
+    // То, что работало и на живой машине. Тест держит это поведение, чтобы
+    // правка панелей не сломала меню.
+    let dir = fixture("menu", 3);
+    init(cx);
+    let (root, cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    cx.run_until_parked();
+    assert!(cx.read(|app| root.read(app).shell().menu().is_none()));
+
+    // Строка меню — самый верх окна, первый раздел начинается слева.
+    click_at(cx, 20.0, 10.0);
+
+    assert!(
+        cx.read(|app| root.read(app).shell().menu().is_some()),
+        "клик по разделу меню открывает меню"
+    );
+}
+
+#[gpui_kit::test]
+fn f3_opens_the_viewer_and_escape_returns_to_the_panels(cx: &mut TestAppContext) {
+    // Приёмка `F3` на живой машине: клавиша доходит до модели, файл показывается,
+    // стрелки листают файл, `Esc` возвращает к панелям — и всё это через то же
+    // окно, а не через отдельную копию логики.
+    let dir = fixture("viewer", 2);
+    // Файл длиннее окна просмотра: иначе прокрутка честно не двигается и тест
+    // проверял бы не то.
+    // Строк заведомо больше, чем влезает в любое окно (окно теста высокое).
+    let text: String = (1..=600).map(|n| format!("line {n}\n")).collect();
+    std::fs::write(dir.join("file-000.txt"), text.as_bytes()).expect("файл");
+    init(cx);
+    let (root, cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    cx.run_until_parked();
+
+    // Курсор на первом файле: `..` — строка 0, `file-000.txt` — строка 1.
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    assert_eq!(cursor_row(cx, &root, Side::Left), 1, "курсор на файле");
+
+    cx.simulate_keystrokes("f3");
+    cx.run_until_parked();
+    let shown = cx.read(|app| {
+        let view = root.read(app);
+        view.shell()
+            .viewer()
+            .map(|viewer| (viewer.line_count(), viewer.path().to_path_buf()))
+    });
+    assert_eq!(
+        shown,
+        Some((600, dir.join("file-000.txt"))),
+        "F3 в окне открывает просмотр файла под курсором"
+    );
+
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    let scroll = cx.read(|app| root.read(app).shell().viewer().map(|viewer| viewer.scroll()));
+    assert_eq!(scroll, Some(1), "стрелка листает файл, а не панель");
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        cx.read(|app| root.read(app).shell().viewer().is_none()),
+        "Esc закрывает просмотр"
+    );
+}

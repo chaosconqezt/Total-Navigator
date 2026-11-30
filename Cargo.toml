@@ -1,0 +1,72 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/tn-core",
+    "crates/tn-fs",
+    "crates/tn-shell",
+    "crates/tn-tui",
+    "crates/tn-ui",
+    "crates/tn-app",
+    # Тесты настоящего окна: им нужен GPU-стек и системные библиотеки, поэтому
+    # они не входят в обычный прогон (`cargo test` в корне) и запускаются явно:
+    # `cargo test -p tn-gui-tests`.
+    "crates/tn-gui-tests",
+]
+
+# Обычный прогон — без GPU-стека: тесты окна запускаются по имени пакета.
+default-members = [
+    "crates/tn-core",
+    "crates/tn-fs",
+    "crates/tn-shell",
+    "crates/tn-tui",
+    "crates/tn-ui",
+    "crates/tn-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+
+# Линты как инварианты (`INVARIANTS.md` I26): то, что нельзя нарушать, проверяет
+# компилятор, а не память ревьюера.
+[workspace.lints.rust]
+# `deny`, а не `forbid`: одному тесту (`tn-fs::config`) нужен `std::env::set_var`,
+# который в edition 2024 объявлен `unsafe`. Снимается ровно для тестов, в
+# продакшене `unsafe` не появляется — это и есть проверка.
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+[workspace.dependencies]
+tn-core = { path = "crates/tn-core" }
+tn-fs = { path = "crates/tn-fs" }
+tn-shell = { path = "crates/tn-shell" }
+
+# Профили наследуются от старого Total Navigator: зависимости собираются
+# оптимизированными даже в dev, релиз — маленький и без паники.
+[profile.dev]
+opt-level = 0
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 3
+debug = false
+
+# Проверка слоя GPUI (`cargo check -p tn-ui --features gui --profile guicheck`):
+# кодогенерации нет, поэтому оптимизация зависимостей только съедает память.
+[profile.guicheck]
+inherits = "dev"
+debug = false
+
+[profile.guicheck.package."*"]
+opt-level = 0
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true
+panic = "abort"
+debug = false

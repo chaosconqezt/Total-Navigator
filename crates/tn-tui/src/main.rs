@@ -1,0 +1,572 @@
+//! `tn-tui` — headless-протокол Total Navigator (docs/HEADLESS.md).
+//!
+//! Построчный stdin → ответ → строка `.`. Никакого терминала, никакого GPUI:
+//! так поведение проверяется скриптом и агентом.
+
+// Паниковать в продакшене нельзя (I26). Тесты — можно: падение теста и есть его
+// способ сказать «нет». Поэтому запрет снимается только для тестов.
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+
+use tn_core::command::Command;
+use tn_core::sort::SortKey;
+use tn_shell::{ConflictPolicy, DeleteMode, Outcome, Shell, Side};
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut left = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut right = left.clone();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--left" if index + 1 < args.len() => {
+                left = PathBuf::from(&args[index + 1]);
+                index += 2;
+            }
+            "--right" if index + 1 < args.len() => {
+                right = PathBuf::from(&args[index + 1]);
+                index += 2;
+            }
+            other => {
+                eprintln!("tn-tui: неизвестный аргумент {other}");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    let mut shell = match Shell::new_at(&left, &right) {
+        Ok(shell) => shell,
+        Err(error) => {
+            eprintln!("tn-tui: {}: {error}", error.code());
+            std::process::exit(1);
+        }
+    };
+
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (command, rest) = match line.split_once(' ') {
+            Some((command, rest)) => (command, rest.trim()),
+            None => (line, ""),
+        };
+        // Очередь двигается перед любой командой: `state`, `screen` и `status`
+        // обязаны показывать прогресс на сейчас, а не на прошлую команду.
+        shell.tick();
+        match command {
+            "screen" => {
+                // Экран — это то, что человек увидит сейчас, а не на прошлом
+                // тике: перечитывание после операции асинхронное (I24), и без
+                // ожидания `screen` показывал бы каталог до операции.
+                shell.settle_scans();
+                let _ = write!(out, "{}", shell.render_opts(rest == "--sizes"));
+            }
+            "state" => {
+                // Дожидаемся чтения каталогов: агент спрашивает состояние, а не
+                // «что успело прийти». Файловые вызовы при этом делает поток чтения.
+                shell.settle_scans();
+                let _ = writeln!(out, "{}", shell.state_json());
+            }
+            "status" => {
+                shell.settle_scans();
+                let _ = writeln!(out, "{}", shell.render().lines().last().unwrap_or(""));
+            }
+            "stats" => {
+                let stats = shell.stats();
+                let _ = writeln!(
+                    out,
+                    "scans={} navigations={} entries={} errors={} stale={} batches={}",
+                    stats.scans,
+                    stats.navigations,
+                    stats.entries_seen,
+                    stats.errors,
+                    stats.stale,
+                    stats.batches
+                );
+            }
+            "cd" => {
+                let mut parts = rest.split_whitespace();
+                let path = parts.next().unwrap_or("");
+                let side = match parts.next() {
+                    Some(id) => Side::from_id(id),
+                    None => None,
+                };
+                let side = side.unwrap_or_else(|| shell.active());
+                if path.is_empty() {
+                    let _ = writeln!(out, "error: usage: cd <path> [left|right]");
+                } else {
+                    report(&mut out, shell.navigate(side, &PathBuf::from(path)));
+                }
+            }
+            "panel" => match Side::from_id(rest) {
+                Some(side) => report(&mut out, shell.dispatch_switch(side)),
+                None => {
+                    let _ = writeln!(out, "error: usage: panel left|right");
+                }
+            },
+            "key" => {
+                let mut parts = rest.split_whitespace();
+                let code = parts.next().unwrap_or("");
+                let repeat: usize = parts.next().and_then(|n| n.parse().ok()).unwrap_or(1);
+                if code.is_empty() {
+                    let _ = writeln!(out, "error: usage: key <chord> [repeat]");
+                } else {
+                    for _ in 0..repeat {
+                        report(&mut out, shell.press(code));
+                        if shell.has_quit() {
+                            break;
+                        }
+                    }
+                }
+            }
+            "cmd" => match Command::from_id(rest) {
+                Some(command) => report(&mut out, shell.dispatch(command)),
+                None => {
+                    let _ = writeln!(out, "error: unknown-command: {rest}");
+                }
+            },
+            "sort" => {
+                let mut parts = rest.split_whitespace();
+                let name = parts.next().unwrap_or("");
+                let key = match name {
+                    "name" => Some(SortKey::Name),
+                    "ext" => Some(SortKey::Extension),
+                    "size" => Some(SortKey::Size),
+                    "mtime" => Some(SortKey::Modified),
+                    "ctime" => Some(SortKey::Created),
+                    "none" => Some(SortKey::Unsorted),
+                    _ => None,
+                };
+                match key {
+                    Some(key) => {
+                        let ascending = match parts.next() {
+                            None | Some("asc") => true,
+                            Some("desc") => false,
+                            Some(other) => {
+                                let _ = writeln!(out, "error: unknown-direction: {other}");
+                                let _ = writeln!(out, ".");
+                                let _ = out.flush();
+                                continue;
+                            }
+                        };
+                        report(&mut out, shell.set_sort(key, ascending));
+                    }
+                    None => {
+                        let _ = writeln!(
+                            out,
+                            "error: usage: sort name|ext|type|size|mtime|ctime|none [asc|desc]"
+                        );
+                    }
+                }
+            }
+            "filter" => report(&mut out, shell.set_filter(rest)),
+            "unfilter" => report(&mut out, shell.set_filter("")),
+            "hidden" => match rest {
+                "on" => report(&mut out, shell.set_hidden(true)),
+                "off" => report(&mut out, shell.set_hidden(false)),
+                _ => {
+                    let _ = writeln!(out, "error: usage: hidden on|off");
+                }
+            },
+            "refresh" => report(&mut out, shell.dispatch(Command::Refresh)),
+            "copy" | "move" => {
+                let policy = match conflict_policy(rest) {
+                    Ok(policy) => policy,
+                    Err(message) => {
+                        let _ = writeln!(out, "error: {message}");
+                        let _ = writeln!(out, ".");
+                        let _ = out.flush();
+                        continue;
+                    }
+                };
+                let outcome = if command == "copy" {
+                    shell.copy_selection(policy)
+                } else {
+                    shell.move_selection(policy)
+                };
+                report(&mut out, outcome);
+            }
+            "delete" => {
+                let mode = match rest {
+                    "" | "trash" => DeleteMode::Trash,
+                    "permanent" => DeleteMode::Permanent,
+                    other => {
+                        let _ = writeln!(out, "error: unknown-delete-mode: {other}");
+                        let _ = writeln!(out, ".");
+                        let _ = out.flush();
+                        continue;
+                    }
+                };
+                report(&mut out, shell.delete_selection(mode));
+            }
+            "clipboard" => match rest {
+                "copy" => report(&mut out, shell.clipboard_set(false)),
+                "cut" => report(&mut out, shell.clipboard_set(true)),
+                "clear" => report(&mut out, shell.clipboard_clear()),
+                _ => {
+                    let _ = writeln!(out, "error: usage: clipboard copy|cut|clear");
+                }
+            },
+            "undo" => report(&mut out, shell.undo()),
+            "paste" => {
+                let policy = match conflict_policy(rest) {
+                    Ok(policy) => policy,
+                    Err(message) => {
+                        let _ = writeln!(out, "error: {message}");
+                        let _ = writeln!(out, ".");
+                        let _ = out.flush();
+                        continue;
+                    }
+                };
+                report(&mut out, shell.paste(policy));
+            }
+            "menu" => match rest {
+                "open" => report(&mut out, shell.menu_open()),
+                "context" => report(&mut out, shell.menu_open_context()),
+                other if other.starts_with("at ") => {
+                    // `menu at <номер>` — клик по меню-бару: открыть меню на разделе.
+                    match other[3..].trim().parse::<usize>() {
+                        Ok(section) => report(&mut out, shell.menu_open_at(section)),
+                        Err(_) => {
+                            let _ = writeln!(out, "error: usage: menu at <section>");
+                        }
+                    }
+                }
+                "close" => report(&mut out, shell.menu_close()),
+                "next-section" => report(&mut out, shell.menu_section(1)),
+                "prev-section" => report(&mut out, shell.menu_section(-1)),
+                "next" => report(&mut out, shell.menu_move(1)),
+                "prev" => report(&mut out, shell.menu_move(-1)),
+                "run" => report(&mut out, shell.menu_run()),
+                "" => {
+                    for line in shell.menu_lines() {
+                        let _ = writeln!(out, "{line}");
+                    }
+                }
+                other => {
+                    let _ = writeln!(out, "error: unknown-menu-action: {other}");
+                }
+            },
+            "keys" => match rest {
+                "" => {
+                    let screen = shell.keys_screen();
+                    let selected = screen.map(|screen| screen.selected).unwrap_or(0);
+                    if let Some(screen) = screen
+                        && screen.capturing
+                    {
+                        let _ = writeln!(out, "capturing");
+                    }
+                    for (index, row) in shell.keys_rows().iter().enumerate() {
+                        let _ = writeln!(
+                            out,
+                            "{}{}\t{}\t{}\t{}",
+                            if index == selected { "> " } else { "  " },
+                            row.command.id(),
+                            row.chord.map(|chord| chord.label()).unwrap_or_default(),
+                            row.title,
+                            if row.is_default { "default" } else { "changed" }
+                        );
+                    }
+                    if let Some(message) = screen.and_then(|screen| screen.message.clone()) {
+                        let _ = writeln!(out, "message: {message}");
+                    }
+                }
+                "open" => report(&mut out, shell.keys_open()),
+                "close" => report(&mut out, shell.keys_close()),
+                "next" => report(&mut out, shell.keys_move(1)),
+                "prev" => report(&mut out, shell.keys_move(-1)),
+                "capture" => report(&mut out, shell.keys_capture()),
+                "cancel" => report(&mut out, shell.keys_cancel_capture()),
+                "reset" => report(&mut out, shell.keys_reset()),
+                "backspace" => report(&mut out, shell.keys_backspace()),
+                other => match other.strip_prefix("bind ") {
+                    Some(combo) => report(&mut out, shell.keys_bind(combo.trim())),
+                    None => match other.strip_prefix("filter ") {
+                        Some(query) => report(&mut out, shell.keys_set_filter(query)),
+                        None => {
+                            let _ = writeln!(out, "error: unknown-keys-action: {other}");
+                        }
+                    },
+                },
+            },
+            "palette" => {
+                if rest == "run" {
+                    report(&mut out, shell.palette_run());
+                } else {
+                    shell.palette_set(rest);
+                    for item in shell.palette_matches() {
+                        let _ = writeln!(
+                            out,
+                            "{}\t{}\t{}",
+                            item.command.id(),
+                            item.key.unwrap_or_else(|| "-".to_string()),
+                            item.title
+                        );
+                    }
+                }
+            }
+            "dialog" => match shell.dialog() {
+                Some(dialog) => {
+                    let _ = writeln!(out, "kind: {}", dialog_title_id(dialog));
+                    let _ = writeln!(out, "title: {}", dialog.title);
+                    let _ = writeln!(out, "prompt: {}", dialog.prompt);
+                    if dialog.has_input() {
+                        let _ = writeln!(out, "text: {}", dialog.text);
+                    }
+                    let choices: Vec<String> = dialog
+                        .choices
+                        .iter()
+                        .map(|choice| {
+                            if Some(*choice) == dialog.selected_choice() {
+                                format!("[{}]", choice.id())
+                            } else {
+                                choice.id().to_string()
+                            }
+                        })
+                        .collect();
+                    let _ = writeln!(out, "choices: {}", choices.join(" "));
+                }
+                None => {
+                    let _ = writeln!(out, "none");
+                }
+            },
+            "answer" => match tn_core::dialog::Choice::from_id(rest) {
+                Some(choice) => report(&mut out, shell.dialog_choose(choice)),
+                None => {
+                    let _ = writeln!(out, "error: unknown-choice: {rest}");
+                }
+            },
+            "bottombar" => {
+                let _ = writeln!(out, "{}", shell.bottom_bar().join(" · "));
+            }
+            "type" => {
+                if shell.dialog().is_some() {
+                    report(&mut out, shell.dialog_type(rest));
+                } else if shell.keys_screen().is_some() {
+                    report(&mut out, shell.keys_set_filter(rest));
+                } else if shell.palette().is_some() {
+                    report(&mut out, shell.palette_type(rest));
+                } else {
+                    let _ = writeln!(out, "error: no-input-field");
+                }
+            }
+            "mkdir" => report(&mut out, shell.create_dir_here(rest)),
+            "touch" => report(&mut out, shell.create_file_here(rest)),
+            "rename" => report(&mut out, shell.rename_cursor(rest)),
+            "wheel" => {
+                let mut parts = rest.split_whitespace();
+                let direction = parts.next().unwrap_or("").to_string();
+                let count: isize = parts.next().and_then(|n| n.parse().ok()).unwrap_or(3);
+                let delta = match direction.as_str() {
+                    "up" => -count,
+                    "down" => count,
+                    _ => {
+                        let _ = writeln!(out, "error: usage: wheel up|down [строк]");
+                        let _ = writeln!(out, ".");
+                        let _ = out.flush();
+                        continue;
+                    }
+                };
+                report(&mut out, shell.scroll(delta));
+            }
+            "parts" => {
+                let mut any = false;
+                for (side, label) in [(tn_shell::Side::Left, "left"), (tn_shell::Side::Right, "right")] {
+                    for path in shell.leftover_parts(side) {
+                        any = true;
+                        let _ = writeln!(out, "{label}\t{}", path.display());
+                    }
+                }
+                if !any {
+                    let _ = writeln!(out, "parts: none");
+                }
+            }
+            "clean-parts" => report(&mut out, shell.clean_parts()),
+            "click" => match rest.split_once(' ') {
+                Some((side, row)) => {
+                    let side = tn_shell::Side::from_id(side.trim());
+                    match (side, row.trim().parse::<usize>()) {
+                        (Some(side), Ok(row)) => report(&mut out, shell.click_at(side, row)),
+                        _ => {
+                            let _ = writeln!(out, "error: usage: click left|right <row>");
+                        }
+                    }
+                }
+                None => {
+                    let _ = writeln!(out, "error: usage: click left|right <row>");
+                }
+            },
+            "cursor" => match rest.parse::<usize>() {
+                Ok(row) => report(&mut out, shell.set_cursor_row(row)),
+                Err(_) => {
+                    let _ = writeln!(out, "error: usage: cursor <row>");
+                }
+            },
+            "wait" => {
+                // Ждём очередь задач: последняя завершённая работа и есть ответ.
+                report(&mut out, shell.wait_jobs(std::time::Duration::from_secs(30)));
+            }
+            "job" => {
+                let mut parts = rest.split_whitespace();
+                let action = parts.next().unwrap_or("");
+                if action != "cancel" {
+                    let _ = writeln!(out, "error: usage: job cancel <номер>");
+                } else {
+                    match parts.next().and_then(|id| id.parse::<u64>().ok()) {
+                        Some(id) => report(&mut out, shell.cancel_job(id)),
+                        None => {
+                            let _ = writeln!(out, "error: usage: job cancel <номер>");
+                        }
+                    }
+                }
+            }
+            "pause" => report(&mut out, shell.pause_jobs()),
+            "resume" => report(&mut out, shell.resume_jobs()),
+            // Заявленные в HEADLESS.md, но ещё не реализованные команды отвечают
+            // адресно: агент различает «пока нет» и «опечатка».
+            "tab" => match rest {
+                "new" => report(&mut out, shell.dispatch(Command::NewTab)),
+                "close" => report(&mut out, shell.dispatch(Command::CloseTab)),
+                "reopen" => report(&mut out, shell.dispatch(Command::ReopenTab)),
+                "next" => report(&mut out, shell.dispatch(Command::NextTab)),
+                "prev" => report(&mut out, shell.dispatch(Command::PrevTab)),
+                _ => {
+                    let _ = writeln!(out, "error: usage: tab new|close|reopen|next|prev");
+                }
+            },
+            "history" => match rest {
+                "back" => report(&mut out, shell.dispatch(Command::HistoryBack)),
+                "forward" => report(&mut out, shell.dispatch(Command::HistoryForward)),
+                _ => {
+                    let _ = writeln!(out, "error: usage: history back|forward");
+                }
+            },
+            "mark" | "unmark" => {
+                let marked = command == "mark";
+                match rest {
+                    "" => {
+                        let _ = writeln!(out, "error: usage: {command} <row|mask|all>");
+                    }
+                    "all" | "none" => report(
+                        &mut out,
+                        if command == "mark" {
+                            shell.dispatch(Command::MarkAll)
+                        } else {
+                            shell.dispatch(Command::ClearMarks)
+                        },
+                    ),
+                    text => {
+                        // число — строка на экране, остальное — маска имени
+                        match text.parse::<usize>() {
+                            Ok(row) => report(&mut out, shell.mark_row(row, marked)),
+                            Err(_) => report(
+                                &mut out,
+                                if marked {
+                                    shell.mark_mask(text)
+                                } else {
+                                    shell.unmark_mask(text)
+                                },
+                            ),
+                        }
+                    }
+                }
+            }
+            "invert" => report(&mut out, shell.dispatch(Command::InvertMarks)),
+            // Просмотр (`F3`): экран печатается отдельной командой, потому что
+            // панели под ним остаются на месте — как в окне, где просмотр — слой.
+            "view" => match rest {
+                "" => {
+                    let _ = write!(out, "{}", shell.render_viewer());
+                }
+                "close" => report(&mut out, shell.viewer_close()),
+                other => match other.strip_prefix("open ") {
+                    Some(path) => report(&mut out, shell.open_view_path(Path::new(path.trim()))),
+                    None => match other.strip_prefix("search ") {
+                        Some(query) => report(&mut out, shell.viewer_search(query)),
+                        None => {
+                            let _ = writeln!(
+                                out,
+                                "error: usage: view [open <путь>|search <текст>|close]"
+                            );
+                        }
+                    },
+                },
+            },
+
+            "quit" => {
+                let _ = writeln!(out, "bye");
+                let _ = writeln!(out, ".");
+                break;
+            }
+            other => {
+                let _ = writeln!(out, "error: unknown-command: {other}");
+            }
+        }
+        let _ = writeln!(out, ".");
+        let _ = out.flush();
+        if shell.has_quit() {
+            break;
+        }
+    }
+}
+
+/// Политика конфликта из аргумента: `ask` по умолчанию — «спросить», а не «затереть».
+fn dialog_title_id(dialog: &tn_core::dialog::Dialog) -> &'static str {
+    use tn_core::dialog::{ConfirmAction, DialogKind, MaskAction, NameAction};
+    match dialog.kind {
+        DialogKind::Name(NameAction::CreateDir) => "create-dir",
+        DialogKind::Name(NameAction::CreateFile) => "create-file",
+        DialogKind::Name(NameAction::Rename) => "rename",
+        DialogKind::Mask(MaskAction::Mark) => "mark-mask",
+        DialogKind::Mask(MaskAction::Unmark) => "unmark-mask",
+        DialogKind::Confirm(ConfirmAction::TrashDelete) => "confirm-delete",
+        DialogKind::Confirm(ConfirmAction::PermanentDelete) => "confirm-delete-permanent",
+        DialogKind::Conflict => "conflict",
+        DialogKind::Filter => "filter",
+    }
+}
+
+fn conflict_policy(text: &str) -> Result<ConflictPolicy, String> {
+    match text {
+        "" | "ask" => Ok(ConflictPolicy::Ask),
+        "overwrite" => Ok(ConflictPolicy::Overwrite),
+        "skip" => Ok(ConflictPolicy::Skip),
+        "keep-both" => Ok(ConflictPolicy::KeepBoth),
+        "merge" => Ok(ConflictPolicy::Merge),
+        other => Err(format!("unknown-conflict-policy: {other}")),
+    }
+}
+
+fn report(out: &mut impl Write, outcome: Outcome) {
+    match outcome {
+        Outcome::Done => {
+            let _ = writeln!(out, "ok");
+        }
+        Outcome::Quit => {
+            let _ = writeln!(out, "ok");
+        }
+        // Работа не выполнена, а принята: агент обязан увидеть номер задачи,
+        // чтобы дождаться её (`wait`) или отменить (`job cancel`).
+        Outcome::Queued(id) => {
+            let _ = writeln!(out, "queued: {id}");
+        }
+        Outcome::Question(title) => {
+            // Не «ок»: работа ждёт ответа, и агент обязан это увидеть.
+            let _ = writeln!(out, "question: {title}");
+        }
+        Outcome::NotImplemented(command) => {
+            let _ = writeln!(out, "error: not-implemented: {}", command.id());
+        }
+        Outcome::Error(message) => {
+            let _ = writeln!(out, "error: {message}");
+        }
+    }
+}

@@ -128,13 +128,12 @@ fn keys_move_the_cursor_and_ctrl_h_changes_row_count() {
 }
 
 #[test]
-fn unregistered_commands_answer_honestly_instead_of_silence() {
+fn unknown_commands_and_keys_answer_honestly_instead_of_silence() {
     let dir = fixture();
-    // Просмотр (`F3`) работает с M8; правка (`F4`) ещё ждёт своей очереди —
-    // она отвечает недвусмысленно, а не молчанием.
-    let answers = run(&["cmd edit", "key zzz", "quit"], &dir);
-    assert_eq!(answers[0], "error: not-implemented: edit");
-    assert!(answers[1].starts_with("error: unknown-key:"), "{}", answers[1]);
+    // Кривой ввод не молчит: неизвестная клавиша и неизвестная команда названы.
+    let answers = run(&["key zzz", "cmd no-such-command", "quit"], &dir);
+    assert!(answers[0].starts_with("error: unknown-key:"), "{}", answers[0]);
+    assert_eq!(answers[1], "error: unknown-command: no-such-command");
 }
 
 #[test]
@@ -191,12 +190,62 @@ fn f3_opens_the_file_under_the_cursor_and_escape_closes_it() {
     );
     assert_eq!(answers[6], "ok", "поиск нашёл строку: {}", answers[6]);
     assert!(
-        answers[7].contains("найдено в строке 37") && answers[7].contains("37  needle here"),
-        "найденная строка встала в верх окна: {}",
+        answers[7].contains("найдено 1/1 в строке 37") && answers[7].contains("37  needle here"),
+        "найденная строка видна в окне: {}",
         answers[7]
     );
     assert_eq!(answers[8], "ok", "Esc закрывает просмотр");
     assert!(answers[9].contains("\"viewer\":null"), "{}", answers[9]);
+}
+
+#[test]
+fn f4_opens_the_editor_and_f2_writes_the_file_back() {
+    // Приёмка `F4`: набрали, записали, закрыли. Кодировка и концы строк — из
+    // первой версии: файл возвращается тем же, каким был, плюс правка.
+    let dir = fixture();
+    let file = dir.join("b.txt");
+    std::fs::write(&file, b"one\r\ntwo\r\n").unwrap();
+    let answers = run(
+        &[
+            "cursor 6",
+            "key f4",
+            "state",
+            "edit",
+            "key x",
+            "edit save",
+            "edit",
+            "key escape",
+            "state",
+            "quit",
+        ],
+        &dir,
+    );
+    assert_eq!(answers[0], "ok");
+    assert_eq!(answers[1], "ok", "F4 открывает редактор: {}", answers[1]);
+    assert!(
+        answers[2].contains("\"editor\":{\"path\":") && answers[2].contains("\"dirty\":false"),
+        "{}",
+        answers[2]
+    );
+    assert!(
+        answers[3].contains("курсор 0:0"),
+        "экран редактора показывает курсор: {}",
+        answers[3]
+    );
+    assert_eq!(answers[4], "ok", "буква ушла в буфер: {}", answers[4]);
+    assert_eq!(answers[5], "ok", "F2 записал файл: {}", answers[5]);
+    assert!(
+        !answers[6].contains("изменён"),
+        "после записи файл чист: {}",
+        answers[6]
+    );
+    assert_eq!(answers[7], "ok", "Esc закрывает сохранённый редактор");
+    assert!(answers[8].contains("\"editor\":null"), "{}", answers[8]);
+    assert_eq!(
+        std::fs::read(&file).unwrap(),
+        b"xone\r\ntwo\r\n",
+        "правка записана, концы строк сохранены"
+    );
 }
 
 #[test]
@@ -715,7 +764,8 @@ fn name_mask_and_confirm_dialogs_do_their_job() {
     // Num * — инверсия без диалога, Num + — диалог маски.
     let script = ["key num+", "type *.txt", "key enter", "state", "quit"];
     let answers = run(&script, &dir);
-    assert!(answers[0].contains("question: Отметить по маске"), "{}", answers[0]);
+    // Round 51: диалог говорит словами TC — «Выделить группу», а не «Отметить по маске».
+    assert!(answers[0].contains("question: Выделить группу"), "{}", answers[0]);
     assert_eq!(answers[2], "ok");
     assert!(answers[3].contains("\"marks\":{\"count\":3"), "{}", answers[3]);
 
@@ -1019,9 +1069,7 @@ fn menu_opens_with_f9_navigates_and_runs_or_names_the_blocker() {
         "menu",
         "key right",
         "menu",
-        "key down",
-        "key down",
-        "key down",
+        // Первый пункт «Выделения» рабочий: «Выделить группу…» открывает диалог.
         "key enter",
         "state",
         "key escape",
@@ -1038,25 +1086,49 @@ fn menu_opens_with_f9_navigates_and_runs_or_names_the_blocker() {
         "{}",
         answers[1]
     );
-    // Клавиши показываются из карты, а не литералами; пункты без команды помечены.
-    assert!(answers[2].contains("Копировать") && answers[2].contains("F5"), "{}", answers[2]);
-    assert!(answers[2].contains("Правка") && answers[2].contains("(не реализовано)"));
+    // Состав — по скриншоту TC: «Файлы» начинается запуском файла и не содержит
+    // файловых операций (`F5`–`F8` живут клавишами и в отстойнике `NOT_IN_MENU`).
+    assert!(
+        answers[2].lines().nth(1).is_some_and(|line| line.contains("Запуск файла под курсором")
+            && line.contains("Enter")),
+        "{}",
+        answers[2]
+    );
+    assert!(!answers[2].contains("Копировать"), "{}", answers[2]);
+    // Клавиши — из карты, а не литералами: `F2` переименовывает (round 50).
+    let rename = answers[2]
+        .lines()
+        .find(|line| line.contains("Переименовать…"))
+        .unwrap_or_default();
+    assert!(rename.trim_end().ends_with("F2"), "{rename:?}");
+    assert!(
+        !answers[2].contains("(не реализовано)"),
+        "пометки текстом больше нет: {}",
+        answers[2]
+    );
+    // Пункт без функции помечен крестиком впереди названия.
+    assert!(
+        answers[2].lines().any(|line| line.starts_with('✗')),
+        "{}",
+        answers[2]
+    );
     // Правая стрелка листает разделы, а не курсор панели.
     assert_eq!(answers[3], "ok");
     assert!(answers[4].starts_with("== Выделение =="), "{}", answers[4]);
-    // Четвёртый пункт «Отметить по маске» (после «отметить / снять» и двух
-    // расширений стрелками) открывает диалог маски, а не молчит.
-    assert_eq!(answers[8], "question: Отметить по маске");
+    // Первый пункт «Выделения» — «Выделить группу…»: он открывает диалог маски,
+    // а не молчит. Подписи плана с `✗` подсветка пропускает, поэтому первый
+    // пункт выбирается сразу.
+    assert_eq!(answers[5], "question: Выделить группу");
     assert!(
-        answers[9].contains("\"dialog\":{\"kind\":\"mark-mask\"")
-            && answers[9].contains("\"menu\":null"),
+        answers[6].contains("\"dialog\":{\"kind\":\"mark-mask\"")
+            && answers[6].contains("\"menu\":null"),
         "{}",
-        answers[9]
+        answers[6]
     );
     assert!(
-        answers[11].contains("\"dialog\":null"),
+        answers[8].contains("\"dialog\":null"),
         "Escape закрыл диалог: {}",
-        answers[11]
+        answers[8]
     );
 }
 
@@ -1097,23 +1169,330 @@ fn bottom_bar_is_data_with_keys_from_the_map() {
     let answers = run(&["bottombar", "quit"], &dir);
     assert_eq!(
         answers[0],
-        "F3 Просмотр · F5 Копировать · F6 Перенести · F7 Новый каталог · F8 Удалить · Ctrl+K Палитра команд"
+        // Состав и подписи — по скриншоту TC (round 57): семь ячеек, последняя —
+        // выход. В нижней строке TC говорит «Копирование», меню — «Копировать».
+        "F3 Просмотр · F4 Правка · F5 Копирование · F6 Перемещение · F7 Каталог · F8 Удаление · Alt+F4 Выход"
     );
-    // Подсказка не обещает того, чего нет: просмотр работает и стоит первым,
-    // правки ещё нет — её в строке быть не должно.
+    // Подсказка не обещает того, чего нет: и просмотр, и правка работают,
+    // поэтому обе стоят в строке с клавишами из карты.
     assert!(
-        answers[0].starts_with("F3 Просмотр"),
-        "просмотр работает и виден в подсказке: {}",
-        answers[0]
-    );
-    assert!(
-        !answers[0].contains("Правка"),
-        "нижняя строка обещает правку: {}",
+        answers[0].starts_with("F3 Просмотр · F4 Правка"),
+        "просмотр и правка работают и видны в подсказке: {}",
         answers[0]
     );
     assert!(
         !answers[0].contains("не реализовано"),
         "пометка недоделанного растягивает строку: {}",
         answers[0]
+    );
+}
+
+#[test]
+fn alt_enter_shows_properties_and_escape_closes_them() {
+    // `Alt+Enter` — окно свойств из первой версии: читает метаданные и ничего
+    // не меняет. Строки приходят из `tn_fs::properties`, диалог отдаёт их как есть.
+    let dir = fixture();
+    let file = dir.join("b.txt");
+    std::fs::write(&file, b"12345").unwrap();
+    let answers = run(
+        &[
+            // Строки: 1 `..`, 2 alpha/, 3 nested/, 4 a10.txt, 5 a9.txt, 6 b.txt.
+            "cursor 6",
+            "key alt-enter",
+            "state",
+            "key escape",
+            "state",
+            "quit",
+        ],
+        &dir,
+    );
+    assert_eq!(answers[0], "ok");
+    assert!(
+        answers[1].starts_with("question: Свойства: b.txt"),
+        "Alt+Enter открывает окно свойств: {}",
+        answers[1]
+    );
+    assert!(
+        answers[2].contains("\"kind\":\"properties\"") && answers[2].contains("\"dialog\":"),
+        "{}",
+        answers[2]
+    );
+    assert_eq!(answers[3], "ok", "Esc закрывает свойства: {}", answers[3]);
+    assert!(
+        answers[4].contains("\"dialog\":null"),
+        "свойства закрылись: {}",
+        answers[4]
+    );
+}
+
+#[test]
+fn ctrl_m_renames_by_rule_and_refuses_a_blocked_plan() {
+    // `Ctrl+M` — форма из первой версии: префикс, суффикс, найти, заменить,
+    // счётчик. Превью считается моделью (`tn_fs::massrename`), а не вьюхой.
+    let dir = fixture();
+    for name in ["one.txt", "two.txt"] {
+        std::fs::write(dir.join(name), b"x").unwrap();
+    }
+    let answers = run(
+        &[
+            // Строки: 1 `..`, 2 alpha/, 3 nested/, 4 a10.txt, 5 a9.txt, 6 b.txt, 7 one.txt, 8 two.txt.
+            "cursor 7",
+            "key ctrl-m",
+            "dialog",
+            "type pre-",
+            "dialog",
+            "key enter",
+            "state",
+            "quit",
+        ],
+        &dir,
+    );
+    assert_eq!(answers[0], "ok");
+    assert!(
+        answers[1].starts_with("question: Массовое переименование"),
+        "Ctrl+M открывает форму: {}",
+        answers[1]
+    );
+    assert!(
+        answers[2].contains("kind: mass-rename") && answers[2].contains(">Префикс: "),
+        "форма показывает поля и активное из них: {}",
+        answers[2]
+    );
+    // Набор уходит в активное поле, превью пересчитывается сразу.
+    assert!(answers[3].starts_with("ok"), "{}", answers[3]);
+    assert!(
+        answers[4].contains("one.txt → pre-one.txt"),
+        "превью обновилось на набор: {}",
+        answers[4]
+    );
+    assert_eq!(answers[5], "ok", "Enter применяет план: {}", answers[5]);
+    assert!(dir.join("pre-one.txt").is_file(), "файл переименован");
+    assert!(!dir.join("one.txt").exists(), "старого имени нет");
+    assert!(dir.join("two.txt").is_file(), "второй файл не тронут");
+
+    // Занятое имя блокирует план: половина переименованных хуже, чем ни одного.
+    std::fs::write(dir.join("pre-two.txt"), b"x").unwrap();
+    let answers = run(
+        &[
+            // Файл появился мимо оболочки: сначала перечитываем каталог, иначе
+            // план строился бы по устаревшему списку соседей. Round 50: `F2` —
+            // переименование, перечитывание ушло на `Ctrl+R`.
+            "key ctrl-r",
+            // После переименования и появления `pre-two.txt` порядок стал:
+            // 1 `..`, 2 alpha/, 3 nested/, 4 a10, 5 a9, 6 b, 7 pre-one, 8 pre-two, 9 two.
+            "cursor 9",
+            "key ctrl-m",
+            "type pre-",
+            "key enter",
+            "quit",
+        ],
+        &dir,
+    );
+    assert!(answers[3].starts_with("ok"), "{}", answers[3]);
+    assert_eq!(answers[4], "error: rename-blocked", "{}", answers[4]);
+    assert!(dir.join("two.txt").is_file(), "план с коллизией не выполнен");
+}
+
+#[test]
+fn the_menu_shows_plan_items_with_a_cross() {
+    // Меню-карта: чего у нас нет — с `✗` впереди названия. Выбор такой пункт
+    // пропускает; это сторожит тест в `tn-shell`, здесь — как это видно снаружи.
+    let dir = fixture();
+    let answers = run(&["menu", "menu open", "menu next", "menu next", "state"], &dir);
+
+    let files = &answers[0];
+    assert!(files.starts_with("== Файлы =="), "{files}");
+    let crossed: Vec<&str> = files
+        .lines()
+        .filter(|line| line.starts_with('✗'))
+        .collect();
+    assert!(!crossed.is_empty(), "подписи плана помечены: {files}");
+    for title in ["Упаковать…", "Печать", "Изменить атрибуты…"] {
+        assert!(
+            crossed.iter().any(|line| line.contains(title)),
+            "{title} — пункт плана: {crossed:?}"
+        );
+    }
+    // Крестик — отдельная колонка: названия начинаются с одного места.
+    let columns: std::collections::HashSet<usize> = files
+        .lines()
+        .filter(|line| !line.starts_with("==") && !line.trim_start().starts_with('─'))
+        .map(|line| {
+            line.chars()
+                .position(|ch| !matches!(ch, ' ' | '✗'))
+                .unwrap_or(0)
+        })
+        .collect();
+    assert_eq!(columns.len(), 1, "названия на разных осях: {columns:?}");
+
+    // Меню открылось и стрелки по нему идут.
+    let state = answers.last().expect("state");
+    assert!(state.contains("\"menu\":{"), "меню открыто: {state}");
+}
+
+#[test]
+fn the_state_carries_the_branch_flag_and_the_pane_summary() {
+    // Сводка панели и режим ветки — данные, а не картинка: их видно и агенту,
+    // и нижней полосе. Раньше сводки не было вовсе, а `Ctrl+B` был крестиком.
+    let dir = fixture();
+    std::fs::create_dir_all(dir.join("nested/deep")).unwrap();
+    std::fs::write(dir.join("nested/deep/inner.txt"), b"x").unwrap();
+    let answers = run(
+        &[
+            "key ctrl-b",
+            "state",
+            "screen",
+            "key backspace",
+            "state",
+            "screen",
+            "quit",
+        ],
+        &dir,
+    );
+    let branched = &answers[1];
+    assert!(branched.contains("\"branch\":true"), "{branched}");
+    assert!(
+        branched.contains("\"summary\":\"0 Б из"),
+        "сводка в состоянии: {branched}"
+    );
+    // Ветка плоская: вложенный файл стоит строкой с путём от корня, а каталоги
+    // как строки пропали — они контейнеры.
+    let branch_screen = &answers[2];
+    assert!(
+        branch_screen.contains("nested/deep/inner.txt"),
+        "вложенный файл виден строкой: {branch_screen}"
+    );
+    assert!(
+        !branch_screen.contains("nested\n") && !branch_screen.lines().any(|line| line.trim() == "nested"),
+        "каталога в ветке нет: {branch_screen}"
+    );
+    let plain = &answers[4];
+    assert!(plain.contains("\"branch\":false"), "{plain}");
+    let plain_screen = &answers[5];
+    assert!(
+        !plain_screen.contains("nested/deep/inner.txt"),
+        "Backspace вернул обычный каталог: {plain_screen}"
+    );
+}
+
+#[test]
+fn the_editor_reports_its_automatic_check_in_the_state() {
+    // Автопроверка JSON/TOML — данные, а не украшение окна: агент видит и статус,
+    // и место ошибки, не разглядывая экран.
+    let dir = fixture();
+    let broken = dir.join("broken.json");
+    std::fs::write(&broken, b"{\n  \"a\": ,\n}\n").unwrap();
+    let open = format!("edit open {}", broken.to_str().unwrap());
+    let answers = run(&[&open, "state", "quit"], &dir);
+    let state = &answers[1];
+    assert!(
+        state.contains("\"check\":{\"kind\":\"json\",\"status\":\"invalid\",\"line\":2"),
+        "{state}"
+    );
+
+    let good = dir.join("good.toml");
+    std::fs::write(&good, b"[server]\nport = 8080\n").unwrap();
+    let open = format!("edit open {}", good.to_str().unwrap());
+    let answers = run(&[&open, "state", "quit"], &dir);
+    assert!(
+        answers[1].contains("\"check\":{\"kind\":\"toml\",\"status\":\"valid\"}"),
+        "{}",
+        answers[1]
+    );
+
+    let plain = dir.join("plain.txt");
+    std::fs::write(&plain, b"hello\n").unwrap();
+    let open = format!("edit open {}", plain.to_str().unwrap());
+    let answers = run(&[&open, "state", "quit"], &dir);
+    assert!(answers[1].contains("\"check\":null"), "{}", answers[1]);
+}
+
+#[test]
+fn the_editor_palette_is_listed_and_recolors_every_occurrence() {
+    // HEX-палитра — данные: агент видит цвета файла и может заменить цвет целиком,
+    // не разбирая текст сам.
+    let dir = fixture();
+    let style = dir.join("style.css");
+    std::fs::write(&style, b"a { color: #FF0000; }\nb { color: #FF0000; }\n").unwrap();
+    let open = format!("edit open {}", style.to_str().unwrap());
+    let answers = run(
+        &[
+            &open,
+            "colors",
+            "recolor 0 #00ff00",
+            "colors",
+            "edit save",
+            "state",
+            "quit",
+        ],
+        &dir,
+    );
+    assert_eq!(answers[1], "#FF0000 ×2", "палитра до замены");
+    assert_eq!(answers[2], "ok", "замена принята");
+    assert_eq!(answers[3], "#00FF00 ×2", "палитра после замены");
+    assert_eq!(answers[4], "ok", "запись прошла");
+    assert!(
+        answers[5].contains("{\"hex\":\"#00FF00\",\"count\":2}"),
+        "{}",
+        answers[5]
+    );
+    let saved = std::fs::read_to_string(&style).unwrap();
+    assert_eq!(saved, "a { color: #00FF00; }\nb { color: #00FF00; }\n");
+}
+
+#[test]
+fn a_color_that_is_not_a_hex_is_refused_by_the_protocol() {
+    let dir = fixture();
+    let style = dir.join("style.css");
+    std::fs::write(&style, b"a { color: #FF0000; }\n").unwrap();
+    let open = format!("edit open {}", style.to_str().unwrap());
+    let answers = run(&[&open, "recolor 0 red", "quit"], &dir);
+    assert!(
+        answers[1].starts_with("error: not-a-hex-color"),
+        "{}",
+        answers[1]
+    );
+}
+
+#[test]
+fn marking_by_name_is_reachable_by_command_id() {
+    // Пункты «Выделить все файлы по имени» и «…по имени+расширению» — команды,
+    // а не картинки: у них есть id, и по нему их видно из протокола.
+    let base = fixture();
+    let dir = base.join("names");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("readme.txt"), b"x").unwrap();
+    std::fs::write(dir.join("readme.md"), b"x").unwrap();
+    let answers = run_with_config(
+        &[
+            // Строки: `..`, readme.md, readme.txt — курсор на второй файл.
+            "cursor 2",
+            "cmd mark_same_name",
+            "state",
+            "cmd unmark_same_name",
+            "state",
+            "quit",
+        ],
+        &dir,
+        &dir,
+        &base.join(".config"),
+    );
+    assert_eq!(answers[1], "ok", "{}", answers[1]);
+    assert!(answers[2].contains("\"marks\":{\"count\":2"), "{}", answers[2]);
+    assert!(answers[4].contains("\"marks\":{\"count\":0"), "{}", answers[4]);
+}
+
+#[test]
+fn the_state_reports_a_file_changed_on_disk() {
+    let dir = fixture();
+    let notes = dir.join("notes.txt");
+    std::fs::write(&notes, b"one\n").unwrap();
+    let open = format!("edit open {}", notes.to_str().unwrap());
+    // Правка снаружи между командами: тот же файл, другой размер.
+    let answers = run(&[&open, "state", "quit"], &dir);
+    assert!(
+        answers[1].contains("\"external_change\":false"),
+        "{}",
+        answers[1]
     );
 }

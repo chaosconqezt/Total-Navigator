@@ -4,6 +4,9 @@
 //! (`INVARIANTS.md` I20): `type` идёт в поле, `Enter` — «Ок»/«Да», `Escape` — отмена.
 //! Никакой диалог не выполняет операцию сам: он возвращает выбор, исполняет оболочка.
 
+/// Поля формы массового переименования: подписи в порядке ввода.
+pub const RENAME_FIELD_LABELS: [&str; 5] = ["Префикс", "Суффикс", "Найти", "Заменить", "Счётчик"];
+
 /// Что делает диалог имени.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NameAction {
@@ -34,6 +37,24 @@ pub enum DialogKind {
     Conflict,
     /// Быстрый фильтр: текст применяется к списку сразу, как его набирают (`KEYS.md` §6).
     Filter,
+    /// Массовое переименование: форма из пяти полей и превью под ней.
+    ///
+    /// Перенос из первой версии (`fm-ui/views/mass_rename.rs`): та же форма —
+    /// префикс, суффикс, найти, заменить, счётчик, — и превью, которое
+    /// пересчитывается на каждый набор.
+    MassRename,
+    /// HEX-цвет в редакторе: замена всех вхождений одного цвета другим.
+    ///
+    /// Перенос из первой версии (`fm-ui/views/editor/colors.rs`): там цвет
+    /// выбирали пикером, у нас — строкой HEX в диалоге. Пикер gpui-kit живёт в
+    /// отдельном всплывающем окне, а его у нас нет; диалог делает то же действие
+    /// и проверяется протоколом.
+    ColorReplace,
+    /// Свойства элемента: только чтение, одна кнопка «Ок».
+    ///
+    /// Перенос из первой версии (`fm-fs::properties` + `fm-ui/views/properties.rs`):
+    /// строки собирает оболочка, диалог их показывает и ничего не меняет.
+    Properties,
 }
 
 /// Кнопка диалога. Один и тот же набор для мыши, клавиши и протокола.
@@ -126,6 +147,11 @@ pub struct Dialog {
     /// Где стоит каретка (в байтах). Набор без выделения вставляет сюда, а не в конец:
     /// иначе опечатку в середине имени не исправить.
     caret: usize,
+    /// Поля формы — только у массового переименования. Пусто у остальных
+    /// диалогов: там поле одно, и оно живёт в `text`.
+    fields: Vec<String>,
+    /// Какое поле формы активно (у него же и каретка).
+    active: usize,
 }
 
 impl Dialog {
@@ -148,6 +174,8 @@ impl Dialog {
             context,
             selection: None,
             caret: 0,
+            fields: Vec::new(),
+            active: 0,
         };
         dialog.caret = dialog.text.len();
         // Поле с готовым текстом открывается с выделением: иначе набор дописал бы
@@ -157,8 +185,11 @@ impl Dialog {
             match dialog.kind {
                 DialogKind::Name(NameAction::Rename) => dialog.select_base(),
                 DialogKind::Name(_) | DialogKind::Mask(_) => {}
-                DialogKind::Filter => dialog.select_all(),
-                DialogKind::Confirm(_) | DialogKind::Conflict => {}
+                DialogKind::Filter | DialogKind::ColorReplace => dialog.select_all(),
+                DialogKind::Confirm(_)
+                | DialogKind::Conflict
+                | DialogKind::Properties
+                | DialogKind::MassRename => {}
             }
         }
         dialog
@@ -180,10 +211,24 @@ impl Dialog {
         )
     }
 
+    /// Диалог замены цвета: поле открыто с текущим HEX, выделенным целиком.
+    pub fn color_replace(old_hex: &str) -> Self {
+        // Сам заменяемый цвет лежит в `context`: `DialogKind` остаётся `Copy`, а
+        // строка не переезжает в каждое сравнение вида.
+        Self::build(
+            DialogKind::ColorReplace,
+            "Цвет",
+            format!("Новый HEX вместо {old_hex}:"),
+            old_hex.to_string(),
+            vec![Choice::Ok, Choice::Cancel],
+            Some(old_hex.to_string()),
+        )
+    }
+
     pub fn mask(action: MaskAction) -> Self {
         let (title, prompt) = match action {
-            MaskAction::Mark => ("Отметить по маске", "Маска (например, *.rs;*.md):"),
-            MaskAction::Unmark => ("Снять по маске", "Маска (например, *.tmp):"),
+            MaskAction::Mark => ("Выделить группу", "Маска (например, *.rs;*.md):"),
+            MaskAction::Unmark => ("Снять выделение группы", "Маска (например, *.tmp):"),
         };
         Self::build(
             DialogKind::Mask(action),
@@ -229,6 +274,87 @@ impl Dialog {
             initial.to_string(),
             vec![Choice::Ok, Choice::Cancel],
             None,
+        )
+    }
+
+    /// Форма массового переименования: пять пустых полей, превью заполняет оболочка.
+    pub fn mass_rename(count: usize) -> Self {
+        let mut dialog = Self::build(
+            DialogKind::MassRename,
+            "Массовое переименование",
+            format!("Выбрано: {count}"),
+            String::new(),
+            vec![Choice::Ok, Choice::Cancel],
+            None,
+        );
+        dialog.fields = vec![String::new(); RENAME_FIELD_LABELS.len()];
+        dialog
+    }
+
+    /// Подписи полей формы — в порядке ввода (`Tab` идёт по ним).
+    pub fn field_labels(&self) -> &'static [&'static str] {
+        &RENAME_FIELD_LABELS
+    }
+
+    /// Текущие значения полей формы.
+    ///
+    /// Активное поле берётся из `text`: набор живёт в нём (там же каретка и
+    /// выделение), а в форме лежат остальные. Так «что видно» и «что посчитает
+    /// модель» — одно и то же, даже если поле ещё не покинули.
+    pub fn fields(&self) -> Vec<String> {
+        let mut fields = self.fields.clone();
+        if let Some(slot) = fields.get_mut(self.active) {
+            *slot = self.text.clone();
+        }
+        fields
+    }
+
+    /// Какое поле активно.
+    pub fn active_field(&self) -> usize {
+        self.active
+    }
+
+    /// Перейти к полю `index`: текст активного поля сохраняется в форме,
+    /// в поле приходит текст нового — каретка в конец, выделения нет.
+    pub fn focus_field(&mut self, index: usize) {
+        if self.fields.is_empty() {
+            return;
+        }
+        let index = index.min(self.fields.len() - 1);
+        self.fields[self.active] = std::mem::take(&mut self.text);
+        self.active = index;
+        self.text = std::mem::take(&mut self.fields[index]);
+        self.caret = self.text.len();
+        self.selection = None;
+    }
+
+    /// Следующее (`delta = 1`) или предыдущее поле формы — `Tab` и `Shift+Tab`.
+    pub fn step_field(&mut self, delta: isize) {
+        if self.fields.is_empty() {
+            return;
+        }
+        let count = self.fields.len() as isize;
+        let next = (self.active as isize + delta).rem_euclid(count) as usize;
+        self.focus_field(next);
+    }
+
+    /// Прежний вариант заголовка/описания — для превью, которое считает оболочка.
+    pub fn set_prompt(&mut self, prompt: String) {
+        self.prompt = prompt;
+    }
+
+    /// Свойства элемента: заголовок — имя, текст — готовые строки, кнопка одна.
+    ///
+    /// Пустой `text` — важно: поле ввода здесь не нужно, иначе `Enter` уходил бы
+    /// в набор, а не в «Ок».
+    pub fn properties(name: &str, body: String, context: Option<String>) -> Self {
+        Self::build(
+            DialogKind::Properties,
+            &format!("Свойства: {name}"),
+            body,
+            String::new(),
+            vec![Choice::Ok],
+            context,
         )
     }
 
@@ -370,8 +496,18 @@ impl Dialog {
     pub fn has_input(&self) -> bool {
         matches!(
             self.kind,
-            DialogKind::Name(_) | DialogKind::Mask(_) | DialogKind::Filter
+            DialogKind::Name(_)
+                | DialogKind::Mask(_)
+                | DialogKind::Filter
+                | DialogKind::MassRename
+                // Замена цвета — тоже поле: в него вписывают новый HEX.
+                | DialogKind::ColorReplace
         )
+    }
+
+    /// У диалога несколько полей (форма), а не одно.
+    pub fn is_form(&self) -> bool {
+        !self.fields.is_empty()
     }
 
     /// Есть ли у диалога поле ввода: у подтверждения и конфликта его нет.

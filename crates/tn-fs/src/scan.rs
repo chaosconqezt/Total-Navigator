@@ -80,6 +80,59 @@ fn entry_of(item: &std::fs::DirEntry) -> Option<FileEntry> {
     ))
 }
 
+/// Предел вложенности обхода ветки: глубже — пропуск, а не тишина.
+pub const MAX_BRANCH_DEPTH: usize = 32;
+
+/// Ветка: все файлы вложенных каталогов плоским списком (перенос из первой
+/// версии, `fm-fs/src/scanner.rs::scan_branch`).
+///
+/// В имени стоит путь от корня (`sub/dir/file.txt`) — панель показывает его как
+/// имя, поэтому строка сама говорит, откуда файл. Каталоги в список не попадают:
+/// это контейнеры, а не элементы. Ссылки на каталоги не раскрываются — иначе
+/// обход зациклился бы на `a -> ..`.
+pub fn scan_branch(path: &Path) -> Result<Vec<FileEntry>, FsError> {
+    if !path.is_dir() {
+        return Err(FsError::from_io(
+            &std::io::Error::new(std::io::ErrorKind::NotADirectory, "not a directory"),
+            path,
+        ));
+    }
+    let mut entries = Vec::new();
+    walk_branch(path, Path::new(""), 0, &mut entries);
+    Ok(entries)
+}
+
+fn walk_branch(root: &Path, relative: &Path, depth: usize, out: &mut Vec<FileEntry>) {
+    if depth > MAX_BRANCH_DEPTH {
+        return;
+    }
+    let Ok(read) = std::fs::read_dir(root) else {
+        return;
+    };
+    for item in read.flatten() {
+        let Some(entry) = entry_of(&item) else {
+            continue;
+        };
+        let name = entry.name().to_string_lossy().into_owned();
+        let child = relative.join(&name);
+        if entry.is_dir() {
+            // Ссылка на каталог — не контейнер для обхода: она может вести наружу
+            // и обратно. Так же решено в первой версии.
+            if entry.kind() == EntryKind::Dir {
+                walk_branch(&item.path(), &child, depth + 1, out);
+            }
+            continue;
+        }
+        out.push(FileEntry::with_display_name(
+            item.path(),
+            child.to_string_lossy().into_owned(),
+            entry.kind(),
+            entry.size(),
+            entry.modified(),
+        ));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

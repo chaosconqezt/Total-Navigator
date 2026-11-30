@@ -9,12 +9,14 @@ use crate::keys::KeyMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuEntry {
-    /// Работающий пункт: команда есть и исполняется.
+    /// Работающий пункт: команда есть и исполняется, клавиша — из карты.
     Item(Command),
-    /// Команда зарегистрирована, но исполнение появится позже (`FS-SAFETY`/план вех).
-    Pending(Command),
-    /// Пункт плана: команды ещё нет, клавиша — литерал из `KEYS.md`.
-    Placeholder(&'static str, &'static str),
+    /// Пункт без функции в этой версии: подпись и клавиша — литерал из `KEYS.md`.
+    ///
+    /// Показывается с `✗` впереди и **не выбирается**: `Enter` и стрелки его
+    /// пропускают. Так меню говорит правду дважды — и что пункт есть в TC, и что
+    /// у нас он пока ничего не делает.
+    Missing(&'static str, &'static str),
     Separator,
 }
 
@@ -25,33 +27,52 @@ pub struct MenuSection {
     pub entries: &'static [MenuEntry],
 }
 
-/// Порядок разделов повторяет привычку TC: файлы, отметки, вид, переход, инструменты, план.
+/// Порядок разделов — как в меню-баре TC по скриншотам пользователя: файлы,
+/// выделение, навигация, вид, вкладки, конфигурация, инструменты, «Наше»,
+/// «Справка». Сети и FTP у нас нет вовсе: разделы удалены (round 53).
+/// «Наше» — не TC, а наши собственные экраны (round 56); «Справка» стоит
+/// справа (`RIGHT_SECTIONS`).
 pub const SECTIONS: &[MenuSection] = &[
     MenuSection {
         id: "files",
         title: "Файлы",
+        // Состав — по скриншоту TC от пользователя (round 50), строка в строку.
+        // Пунктов, которых на скрине нет, здесь не бывает: файловые операции
+        // (`F5`–`F8`), буфер и отмена живут в отстойнике (`NOT_IN_MENU`).
         entries: &[
-            // Просмотр работает (`tn-shell::open_view`); правки пока нет — её
-            // строка остаётся помеченной, чтобы меню не обещало лишнего.
-            MenuEntry::Item(Command::View),
-            MenuEntry::Pending(Command::Edit),
+            MenuEntry::Item(Command::Activate),
             MenuEntry::Separator,
-            MenuEntry::Item(Command::Copy),
-            MenuEntry::Item(Command::Move),
-            MenuEntry::Item(Command::CreateDir),
-            MenuEntry::Item(Command::Delete),
-            MenuEntry::Item(Command::DeletePermanent),
-            MenuEntry::Item(Command::CreateFile),
+            MenuEntry::Missing("Изменить атрибуты…", ""),
+            MenuEntry::Item(Command::Properties),
+            MenuEntry::Missing("Комментарий к файлу…", ""),
+            MenuEntry::Item(Command::DirSize),
+            MenuEntry::Separator,
             MenuEntry::Item(Command::Rename),
+            MenuEntry::Missing("Переименовать файл/каталог под курсором…", ""),
+            MenuEntry::Item(Command::MassRename),
             MenuEntry::Separator,
-            MenuEntry::Pending(Command::Properties),
-            MenuEntry::Item(Command::Refresh),
+            MenuEntry::Item(Command::ContextMenu),
+            MenuEntry::Missing("Показать внутреннее контекстное меню", ""),
+            MenuEntry::Missing("Внутреннее меню для файла под курсором", ""),
+            MenuEntry::Missing("Сравнить по содержимому…", ""),
+            MenuEntry::Missing("Сравнить с внутренним инструментом…", ""),
+            // На скрине это подменю (стрелка справа); у нас вложенности нет —
+            // два его пункта стоят рядом, с клавишами. Отступление — `GAPS.md`.
+            MenuEntry::Item(Command::View),
+            MenuEntry::Item(Command::Edit),
+            MenuEntry::Missing("Печать", ""),
             MenuEntry::Separator,
-            MenuEntry::Item(Command::ClipboardCopy),
-            MenuEntry::Item(Command::ClipboardCut),
-            MenuEntry::Item(Command::Paste),
+            MenuEntry::Missing("Упаковать…", "Alt+F5"),
+            MenuEntry::Missing("Распаковать…", "Alt+F9"),
+            MenuEntry::Missing("Протестировать архив(ы)", "Alt+Shift+F9"),
+            MenuEntry::Missing("Создать ярлык…", "Ctrl+Shift+F5"),
             MenuEntry::Separator,
-            MenuEntry::Item(Command::Undo),
+            MenuEntry::Missing("Разбить файл…", ""),
+            MenuEntry::Missing("Собрать файлы…", ""),
+            MenuEntry::Missing("Кодировать (MIME, UUE, XXE)…", ""),
+            MenuEntry::Missing("Декодировать (MIME, UUE, XXE, BinHex, yEnc)…", ""),
+            MenuEntry::Missing("Посчитать CRC-суммы (SHA, MD5 и пр.)…", ""),
+            MenuEntry::Missing("Проверить CRC-суммы (SHA, MD5 и пр.)…", ""),
             MenuEntry::Separator,
             MenuEntry::Item(Command::Quit),
         ],
@@ -59,77 +80,239 @@ pub const SECTIONS: &[MenuSection] = &[
     MenuSection {
         id: "mark",
         title: "Выделение",
+        // Состав — по скриншоту TC (round 51), строка в строку. Наши семь
+        // рабочих пунктов стоят там же, где их родня в TC; остальное — `✗`.
         entries: &[
-            MenuEntry::Item(Command::ToggleMark),
-            MenuEntry::Item(Command::MarkUpExtend),
-            MenuEntry::Item(Command::MarkDownExtend),
             MenuEntry::Item(Command::MarkMask),
+            MenuEntry::Missing("Выделить группу (файлы/папки)", ""),
             MenuEntry::Item(Command::UnmarkMask),
-            MenuEntry::Item(Command::InvertMarks),
+            MenuEntry::Missing("Снять выделение группы (файлы/папки)", ""),
             MenuEntry::Separator,
             MenuEntry::Item(Command::MarkAll),
+            MenuEntry::Missing("Выделить всё (файлы/папки)", ""),
             MenuEntry::Item(Command::ClearMarks),
+            MenuEntry::Missing("Снять всё выделение (файлы/папки)", ""),
+            MenuEntry::Separator,
+            MenuEntry::Item(Command::MarkSameName),
             MenuEntry::Item(Command::MarkSameExtension),
+            MenuEntry::Item(Command::MarkSameNameExt),
+            MenuEntry::Item(Command::UnmarkSameName),
             MenuEntry::Item(Command::UnmarkSameExtension),
+            MenuEntry::Item(Command::UnmarkSameNameExt),
+            MenuEntry::Separator,
+            MenuEntry::Missing("Выделить все файлы с этим путём", ""),
+            MenuEntry::Missing("Снять всё выделение с этим путём", ""),
+            MenuEntry::Separator,
+            MenuEntry::Item(Command::InvertMarks),
+            MenuEntry::Missing("Инвертировать выделение (файлы/папки)", ""),
+            MenuEntry::Separator,
+            MenuEntry::Missing("Сохранить выделение", ""),
+            MenuEntry::Missing("Восстановить выделение", "Num /"),
+            MenuEntry::Missing("Сохранить выделение в файл (Юникод)…", ""),
+            MenuEntry::Missing("Сохранить выделение в файл (ANSI)…", ""),
+            MenuEntry::Missing("Загрузить выделение из файла…", ""),
+            MenuEntry::Missing("Загрузить выделение из буфера", ""),
+            MenuEntry::Separator,
+            MenuEntry::Missing("Сравнить каталоги", "Shift+F2"),
+            MenuEntry::Missing("Сравнить с учётом подкаталогов", ""),
+            MenuEntry::Missing("Сравнить, скрыв одинаковые файлы", ""),
+        ],
+    },
+    MenuSection {
+        id: "go",
+        title: "Навигация",
+        // Состав — по скриншоту TC (round 52), строка в строку.
+        entries: &[
+            MenuEntry::Missing("Левая панель", ""),
+            MenuEntry::Missing("Правая панель", ""),
+            MenuEntry::Separator,
+            MenuEntry::Item(Command::HistoryBack),
+            MenuEntry::Item(Command::HistoryForward),
+            MenuEntry::Separator,
+            MenuEntry::Missing("Дерево каталогов…", "Alt+F10"),
+            // Открытие каталога под курсором — это `Enter` из «Файлов»; второй
+            // пункт той же команды запрещён (I14), поэтому здесь подпись с `✗`.
+            MenuEntry::Missing("Открыть каталог/архив под курсором", "Ctrl+PgDn"),
+            MenuEntry::Item(Command::Leave),
+            MenuEntry::Item(Command::GoToRoot),
+            MenuEntry::Missing("Перейти в корень заблокированной вкладки", ""),
+            MenuEntry::Missing("История каталогов", "Alt+↓"),
+            MenuEntry::Missing("История каталогов без прореживания", "Alt+Shift+↓"),
+            MenuEntry::Missing("Избранные каталоги", "Ctrl+D"),
+            MenuEntry::Separator,
+            MenuEntry::Missing("Перейти к следующему диску (C->D)", ""),
+            MenuEntry::Missing("Перейти к предыдущему диску (C<-D)", ""),
+            MenuEntry::Separator,
+            MenuEntry::Missing("Редактировать путь в заголовке панели", ""),
+            MenuEntry::Missing("Активизировать цепочки навигации", ""),
+            MenuEntry::Missing("Перейти на панель инструментов", "Alt+Shift+F11"),
+            MenuEntry::Separator,
+            MenuEntry::Item(Command::CursorFirst),
+            MenuEntry::Missing("Перейти к следующему выделенному файлу", ""),
+            MenuEntry::Missing("Перейти к предыдущему выделенному файлу", ""),
+            MenuEntry::Separator,
+            MenuEntry::Missing("Синхронная смена каталогов в панелях", ""),
+            MenuEntry::Missing("Открыть каталог/архив в левой панели", "Ctrl+←"),
+            MenuEntry::Missing("Открыть каталог/архив в правой панели", "Ctrl+→"),
+            MenuEntry::Missing("Получатель = Источнику", ""),
+            MenuEntry::Item(Command::SwapPanes),
+            MenuEntry::Missing("Поменять местами панели (все вкладки)", "Ctrl+Shift+U"),
+            MenuEntry::Separator,
+            MenuEntry::Item(Command::Refresh),
+            MenuEntry::Missing("Включить слежение за каталогами", ""),
         ],
     },
     MenuSection {
         id: "show",
         title: "Вид",
+        // Состав — по скриншоту TC (round 53), строка в строку. Рабочих пунктов
+        // пять: сортировки; всё остальное — режимы и фильтры, которых у нас нет.
         entries: &[
+            MenuEntry::Missing("Расширенные настройки", ""),
+            MenuEntry::Separator,
+            MenuEntry::Missing("Краткий", "Ctrl+F1"),
+            MenuEntry::Missing("Подробный", "Ctrl+F2"),
+            MenuEntry::Missing("Комментарии", "Ctrl+Shift+F2"),
+            MenuEntry::Missing("Пользовательский набор колонок", "Shift+F1"),
+            MenuEntry::Missing("Управление наборами колонок", ""),
+            MenuEntry::Missing("Пользовательский стиль оформления", ""),
+            MenuEntry::Missing("Просмотр эскизов", "Ctrl+Shift+F1"),
+            MenuEntry::Missing("Дерево каталогов", "Ctrl+F8"),
+            MenuEntry::Missing("Дерево в отдельной панели", "Ctrl+Shift+F8"),
+            MenuEntry::Missing("Подсчитать размеры всех подкаталогов", "Alt+Shift+Enter"),
+            MenuEntry::Missing("Обновить выбранные эскизы", ""),
+            MenuEntry::Separator,
+            MenuEntry::Missing("Быстрый просмотр", ""),
+            MenuEntry::Separator,
             MenuEntry::Item(Command::SortByName),
             MenuEntry::Item(Command::SortByType),
             MenuEntry::Item(Command::SortByModified),
             MenuEntry::Item(Command::SortBySize),
             MenuEntry::Item(Command::SortUnsorted),
+            MenuEntry::Missing("В обратном порядке", ""),
             MenuEntry::Separator,
-            MenuEntry::Item(Command::ToggleHidden),
-            MenuEntry::Item(Command::FocusFilter),
-            MenuEntry::Item(Command::ClearFilter),
+            MenuEntry::Missing("Все файлы", "Ctrl+F10"),
+            MenuEntry::Missing("Программы", "Ctrl+F11"),
+            MenuEntry::Missing(">Изображения", ""),
+            MenuEntry::Missing("Фильтр…", "Ctrl+F12"),
+            MenuEntry::Missing("Показать только выделенные объекты", ""),
+            MenuEntry::Item(Command::BranchView),
+            MenuEntry::Missing("Показать все файлы без подкаталогов (в выделенном)", "Ctrl+Shift+B"),
+            MenuEntry::Missing("Использовать список исключений файловых имён", ""),
+            MenuEntry::Separator,
+            MenuEntry::Missing("Панели одна над другой", ""),
+            MenuEntry::Missing("Установить размеры панелей одинаковыми", ""),
+            MenuEntry::Missing("Скрыть неактивную панель", ""),
         ],
     },
     MenuSection {
-        id: "go",
-        title: "Переход",
+        id: "tabs",
+        title: "Вкладки",
+        // Состав — по скриншоту TC (round 54), строка в строку.
         entries: &[
-            MenuEntry::Item(Command::Activate),
-            MenuEntry::Item(Command::Leave),
-            MenuEntry::Item(Command::HistoryBack),
-            MenuEntry::Item(Command::HistoryForward),
-            MenuEntry::Item(Command::GoToRoot),
-            MenuEntry::Item(Command::GoToOtherPane),
-            MenuEntry::Separator,
-            MenuEntry::Item(Command::SwapPanes),
             MenuEntry::Item(Command::NewTab),
-            MenuEntry::Item(Command::CloseTab),
-            MenuEntry::Item(Command::ReopenTab),
-            MenuEntry::Item(Command::CloseAllTabs),
+            MenuEntry::Missing("Новая вкладка для текущей папки в фоне", "Ctrl+Shift+T"),
+            MenuEntry::Separator,
+            MenuEntry::Missing("Блокировка/Разблокировка вкладки", ""),
+            MenuEntry::Missing("Частичная блокировка/Разблокировка", ""),
+            MenuEntry::Separator,
+            MenuEntry::Missing("Открыть папку в новой вкладке", "Ctrl+↑"),
+            MenuEntry::Missing("Открыть папку в новой вкладке (другая панель)", "Ctrl+Shift+↑"),
+            MenuEntry::Separator,
             MenuEntry::Item(Command::NextTab),
             MenuEntry::Item(Command::PrevTab),
+            MenuEntry::Separator,
+            MenuEntry::Item(Command::CloseTab),
+            MenuEntry::Item(Command::CloseAllTabs),
         ],
     },
     MenuSection {
         id: "tools",
+        title: "Конфигурация",
+        // На скриншоте TC (round 54) в этом разделе один пункт — «Настройка...».
+        // Наши экраны (палитра, настройка клавиш) в меню не выдумываются.
+        entries: &[MenuEntry::Missing("Настройка…", "")],
+    },
+    MenuSection {
+        id: "tools_menu",
         title: "Инструменты",
+        // Состав — по скриншоту TC (round 55). Три пункта, помеченные на скриншоте
+        // вопросами («Информация о системе», «Метка диска...», «Поиск файлов
+        // отдельным процессом...»), в меню не взяты: пользователь сомневается,
+        // нужны ли они и кроссплатформенны ли они. Решение записано в `GAPS.md`.
         entries: &[
-            MenuEntry::Item(Command::CommandPalette),
-            MenuEntry::Item(Command::KeySettings),
-            MenuEntry::Item(Command::DirSize),
-            MenuEntry::Item(Command::CleanParts),
+            MenuEntry::Missing("Список команд", ""),
+            MenuEntry::Missing("Поиск файлов…", "Alt+F7"),
+            MenuEntry::Missing("Синхронизировать каталоги…", ""),
+            MenuEntry::Separator,
+            MenuEntry::Missing("Права доступа", ""),
+            MenuEntry::Separator,
+            MenuEntry::Item(Command::ClipboardCut),
+            MenuEntry::Item(Command::ClipboardCopy),
+            MenuEntry::Item(Command::Paste),
+            MenuEntry::Separator,
+            MenuEntry::Missing("Копировать имена файлов в буфер", ""),
+            MenuEntry::Missing("Копировать имена файлов с путями", ""),
+            MenuEntry::Missing("Копировать имена файлов с UNC-путями", ""),
+            MenuEntry::Missing("Копировать в буфер путь источника", ""),
+            MenuEntry::Missing("Копировать в буфер путь получателя", ""),
+            MenuEntry::Separator,
+            MenuEntry::Missing("Сохранить содержимое всех колонок в файл (Юникод)", ""),
+            MenuEntry::Missing("Сохранить содержимое всех колонок в файл (ANSI)", ""),
+            MenuEntry::Missing("Копировать содержимое всех колонок", ""),
+            MenuEntry::Missing("Копировать все колонки (полные пути)", ""),
+            MenuEntry::Missing("Копировать все колонки (UNC-пути)", ""),
+            MenuEntry::Separator,
+            MenuEntry::Missing("Поместить курсор в командную строку", ""),
+            MenuEntry::Missing("Копировать путь в командную строку", "Ctrl+P"),
+            MenuEntry::Missing("Предыдущая командная строка", "Ctrl+E"),
+            MenuEntry::Missing("Следующая командная строка", ""),
+            MenuEntry::Missing("Очистить командную строку", "Esc"),
+            MenuEntry::Separator,
+            MenuEntry::Missing("Открыть командную консоль", ""),
         ],
     },
     MenuSection {
-        id: "plan",
-        title: "План",
+        id: "own",
+        title: "Наше",
+        // Раздел для того, чего в TC нет вовсе (round 56). Пользователь: «сделай
+        // что-то под наши уникальные пункты, назови как хочешь — на тестировании
+        // я сразу вижу своё». Поэтому у наших команд одно место, а не отстойник.
         entries: &[
-            MenuEntry::Placeholder("Поиск файлов", "Alt+F7"),
-            MenuEntry::Placeholder("Ветка (все подкаталоги)", "Ctrl+B"),
-            MenuEntry::Placeholder("Архивы", "Alt+F5"),
-            MenuEntry::Placeholder("Дерево каталогов", "Ctrl+F8"),
-            MenuEntry::Placeholder("Просмотрщик и редактор отдельными программами", "F3/F4"),
+            MenuEntry::Item(Command::CommandPalette),
+            MenuEntry::Item(Command::KeySettings),
+            MenuEntry::Separator,
+            MenuEntry::Item(Command::Undo),
+            MenuEntry::Item(Command::CleanParts),
+            MenuEntry::Separator,
+            MenuEntry::Item(Command::ReopenTab),
+            MenuEntry::Separator,
+            MenuEntry::Item(Command::ToggleHidden),
+            MenuEntry::Item(Command::FocusFilter),
+        ],
+    },
+    MenuSection {
+        id: "help",
+        title: "Справка",
+        // Состав — по скриншоту TC (round 56). Пункты пока подписи: справки у нас
+        // нет. Раздел стоит у правого края меню-бара, как в TC.
+        entries: &[
+            MenuEntry::Missing("Содержание", "F1"),
+            MenuEntry::Missing("Горячие клавиши", ""),
         ],
     },
 ];
+
+/// Разделы, где рабочих пунктов пока нет: в них только подписи плана.
+///
+/// Список закрыт: новый раздел без единого работающего пункта обязан быть здесь
+/// назван, иначе тест I14 краснеет. Иначе раздел-пустышка появлялся бы молча.
+pub const PLAN_SECTIONS: &[&str] = &["tools", "help"];
+
+/// Разделы, которые в меню-баре стоят у правого края, а не в общем левом ряду.
+///
+/// В TC так стоит «Справка»: остальные разделы идут слева подряд, она — справа.
+pub const RIGHT_SECTIONS: &[&str] = &["help"];
 
 /// Команды, которым меню не место, и почему. Пусто в меню — не забыто, а решено.
 pub const NOT_IN_MENU: &[(&str, &str)] = &[
@@ -137,17 +320,25 @@ pub const NOT_IN_MENU: &[(&str, &str)] = &[
     ("cursor_down", "курсор: клавиши без пункта меню"),
     ("cursor_left", "курсор: клавиши без пункта меню"),
     ("cursor_right", "курсор: клавиши без пункта меню"),
-    ("cursor_first", "курсор: клавиши без пункта меню"),
     ("cursor_last", "курсор: клавиши без пункта меню"),
     ("page_up", "курсор: клавиши без пункта меню"),
     ("page_down", "курсор: клавиши без пункта меню"),
     ("switch_pane", "Tab переключает панель, это не пункт меню"),
     ("menu_open", "F9 открывает меню, пункт в меню ему не нужен"),
-    (
-        "context_menu",
-        "Shift+F10 открывает меню на элементе под курсором",
-    ),
     ("menu_close", "F10 и Escape закрывают меню"),
+    ("clear_filter", "Escape: снятие нашего быстрого фильтра, в меню TC такого пункта нет"),
+    ("go_to_other_pane", "Ctrl+I: переход в каталог другой панели — у TC для этого пункты «Открыть каталог в левой/правой панели»"),
+    ("toggle_mark", "Insert: отметка клавишей; пункта «Отметить/снять» в меню TC нет"),
+    ("mark_up_extend", "Shift+Up: диапазон стрелками, в меню TC такого пункта нет"),
+    ("mark_down_extend", "Shift+Down: диапазон стрелками, в меню TC такого пункта нет"),
+    // Отстойник (round 50): пункты, которых на скриншоте меню TC нет, но команды
+    // живут. Меню — карта TC, а не список всего, что умеет программа.
+    ("copy", "файловая операция: в TC она на F5 и в контекстном меню, в меню «Файлы» её нет"),
+    ("move", "файловая операция: F6, в меню «Файлы» TC её нет"),
+    ("create_dir", "F7; на скрине меню «Файлы» нет «Создать каталог»"),
+    ("create_file", "Shift+F4; на скрине меню «Файлы» нет"),
+    ("delete", "F8; на скрине меню «Файлы» нет «Удалить»"),
+    ("delete_permanent", "Shift+Delete; на скрине меню «Файлы» нет"),
 ];
 
 /// Разделы, которые имеет смысл показать на элементе под курсором
@@ -174,8 +365,26 @@ pub const BOTTOM_BAR: &[Command] = &[
     Command::Move,
     Command::CreateDir,
     Command::Delete,
-    Command::CommandPalette,
+    Command::Quit,
 ];
+
+/// Подпись команды в нижней строке — короче, чем в меню: там тесно.
+///
+/// В TC нижняя строка говорит «Копирование», «Перемещение», «Каталог», а меню —
+/// «Копировать», «Перенести», «Новый каталог». Это не разные команды, а разные
+/// подписи одного действия, поэтому они и живут отдельно.
+pub fn bottom_title(command: Command) -> &'static str {
+    match command {
+        Command::View => "Просмотр",
+        Command::Edit => "Правка",
+        Command::Copy => "Копирование",
+        Command::Move => "Перемещение",
+        Command::CreateDir => "Каталог",
+        Command::Delete => "Удаление",
+        Command::Quit => "Выход",
+        other => title(other),
+    }
+}
 
 /// Название пункта меню для команды. Текст живёт здесь, а не в вьюхе.
 pub fn title(command: Command) -> &'static str {
@@ -188,58 +397,64 @@ pub fn title(command: Command) -> &'static str {
         Command::DeletePermanent => "Удалить окончательно",
         Command::CreateDir => "Новый каталог",
         Command::CreateFile => "Новый файл",
-        Command::Rename => "Переименовать",
-        Command::Properties => "Свойства",
-        Command::Refresh => "Перечитать",
-        Command::ClipboardCopy => "Копировать в буфер",
-        Command::ClipboardCut => "Вырезать в буфер",
-        Command::Paste => "Вставить",
+        Command::Rename => "Переименовать…",
+        Command::MassRename => "Групповое переименование…",
+        Command::Properties => "Показать диалог свойств",
+        Command::Refresh => "Обновить содержимое панели",
+        Command::ClipboardCopy => "Копировать выбранные файлы в буфер",
+        Command::ClipboardCut => "Вырезать выбранные файлы в буфер",
+        Command::Paste => "Вставить из буфера в текущий каталог",
         Command::Quit => "Выход",
         Command::ToggleMark => "Отметить / снять",
-        Command::MarkMask => "Отметить по маске",
-        Command::UnmarkMask => "Снять по маске",
-        Command::InvertMarks => "Инвертировать",
-        Command::MarkAll => "Отметить всё",
-        Command::ClearMarks => "Снять все",
-        Command::MarkSameExtension => "Отметить с тем же расширением",
-        Command::UnmarkSameExtension => "Снять с тем же расширением",
-        Command::SortByName => "Сортировка по имени",
-        Command::SortByType => "Сортировка по типу",
-        Command::SortByModified => "Сортировка по дате",
-        Command::SortBySize => "Сортировка по размеру",
+        Command::MarkMask => "Выделить группу…",
+        Command::UnmarkMask => "Снять выделение группы…",
+        Command::InvertMarks => "Инвертировать выделение",
+        Command::MarkAll => "Выделить всё",
+        Command::ClearMarks => "Снять всё выделение",
+        Command::MarkSameExtension => "Выделить файлы/папки по расширению",
+        Command::UnmarkSameExtension => "Снять выделение по расширению",
+        Command::SortByName => "По имени",
+        Command::SortByType => "По типу",
+        Command::SortByModified => "По дате/времени",
+        Command::SortBySize => "По размеру",
         Command::SortUnsorted => "Без сортировки",
+        Command::BranchView => "Показать все файлы без подкаталогов",
+        Command::MarkSameName => "Выделить все файлы по имени",
+        Command::UnmarkSameName => "Снять выделение по имени",
+        Command::MarkSameNameExt => "Выделить все файлы по имени+расширению",
+        Command::UnmarkSameNameExt => "Снять выделение по имени+расширению",
         Command::ToggleHidden => "Скрытые файлы",
         Command::FocusFilter => "Быстрый фильтр",
         Command::ClearFilter => "Снять фильтр",
-        Command::Activate => "Открыть",
-        Command::Leave => "Вверх",
+        Command::Activate => "Запуск файла под курсором",
+        Command::Leave => "Перейти в родительский каталог",
         Command::HistoryBack => "Назад",
         Command::HistoryForward => "Вперёд",
-        Command::GoToRoot => "В корень",
+        Command::GoToRoot => "Перейти в корневой каталог",
         Command::GoToOtherPane => "В каталог другой панели",
-        Command::SwapPanes => "Обменять панели",
-        Command::NewTab => "Новая вкладка",
+        Command::SwapPanes => "Поменять местами панели (активные вкладки)",
+        Command::NewTab => "Новая вкладка для текущей папки",
         Command::CloseTab => "Закрыть вкладку",
         Command::CloseAllTabs => "Закрыть все вкладки",
-        Command::NextTab => "Следующая вкладка",
-        Command::PrevTab => "Предыдущая вкладка",
+        Command::NextTab => "Переключиться на следующую вкладку",
+        Command::PrevTab => "Переключиться на предыдущую вкладку",
         Command::ReopenTab => "Вернуть закрытую вкладку",
         Command::SwitchPane => "Другая панель",
         Command::CommandPalette => "Палитра команд",
         Command::KeySettings => "Настройка клавиш",
         Command::CleanParts => "Убрать остатки операций",
         Command::Undo => "Отменить",
-        Command::DirSize => "Посчитать размер",
+        Command::DirSize => "Подсчитать занимаемое место",
         Command::MarkUpExtend => "Отметить вверх",
         Command::MarkDownExtend => "Отметить вниз",
         Command::MenuOpen => "Меню",
-        Command::ContextMenu => "Контекстное меню",
+        Command::ContextMenu => "Показать контекстное меню",
         Command::MenuClose => "Закрыть меню",
         Command::CursorUp => "Курсор вверх",
         Command::CursorDown => "Курсор вниз",
         Command::CursorLeft => "Курсор влево",
         Command::CursorRight => "Курсор вправо",
-        Command::CursorFirst => "В начало",
+        Command::CursorFirst => "Поместить курсор на первый файл в списке",
         Command::CursorLast => "В конец",
         Command::PageUp => "Страница вверх",
         Command::PageDown => "Страница вниз",
@@ -276,19 +491,31 @@ pub fn palette(keymap: &KeyMap, query: &str) -> Vec<PaletteItem> {
 
 /// Строка меню вместе с тем, что о ней надо знать вьюхе.
 ///
-/// Номер выбранного пункта (`MenuState::item`) считается по **пунктам**, а строка
-/// в меню — по **строкам**: между ними заголовок, разделители и заглушки плана.
-/// Пока это различие не было выражено данными, окно подсвечивало не тот пункт:
-/// при `item = 0` жирным становился заголовок, а «Просмотр» оставался как обычный.
+/// Строка — три колонки, и это не украшение:
+///
+/// * `marker` — `✗` у пункта без функции. Колонка фиксированной ширины, поэтому
+///   названия стоят на одной вертикали независимо от того, есть ли крестик;
+/// * `title` — название, выровнено влево;
+/// * `key` — клавиша, выровнена вправо по общей правой границе.
+///
+/// `text` — те же три колонки одной строкой: им пользуется текстовый экран, и по
+/// нему же проверяется выравнивание в тестах.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MenuLine {
     pub text: String,
+    pub title: String,
+    pub key: Option<String>,
+    /// Пункт без функции: рисуется с `✗` и не выбирается.
+    pub missing: bool,
     /// Пункт под выбором: сюда придёт `Enter`.
     pub selected: bool,
     /// Заголовок раздела (`== Файлы ==`): в выпадающем меню окна он не нужен.
     pub header: bool,
-    /// По этой строке нельзя «встать»: разделитель или заглушка плана.
+    /// По этой строке нельзя «встать»: разделитель или пункт без функции.
     pub selectable: bool,
+    /// Номер пункта (`MenuState::item`) для строки-пункта: окно по нему ставит
+    /// выбор мышью и запускает пункт кликом. У разделителей и подписей — `None`.
+    pub item: Option<usize>,
 }
 
 /// Строки меню для текстового экрана: клавиша резолвится из карты, литералов нет.
@@ -299,6 +526,34 @@ pub fn render(keymap: &KeyMap, section: usize) -> Vec<String> {
         .collect()
 }
 
+/// Ширина колонки с крестиком: `✗` и пробел после него.
+pub const MARKER_WIDTH: usize = 2;
+
+/// Ширина названия и клавиши в разделе — по самой длинной строке раздела.
+///
+/// Колонки считаются на раздел, а не на всё меню: иначе в «Вид» между названием
+/// и `Ctrl+F1` была бы дырка в тридцать знаков.
+fn widths(keymap: &KeyMap, section: &MenuSection) -> (usize, usize) {
+    let mut title_width = 0;
+    let mut key_width = 0;
+    for entry in section.entries {
+        match entry {
+            MenuEntry::Item(command) => {
+                title_width = title_width.max(title(*command).chars().count());
+                if let Some(key) = keymap.primary_label(*command) {
+                    key_width = key_width.max(key.chars().count());
+                }
+            }
+            MenuEntry::Missing(title, key) => {
+                title_width = title_width.max(title.chars().count());
+                key_width = key_width.max(key.chars().count());
+            }
+            MenuEntry::Separator => {}
+        }
+    }
+    (title_width, key_width)
+}
+
 /// То же, но с выбором: `selected_item` — номер пункта, как в `MenuState::item`.
 pub fn render_view(keymap: &KeyMap, section: usize, selected_item: usize) -> Vec<MenuLine> {
     let mut lines = Vec::new();
@@ -307,44 +562,45 @@ pub fn render_view(keymap: &KeyMap, section: usize, selected_item: usize) -> Vec
     };
     lines.push(MenuLine {
         text: format!("== {} ==", section_ref.title),
+        title: section_ref.title.to_string(),
+        key: None,
+        missing: false,
         selected: false,
         header: true,
         selectable: false,
+        item: None,
     });
+    let (title_width, key_width) = widths(keymap, section_ref);
     let mut item = 0;
     for entry in section_ref.entries {
         let line = match entry {
             MenuEntry::Item(command) => {
-                let line = MenuLine {
-                    text: line_for(keymap, *command, ""),
-                    selected: item == selected_item,
-                    header: false,
-                    selectable: true,
-                };
+                let mut line = row(
+                    None,
+                    title(*command),
+                    keymap.primary_label(*command),
+                    item == selected_item,
+                    title_width,
+                    key_width,
+                );
+                // Номер пункта нужен окну: им мышь ставит выбор и запускает пункт.
+                line.item = Some(item);
                 item += 1;
                 line
             }
-            MenuEntry::Pending(command) => {
-                let line = MenuLine {
-                    text: line_for(keymap, *command, "  (не реализовано)"),
-                    selected: item == selected_item,
-                    header: false,
-                    selectable: true,
-                };
-                item += 1;
-                line
+            MenuEntry::Missing(title, key) => {
+                let key = (!key.is_empty()).then(|| (*key).to_string());
+                row(Some('✗'), title, key, false, title_width, key_width)
             }
-            MenuEntry::Placeholder(text, key) => MenuLine {
-                text: format!("  {text}  ({key})  план"),
-                selected: false,
-                header: false,
-                selectable: false,
-            },
             MenuEntry::Separator => MenuLine {
-                text: "  ---".to_string(),
+                text: format!("  {}", "─".repeat(title_width + key_width + 2)),
+                title: String::new(),
+                key: None,
+                missing: false,
                 selected: false,
                 header: false,
                 selectable: false,
+                item: None,
             },
         };
         lines.push(line);
@@ -352,11 +608,35 @@ pub fn render_view(keymap: &KeyMap, section: usize, selected_item: usize) -> Vec
     lines
 }
 
-
-fn line_for(keymap: &KeyMap, command: Command, suffix: &str) -> String {
-    match keymap.primary_label(command) {
-        Some(key) => format!("  {:<34}{key}{suffix}", title(command)),
-        None => format!("  {}{suffix}", title(command)),
+/// Одна строка меню: крестик в своей колонке, название слева, клавиша справа.
+fn row(
+    marker: Option<char>,
+    title: &str,
+    key: Option<String>,
+    selected: bool,
+    title_width: usize,
+    key_width: usize,
+) -> MenuLine {
+    // Номер пункта проставит `render_view`: он один знает счёт.
+    let marker_text = match marker {
+        Some(mark) => format!("{mark}{}", " ".repeat(MARKER_WIDTH - mark.len_utf8().min(1))),
+        None => " ".repeat(MARKER_WIDTH),
+    };
+    // Название добивается пробелами до общей ширины, клавиша — вправо: так
+    // названия стоят на одной оси, а клавиши заканчиваются на одной.
+    let mut text = format!("{marker_text}{title:<title_width$}");
+    if let Some(key) = key.as_ref() {
+        text.push_str(&format!("  {key:>key_width$}"));
+    }
+    MenuLine {
+        text: text.trim_end().to_string(),
+        title: title.to_string(),
+        key,
+        missing: marker.is_some(),
+        selected,
+        header: false,
+        selectable: marker.is_none(),
+        item: None,
     }
 }
 
@@ -371,10 +651,9 @@ fn line_for(keymap: &KeyMap, command: Command, suffix: &str) -> String {
 pub fn bottom_bar(keymap: &KeyMap) -> Vec<String> {
     BOTTOM_BAR
         .iter()
-        .filter(|command| !is_pending(**command))
         .map(|command| match keymap.primary_label(*command) {
-            Some(key) => format!("{key} {}", title(*command)),
-            None => title(*command).to_string(),
+            Some(key) => format!("{key} {}", bottom_title(*command)),
+            None => bottom_title(*command).to_string(),
         })
         .collect()
 }
@@ -384,24 +663,13 @@ pub fn bottom_bar_commands() -> &'static [Command] {
     BOTTOM_BAR
 }
 
-/// Команда показана в меню как недоделанная (`MenuEntry::Pending`).
-pub fn is_pending(command: Command) -> bool {
-    SECTIONS.iter().any(|section| {
-        section
-            .entries
-            .iter()
-            .any(|entry| matches!(entry, MenuEntry::Pending(c) if *c == command))
-    })
-}
-
 /// Все команды, которые меню показывает (работающие и запланированные).
 pub fn menu_commands() -> Vec<Command> {
     let mut out = Vec::new();
     for section in SECTIONS {
         for entry in section.entries {
-            match entry {
-                MenuEntry::Item(command) | MenuEntry::Pending(command) => out.push(*command),
-                _ => {}
+            if let MenuEntry::Item(command) = entry {
+                out.push(*command);
             }
         }
     }
@@ -437,72 +705,175 @@ mod tests {
     }
 
     #[test]
-    fn every_section_has_a_working_item_and_the_plan_has_none() {
+    fn every_section_has_a_working_item_or_is_declared_planned() {
+        // Раздел из одних крестиков — это честная карта плана, но только если он
+        // назван в `PLAN_SECTIONS`. Иначе пустой раздел появлялся бы молча.
         for section in SECTIONS {
             let live = section
                 .entries
                 .iter()
                 .filter(|entry| matches!(entry, MenuEntry::Item(_)))
                 .count();
-            if section.id == "plan" {
-                assert_eq!(live, 0, "в «План» не должно быть рабочих пунктов (I14)");
+            if PLAN_SECTIONS.contains(&section.id) {
+                assert_eq!(
+                    live, 0,
+                    "раздел «{}» назван планом, а в нём рабочие пункты",
+                    section.title
+                );
                 assert!(
                     section
                         .entries
                         .iter()
-                        .all(|entry| matches!(entry, MenuEntry::Placeholder(..))),
-                    "в «План» только пункты плана"
+                        .all(|entry| matches!(entry, MenuEntry::Item(_) | MenuEntry::Missing(..) | MenuEntry::Separator)),
+                    "в плане только подписи и разделители"
                 );
             } else {
-                assert!(live > 0, "раздел «{}» из одних заглушек", section.title);
+                assert!(live > 0, "раздел «{}» из одних крестиков", section.title);
+                assert!(
+                    !PLAN_SECTIONS.contains(&section.id),
+                    "рабочий раздел не может быть объявлен планом"
+                );
             }
         }
-        // TC-разделы не прячут рабочие команды в «План».
-        let plan_commands = menu_commands()
-            .into_iter()
-            .filter(|command| {
-                SECTIONS
-                    .iter()
-                    .find(|section| section.id == "plan")
-                    .map(|plan| {
-                        plan.entries.iter().any(|entry| {
-                            matches!(entry, MenuEntry::Item(c) | MenuEntry::Pending(c) if c == command)
-                        })
-                    })
-                    .unwrap_or(false)
-            })
-            .count();
-        assert_eq!(plan_commands, 0);
+    }
+
+    #[test]
+    fn the_help_section_stands_at_the_right_edge() {
+        // Требование пользователя (round 56): «остальное всё по левому, только
+        // справка справа». Правая группа — хвост списка разделов: меню-бар рисует
+        // её после распорки, поэтому порядок здесь и есть раскладка.
+        assert!(!RIGHT_SECTIONS.is_empty(), "справа что-то есть");
+        let first_right = SECTIONS
+            .iter()
+            .position(|section| RIGHT_SECTIONS.contains(&section.id))
+            .expect("правый раздел есть");
+        assert!(
+            SECTIONS[first_right..]
+                .iter()
+                .all(|section| RIGHT_SECTIONS.contains(&section.id)),
+            "правые разделы идут хвостом, без левых между ними"
+        );
+        assert_eq!(
+            SECTIONS.last().map(|section| section.id),
+            Some("help"),
+            "последний раздел бара — «Справка»"
+        );
+        // «Наше» — не TC: в нём только наши команды, и он левый.
+        let own = SECTIONS
+            .iter()
+            .find(|section| section.id == "own")
+            .expect("раздел «Наше» есть");
+        assert!(!RIGHT_SECTIONS.contains(&own.id), "«Наше» стоит слева");
+        assert_eq!(own.title, "Наше");
+    }
+
+    #[test]
+    fn a_missing_item_is_marked_and_cannot_be_chosen() {
+        // Требование меню: у пункта без функции крестик впереди, и выбрать его
+        // нельзя. Проверяется и разметка строки, и отсутствие у неё выбора.
+        let map = KeyMap::default_map();
+        let lines = render_view(&map, 0, usize::MAX);
+        let missing: Vec<&MenuLine> = lines.iter().filter(|line| line.missing).collect();
+        assert!(!missing.is_empty(), "в «Файлы» есть подписи плана");
+        for line in missing {
+            assert!(line.text.starts_with('✗'), "крестик впереди: {:?}", line.text);
+            assert!(!line.selectable, "пункт с крестиком не выбирается");
+            assert!(!line.selected, "и не подсвечивается");
+        }
+        // Работающие пункты крестика не несут.
+        for line in lines.iter().filter(|line| line.selectable) {
+            assert!(!line.text.starts_with('✗'), "{:?}", line.text);
+        }
+    }
+
+    #[test]
+    fn titles_stand_on_one_axis_and_keys_end_on_one() {
+        // Колонки: крестик (или пробел), название с одного места, клавиша справа.
+        // Без этого меню с крестиками «плясало» бы влево-вправо.
+        let map = KeyMap::default_map();
+        for (index, section) in SECTIONS.iter().enumerate() {
+            let lines = render_view(&map, index, usize::MAX);
+            let titles: Vec<&MenuLine> = lines
+                .iter()
+                .filter(|line| !line.header && !line.title.is_empty())
+                .collect();
+            if titles.is_empty() {
+                // Раздел есть в меню-баре TC, но состава у нас ещё нет
+                // («Инструменты», «Задачи»): выравнивать нечего.
+                assert!(
+                    PLAN_SECTIONS.contains(&section.id),
+                    "пустой раздел обязан быть объявлен плановым: {}",
+                    section.title
+                );
+                continue;
+            }
+            let columns: HashSet<usize> = titles
+                .iter()
+                .map(|line| {
+                    line.text
+                        .chars()
+                        .position(|ch| !matches!(ch, ' ' | '✗'))
+                        .unwrap_or(0)
+                })
+                .collect();
+            assert_eq!(
+                columns.len(),
+                1,
+                "названия раздела {index} на разных осях: {columns:?}"
+            );
+            assert_eq!(
+                columns.into_iter().next(),
+                Some(MARKER_WIDTH),
+                "название начинается сразу после колонки с крестиком"
+            );
+            // Клавиши заканчиваются на одной правой границе.
+            let ends: HashSet<usize> = titles
+                .iter()
+                .filter(|line| line.key.is_some())
+                .map(|line| line.text.chars().count())
+                .collect();
+            assert!(ends.len() <= 1, "клавиши раздела {index} кончаются по-разному: {ends:?}");
+        }
     }
 
     #[test]
     fn the_menu_marks_what_is_not_done_and_only_that() {
-        // Меню не обещает того, чего нет. Просмотр теперь работает
-        // (`tn-shell::open_view`), правка — ещё нет, и её строка помечена.
+        // Меню не обещает того, чего нет: сделанное — рабочий пункт, несделанное —
+        // подпись с крестиком. Пометки «(не реализовано)» больше нет: её место
+        // занял крестик в отдельной колонке.
         let entries = || SECTIONS.iter().flat_map(|section| section.entries);
-        assert!(
-            entries().any(|entry| matches!(entry, MenuEntry::Item(Command::View))),
-            "просмотр — рабочий пункт, а не заглушка"
-        );
-        assert!(
-            entries().any(|entry| matches!(entry, MenuEntry::Pending(Command::Edit))),
-            "правка ещё не сделана — строка обязана быть помечена"
-        );
+        for command in [
+            Command::View,
+            Command::Edit,
+            Command::Properties,
+            Command::MassRename,
+        ] {
+            assert!(
+                entries().any(|entry| matches!(entry, MenuEntry::Item(c) if *c == command)),
+                "{command:?} работает и обязан быть рабочим пунктом"
+            );
+        }
 
         let map = KeyMap::default_map();
         let files = render(&map, 0);
+        for title in [
+            "Просмотр",
+            "Правка",
+            "Показать диалог свойств",
+            "Групповое переименование…",
+            "Переименовать…",
+        ] {
+            assert!(
+                files.iter().any(|line| line.contains(title)),
+                "{title} в меню: {files:?}"
+            );
+        }
         assert!(
-            files
-                .iter()
-                .any(|line| line.contains("Просмотр") && !line.contains("не реализовано")),
-            "просмотр без пометки: {files:?}"
+            !files.iter().any(|line| line.contains("не реализовано")),
+            "пометки текстом больше нет — есть крестик: {files:?}"
         );
-        assert!(
-            files
-                .iter()
-                .any(|line| line.contains("Правка") && line.contains("не реализовано")),
-            "правка с пометкой: {files:?}"
-        );
+        // Подписи плана в меню есть и они крестиком помечены.
+        assert!(files.iter().any(|line| line.starts_with('✗')), "{files:?}");
     }
 
     #[test]
@@ -512,7 +883,7 @@ mod tests {
         // между ними заголовок раздела и разделители.
         let map = KeyMap::default_map();
 
-        // `item = 0` — «Просмотр» (первый пункт раздела, третья строка).
+        // `item = 0` — «Запуск файла под курсором» (первая строка раздела).
         let view = render_view(&map, 0, 0);
         let selected: Vec<&str> = view
             .iter()
@@ -520,19 +891,20 @@ mod tests {
             .map(|line| line.text.as_str())
             .collect();
         assert_eq!(selected.len(), 1, "выбран ровно один пункт: {view:?}");
-        assert!(selected[0].contains("Просмотр"), "{selected:?}");
+        assert!(selected[0].contains("Запуск файла под курсором"), "{selected:?}");
 
-        // Второй пункт — «Правка»: тоже `(не реализовано)`, но в меню он есть.
+        // Второй пункт — «Показать диалог свойств»: разделитель и подписи плана
+        // пунктами не считаются, `Enter` до них не доходит.
         let view = render_view(&map, 0, 1);
         let selected: Vec<&str> = view
             .iter()
             .filter(|line| line.selected)
             .map(|line| line.text.as_str())
             .collect();
-        assert!(selected[0].contains("Правка"), "{selected:?}");
+        assert!(selected[0].contains("Показать диалог свойств"), "{selected:?}");
         assert!(!view[0].selected, "заголовок не выбирается: {:?}", view[0]);
 
-        // `item = 2` — «Копировать»: он идёт после «Просмотра», «Правки» и разделителя.
+        // Третий пункт — «Подсчитать занимаемое место».
         let view = render_view(&map, 0, 2);
         let selected: Vec<&str> = view
             .iter()
@@ -540,12 +912,15 @@ mod tests {
             .map(|line| line.text.as_str())
             .collect();
         assert_eq!(selected.len(), 1, "{view:?}");
-        assert!(selected[0].contains("Копировать"), "{selected:?}");
+        assert!(selected[0].contains("Подсчитать занимаемое место"), "{selected:?}");
 
-        // Заглушки плана и разделители невыбираемы, номера пунктов их не считают.
-        let plan = SECTIONS.iter().position(|section| section.id == "plan").unwrap();
-        let view = render_view(&map, plan, 0);
-        assert!(view.iter().filter(|line| line.selected).count() <= 1);
+        // Раздел из одних подписей плана: выбрать нечего, и это не ошибка.
+        let planned = SECTIONS
+            .iter()
+            .position(|section| PLAN_SECTIONS.contains(&section.id))
+            .expect("раздел плана есть");
+        let view = render_view(&map, planned, 0);
+        assert_eq!(view.iter().filter(|line| line.selected).count(), 0);
         assert!(view.iter().all(|line| line.header || !line.selectable));
 
         // Текст меню один и тот же, с выбором и без него.
@@ -563,18 +938,29 @@ mod tests {
         // хотя меню помечает их «не реализовано». Теперь подсказка — только готовое.
         let map = KeyMap::default_map();
         let bar = bottom_bar(&map);
-        assert!(!is_pending(Command::View), "просмотр теперь работает");
-        assert!(is_pending(Command::Edit), "правки ещё нет");
-        assert!(!is_pending(Command::Copy), "копирование работает");
-        assert!(
-            bar.iter().any(|line| line.contains("Просмотр") && line.contains("F3")),
-            "работающий просмотр в подсказке есть: {bar:?}"
-        );
-        assert!(
-            !bar.iter().any(|line| line.contains("Правка")),
-            "нижняя строка не обещает правку: {bar:?}"
-        );
-        assert_eq!(bar.len(), BOTTOM_BAR.len() - 1, "{bar:?}");
+        // В нижней строке только работающее: подписи плана (с крестиком) сюда
+        // не попадают вовсе, даже если у них есть своя клавиша в TC.
+        let planned: Vec<&str> = SECTIONS
+            .iter()
+            .flat_map(|section| section.entries)
+            .filter_map(|entry| match entry {
+                MenuEntry::Missing(title, _) => Some(*title),
+                _ => None,
+            })
+            .collect();
+        for line in &bar {
+            assert!(
+                !planned.iter().any(|title| line.contains(title)),
+                "нижняя строка обещает пункт плана: {line}"
+            );
+        }
+        for (title, key) in [("Просмотр", "F3"), ("Правка", "F4")] {
+            assert!(
+                bar.iter().any(|line| line.contains(title) && line.contains(key)),
+                "{title} в подсказке есть: {bar:?}"
+            );
+        }
+        assert_eq!(bar.len(), BOTTOM_BAR.len(), "скрывать больше нечего: {bar:?}");
         // Каждая подпись — про работающий пункт.
         assert!(bar.iter().all(|line| !line.contains("не реализовано")));
     }
@@ -583,9 +969,16 @@ mod tests {
     fn bottom_bar_shows_keys_from_the_map_not_literals() {
         let map = KeyMap::default_map();
         let bar = bottom_bar(&map);
-        assert_eq!(bar.len(), BOTTOM_BAR.len() - 1, "одна подсказка — про недоделанное");
+        assert_eq!(bar.len(), BOTTOM_BAR.len(), "все подсказки рабочие");
+        // Клавиша — из карты, подпись — из `bottom_title` (в TC нижняя строка
+        // говорит «Копирование», а меню — «Копировать», round 57).
         assert_eq!(bar[0], "F3 Просмотр", "подпись берётся из карты");
-        assert_eq!(bar[1], "F5 Копировать", "подпись берётся из карты");
+        assert_eq!(bar[2], "F5 Копирование", "подпись берётся из карты");
+        assert_eq!(bar[1], "F4 Правка");
+        assert_eq!(bar[3], "F6 Перемещение");
+        assert_eq!(bar[4], "F7 Каталог");
+        assert_eq!(bar[5], "F8 Удаление");
+        assert_eq!(bar[6], "Alt+F4 Выход", "последняя ячейка — выход, как в TC");
         let mut seen: HashSet<Command> = HashSet::new();
         for command in BOTTOM_BAR {
             assert!(seen.insert(*command), "нижняя строка повторяет {command:?}");

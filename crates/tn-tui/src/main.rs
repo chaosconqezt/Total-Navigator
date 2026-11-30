@@ -321,6 +321,19 @@ fn main() {
                     if dialog.has_input() {
                         let _ = writeln!(out, "text: {}", dialog.text);
                     }
+                    // Форма: правило целиком, а не только активное поле.
+                    if dialog.is_form() {
+                        let fields = dialog.fields();
+                        for (index, (label, value)) in dialog
+                            .field_labels()
+                            .iter()
+                            .zip(fields.iter())
+                            .enumerate()
+                        {
+                            let mark = if index == dialog.active_field() { ">" } else { " " };
+                            let _ = writeln!(out, "{mark}{label}: {value}");
+                        }
+                    }
                     let choices: Vec<String> = dialog
                         .choices
                         .iter()
@@ -338,6 +351,16 @@ fn main() {
                     let _ = writeln!(out, "none");
                 }
             },
+            // Поле формы по номеру: мышь и протокол ходят одной дверью.
+            "field" => {
+                let index = rest.trim().parse::<usize>();
+                match index {
+                    Ok(index) => report(&mut out, shell.dialog_focus_field(index)),
+                    Err(_) => {
+                        let _ = writeln!(out, "error: usage: field <номер с нуля>");
+                    }
+                }
+            }
             "answer" => match tn_core::dialog::Choice::from_id(rest) {
                 Some(choice) => report(&mut out, shell.dialog_choose(choice)),
                 None => {
@@ -348,7 +371,9 @@ fn main() {
                 let _ = writeln!(out, "{}", shell.bottom_bar().join(" · "));
             }
             "type" => {
-                if shell.dialog().is_some() {
+                if shell.editor().is_some() {
+                    report(&mut out, shell.editor_type(rest));
+                } else if shell.dialog().is_some() {
                     report(&mut out, shell.dialog_type(rest));
                 } else if shell.keys_screen().is_some() {
                     report(&mut out, shell.keys_set_filter(rest));
@@ -480,6 +505,54 @@ fn main() {
                 }
             }
             "invert" => report(&mut out, shell.dispatch(Command::InvertMarks)),
+            // HEX-палитра редактора: список цветов и замена всех вхождений.
+            "colors" => {
+                let colors = shell.editor_colors();
+                if colors.is_empty() {
+                    let _ = writeln!(out, "none");
+                }
+                for color in colors {
+                    let _ = writeln!(out, "{} ×{}", color.hex, color.count());
+                }
+            }
+            "recolor" => {
+                let mut parts = rest.split_whitespace();
+                let index = parts.next().and_then(|n| n.parse::<usize>().ok());
+                let hex = parts.next().unwrap_or("");
+                match index.and_then(|index| {
+                    shell
+                        .editor_colors()
+                        .get(index)
+                        .map(|color| (color.hex.clone(), hex))
+                }) {
+                    Some((old_hex, hex)) => {
+                        report(&mut out, shell.editor_replace_color(&old_hex, hex))
+                    }
+                    None => {
+                        let _ = writeln!(out, "error: usage: recolor <номер цвета> <#RRGGBB>");
+                    }
+                }
+            }
+            // Правка (`F4`): экран, открытие, сохранение, закрытие.
+            "edit" => match rest {
+                "" => {
+                    let _ = write!(out, "{}", shell.render_editor());
+                }
+                "save" => report(&mut out, shell.editor_save()),
+                "close" => report(&mut out, shell.editor_close()),
+                other => match other.strip_prefix("open ") {
+                    Some(path) => report(&mut out, shell.open_edit_path(Path::new(path.trim()))),
+                    None => match other.strip_prefix("type ") {
+                        Some(text) => report(&mut out, shell.editor_type(text)),
+                        None => {
+                            let _ = writeln!(
+                                out,
+                                "error: usage: edit [open <путь>|type <текст>|save|close]"
+                            );
+                        }
+                    },
+                },
+            },
             // Просмотр (`F3`): экран печатается отдельной командой, потому что
             // панели под ним остаются на месте — как в окне, где просмотр — слой.
             "view" => match rest {
@@ -487,6 +560,10 @@ fn main() {
                     let _ = write!(out, "{}", shell.render_viewer());
                 }
                 "close" => report(&mut out, shell.viewer_close()),
+                "next" => report(&mut out, shell.viewer_next_match(1)),
+                "prev" => report(&mut out, shell.viewer_next_match(-1)),
+                "problem" => report(&mut out, shell.viewer_next_problem(1)),
+                "problem-prev" => report(&mut out, shell.viewer_next_problem(-1)),
                 other => match other.strip_prefix("open ") {
                     Some(path) => report(&mut out, shell.open_view_path(Path::new(path.trim()))),
                     None => match other.strip_prefix("search ") {
@@ -531,6 +608,9 @@ fn dialog_title_id(dialog: &tn_core::dialog::Dialog) -> &'static str {
         DialogKind::Confirm(ConfirmAction::PermanentDelete) => "confirm-delete-permanent",
         DialogKind::Conflict => "conflict",
         DialogKind::Filter => "filter",
+        DialogKind::Properties => "properties",
+        DialogKind::MassRename => "mass-rename",
+        DialogKind::ColorReplace => "color-replace",
     }
 }
 

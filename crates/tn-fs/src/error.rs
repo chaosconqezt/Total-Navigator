@@ -11,6 +11,8 @@ pub enum FsError {
     NotADirectory { path: PathBuf },
     /// Просмотр и правка работают с файлом; каталог открывается панелью.
     IsADirectory { path: PathBuf },
+    /// В файле NUL в первых килобайтах: текстом он не открывается, только hex.
+    NotText { path: PathBuf },
     /// Имя не прошло проверку по правилам места назначения (`FS-SAFETY.md` §5).
     BadName {
         name: String,
@@ -43,6 +45,7 @@ impl FsError {
             FsError::AlreadyExists { .. } => "already-exists",
             FsError::NotADirectory { .. } => "not-a-directory",
             FsError::IsADirectory { .. } => "is-a-directory",
+            FsError::NotText { .. } => "not-text",
             FsError::BadName { .. } => "bad-name",
             FsError::Canceled => "canceled",
             FsError::Io { .. } => "io",
@@ -55,7 +58,8 @@ impl FsError {
             | FsError::PermissionDenied { path }
             | FsError::AlreadyExists { path }
             | FsError::NotADirectory { path }
-            | FsError::IsADirectory { path } => Some(path),
+            | FsError::IsADirectory { path }
+            | FsError::NotText { path } => Some(path),
             FsError::Io { path, .. } => path.as_deref(),
             FsError::BadName { .. } | FsError::Canceled => None,
         }
@@ -70,6 +74,7 @@ impl fmt::Display for FsError {
             FsError::AlreadyExists { path } => write!(f, "уже существует: {}", path.display()),
             FsError::NotADirectory { path } => write!(f, "не каталог: {}", path.display()),
             FsError::IsADirectory { path } => write!(f, "это каталог, а не файл: {}", path.display()),
+            FsError::NotText { path } => write!(f, "двоичный файл: {}", path.display()),
             FsError::BadName { name, problem } => {
                 write!(f, "имя «{name}» неприемлемо: {problem:?}")
             }

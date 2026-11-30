@@ -24,6 +24,7 @@ use gpui_kit::{
     Modifiers, MouseButton, Pixels, ScrollDelta, ScrollEvent, Size, TestAppContext,
     VisualTestContext, point, px,
 };
+use tn_core::menu;
 use tn_shell::{Shell, Side};
 use tn_ui::gui::NavigatorRoot;
 
@@ -348,6 +349,99 @@ fn the_menu_bar_answers_a_click(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_help_menu_stands_at_the_right_edge(cx: &mut TestAppContext) {
+    // Требование пользователя (round 56): «остальное всё по левому! только справка
+    // справа». Клик у правого края полосы меню обязан попасть в «Справку»; если её
+    // вернут в общий левый ряд, здесь откроется пустота и тест скажет «нет».
+    let dir = fixture("menu-right", 2);
+    init(cx);
+    let (root, mut cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    cx.run_until_parked();
+    let width = f32::from(size(&mut cx).width);
+
+    // Полоса меню — самая верхняя строка окна: `y = 10` был верным и раньше.
+    click_at(&mut cx, width - 20.0, 10.0);
+
+    let opened = cx.read(|app| {
+        root.read(app)
+            .shell()
+            .menu()
+            .map(|state| menu::SECTIONS[state.section].id)
+    });
+    assert_eq!(opened, Some("help"), "у правого края стоит «Справка»");
+}
+
+#[gpui_kit::test]
+fn the_mouse_moves_the_menu_selection(cx: &mut TestAppContext) {
+    // Живая машина, round 57: «меню не двигается с ховером». Наведение обязано
+    // ставить выбор на пункт, иначе мышью нечего выбрать, а клик кажется мёртвым.
+    let dir = fixture("menu-hover", 2);
+    init(cx);
+    let (root, mut cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    cx.run_until_parked();
+
+    // Меню открывается клавишей, как в жизни; дальше — только мышь.
+    cx.simulate_keystrokes("f9");
+    cx.run_until_parked();
+    let open = cx.read(|app| root.read(app).shell().menu().map(|state| (state.section, state.item)));
+    assert_eq!(open, Some((0, 0)), "меню открылось на первом пункте");
+
+    // Ведём мышь вниз по полосе пунктов: где-то выбор обязан сдвинуться.
+    let height = f32::from(size(&mut cx).height);
+    let mut moved = None;
+    let mut y = 30.0;
+    while y < height - 240.0 {
+        cx.simulate_mouse_move(point(px(40.), px(y)), None, Modifiers::default());
+        cx.run_until_parked();
+        let item = cx.read(|app| root.read(app).shell().menu().map(|state| state.item));
+        if let Some(item) = item
+            && item != 0
+        {
+            moved = Some((y, item));
+            break;
+        }
+        y += 4.0;
+    }
+    let (y, item) = moved.expect("наведение на пункт ставит на него выбор");
+    assert!(item > 0, "выбор ушёл с первого пункта на {item} (y = {y})");
+}
+
+#[gpui_kit::test]
+fn hovering_the_menu_bar_switches_the_open_section(cx: &mut TestAppContext) {
+    // То же требование с другой стороны: открытое меню ходит за мышью по разделам.
+    let dir = fixture("menu-bar-hover", 2);
+    init(cx);
+    let (root, mut cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    cx.run_until_parked();
+
+    click_at(&mut cx, 20.0, 10.0);
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read(|app| root.read(app).shell().menu().map(|state| state.section)),
+        Some(0),
+        "клик по первому разделу открыл «Файлы»"
+    );
+
+    let width = f32::from(size(&mut cx).width);
+    let mut switched = None;
+    let mut x = 60.0;
+    while x < width - 40.0 {
+        cx.simulate_mouse_move(point(px(x), px(10.)), None, Modifiers::default());
+        cx.run_until_parked();
+        let section = cx.read(|app| root.read(app).shell().menu().map(|state| state.section));
+        if let Some(section) = section
+            && section != 0
+        {
+            switched = Some((x, section));
+            break;
+        }
+        x += 4.0;
+    }
+    let (x, section) = switched.expect("наведение на раздел переключает открытое меню");
+    assert!(section > 0, "меню перешло на раздел {section} (x = {x})");
+}
+
+#[gpui_kit::test]
 fn f3_opens_the_viewer_and_escape_returns_to_the_panels(cx: &mut TestAppContext) {
     // Приёмка `F3` на живой машине: клавиша доходит до модели, файл показывается,
     // стрелки листают файл, `Esc` возвращает к панелям — и всё это через то же
@@ -392,4 +486,143 @@ fn f3_opens_the_viewer_and_escape_returns_to_the_panels(cx: &mut TestAppContext)
         cx.read(|app| root.read(app).shell().viewer().is_none()),
         "Esc закрывает просмотр"
     );
+}
+
+#[gpui_kit::test]
+fn f4_opens_the_editor_and_f2_writes_the_file_back(cx: &mut TestAppContext) {
+    // Приёмка `F4` на живой машине: клавиша открывает редактор, набранный символ
+    // доходит до файла, `F2` пишет его на диск, `Esc` возвращает к панелям.
+    // Проверяется именно диск: «показали заголовок» ничего не доказывает.
+    let dir = fixture("editor", 2);
+    let file = dir.join("file-000.txt");
+    std::fs::write(&file, b"one two\nthree\n").expect("файл");
+    init(cx);
+    let (root, cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("f4");
+    cx.run_until_parked();
+    let opened = cx.read(|app| {
+        root.read(app)
+            .shell()
+            .editor()
+            .map(|editor| (editor.path().to_path_buf(), editor.cursor()))
+    });
+    assert_eq!(
+        opened,
+        Some((file.clone(), (0, 0))),
+        "F4 в окне открывает редактор файла под курсором"
+    );
+
+    cx.simulate_keystrokes("a");
+    cx.run_until_parked();
+    let typed = cx.read(|app| {
+        root.read(app)
+            .shell()
+            .editor()
+            .map(|editor| {
+                (
+                    editor.buffer().line(0).unwrap_or_default().to_string(),
+                    editor.is_dirty(),
+                )
+            })
+    });
+    assert_eq!(
+        typed,
+        Some((String::from("aone two"), true)),
+        "набранный символ попадает в буфер, а не в панель"
+    );
+
+    cx.simulate_keystrokes("f2");
+    cx.run_until_parked();
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("файл на диске"),
+        "aone two\nthree\n",
+        "F2 записывает набранное в тот же файл"
+    );
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        cx.read(|app| root.read(app).shell().editor().is_none()),
+        "Esc закрывает сохранённый редактор"
+    );
+}
+
+#[gpui_kit::test]
+fn ctrl_b_reaches_the_window_and_the_summary_follows_the_branch(cx: &mut TestAppContext) {
+    // Ветка — клавиша, а не пункт протокола: окно обязано довести `Ctrl+B` до
+    // оболочки, и сводка под панелью обязана считать то же, что видно.
+    let dir = fixture("branch", 2);
+    std::fs::create_dir_all(dir.join("sub")).expect("подкаталог");
+    std::fs::write(dir.join("sub/inner.txt"), b"x").expect("файл");
+    init(cx);
+    let (root, mut cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    cx.run_until_parked();
+
+    let before = cx.read(|app| root.read(app).shell().pane_summary(Side::Left));
+    assert!(before.contains("файлов: 0 из 2"), "сводка до ветки: {before}");
+
+    cx.simulate_keystrokes("ctrl-b");
+    settle(&mut cx, &root);
+    cx.run_until_parked();
+
+    let (branch, after) = cx.read(|app| {
+        let shell = root.read(app).shell();
+        (shell.branch(Side::Left), shell.pane_summary(Side::Left))
+    });
+    assert!(branch, "окно довело Ctrl+B до оболочки");
+    assert!(
+        after.contains("файлов: 0 из 3"),
+        "ветка добавила вложенный файл в счёт: {after}"
+    );
+}
+
+#[gpui_kit::test]
+fn the_editor_palette_opens_the_color_dialog_on_click(cx: &mut TestAppContext) {
+    // Палитра HEX-цветов — полоса справа от текста: клик по цвету открывает
+    // диалог замены. Без переноса палитры кликать было некуда.
+    let dir = std::env::temp_dir().join(format!("tn-gui-palette-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("фикстура");
+    std::fs::write(
+        dir.join("style.css"),
+        b"a { color: #FF0000; }\nb { color: #FF0000; }\n",
+    )
+    .expect("файл");
+
+    init(cx);
+    let (root, mut cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    cx.run_until_parked();
+
+    // Первый файл каталога — под курсором после `down` (первая строка — `..`).
+    cx.simulate_keystrokes("down");
+    cx.simulate_keystrokes("f4");
+    cx.run_until_parked();
+    let open = cx.read(|app| root.read(app).shell().editor().is_some());
+    assert!(open, "редактор открылся на style.css");
+
+    let width = f32::from(size(&mut cx).width);
+    // Палитра прижата к правому краю, первый цвет — верхняя строка палитры.
+    let mut y = 40.0;
+    let mut opened = None;
+    while y < 200.0 && opened.is_none() {
+        click_at(&mut cx, width - 70.0, y);
+        cx.run_until_parked();
+        opened = cx.read(|app| {
+            root.read(app)
+                .shell()
+                .dialog()
+                .map(|dialog| dialog.context.clone())
+        });
+        y += 6.0;
+    }
+    assert_eq!(
+        opened.flatten().as_deref(),
+        Some("#FF0000"),
+        "клик по цвету открывает диалог замены именно этого цвета"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

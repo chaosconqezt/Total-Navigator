@@ -55,6 +55,35 @@ impl FileEntry {
         }
     }
 
+    /// Элемент с подписью, отличной от имени файла: так живёт ветка, где в
+    /// строке стоит путь от корня (`sub/dir/file.txt`), а на диске лежит только
+    /// имя. Скрытость считается по настоящему имени — фильтр `Ctrl+H` не должен
+    /// зависеть от того, что мы дописали в подпись.
+    pub fn with_display_name(
+        path: PathBuf,
+        display: String,
+        kind: EntryKind,
+        size: u64,
+        modified: Option<SystemTime>,
+    ) -> Self {
+        let name = path
+            .file_name()
+            .map(OsStr::to_os_string)
+            .unwrap_or_else(|| path.clone().into_os_string());
+        let file = name.to_string_lossy();
+        let hidden = file.starts_with('.') && file != "." && file != "..";
+        Self {
+            name,
+            display,
+            path,
+            kind,
+            size,
+            modified,
+            created: None,
+            hidden,
+        }
+    }
+
     /// Строка `..`: путь — текущий каталог, переход вверх вычисляет панель.
     pub fn parent_row(location: &Path) -> Self {
         Self {

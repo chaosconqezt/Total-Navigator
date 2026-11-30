@@ -305,10 +305,15 @@ out=$(tn 'cd /nonexistent-tn-smoke
 quit
 ')
 expect 'нет каталога — ошибка' 'error:' "$out"
-out=$(tn 'cmd edit
+out=$(tn 'cmd properties
 quit
 ')
-expect 'нереализованное названо' 'not-implemented: edit' "$out"
+expect 'свойства отвечают диалогом' 'question: Свойства' "$out"
+out=$(tn 'key escape
+cmd no-such-command
+quit
+')
+expect 'неизвестная команда названа' 'unknown-command: no-such-command' "$out"
 printf 'строка один\nстрока два\n' >"$LEFT/view.txt"
 out=$(tn 'cmd refresh
 view open '$LEFT'/view.txt
@@ -319,17 +324,124 @@ quit
 ')
 expect 'просмотр показывает файл' 'строка два' "$out"
 expect 'просмотр закрыт по команде' 'none' "$out"
+printf 'строка один\n' >"$LEFT/edit.txt"
+out=$(tn 'edit open '$LEFT'/edit.txt
+edit type Z
+edit save
+edit close
+quit
+')
+expect 'правка открывается и пишется' 'ok' "$out"
+expect 'набранное на диске' 'Zстрока один' "$(cat "$LEFT/edit.txt")"
 
 printf '\nменю, палитра, низ окна\n'
 out=$(tn 'menu
 quit
 ')
 expect 'меню открывается разделом' '== Файлы ==' "$out"
-expect 'пункт без реализации помечен' 'не реализовано' "$out"
+expect 'меню по скрину TC: свойства на месте' 'Показать диалог свойств' "$out"
+expect 'меню по скрину TC: пункт без функции с крестиком' '✗ Печать' "$out"
+expect 'меню по скрину TC: выход последним' 'Alt+F4' "$out"
+expect_not 'меню по скрину TC: файловых операций в меню нет' '  Копировать' "$out"
+out=$(tn 'menu at 1
+menu
+quit
+')
+expect 'меню «Выделение» по скрину TC: группа по маске' 'Выделить группу…' "$out"
+expect 'меню «Выделение» по скрину TC: сохранение выделения с клавишей TC' 'Num /' "$out"
+expect 'меню «Выделение» по скрину TC: сравнение каталогов' 'Сравнить каталоги' "$out"
+out=$(tn 'menu at 2
+menu
+quit
+')
+expect 'меню «Навигация» по скрину TC: назад/вперёд с клавишами' 'Alt+Left' "$out"
+expect 'меню «Навигация» по скрину TC: дерево каталогов' 'Дерево каталогов…' "$out"
+expect 'меню «Навигация» по скрину TC: обновление панели' 'Обновить содержимое панели' "$out"
+expect 'меню «Навигация» по скрину TC: обмен панелями' 'Поменять местами панели (активные вкладки)' "$out"
+out=$(tn 'menu at 3
+menu
+quit
+')
+expect 'меню «Вид» по скрину TC: краткий/подробный с клавишами' 'Ctrl+F1' "$out"
+expect 'меню «Вид» по скрину TC: сортировка по дате/времени' 'По дате/времени' "$out"
+expect 'меню «Вид» по скрину TC: фильтр с клавишей TC' 'Ctrl+F12' "$out"
+expect_not 'сети и FTP в меню нет вовсе' 'FTP' "$out"
+out=$(tn 'menu at 4
+menu
+quit
+')
+expect 'меню «Вкладки» по скрину TC: новая вкладка' 'Новая вкладка для текущей папки' "$out"
+expect 'меню «Вкладки» по скрину TC: блокировка' 'Блокировка/Разблокировка вкладки' "$out"
+expect 'меню «Вкладки» по скрину TC: закрыть все' 'Закрыть все вкладки' "$out"
+out=$(tn 'menu at 5
+menu
+quit
+')
+expect 'меню «Конфигурация» по скрину TC: одна настройка' 'Настройка…' "$out"
+expect_not 'меню «Конфигурация»: наших экранов в меню нет' 'Настройка клавиш' "$out"
+out=$(tn 'menu at 6
+menu
+quit
+')
+expect 'меню «Инструменты» по скрину TC: буфер рабочий' 'Копировать выбранные файлы в буфер' "$out"
+expect 'меню «Инструменты» по скрину TC: синхронизация каталогов' 'Синхронизировать каталоги…' "$out"
+expect_not 'меню «Инструменты»: спорных пунктов нет' 'Информация о системе' "$out"
+out=$(tn 'menu at 7
+menu
+quit
+')
+expect 'раздел «Наше»: палитра команд' 'Палитра команд' "$out"
+expect 'раздел «Наше»: отмена' 'Отменить' "$out"
+expect 'раздел «Наше»: быстрый фильтр' 'Быстрый фильтр' "$out"
+out=$(tn 'menu at 8
+menu
+quit
+')
+expect 'меню «Справка» по скрину TC: содержание' 'Содержание' "$out"
+expect 'меню «Справка» по скрину TC: горячие клавиши' 'Горячие клавиши' "$out"
 out=$(tn 'bottombar
 quit
 ')
 expect 'нижняя строка с клавишами' 'F5' "$out"
+expect 'нижняя строка: подписи как в TC' 'F5 Копирование' "$out"
+expect 'нижняя строка: последняя ячейка — выход' 'Alt+F4 Выход' "$out"
+expect_not 'нижняя строка: палитры там нет' 'Палитра команд' "$out"
+out=$(tn 'menu at 3
+menu
+quit
+')
+expect 'меню «Вид»: ветка стала рабочим пунктом' 'Показать все файлы без подкаталогов  ' "$out"
+expect 'меню «Вид»: ветка по выделенному остаётся крестиком' 'Показать все файлы без подкаталогов (в выделенном)' "$out"
+# Автопроверка JSON/TOML и HEX-палитра: файлы кладутся в фикстуру на месте.
+fresh check
+printf '{\n  "a": ,\n}\n' >"$LEFT/broken.json"
+printf 'a { color: #FF0000; }\nb { color: #FF0000; }\n' >"$LEFT/style.css"
+out=$(tn "edit open $LEFT/broken.json
+state
+quit
+")
+expect 'автопроверка: ошибка JSON в состоянии' '"check":{"kind":"json","status":"invalid","line":2' "$out"
+out=$(tn "edit open $LEFT/style.css
+colors
+recolor 0 #00ff00
+colors
+quit
+")
+expect 'HEX-палитра: цвет найден дважды' '#FF0000 ×2' "$out"
+expect 'HEX-палитра: замена всех вхождений' '#00FF00 ×2' "$out"
+out=$(tn 'state
+quit
+')
+expect 'состояние: сводка панели' 'файлов: 0 из' "$out"
+expect 'состояние: ветка по умолчанию выключена' '"branch":false' "$out"
+out=$(tn 'key ctrl-b
+state
+key backspace
+state
+quit
+')
+expect 'ветка: Ctrl+B включается' '"branch":true' "$out"
+expect 'ветка: Backspace выключает' '"branch":false' "$out"
 out=$(tn 'palette
 quit
 ')

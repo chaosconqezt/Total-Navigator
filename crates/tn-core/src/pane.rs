@@ -470,6 +470,74 @@ impl Pane {
         count
     }
 
+    /// Имя файла без расширения, приведённое к нижнему регистру.
+    fn stem_key(display: &str) -> String {
+        match display.rsplit_once('.') {
+            Some((stem, _)) if !stem.is_empty() => stem.to_lowercase(),
+            _ => display.to_lowercase(),
+        }
+    }
+
+    /// Отметить файлы с тем же именем, что у курсора, но любым расширением
+    /// («Выделить все файлы по имени» в меню TC).
+    ///
+    /// Каталоги не трогаем: пункт говорит «файлы», и папка `build` не должна
+    /// отмечаться из-за файла `build.txt`.
+    pub fn mark_same_name_as_cursor(&mut self) -> usize {
+        self.mark_by_cursor_name(false, true)
+    }
+
+    pub fn unmark_same_name_as_cursor(&mut self) -> usize {
+        self.mark_by_cursor_name(false, false)
+    }
+
+    /// То же, но имя сравнивается вместе с расширением — без учёта регистра
+    /// («Выделить все файлы по имени+расширению»).
+    pub fn mark_same_name_and_extension_as_cursor(&mut self) -> usize {
+        self.mark_by_cursor_name(true, true)
+    }
+
+    pub fn unmark_same_name_and_extension_as_cursor(&mut self) -> usize {
+        self.mark_by_cursor_name(true, false)
+    }
+
+    fn mark_by_cursor_name(&mut self, with_extension: bool, mark: bool) -> usize {
+        let Some(entry) = self.rows.get(self.cursor) else {
+            return 0;
+        };
+        if entry.kind() != EntryKind::File {
+            return 0;
+        }
+        let key = if with_extension {
+            entry.display().to_lowercase()
+        } else {
+            Self::stem_key(entry.display())
+        };
+        let mut count = 0;
+        for candidate in &self.rows {
+            if candidate.kind() != EntryKind::File {
+                continue;
+            }
+            let same = if with_extension {
+                candidate.display().to_lowercase() == key
+            } else {
+                Self::stem_key(candidate.display()) == key
+            };
+            if !same {
+                continue;
+            }
+            let changed = if mark {
+                self.marks.insert(candidate.path().to_path_buf())
+            } else {
+                self.marks.remove(candidate.path())
+            };
+            if changed {
+                count += 1;
+            }
+        }
+        count
+    }
+
     /// Отмеченные — в порядке строк, а не в порядке салата из `HashSet`.
     pub fn marked(&self) -> Vec<&FileEntry> {
         self.rows
@@ -487,6 +555,49 @@ impl Pane {
                 entry.kind() != EntryKind::Parent && self.marks.contains(entry.path())
             })
             .count()
+    }
+
+    /// Сводка панели для нижней полосы — как в первой версии
+    /// (`fm-ui/views/status_bar.rs`) и как в TC: `0 Кб из 243 Кб, файлов: 0 из 5,
+    /// папок: 0 из 4` — отмеченное «из» всего.
+    ///
+    /// Считается по видимым строкам: скрытое фильтром или `Ctrl+H` не участвует,
+    /// иначе сумма спорила бы с тем, что видно на экране.
+    pub fn summary(&self) -> String {
+        let mut total_bytes = 0;
+        let mut marked_bytes = 0;
+        let mut files = 0;
+        let mut marked_files = 0;
+        let mut dirs = 0;
+        let mut marked_dirs = 0;
+        for entry in &self.rows {
+            if entry.kind() == EntryKind::Parent {
+                continue;
+            }
+            let marked = self.marks.contains(entry.path());
+            if entry.is_dir() {
+                dirs += 1;
+                if marked {
+                    marked_dirs += 1;
+                }
+                continue;
+            }
+            files += 1;
+            total_bytes += entry.size();
+            if marked {
+                marked_files += 1;
+                marked_bytes += entry.size();
+            }
+        }
+        format!(
+            "{} из {}, файлов: {} из {}, папок: {} из {}",
+            size_label(marked_bytes),
+            size_label(total_bytes),
+            marked_files,
+            files,
+            marked_dirs,
+            dirs
+        )
     }
 
     /// Байты отмеченных файлов: каталоги в сумму не входят, их размер считается отдельно.
@@ -534,6 +645,22 @@ impl Pane {
     }
 }
 
+/// Короткий размер для сводки панели: `243 Кб`, `1,2 Мб`, `512 Б`.
+fn size_label(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    let value = bytes as f64;
+    if bytes < 1024 {
+        return format!("{bytes} Б");
+    }
+    if value < KIB * KIB {
+        return format!("{:.0} Кб", value / KIB);
+    }
+    if value < KIB * KIB * KIB {
+        return format!("{:.1} Мб", value / (KIB * KIB));
+    }
+    format!("{:.1} Гб", value / (KIB * KIB * KIB))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -561,6 +688,80 @@ mod tests {
             .collect();
         pane.set_entries(entries);
         pane
+    }
+
+    #[test]
+    fn marking_by_name_takes_files_only_and_ignores_the_extension() {
+        let mut pane = Pane::new(PathBuf::from("/tmp"));
+        pane.set_entries(vec![
+            entry("readme.txt"),
+            entry("readme.md"),
+            dir("readme"),
+            entry("other.txt"),
+        ]);
+        // Строка 0 — «..»: встаём на файл по пути, а не по номеру.
+        pane.set_cursor_to_path(Path::new("/tmp/readme.txt"));
+        assert_eq!(pane.mark_same_name_as_cursor(), 2, "два файла readme.*");
+        assert_eq!(pane.marked_count(), 2, "каталог readme не отмечен");
+        assert_eq!(pane.unmark_same_name_as_cursor(), 2);
+        assert_eq!(pane.marked_count(), 0);
+    }
+
+    #[test]
+    fn marking_by_name_and_extension_ignores_the_case_only() {
+        let mut pane = Pane::new(PathBuf::from("/tmp"));
+        pane.set_entries(vec![
+            entry("Readme.txt"),
+            entry("readme.txt"),
+            entry("readme.md"),
+        ]);
+        pane.set_cursor_to_path(Path::new("/tmp/Readme.txt"));
+        assert_eq!(pane.mark_same_name_and_extension_as_cursor(), 2);
+        // Курсор на каталоге — отмечать по имени нечего.
+        let mut pane = Pane::new(PathBuf::from("/tmp"));
+        pane.set_entries(vec![dir("readme"), entry("readme.txt")]);
+        assert_eq!(pane.mark_same_name_as_cursor(), 0);
+    }
+
+    /// Сводка — счёт «отмечено из всего», как в первой версии и в TC.
+    #[test]
+    fn the_summary_counts_marked_against_total_by_size_files_and_folders() {
+        let mut pane = Pane::new(PathBuf::from("/tmp"));
+        pane.set_entries(vec![
+            FileEntry::new(
+                PathBuf::from("/tmp/one.bin"),
+                EntryKind::File,
+                243 * 1024,
+                None,
+                None,
+            ),
+            FileEntry::new(PathBuf::from("/tmp/two.txt"), EntryKind::File, 1024, None, None),
+            dir("alpha"),
+            dir("beta"),
+        ]);
+        // Пусто в отметках — ноль слева, всё справа.
+        assert_eq!(
+            pane.summary(),
+            "0 Б из 244 Кб, файлов: 0 из 2, папок: 0 из 2"
+        );
+        pane.toggle_mark_path(Path::new("/tmp/one.bin"));
+        assert_eq!(
+            pane.summary(),
+            "243 Кб из 244 Кб, файлов: 1 из 2, папок: 0 из 2"
+        );
+        // Каталог в сумму байтов не идёт: у него нет своего размера.
+        pane.toggle_mark_path(Path::new("/tmp/alpha"));
+        assert_eq!(
+            pane.summary(),
+            "243 Кб из 244 Кб, файлов: 1 из 2, папок: 1 из 2"
+        );
+    }
+
+    #[test]
+    fn the_summary_ignores_the_parent_row() {
+        let pane = Pane::new(PathBuf::from("/tmp"));
+        // Только `..` — считать нечего.
+        assert_eq!(pane.summary(), "0 Б из 0 Б, файлов: 0 из 0, папок: 0 из 0");
     }
 
     #[test]

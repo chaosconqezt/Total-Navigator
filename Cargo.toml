@@ -41,6 +41,12 @@ unwrap_used = "deny"
 expect_used = "deny"
 
 [workspace.dependencies]
+chardetng = "0.1"
+encoding_rs = "0.8"
+# Автопроверка структурированных файлов в редакторе (перенос из первой версии).
+# Обе версии уже были в замке транзитивно — новых пакетов не появляется.
+serde_json = "1.0"
+toml = "0.8"
 tn-core = { path = "crates/tn-core" }
 tn-fs = { path = "crates/tn-fs" }
 tn-shell = { path = "crates/tn-shell" }

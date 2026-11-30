@@ -101,16 +101,29 @@ mod tests {
 
         assert!(screen.rows(&map).is_empty(), "такого пункта нет — и это честно");
 
+        // После переноса массового переименования подстроку «переимен» носят две
+        // команды: обычное и массовое. Фильтр обязан найти обе, а не выбрать одну.
         screen.query = "переимен".to_string();
+        let rows = screen.rows(&map);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0].command, Command::Rename);
+        assert_eq!(rows[1].command, Command::MassRename);
+
+        // Round 50: `F2` — основная клавиша переименования, `Shift+F6` — вторая.
+        // Фильтр ищет по основной, поэтому нашлась ровно одна строка.
+        screen.query = "f2".to_string();
         let rows = screen.rows(&map);
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0].command, Command::Rename);
+        assert_eq!(rows[0].chord, Chord::parse("f2"), "по клавише тоже ищется");
+
+        // Вторая клавиша (`Shift+F6`) в фильтр не входит — искать по ней нельзя,
+        // и это не притворство: экран показывает основную, её же и ищет.
+        screen.query = "shift+f6".to_string();
+        assert!(screen.rows(&map).is_empty(), "фильтр — по основной клавише");
 
         screen.query = "rename".to_string();
         assert_eq!(screen.rows(&map)[0].command, Command::Rename, "по id тоже ищется");
-
-        screen.query = "shift+f6".to_string();
-        assert_eq!(screen.rows(&map)[0].command, Command::Rename, "по клавише тоже");
     }
 
     #[test]

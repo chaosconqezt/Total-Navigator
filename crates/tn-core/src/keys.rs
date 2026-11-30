@@ -505,7 +505,8 @@ pub fn default_bindings() -> Vec<(Chord, Command)> {
     bind("ctrl-tab", Command::NextTab);
     bind("ctrl-shift-tab", Command::PrevTab);
 
-    bind("f2", Command::Refresh);
+    // По просьбе пользователя (round 50): `F2` — переименование, как во всех
+    // файловых менеджерах Windows, а перечитывание уходит на `Ctrl+R`.
     bind("ctrl-r", Command::Refresh);
     bind("ctrl-h", Command::ToggleHidden);
 
@@ -518,8 +519,11 @@ pub fn default_bindings() -> Vec<(Chord, Command)> {
     bind("ctrl-f6", Command::SortBySize);
     bind("ctrl-4", Command::SortBySize);
     bind("ctrl-f7", Command::SortUnsorted);
+    bind("ctrl-b", Command::BranchView);
 
     bind("insert", Command::ToggleMark);
+    // Клавиша меню TC — `Ctrl+L`; `Space` остаётся второй, как в TC же.
+    bind("ctrl-l", Command::DirSize);
     bind("space", Command::DirSize);
     bind("shift-up", Command::MarkUpExtend);
     bind("shift-down", Command::MarkDownExtend);
@@ -546,7 +550,9 @@ pub fn default_bindings() -> Vec<(Chord, Command)> {
     bind("ctrl-v", Command::Paste);
     bind("ctrl-z", Command::Undo);
     bind("shift-f4", Command::CreateFile);
+    bind("f2", Command::Rename);
     bind("shift-f6", Command::Rename);
+    bind("ctrl-m", Command::MassRename);
     bind("alt-enter", Command::Properties);
     bind("alt-f4", Command::Quit);
     bind("ctrl-k", Command::CommandPalette);

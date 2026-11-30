@@ -29,6 +29,8 @@ pub type Scanner =
 struct Request {
     path: PathBuf,
     epoch: u64,
+    /// Ветка: вместо одного каталога — все файлы вложенных.
+    branch: bool,
 }
 
 /// Одна партия прочитанного: `last` — чтение каталога закончено.
@@ -83,6 +85,20 @@ impl ScanPool {
                 while let Ok(request) = requests.recv() {
                     let path = request.path;
                     let epoch = request.epoch;
+                    // Ветка читается целиком, одной партией: обход вложенных
+                    // каталогов — одна задача, а не поток партий.
+                    if request.branch {
+                        let result = tn_fs::scan_branch(&path).map(|entries| Batch {
+                            entries,
+                            last: true,
+                        });
+                        let _ = answers.send(Answer {
+                            path,
+                            epoch,
+                            result,
+                        });
+                        continue;
+                    }
                     // Партии уходят по мере чтения: панель получает первую, не
                     // дожидаясь конца каталога. Если приёмник закрылся, обход
                     // прекращается на середине.
@@ -119,8 +135,17 @@ impl ScanPool {
 
     /// Попросить прочитать каталог под поколением `epoch`. Ответ придёт в `poll`.
     pub fn request(&mut self, path: PathBuf, epoch: u64) {
+        self.request_mode(path, epoch, false);
+    }
+
+    /// То же, но с выбором режима: обычный каталог или ветка (`Ctrl+B`).
+    pub fn request_mode(&mut self, path: PathBuf, epoch: u64, branch: bool) {
         if let Some(sender) = &self.to_worker {
-            let _ = sender.send(Request { path, epoch });
+            let _ = sender.send(Request {
+                path,
+                epoch,
+                branch,
+            });
         }
     }
 

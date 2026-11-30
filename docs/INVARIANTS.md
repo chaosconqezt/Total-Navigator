@@ -334,6 +334,35 @@ Shift-семантика букв и символов).
 `tn-shell::the_editor_notices_a_change_made_on_disk`, протокол
 `tn-tui::the_editor_reports_its_automatic_check_in_the_state`. Краснеют: шапка молчит о битом файле; статус
 не обновился после правки; чужую правку затирают без предупреждения.
+
+---
+
+## I29. Вид панели — состояние модели, а не настройка окна
+
+Краткий/подробный вид и «только выделенные» живут в `tn_core::Pane` (`view`, `marked_only`) и попадают
+в `PaneSnapshot`. Поэтому окно и текстовый экран показывают одно и то же, а протокол `screen --sizes` не
+может нарисовать колонки в кратком режиме: флаг протокола только разрешает их, режим решает.
+
+**Проверка:** `tn-core::pane::the_brief_view_keeps_only_names`,
+`tn-tui::the_view_mode_hides_the_size_columns_and_the_state_names_it`,
+`tn-tui::marked_only_filter_and_marks_are_visible_through_the_protocol`. Краснеют: краткий режим с
+колонками; `state` не называет режим; фильтр отметок не сужает строки.
+
+---
+
+## I30. Работа с файлами возвращает отчёт, а не молчит
+
+Суммы, сравнение, разбиение и права заканчиваются окном отчёта (`DialogKind::Report`), которое видно и в
+`state.dialog`, и человеку. Отказ — тоже строка: `nothing-marked`, `not-a-part`, `bad-size`,
+`bad-permissions`, `unsupported-checksum-list` — не пустой экран.
+
+**Проверка:** `tn-shell::checksums_are_queued_and_land_in_a_report`,
+`tn-shell::compare_by_content_names_the_first_different_byte`,
+`tn-shell::split_and_join_run_from_the_dialog_and_restore_the_bytes`,
+`tn-shell::attributes_are_edited_from_the_dialog`, протокол
+`tn-tui::the_view_mode_hides_the_size_columns_and_the_state_names_it`. Краснеют: суммы не приходят в окно;
+сравнение сообщает только «разные» без байта; диалог прав не показывает текущее.
+
 ---
 
 ## Проверка на ревью

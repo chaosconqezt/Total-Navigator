@@ -19,12 +19,17 @@ use tn_core::menu;
 use tn_shell::{Outcome, Shell, Side};
 
 use crate::input::{Press, chord_text};
+use crate::roles::Background;
 use crate::theme::{DIM_OPACITY, Token, background_token, name_token};
 use crate::view::{Pane, Row, pane_of};
 
 /// Высота строки списка в пикселях: одна на все панели, чтобы клик считал номер
 /// строки тем же числом, что и отрисовка.
 const ROW_HEIGHT: f32 = 20.0;
+/// Кегль окна. Один на всё окно: меню, панели, статус, диалоги — всё одним
+/// размером. 13 px — на пункт меньше предыдущего шага (14) и на три меньше
+/// базового 16: пользователь дважды просил мельче.
+const FONT_SIZE: f32 = 13.0;
 /// Сколько строк панели рисуем без прокрутки — первая версия рисует окно целиком.
 /// Высота «хрома» вокруг списка: меню-бар, заголовки панелей, строка состояния
 /// и нижняя строка. Считается один раз здесь, чтобы окно и мысль о нём не
@@ -104,7 +109,7 @@ fn debug_input() -> bool {
     *ON.get_or_init(|| std::env::var_os("TN_DEBUG_INPUT").is_some())
 }
 
-fn fade(color: Hsla, factor: f32) -> Hsla {
+pub(crate) fn fade(color: Hsla, factor: f32) -> Hsla {
     Hsla {
         a: color.a * factor,
         ..color
@@ -124,7 +129,7 @@ fn fade(color: Hsla, factor: f32) -> Hsla {
 ///    вверх (X11: кнопка 4 → `+3`, Wayland: `value * -1`), а `Shell::scroll`
 ///    ждёт «плюс = окно едет вниз», как `wheel down 3` в протоколе. Поэтому знак
 ///    переворачивается здесь один раз и только здесь.
-fn wheel_rows(event: &gpui_kit::ScrollEvent) -> isize {
+pub(crate) fn wheel_rows(event: &gpui_kit::ScrollEvent) -> isize {
     let row_height = ROW_HEIGHT;
     match event.delta {
         gpui_kit::ScrollDelta::Lines(point) => -point.y.round() as isize,
@@ -132,57 +137,81 @@ fn wheel_rows(event: &gpui_kit::ScrollEvent) -> isize {
     }
 }
 
-/// Ширина колонки знака отметки: одна на все строки, поэтому имена не съезжают.
-const MARKER_WIDTH: f32 = 12.0;
+/// Насколько плотно заливается отмеченная строка: цвет, но не «плашка».
+const MARKED_FILL: f32 = 0.18;
+/// Насколько заметен ховер строки: слабее курсора, иначе их не различить.
+const HOVER_FILL: f32 = 0.35;
 
-fn row_element(palette: Palette, row: &Row, active: bool) -> gpui_kit::Div {
+fn row_element(
+    palette: Palette,
+    row: &Row,
+    active: bool,
+    brief: bool,
+    id: String,
+) -> gpui_kit::AnyElement {
     let name = palette.color(name_token(row.style.name));
     let text = if row.style.dim {
         fade(name, DIM_OPACITY)
     } else {
         name
     };
+    // `id` нужен интерактивности (`hover`), поэтому он есть у каждой строки —
+    // иначе тип элемента менялся бы на середине цепочки.
     let mut row_div = div()
+        .id(id)
         .flex()
         .flex_row()
         .w_full()
         .h(px(ROW_HEIGHT))
         .px_1()
-        .items_center();
+        .items_center()
+        .cursor_pointer();
     if let Some(fill) = background_token(row.style.background) {
         // Курсор неактивной панели виден, но не спорит с активной: иначе две
         // одинаково яркие полосы, и непонятно, куда придут `F5` и `Enter` (TC).
         let color = palette.color(fill);
         row_div = row_div.bg(if active { color } else { fade(color, DIM_OPACITY) });
     }
+    // Отметка — только цвет: заливка строки и полоска слева. Значок `*` убран
+    // по просьбе пользователя (round 59): два признака на одну вещь читались
+    // как две разные отметки.
+    // Ховер: мышь показывает, куда попадёт клик. У строки под курсором заливка
+    // своя и сильнее, поэтому ховер на неё не накладывается.
+    if !row.style.strip && row.style.background != Background::Cursor {
+        let hover = fade(palette.color(Token::CursorBackground), HOVER_FILL);
+        row_div = row_div.hover(move |this| this.bg(hover));
+    }
     if row.style.strip {
         row_div = row_div
+            .bg(fade(palette.color(Token::Marked), MARKED_FILL))
             .border_l_2()
             .border_color(palette.color(Token::Marked));
     }
-    row_div
-        // Колонка знака отметки: цвет без знака в неактивной панели читается
-        // как «что-то не то», а не как «это отмечено».
-        .child(
-            div()
-                .w(px(MARKER_WIDTH))
-                .flex_shrink_0()
-                .text_color(palette.color(Token::Marked))
-                .child(row.marker()),
-        )
-        .child(div().flex_1().text_color(text).child(row.name.clone()))
-        .child(
-            div()
-                .w(px(96.))
-                .text_color(palette.color(Token::Parent))
-                .child(row.size.clone()),
-        )
-        .child(
-            div()
-                .w(px(132.))
-                .text_color(palette.color(Token::Parent))
-                .child(row.date.clone()),
-        )
+    row_div = row_div.child(
+        div()
+            .flex_1()
+            .pl_1()
+            .text_color(text)
+            .child(row.name.clone()),
+    );
+    // Краткий вид: колонок размера и даты нет вовсе, а не «пустые колонки» —
+    // иначе имена всё равно сжимались бы до ширины колонок.
+    if !brief {
+        row_div = row_div
+            .child(
+                div()
+                    .w(px(96.))
+                    .text_color(palette.color(Token::Parent))
+                    .child(row.size.clone()),
+            )
+            .child(
+                div()
+                    .w(px(132.))
+                    .text_color(palette.color(Token::Parent))
+                    .child(row.date.clone()),
+            );
+    }
+    row_div.into_any_element()
 }
 
 /// Заголовок панели: путь, сводка, признак активности.
@@ -203,10 +232,17 @@ fn pane_header(pane: &Pane, palette: Palette) -> impl IntoElement {
         .px_2()
         .py_1()
         .text_color(title_color)
+        // Плашка активной панели не должна менять высоту заголовка: рамка есть
+        // всегда, у неактивной она прозрачная. Иначе при `Tab` панели «скачут»
+        // на два пикселя — ровно это и было на живой машине.
+        .border_b_2()
+        .border_color(if pane.active {
+            palette.color(Token::CursorBackground)
+        } else {
+            fade(palette.color(Token::Background), 0.0)
+        })
         .when(pane.active, |this| {
             this.bg(palette.color(Token::CursorBackground))
-                .border_b_2()
-                .border_color(palette.color(Token::CursorBackground))
         })
         .child(pane.path.clone())
         .child(crate::view::summary(pane))
@@ -246,7 +282,7 @@ fn line(palette: Palette, text: impl Into<String>, strong: bool) -> gpui_kit::Di
 ///
 /// Модель (`tn_core::highlight`) говорит тон, `gpui-kit` даёт цвета. Просмотр
 /// лога без этого был бы просто стеной текста, а первая версия это уже умела.
-fn class_color(palette: Palette, class: tn_core::highlight::LineClass) -> Option<Hsla> {
+pub(crate) fn class_color(palette: Palette, class: tn_core::highlight::LineClass) -> Option<Hsla> {
     use tn_core::highlight::{DiffKind, LineClass, LogLevel};
     match class {
         LineClass::Plain => None,
@@ -263,222 +299,6 @@ fn class_color(palette: Palette, class: tn_core::highlight::LineClass) -> Option
         LineClass::Heading(_) => Some(palette.color(Token::Directory)),
         LineClass::Quote | LineClass::Code | LineClass::Rule => Some(palette.color(Token::Parent)),
     }
-}
-
-/// Строка просмотра: номер в своей колонке, текст своим тоном, совпадение поиска
-/// подчёркнуто фоном — как выделение находки в первой версии.
-fn viewer_row(
-    palette: Palette,
-    row: &tn_shell::ViewerRow,
-    matched: bool,
-    patch: Option<String>,
-) -> gpui_kit::Div {
-    let color = class_color(palette, row.class).unwrap_or_else(|| palette.color(Token::Foreground));
-    let mut line = div()
-        .flex()
-        .flex_row()
-        .w_full()
-        .h(px(ROW_HEIGHT))
-        .items_center()
-        .px_2();
-    if matched {
-        line = line.bg(fade(palette.color(Token::CursorBackground), 0.7));
-    }
-    let text = match patch {
-        Some(text) => text,
-        None => row.text.clone(),
-    };
-    line.child(
-        div()
-            .w(px(64.))
-            .flex_shrink_0()
-            .text_color(palette.color(Token::Parent))
-            .child(row.number.clone()),
-    )
-    .child(div().flex_1().text_color(color).child(text))
-}
-
-/// Просмотр (`F3`): слой над панелями.
-///
-/// Строки, тон и заголовок приходят из модели, вьюха только рисует. Поэтому
-/// текстовый экран и окно показывают одно и то же окно файла, а `Esc`, стрелки
-/// и колесо работают одинаково (`INVARIANTS.md` I14а).
-fn viewer_panel(shell: &Shell, palette: Palette) -> Option<gpui_kit::Div> {
-    let viewer = shell.viewer()?;
-    let title = shell.viewer_title()?;
-    let hit = viewer.hit();
-    let rows = shell.viewer_rows();
-    Some(
-        div()
-            .absolute()
-            .top(px(24.))
-            .left(px(0.))
-            .w_full()
-            .bottom(px(48.))
-            .flex()
-            .flex_col()
-            .bg(palette.surface)
-            .border_b_1()
-            .border_color(palette.border)
-            .child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .border_b_1()
-                    .border_color(palette.border)
-                    .text_color(palette.color(Token::Foreground))
-                    .child(title),
-            )
-            .children(rows.iter().map(move |row| {
-                let matched = hit.is_some_and(|line| row.number.trim() == line.to_string());
-                viewer_row(palette, row, matched, None)
-            })),
-    )
-}
-
-/// Редактор (`F4`): те же строки и номера, но каретка нарисована на своём месте
-/// (`head▏tail`), а строка курсора подсвечена — позицию видно без курсора мыши.
-fn editor_panel(
-    shell: &Shell,
-    palette: Palette,
-    cx: &mut Context<NavigatorRoot>,
-) -> Option<gpui_kit::Div> {
-    let editor = shell.editor()?;
-    let title = shell.editor_title()?;
-    let (cursor_row, cursor_col) = editor.cursor();
-    let top = shell.editor_window_top();
-    let rows = shell.editor_rows();
-    let check = shell.editor_check_label();
-    let error_line = shell.editor_error_line();
-    Some(
-        div()
-            .absolute()
-            .top(px(24.))
-            .left(px(0.))
-            .w_full()
-            .bottom(px(48.))
-            .flex()
-            .flex_col()
-            .bg(palette.surface)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .justify_between()
-                    .gap_2()
-                    .px_2()
-                    .py_1()
-                    .border_b_1()
-                    .border_color(palette.border)
-                    .text_color(if editor.is_dirty() {
-                        palette.color(Token::Marked)
-                    } else {
-                        palette.color(Token::Foreground)
-                    })
-                    .child(div().min_w(px(0.)).overflow_hidden().whitespace_nowrap().child(title))
-                    // Автопроверка JSON/TOML — в шапке: «ошибок нет» или место ошибки.
-                    .children(check.map(|label| {
-                        div()
-                            .flex_none()
-                            .text_color(if error_line.is_some() {
-                                palette.color(Token::Marked)
-                            } else {
-                                palette.color(Token::Parent)
-                            })
-                            .child(label)
-                    })),
-            )
-            .children(rows.iter().enumerate().map(move |(offset, row)| {
-                let number = top + offset;
-                let caret = (number == cursor_row).then(|| {
-                    let head: String = row.text.chars().take(cursor_col).collect();
-                    let tail: String = row.text.chars().skip(cursor_col).collect();
-                    format!("{head}\u{258F}{tail}")
-                });
-                let mut row = row.clone();
-                // Маркер ошибки в gutter: строка с ошибкой начинается с «!».
-                if error_line == Some(number + 1) {
-                    row.number = format!("{}!", row.number.trim_end());
-                }
-                let text = viewer_row(palette, &row, false, caret);
-                if number == cursor_row {
-                    text.bg(fade(palette.color(Token::CursorBackground), 0.55))
-                } else {
-                    text
-                }
-            }))
-            .children(editor_palette(shell, palette, cx)),
-    )
-}
-
-/// HEX-палитра редактора — полосой справа от текста (перенос
-/// `fm-ui/views/editor/colors.rs`): квадрат цвета, `#RRGGBB` и сколько раз он
-/// встречается. Клик открывает диалог замены: пикер первой версии требует
-/// всплывающего окна, которого у нас нет, а диалог делает то же действие.
-fn editor_palette(
-    shell: &Shell,
-    palette: Palette,
-    cx: &mut Context<NavigatorRoot>,
-) -> Option<gpui_kit::Div> {
-    let colors = shell.editor_colors();
-    if colors.is_empty() {
-        return None;
-    }
-    let rows: Vec<gpui_kit::AnyElement> = colors
-        .iter()
-        .enumerate()
-        .map(|(index, color)| {
-            let swatch = hex_color(&color.hex).unwrap_or_else(|| palette.color(Token::Foreground));
-            div()
-                .id(format!("editor-color-{index}"))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .px_2()
-                .h(px(ROW_HEIGHT))
-                .cursor_pointer()
-                .hover(|this| this.bg(fade(palette.color(Token::CursorBackground), 0.5)))
-                .on_mouse_down(
-                    gpui_kit::MouseButton::Left,
-                    cx.listener(move |this, _event, _window, cx| {
-                        // Диалог замены цвета — тот же путь, что у протокола.
-                        this.shell.editor_pick_color(index);
-                        cx.notify();
-                    }),
-                )
-                .child(div().w(px(14.)).h(px(14.)).flex_none().bg(swatch))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .child(color.hex.clone()),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_color(palette.color(Token::Parent))
-                        .child(format!("×{}", color.count())),
-                )
-                .into_any_element()
-        })
-        .collect();
-    Some(
-        div()
-            .absolute()
-            .right(px(0.))
-            .top(px(0.))
-            .bottom(px(0.))
-            .w(px(140.))
-            .flex()
-            .flex_col()
-            .bg(palette.surface)
-            .border_l_1()
-            .border_color(palette.border)
-            .children(rows),
-    )
 }
 
 fn palette_panel(shell: &Shell, palette: Palette) -> Option<gpui_kit::Div> {
@@ -620,6 +440,24 @@ pub struct NavigatorRoot {
     /// Прошлый клик: панель, строка и когда. Из пары кликов складывается двойной,
     /// который открывает каталог (в TC и в проводниках это основная привычка).
     last_click: Option<(Side, usize, Instant)>,
+    /// Где по горизонтали начинается каждый раздел меню — записано отрисовкой.
+    ///
+    /// Так меню встаёт под своим пунктом и при клике, и при `F9`: измеренная
+    /// позиция точнее, чем «запомнить x клика» (клавиатура клика не даёт вовсе).
+    section_x: std::rc::Rc<std::cell::RefCell<Vec<(usize, f32)>>>,
+    /// Запасной якорь: `x` последнего клика по разделу.
+    menu_anchor: f32,
+    /// Открытые окна просмотра и правки: одно на слой, как `F3`/`F4` в первой
+    /// версии. Живут ровно столько, сколько открыт слой в модели.
+    viewer_window: Option<gpui_kit::AnyWindowHandle>,
+    editor_window: Option<gpui_kit::AnyWindowHandle>,
+    /// Платформа отказала в окне: не стучимся в неё каждый кадр. Сбрасывается,
+    /// когда слой закрыли, — следующее `F3`/`F4` снова попробует.
+    viewer_window_failed: bool,
+    editor_window_failed: bool,
+    /// Отложенный эффект окон уже поставлен: `render` только замечает
+    /// расхождение, а открывает/закрывает окна один `defer` за раз.
+    windows_queued: bool,
     /// Подписка на перехват `Tab`. Держать её обязательно: `Subscription::drop`
     /// отписывает, и выроненная подписка молча возвращает баг «`Tab` не работает».
     _tab_interceptor: gpui_kit::Subscription,
@@ -641,6 +479,7 @@ fn menu_panel(
     &self,
     palette: Palette,
     half_width: f32,
+    viewport_width: f32,
     cx: &mut Context<Self>,
 ) -> Option<gpui_kit::Div> {
     self.shell.menu()?;
@@ -650,11 +489,24 @@ fn menu_panel(
         .into_iter()
         .filter(|line| !line.header)
         .collect();
+    // Меню встаёт под своим разделом: позиция раздела измерена отрисовкой
+    // (работает и для мыши, и для `F9`), клик — только запасной путь.
+    let open_section = self.shell.menu().map(|state| state.section);
+    let measured = open_section.and_then(|index| {
+        self.section_x
+            .borrow()
+            .iter()
+            .find(|(slot, _)| *slot == index)
+            .map(|(_, x)| *x)
+    });
+    let anchor = measured
+        .unwrap_or(self.menu_anchor)
+        .min((viewport_width - half_width).max(0.0));
     Some(
         div()
             .absolute()
             .top(px(24.))
-            .left(px(0.))
+            .left(px(anchor))
             // Ширина — по содержимому, но не меньше половины окна: длинные
             // подписи TC («Декодировать (MIME, UUE, XXE, BinHex, yEnc)…») не
             // должны ни переноситься, ни обрезаться.
@@ -682,12 +534,20 @@ fn menu_panel(
                     // плана, а не мусор.
                     fade(palette.color(Token::Foreground), 0.45)
                 } else if menu_line.selected {
+                    // Цветом фона на плашке текст пропадал (живой скриншот: пункт
+                    // почти не виден) — выбранный пункт красим обычным цветом.
                     palette.color(Token::Foreground)
                 } else {
-                    palette.color(Token::Directory)
+                    // Пункт меню — обычным цветом текста: синим по белому он
+                    // читался плохо (живой скриншот пользователя: «никакого
+                    // контраста»). Синий остаётся именам каталогов в панелях.
+                    palette.color(Token::Foreground)
                 };
                 let key_color = fade(palette.color(Token::Foreground), 0.6);
+                // `id` есть у каждой строки меню: `hover` требует интерактивный
+                // элемент, а менять тип на середине цепочки нельзя.
                 let mut row = div()
+                    .id(format!("menu-row-{}", menu_line.item.unwrap_or(0)))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -719,6 +579,11 @@ fn menu_panel(
                     );
                 if menu_line.selected {
                     row = row.bg(palette.color(Token::CursorBackground));
+                } else if menu_line.item.is_some() {
+                    // Ховер виден, но слабее выбора: иначе не понять, что
+                    // подсвечено мышью, а что выбрано клавиатурой.
+                    let hover = fade(palette.color(Token::CursorBackground), HOVER_FILL);
+                    row = row.hover(move |this| this.bg(hover));
                 }
                 // Мышь ведёт себя как в TC (round 57, с живой машины: «меню не
                 // двигается с ховером»): наведение ставит выбор на пункт, клик —
@@ -805,6 +670,13 @@ fn menu_panel(
                 std::rc::Rc::new(std::cell::Cell::new(None)),
             ],
             last_click: None,
+            section_x: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+            menu_anchor: 0.0,
+            viewer_window: None,
+            editor_window: None,
+            viewer_window_failed: false,
+            editor_window_failed: false,
+            windows_queued: false,
             _tab_interceptor: tab_interceptor,
             tabs_intercepted: 0,
         }
@@ -843,12 +715,14 @@ fn menu_panel(
         let window = model.window(rows_visible);
         let first_visible = window.start;
 
-        let mut rows: Vec<gpui_kit::AnyElement> = model.rows[window]
+        let mut rows: Vec<gpui_kit::AnyElement> = model.rows[window.clone()]
             .iter()
-            .map(|row| {
-                row_element(palette, row, model.active)
-                    .cursor_pointer()
-                    .into_any_element()
+            .enumerate()
+            .map(|(offset, row)| {
+                // Идентификатор — по индексу файла в каталоге, а не по месту на
+                // экране: иначе ховер «переезжает» на соседнюю строку при прокрутке.
+                let file = first_visible + offset;
+                row_element(palette, row, model.active, model.brief, format!("{side:?}-row-{file}"))
             })
             .collect();
         if model.rows.is_empty() {
@@ -992,7 +866,9 @@ fn menu_panel(
                 .cursor_pointer()
                 .on_mouse_down(
                     gpui_kit::MouseButton::Left,
-                    cx.listener(move |this: &mut Self, _: &gpui_kit::MouseDownEvent, _w, cx| {
+                    cx.listener(move |this: &mut Self, event: &gpui_kit::MouseDownEvent, _w, cx| {
+                        // Якорь меню — то место, где нажали раздел.
+                        this.menu_anchor = f32::from(event.position.x).max(0.0);
                         // Повторный клик по открытому разделу закрывает меню — как F10.
                         let outcome = if this.shell.menu().map(|state| state.section) == Some(index) {
                             this.shell.menu_close()
@@ -1027,18 +903,25 @@ fn menu_panel(
                 .into_any_element()
         };
         let mut children: Vec<gpui_kit::AnyElement> = Vec::new();
+        // Порядок детей и порядок их границ совпадают: по этой карте отрисовка
+        // скажет, где стоит каждый раздел (`None` — распорка).
+        let mut order: Vec<Option<usize>> = Vec::new();
         for (index, section) in menu::SECTIONS.iter().enumerate() {
             if !menu::RIGHT_SECTIONS.contains(&section.id) {
                 children.push(tab(index, section));
+                order.push(Some(index));
             }
         }
         // Распорка: она и держит «Справку» у правого края.
         children.push(div().flex_1().into_any_element());
+        order.push(None);
         for (index, section) in menu::SECTIONS.iter().enumerate() {
             if menu::RIGHT_SECTIONS.contains(&section.id) {
                 children.push(tab(index, section));
+                order.push(Some(index));
             }
         }
+        let store = std::rc::Rc::clone(&self.section_x);
         div()
             .flex()
             .flex_row()
@@ -1049,6 +932,16 @@ fn menu_panel(
             .bg(palette.background)
             .border_b_1()
             .border_color(palette.border)
+            // Границы разделов знает только отрисовка; из них берётся якорь меню.
+            .on_children_prepainted(move |bounds, _window, _cx| {
+                let mut xs = store.borrow_mut();
+                xs.clear();
+                for (slot, bounds) in order.iter().zip(bounds.iter()) {
+                    if let Some(index) = slot {
+                        xs.push((*index, f32::from(bounds.origin.x)));
+                    }
+                }
+            })
             .children(children)
     }
 
@@ -1089,6 +982,87 @@ fn menu_panel(
     /// Одно нажатие окна → одна строка протокола → `tn-shell::press`.
     /// Возвращает строку привязки, если нажатие было услышано: это и есть точка,
     /// в которой GUI и TUI доказуемо используют одну карту.
+    /// Клик по HEX-палитре в окне правки: та же команда, что у протокола.
+    pub(crate) fn pick_color(&mut self, index: usize) {
+        let outcome = self.shell.editor_pick_color(index);
+        self.status = status_text(&outcome);
+    }
+
+    /// Нажатие из другого окна: тот же путь, что у главного окна и протокола.
+    pub(crate) fn send_key(&mut self, text: &str) -> String {
+        let outcome = self.shell.press(text);
+        self.status = status_text(&outcome);
+        self.status.clone()
+    }
+
+    /// Колесо в окне просмотра: строки двигает та же модель, что у протокола.
+    pub(crate) fn scroll_viewer(&mut self, rows: isize) {
+        let outcome = self.shell.viewer_scroll(rows);
+        self.status = status_text(&outcome);
+    }
+
+    /// Отдельное окно сообщает, сколько строк текста помещается: прокрутка
+    /// считает по нему, а не по высоте главного окна.
+    pub(crate) fn set_viewer_rows(&mut self, rows: usize) {
+        self.shell.set_viewer_rows(Some(rows));
+    }
+
+    /// Крестик окна просмотра закрывает сам просмотр, а не верхний слой главного
+    /// окна (меню/диалог), который случайно оказался открыт.
+    pub(crate) fn close_viewer(&mut self) {
+        let _ = self.shell.viewer_close();
+    }
+
+    /// Крестик окна правки: грязный буфер не теряем, чистый закрываем вместе с
+    /// его диалогом (палитра HEX), чтобы в главном окне не остался «висяк».
+    pub(crate) fn close_editor(&mut self) -> bool {
+        if self.shell.editor().is_some_and(|editor| editor.is_dirty()) {
+            return false;
+        }
+        let _ = self.shell.editor_close();
+        if self.shell.dialog().is_some() {
+            let _ = self.shell.dialog_cancel();
+        }
+        self.shell.editor().is_none()
+    }
+
+    /// Окна `F3`/`F4` живут ровно столько, сколько открыты слои в модели:
+    /// открылись — окно появилось, закрылись — окно убрано.
+    ///
+    /// Здесь **ничего не открываем и не закрываем**: `render` не обновляет
+    /// модель, иначе закрытие окна из его же `on_window_should_close` снова
+    /// входит в `NavigatorRoot` и паника «cannot update … while it is already
+    /// being updated» неизбежна. Расхождение только замечается, а эффект
+    /// ставится одним `defer` (`windows_queued` не даёт поставить второй).
+    fn sync_windows(&mut self, cx: &mut Context<Self>) {
+        if self.shell.viewer().is_none() {
+            self.viewer_window_failed = false;
+        }
+        if self.shell.editor().is_none() {
+            self.editor_window_failed = false;
+        }
+        let viewer_matches = match (self.shell.viewer().is_some(), self.viewer_window.is_some()) {
+            (true, true) | (false, false) => true,
+            // Окно уже пытались открыть и платформа отказала: не зацикливаемся.
+            (true, false) => self.viewer_window_failed,
+            (false, true) => false,
+        };
+        let editor_matches = match (self.shell.editor().is_some(), self.editor_window.is_some()) {
+            (true, true) | (false, false) => true,
+            (true, false) => self.editor_window_failed,
+            (false, true) => false,
+        };
+        if (viewer_matches && editor_matches) || self.windows_queued {
+            return;
+        }
+        self.windows_queued = true;
+        if std::env::var_os("TN_AUTOKEY").is_some() {
+            eprintln!("tn: sync_windows queue apply");
+        }
+        let root = cx.entity();
+        cx.defer(move |cx| apply_windows(&root, cx));
+    }
+
     pub fn handle_press(&mut self, keystroke: &Keystroke) -> Option<String> {
         let text = chord_text(Press::new(
             &keystroke.key,
@@ -1105,8 +1079,77 @@ fn menu_panel(
     }
 }
 
+/// Открыть/закрыть окна `F3`/`F4` **вне** `NavigatorRoot::update`.
+///
+/// Внутри обновления модели нельзя ни открывать окно (`gpui_kit::open_window`
+/// сразу рисует его, а рендер читает `NavigatorRoot`), ни закрывать (сторож
+/// окна может обновить модель). Поэтому решаем по снимку, делаем окна с `App`,
+/// и только потом складываем ручки и флаги обратно в модель.
+fn apply_windows(root: &gpui_kit::Entity<NavigatorRoot>, cx: &mut gpui_kit::App) {
+    if std::env::var_os("TN_AUTOKEY").is_some() {
+        eprintln!("tn: apply_windows enter");
+    }
+
+    let (
+        viewer_open,
+        editor_open,
+        mut viewer_window,
+        mut editor_window,
+        mut viewer_failed,
+        mut editor_failed,
+    ) = {
+        let this = root.read(cx);
+        (
+            this.shell.viewer().is_some(),
+            this.shell.editor().is_some(),
+            this.viewer_window,
+            this.editor_window,
+            this.viewer_window_failed,
+            this.editor_window_failed,
+        )
+    };
+    let mut status: Option<String> = None;
+    if !viewer_open {
+        viewer_failed = false;
+        if let Some(handle) = viewer_window.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+    } else if viewer_window.is_none() && !viewer_failed {
+        viewer_window = crate::windows::open_viewer(cx, root.clone());
+        eprintln!("tn: apply_windows viewer opened = {:?}", viewer_window.is_some());
+        if viewer_window.is_none() {
+            viewer_failed = true;
+            status = Some("окно просмотра не открылось".to_string());
+        }
+    }
+    if !editor_open {
+        editor_failed = false;
+        if let Some(handle) = editor_window.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+    } else if editor_window.is_none() && !editor_failed {
+        editor_window = crate::windows::open_editor(cx, root.clone());
+        if editor_window.is_none() {
+            editor_failed = true;
+            status = Some("окно правки не открылось".to_string());
+        }
+    }
+    root.update(cx, move |this, cx| {
+        this.viewer_window = viewer_window;
+        this.editor_window = editor_window;
+        this.viewer_window_failed = viewer_failed;
+        this.editor_window_failed = editor_failed;
+        if let Some(status) = status {
+            this.status = status;
+        }
+        this.windows_queued = false;
+        cx.notify();
+    });
+}
+
 impl Render for NavigatorRoot {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+
         // Фокус просим не «один раз при первом кадре», а всякий раз, когда его
         // нет: окно могло открыться ещё не активным, и тогда первый запрос
         // пропадал — клавиатура молчала, хотя мышь работала.
@@ -1126,6 +1169,9 @@ impl Render for NavigatorRoot {
         if tick.more || self.shell.open_jobs() > 0 || self.shell.has_pending_scans() {
             window.request_animation_frame();
         }
+        // Слои `F3`/`F4` открываются своими окнами — синхронизируем до раскладки,
+        // чтобы кадр и окна не расходились.
+        self.sync_windows(cx);
         let rows_visible = visible_rows(f32::from(window.viewport_size().height));
         self.shell.set_window_rows(rows_visible);
         let palette = Palette::of(cx.theme());
@@ -1211,9 +1257,7 @@ impl Render for NavigatorRoot {
                     .whitespace_nowrap()
                     .child(summary_text(&self.shell, Side::Right)),
             );
-        let menu_open = self.menu_panel(palette, viewport / 2.0, cx);
-        let viewer_open = viewer_panel(&self.shell, palette);
-        let editor_open = editor_panel(&self.shell, palette, cx);
+        let menu_open = self.menu_panel(palette, viewport / 2.0, viewport, cx);
         let palette_open = palette_panel(&self.shell, palette);
         let keys_open = keys_panel(&self.shell, palette);
         let dialog_open = self.dialog_panel(palette, cx);
@@ -1224,6 +1268,10 @@ impl Render for NavigatorRoot {
             .size_full()
             .bg(palette.color(Token::Background))
             .text_color(palette.color(Token::Foreground))
+            // Шрифт на пункт меньше базового (14 px против 16): строки панели
+            // шли вплотную к разделителям. Размер задан числом, а не `text_sm()`:
+            // rem зависит от темы, а нужен предсказуемый шаг.
+            .text_size(px(FONT_SIZE))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, _window, cx| {
                 // `Tab` уже разобран перехватом (`new`): здесь он был бы вторым
@@ -1245,10 +1293,18 @@ impl Render for NavigatorRoot {
             .child(menu)
             .child(panes)
             .child(summaries)
+            // Строка состояния фиксированной высоты: длинный текст итога не
+            // имеет права переноситься и поднимать панели — «панели скачут»
+            // начинались и отсюда тоже.
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .w_full()
+                    .h(px(22.))
                     .px_2()
-                    .py_1()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
                     .text_color(palette.color(Token::Parent))
                     .child(status),
             )
@@ -1267,8 +1323,6 @@ impl Render for NavigatorRoot {
             )
             // Просмотр лежит под меню и диалогами: `Esc` сначала закрывает
             // верхний слой, и это порядок модели, а не рисования.
-            .children(viewer_open)
-            .children(editor_open)
             .children(menu_open)
             .children(palette_open)
             .children(keys_open)
@@ -1404,7 +1458,7 @@ fn summary_text(shell: &tn_shell::Shell, side: Side) -> String {
 }
 
 /// `#RRGGBB` в цвет: короткие записи (`#RGB`) достраиваются, альфа — непрозрачная.
-fn hex_color(hex: &str) -> Option<Hsla> {
+pub(crate) fn hex_color(hex: &str) -> Option<Hsla> {
     let digits = hex.trim_start_matches('#');
     let value = u32::from_str_radix(digits, 16).ok()?;
     let argb = if digits.len() <= 6 {

@@ -42,7 +42,7 @@ pub const SECTIONS: &[MenuSection] = &[
         entries: &[
             MenuEntry::Item(Command::Activate),
             MenuEntry::Separator,
-            MenuEntry::Missing("Изменить атрибуты…", ""),
+            MenuEntry::Item(Command::Attributes),
             MenuEntry::Item(Command::Properties),
             MenuEntry::Missing("Комментарий к файлу…", ""),
             MenuEntry::Item(Command::DirSize),
@@ -54,7 +54,7 @@ pub const SECTIONS: &[MenuSection] = &[
             MenuEntry::Item(Command::ContextMenu),
             MenuEntry::Missing("Показать внутреннее контекстное меню", ""),
             MenuEntry::Missing("Внутреннее меню для файла под курсором", ""),
-            MenuEntry::Missing("Сравнить по содержимому…", ""),
+            MenuEntry::Item(Command::CompareByContent),
             MenuEntry::Missing("Сравнить с внутренним инструментом…", ""),
             // На скрине это подменю (стрелка справа); у нас вложенности нет —
             // два его пункта стоят рядом, с клавишами. Отступление — `GAPS.md`.
@@ -65,14 +65,14 @@ pub const SECTIONS: &[MenuSection] = &[
             MenuEntry::Missing("Упаковать…", "Alt+F5"),
             MenuEntry::Missing("Распаковать…", "Alt+F9"),
             MenuEntry::Missing("Протестировать архив(ы)", "Alt+Shift+F9"),
-            MenuEntry::Missing("Создать ярлык…", "Ctrl+Shift+F5"),
+            MenuEntry::Item(Command::Shortcut),
             MenuEntry::Separator,
-            MenuEntry::Missing("Разбить файл…", ""),
-            MenuEntry::Missing("Собрать файлы…", ""),
+            MenuEntry::Item(Command::SplitFile),
+            MenuEntry::Item(Command::JoinFiles),
             MenuEntry::Missing("Кодировать (MIME, UUE, XXE)…", ""),
             MenuEntry::Missing("Декодировать (MIME, UUE, XXE, BinHex, yEnc)…", ""),
-            MenuEntry::Missing("Посчитать CRC-суммы (SHA, MD5 и пр.)…", ""),
-            MenuEntry::Missing("Проверить CRC-суммы (SHA, MD5 и пр.)…", ""),
+            MenuEntry::Item(Command::ChecksumsCount),
+            MenuEntry::Item(Command::ChecksumsVerify),
             MenuEntry::Separator,
             MenuEntry::Item(Command::Quit),
         ],
@@ -89,9 +89,9 @@ pub const SECTIONS: &[MenuSection] = &[
             MenuEntry::Missing("Снять выделение группы (файлы/папки)", ""),
             MenuEntry::Separator,
             MenuEntry::Item(Command::MarkAll),
-            MenuEntry::Missing("Выделить всё (файлы/папки)", ""),
+            MenuEntry::Item(Command::MarkFiles),
             MenuEntry::Item(Command::ClearMarks),
-            MenuEntry::Missing("Снять всё выделение (файлы/папки)", ""),
+            MenuEntry::Item(Command::UnmarkFiles),
             MenuEntry::Separator,
             MenuEntry::Item(Command::MarkSameName),
             MenuEntry::Item(Command::MarkSameExtension),
@@ -100,22 +100,22 @@ pub const SECTIONS: &[MenuSection] = &[
             MenuEntry::Item(Command::UnmarkSameExtension),
             MenuEntry::Item(Command::UnmarkSameNameExt),
             MenuEntry::Separator,
-            MenuEntry::Missing("Выделить все файлы с этим путём", ""),
-            MenuEntry::Missing("Снять всё выделение с этим путём", ""),
+            MenuEntry::Item(Command::MarkSamePath),
+            MenuEntry::Item(Command::UnmarkSamePath),
             MenuEntry::Separator,
             MenuEntry::Item(Command::InvertMarks),
-            MenuEntry::Missing("Инвертировать выделение (файлы/папки)", ""),
+            MenuEntry::Item(Command::InvertFiles),
             MenuEntry::Separator,
-            MenuEntry::Missing("Сохранить выделение", ""),
-            MenuEntry::Missing("Восстановить выделение", "Num /"),
-            MenuEntry::Missing("Сохранить выделение в файл (Юникод)…", ""),
-            MenuEntry::Missing("Сохранить выделение в файл (ANSI)…", ""),
-            MenuEntry::Missing("Загрузить выделение из файла…", ""),
-            MenuEntry::Missing("Загрузить выделение из буфера", ""),
+            MenuEntry::Item(Command::SaveSelection),
+            MenuEntry::Item(Command::RestoreSelection),
+            MenuEntry::Item(Command::SaveSelectionFile),
+            MenuEntry::Item(Command::SaveSelectionFileAnsi),
+            MenuEntry::Item(Command::LoadSelectionFile),
+            MenuEntry::Item(Command::LoadSelectionClipboard),
             MenuEntry::Separator,
-            MenuEntry::Missing("Сравнить каталоги", "Shift+F2"),
-            MenuEntry::Missing("Сравнить с учётом подкаталогов", ""),
-            MenuEntry::Missing("Сравнить, скрыв одинаковые файлы", ""),
+            MenuEntry::Item(Command::CompareDirs),
+            MenuEntry::Item(Command::CompareDirsRecursive),
+            MenuEntry::Item(Command::CompareDirsHideSame),
         ],
     },
     MenuSection {
@@ -123,8 +123,8 @@ pub const SECTIONS: &[MenuSection] = &[
         title: "Навигация",
         // Состав — по скриншоту TC (round 52), строка в строку.
         entries: &[
-            MenuEntry::Missing("Левая панель", ""),
-            MenuEntry::Missing("Правая панель", ""),
+            MenuEntry::Item(Command::ActivateLeft),
+            MenuEntry::Item(Command::ActivateRight),
             MenuEntry::Separator,
             MenuEntry::Item(Command::HistoryBack),
             MenuEntry::Item(Command::HistoryForward),
@@ -132,34 +132,34 @@ pub const SECTIONS: &[MenuSection] = &[
             MenuEntry::Missing("Дерево каталогов…", "Alt+F10"),
             // Открытие каталога под курсором — это `Enter` из «Файлов»; второй
             // пункт той же команды запрещён (I14), поэтому здесь подпись с `✗`.
-            MenuEntry::Missing("Открыть каталог/архив под курсором", "Ctrl+PgDn"),
+            MenuEntry::Item(Command::OpenUnderCursor),
             MenuEntry::Item(Command::Leave),
             MenuEntry::Item(Command::GoToRoot),
             MenuEntry::Missing("Перейти в корень заблокированной вкладки", ""),
-            MenuEntry::Missing("История каталогов", "Alt+↓"),
-            MenuEntry::Missing("История каталогов без прореживания", "Alt+Shift+↓"),
-            MenuEntry::Missing("Избранные каталоги", "Ctrl+D"),
+            MenuEntry::Item(Command::HistoryList),
+            MenuEntry::Item(Command::HistoryListAll),
+            MenuEntry::Item(Command::Favorites),
             MenuEntry::Separator,
-            MenuEntry::Missing("Перейти к следующему диску (C->D)", ""),
-            MenuEntry::Missing("Перейти к предыдущему диску (C<-D)", ""),
+            MenuEntry::Item(Command::NextDrive),
+            MenuEntry::Item(Command::PrevDrive),
             MenuEntry::Separator,
-            MenuEntry::Missing("Редактировать путь в заголовке панели", ""),
-            MenuEntry::Missing("Активизировать цепочки навигации", ""),
+            MenuEntry::Item(Command::EditPath),
+            MenuEntry::Item(Command::NavChains),
             MenuEntry::Missing("Перейти на панель инструментов", "Alt+Shift+F11"),
             MenuEntry::Separator,
             MenuEntry::Item(Command::CursorFirst),
-            MenuEntry::Missing("Перейти к следующему выделенному файлу", ""),
-            MenuEntry::Missing("Перейти к предыдущему выделенному файлу", ""),
+            MenuEntry::Item(Command::NextMarked),
+            MenuEntry::Item(Command::PreviousMarked),
             MenuEntry::Separator,
-            MenuEntry::Missing("Синхронная смена каталогов в панелях", ""),
-            MenuEntry::Missing("Открыть каталог/архив в левой панели", "Ctrl+←"),
-            MenuEntry::Missing("Открыть каталог/архив в правой панели", "Ctrl+→"),
-            MenuEntry::Missing("Получатель = Источнику", ""),
+            MenuEntry::Item(Command::SyncDirs),
+            MenuEntry::Item(Command::OpenInLeft),
+            MenuEntry::Item(Command::OpenInRight),
+            MenuEntry::Item(Command::TargetEqualsSource),
             MenuEntry::Item(Command::SwapPanes),
-            MenuEntry::Missing("Поменять местами панели (все вкладки)", "Ctrl+Shift+U"),
+            MenuEntry::Item(Command::SwapPanesAll),
             MenuEntry::Separator,
             MenuEntry::Item(Command::Refresh),
-            MenuEntry::Missing("Включить слежение за каталогами", ""),
+            MenuEntry::Item(Command::WatchDirs),
         ],
     },
     MenuSection {
@@ -170,8 +170,8 @@ pub const SECTIONS: &[MenuSection] = &[
         entries: &[
             MenuEntry::Missing("Расширенные настройки", ""),
             MenuEntry::Separator,
-            MenuEntry::Missing("Краткий", "Ctrl+F1"),
-            MenuEntry::Missing("Подробный", "Ctrl+F2"),
+            MenuEntry::Item(Command::ViewBrief),
+            MenuEntry::Item(Command::ViewDetailed),
             MenuEntry::Missing("Комментарии", "Ctrl+Shift+F2"),
             MenuEntry::Missing("Пользовательский набор колонок", "Shift+F1"),
             MenuEntry::Missing("Управление наборами колонок", ""),
@@ -179,7 +179,7 @@ pub const SECTIONS: &[MenuSection] = &[
             MenuEntry::Missing("Просмотр эскизов", "Ctrl+Shift+F1"),
             MenuEntry::Missing("Дерево каталогов", "Ctrl+F8"),
             MenuEntry::Missing("Дерево в отдельной панели", "Ctrl+Shift+F8"),
-            MenuEntry::Missing("Подсчитать размеры всех подкаталогов", "Alt+Shift+Enter"),
+            MenuEntry::Item(Command::DirSizesAll),
             MenuEntry::Missing("Обновить выбранные эскизы", ""),
             MenuEntry::Separator,
             MenuEntry::Missing("Быстрый просмотр", ""),
@@ -189,20 +189,20 @@ pub const SECTIONS: &[MenuSection] = &[
             MenuEntry::Item(Command::SortByModified),
             MenuEntry::Item(Command::SortBySize),
             MenuEntry::Item(Command::SortUnsorted),
-            MenuEntry::Missing("В обратном порядке", ""),
+            MenuEntry::Item(Command::ReverseSort),
             MenuEntry::Separator,
-            MenuEntry::Missing("Все файлы", "Ctrl+F10"),
-            MenuEntry::Missing("Программы", "Ctrl+F11"),
-            MenuEntry::Missing(">Изображения", ""),
-            MenuEntry::Missing("Фильтр…", "Ctrl+F12"),
-            MenuEntry::Missing("Показать только выделенные объекты", ""),
+            MenuEntry::Item(Command::FilterAll),
+            MenuEntry::Item(Command::FilterPrograms),
+            MenuEntry::Item(Command::FilterImages),
+            MenuEntry::Item(Command::FilterDialog),
+            MenuEntry::Item(Command::FilterMarked),
             MenuEntry::Item(Command::BranchView),
-            MenuEntry::Missing("Показать все файлы без подкаталогов (в выделенном)", "Ctrl+Shift+B"),
-            MenuEntry::Missing("Использовать список исключений файловых имён", ""),
+            MenuEntry::Item(Command::BranchSelected),
+            MenuEntry::Item(Command::ExcludeList),
             MenuEntry::Separator,
-            MenuEntry::Missing("Панели одна над другой", ""),
-            MenuEntry::Missing("Установить размеры панелей одинаковыми", ""),
-            MenuEntry::Missing("Скрыть неактивную панель", ""),
+            MenuEntry::Item(Command::PanelsStacked),
+            MenuEntry::Item(Command::PanelsEqualSize),
+            MenuEntry::Item(Command::HideInactivePane),
         ],
     },
     MenuSection {
@@ -211,13 +211,13 @@ pub const SECTIONS: &[MenuSection] = &[
         // Состав — по скриншоту TC (round 54), строка в строку.
         entries: &[
             MenuEntry::Item(Command::NewTab),
-            MenuEntry::Missing("Новая вкладка для текущей папки в фоне", "Ctrl+Shift+T"),
+            MenuEntry::Item(Command::NewTabBackground),
             MenuEntry::Separator,
-            MenuEntry::Missing("Блокировка/Разблокировка вкладки", ""),
-            MenuEntry::Missing("Частичная блокировка/Разблокировка", ""),
+            MenuEntry::Item(Command::LockTab),
+            MenuEntry::Item(Command::PartialLockTab),
             MenuEntry::Separator,
-            MenuEntry::Missing("Открыть папку в новой вкладке", "Ctrl+↑"),
-            MenuEntry::Missing("Открыть папку в новой вкладке (другая панель)", "Ctrl+Shift+↑"),
+            MenuEntry::Item(Command::OpenTabHere),
+            MenuEntry::Item(Command::OpenTabHereOther),
             MenuEntry::Separator,
             MenuEntry::Item(Command::NextTab),
             MenuEntry::Item(Command::PrevTab),
@@ -263,13 +263,13 @@ pub const SECTIONS: &[MenuSection] = &[
             MenuEntry::Missing("Копировать все колонки (полные пути)", ""),
             MenuEntry::Missing("Копировать все колонки (UNC-пути)", ""),
             MenuEntry::Separator,
-            MenuEntry::Missing("Поместить курсор в командную строку", ""),
-            MenuEntry::Missing("Копировать путь в командную строку", "Ctrl+P"),
-            MenuEntry::Missing("Предыдущая командная строка", "Ctrl+E"),
-            MenuEntry::Missing("Следующая командная строка", ""),
-            MenuEntry::Missing("Очистить командную строку", "Esc"),
+            MenuEntry::Item(Command::CommandLinePath),
+            MenuEntry::Item(Command::CommandLinePrev),
+            MenuEntry::Item(Command::CommandLineNext),
+            MenuEntry::Item(Command::CommandLineClear),
+            MenuEntry::Item(Command::CommandLineRun),
             MenuEntry::Separator,
-            MenuEntry::Missing("Открыть командную консоль", ""),
+            MenuEntry::Item(Command::CommandLineConsole),
         ],
     },
     MenuSection {
@@ -422,6 +422,25 @@ pub fn title(command: Command) -> &'static str {
         Command::MarkSameName => "Выделить все файлы по имени",
         Command::UnmarkSameName => "Снять выделение по имени",
         Command::MarkSameNameExt => "Выделить все файлы по имени+расширению",
+        Command::MarkSamePath => "Выделить все файлы с этим путём",
+        Command::UnmarkSamePath => "Снять всё выделение с этим путём",
+        Command::ViewBrief => "Краткий",
+        Command::ViewDetailed => "Подробный",
+        Command::FilterMarked => "Показать только выделенные объекты",
+        Command::MarkFiles => "Выделить всё (файлы)",
+        Command::UnmarkFiles => "Снять всё выделение (файлы)",
+        Command::InvertFiles => "Инвертировать выделение (файлы)",
+        Command::NextMarked => "Перейти к следующему выделенному файлу",
+        Command::PreviousMarked => "Перейти к предыдущему выделенному файлу",
+        Command::SaveSelection => "Сохранить выделение",
+        Command::RestoreSelection => "Восстановить выделение",
+        Command::CompareByContent => "Сравнить по содержимому…",
+        Command::ChecksumsCount => "Посчитать CRC-суммы (SHA, MD5 и пр.)…",
+        Command::ChecksumsVerify => "Проверить CRC-суммы (SHA, MD5 и пр.)…",
+        Command::SplitFile => "Разбить файл…",
+        Command::JoinFiles => "Собрать файлы…",
+        Command::Attributes => "Изменить атрибуты…",
+        Command::Shortcut => "Создать ярлык…",
         Command::UnmarkSameNameExt => "Снять выделение по имени+расширению",
         Command::ToggleHidden => "Скрытые файлы",
         Command::FocusFilter => "Быстрый фильтр",
@@ -433,7 +452,54 @@ pub fn title(command: Command) -> &'static str {
         Command::GoToRoot => "Перейти в корневой каталог",
         Command::GoToOtherPane => "В каталог другой панели",
         Command::SwapPanes => "Поменять местами панели (активные вкладки)",
+        Command::SwapPanesAll => "Поменять местами панели (все вкладки)",
+        Command::TargetEqualsSource => "Получатель = Источнику",
+        Command::ReverseSort => "В обратном порядке",
+        Command::OpenInLeft => "Открыть каталог/архив в левой панели",
+        Command::CompareDirs => "Сравнить каталоги",
+        Command::CompareDirsRecursive => "Сравнить с учётом подкаталогов",
+        Command::CompareDirsHideSame => "Сравнить, скрыв одинаковые файлы",
+        Command::SaveSelectionFile => "Сохранить выделение в файл (Юникод)…",
+        Command::SaveSelectionFileAnsi => "Сохранить выделение в файл (ANSI)…",
+        Command::LoadSelectionFile => "Загрузить выделение из файла…",
+        Command::LoadSelectionClipboard => "Загрузить выделение из буфера",
+        Command::CommandLinePath => "Копировать путь в командную строку",
+        Command::CommandLinePrev => "Предыдущая командная строка",
+        Command::CommandLineNext => "Следующая командная строка",
+        Command::CommandLineClear => "Очистить командную строку",
+        Command::CommandLineRun => "Выполнить командную строку",
+        Command::CommandLineConsole => "Открыть командную консоль",
+
+        Command::ActivateLeft => "Левая панель",
+        Command::ActivateRight => "Правая панель",
+        Command::PanelsStacked => "Панели одна над другой",
+        Command::PanelsEqualSize => "Установить размеры панелей одинаковыми",
+        Command::HideInactivePane => "Скрыть неактивную панель",
+        Command::SyncDirs => "Синхронная смена каталогов в панелях",
+        Command::WatchDirs => "Включить слежение за каталогами",
+        Command::HistoryList => "История каталогов",
+        Command::HistoryListAll => "История каталогов без прореживания",
+        Command::Favorites => "Избранные каталоги",
+        Command::NextDrive => "Перейти к следующему диску (C->D)",
+        Command::PrevDrive => "Перейти к предыдущему диску (C<-D)",
+        Command::EditPath => "Редактировать путь в заголовке панели",
+        Command::NavChains => "Активизировать цепочки навигации",
+        Command::LockTab => "Блокировка/Разблокировка вкладки",
+        Command::PartialLockTab => "Частичная блокировка/Разблокировка",
+        Command::NewTabBackground => "Новая вкладка для текущей папки в фоне",
+        Command::BranchSelected => "Показать все файлы без подкаталогов (в выделенном)",
+        Command::FilterAll => "Все файлы",
+        Command::FilterPrograms => "Программы",
+        Command::FilterImages => "Изображения",
+        Command::FilterDialog => "Фильтр…",
+        Command::ExcludeList => "Использовать список исключений файловых имён",
+        Command::DirSizesAll => "Подсчитать размеры всех подкаталогов",
+        Command::OpenUnderCursor => "Открыть каталог/архив под курсором",
+
+        Command::OpenInRight => "Открыть каталог/архив в правой панели",
         Command::NewTab => "Новая вкладка для текущей папки",
+        Command::OpenTabHere => "Открыть папку в новой вкладке",
+        Command::OpenTabHereOther => "Открыть папку в новой вкладке (другая панель)",
         Command::CloseTab => "Закрыть вкладку",
         Command::CloseAllTabs => "Закрыть все вкладки",
         Command::NextTab => "Переключиться на следующую вкладку",
@@ -473,20 +539,39 @@ pub struct PaletteItem {
 /// Фильтр — подстрока без учёта регистра по названию и по `id`.
 pub fn palette(keymap: &KeyMap, query: &str) -> Vec<PaletteItem> {
     let needle = query.trim().to_lowercase();
-    Command::ALL
+    // Близость решает, что запустит `Enter`: точное название выше префикса,
+    // префикс выше подстроки, короткое — выше длинного. Без этого на запрос
+    // «копир» первым стоял «Копировать путь в командную строку».
+    let mut pairs: Vec<(u8, usize, PaletteItem)> = Command::ALL
         .iter()
         .copied()
-        .filter(|command| {
-            needle.is_empty()
-                || title(*command).to_lowercase().contains(&needle)
-                || command.id().contains(&needle)
+        .filter_map(|command| {
+            let title = title(command);
+            let lower = title.to_lowercase();
+            let rank = if needle.is_empty() || lower == needle {
+                0
+            } else if lower.starts_with(&needle) {
+                1
+            } else if lower.contains(&needle) {
+                2
+            } else if command.id().contains(&needle) {
+                3
+            } else {
+                return None;
+            };
+            Some((
+                rank,
+                lower.chars().count(),
+                PaletteItem {
+                    command,
+                    title,
+                    key: keymap.primary_label(command),
+                },
+            ))
         })
-        .map(|command| PaletteItem {
-            command,
-            title: title(command),
-            key: keymap.primary_label(command),
-        })
-        .collect()
+        .collect();
+    pairs.sort_by_key(|(rank, len, _)| (*rank, *len));
+    pairs.into_iter().map(|(_, _, item)| item).collect()
 }
 
 /// Строка меню вместе с тем, что о ней надо знать вьюхе.
@@ -893,7 +978,8 @@ mod tests {
         assert_eq!(selected.len(), 1, "выбран ровно один пункт: {view:?}");
         assert!(selected[0].contains("Запуск файла под курсором"), "{selected:?}");
 
-        // Второй пункт — «Показать диалог свойств»: разделитель и подписи плана
+        // Второй пункт — «Изменить атрибуты…» (round 58: был подписью плана),
+        // третий — «Показать диалог свойств»: разделитель и подписи плана
         // пунктами не считаются, `Enter` до них не доходит.
         let view = render_view(&map, 0, 1);
         let selected: Vec<&str> = view
@@ -901,11 +987,19 @@ mod tests {
             .filter(|line| line.selected)
             .map(|line| line.text.as_str())
             .collect();
-        assert!(selected[0].contains("Показать диалог свойств"), "{selected:?}");
+        assert!(selected[0].contains("Изменить атрибуты"), "{selected:?}");
         assert!(!view[0].selected, "заголовок не выбирается: {:?}", view[0]);
 
-        // Третий пункт — «Подсчитать занимаемое место».
         let view = render_view(&map, 0, 2);
+        let selected: Vec<&str> = view
+            .iter()
+            .filter(|line| line.selected)
+            .map(|line| line.text.as_str())
+            .collect();
+        assert!(selected[0].contains("Показать диалог свойств"), "{selected:?}");
+
+        // Четвёртый — «Подсчитать занимаемое место».
+        let view = render_view(&map, 0, 3);
         let selected: Vec<&str> = view
             .iter()
             .filter(|line| line.selected)

@@ -435,6 +435,33 @@ fn main() {
                     let _ = writeln!(out, "error: usage: cursor <row>");
                 }
             },
+            "cmdline" => {
+                // Командная строка: без аргумента — показать, `set` — задать,
+                // `run` — выполнить (вывод уходит в окно отчёта).
+                let mut parts = rest.splitn(2, ' ');
+                match parts.next().unwrap_or("") {
+                    "" => {
+                        // Точку-разделитель ставит общий цикл: здесь только текст,
+                        // иначе ответ приезжает двумя кусками.
+                        let _ = writeln!(out, "{}", shell.command_line());
+                    }
+                    "set" => {
+                        let text = parts.next().unwrap_or("");
+                        report(&mut out, shell.command_line_set(text));
+                    }
+                    "run" => report(&mut out, shell.command_line_exec()),
+                    other => {
+                        let _ = writeln!(out, "error: usage: cmdline [set <текст>|run] (было {other})");
+                    }
+                }
+            }
+            "poll" => {
+                // Опрос слежения за каталогами: без него `watching` — только флаг.
+                let changed = shell.poll_dirs();
+                let _ = writeln!(out, "{}", if changed { "changed" } else { "same" });
+                let _ = writeln!(out, ".");
+                let _ = out.flush();
+            }
             "wait" => {
                 // Ждём очередь задач: последняя завершённая работа и есть ответ.
                 report(&mut out, shell.wait_jobs(std::time::Duration::from_secs(30)));
@@ -611,6 +638,11 @@ fn dialog_title_id(dialog: &tn_core::dialog::Dialog) -> &'static str {
         DialogKind::Properties => "properties",
         DialogKind::MassRename => "mass-rename",
         DialogKind::ColorReplace => "color-replace",
+        DialogKind::Report => "report",
+        DialogKind::Split => "split",
+        DialogKind::Pick => "pick",
+        DialogKind::Path => "path",
+        DialogKind::Attributes => "attributes",
     }
 }
 

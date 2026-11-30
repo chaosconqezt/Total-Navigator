@@ -31,28 +31,47 @@ pub struct KeySettings {
 impl KeySettings {
     pub fn rows(&self, map: &KeyMap) -> Vec<KeyRow> {
         let query = self.query.to_lowercase();
-        Command::ALL
+        // Совпадения сортируются по близости, а не по порядку реестра: на запрос
+        // «копировать» точное название обязано стоять выше «Копировать путь в
+        // командную строку», иначе `Enter` в палитре запускал соседнюю команду.
+        let mut pairs: Vec<(u8, usize, KeyRow)> = Command::ALL
             .iter()
             .copied()
-            .filter(|command| {
-                if query.is_empty() {
-                    return true;
-                }
-                let title = menu::title(*command).to_lowercase();
+            .filter_map(|command| {
+                let title = menu::title(command).to_lowercase();
                 let id = command.id();
                 let chord = map
-                    .primary_label(*command)
+                    .primary_label(command)
                     .map(|label| label.to_lowercase())
                     .unwrap_or_default();
-                title.contains(&query) || id.contains(&query) || chord.contains(&query)
+                let rank = if query.is_empty() || title == query || id == query {
+                    0
+                } else if title.starts_with(&query) {
+                    1
+                } else if title.contains(&query) {
+                    2
+                } else if id.contains(&query) {
+                    3
+                } else if chord.contains(&query) {
+                    4
+                } else {
+                    return None;
+                };
+                Some((
+                    rank,
+                    title.chars().count(),
+                    KeyRow {
+                        command,
+                        title: menu::title(command),
+                        chord: map.primary_chord(command),
+                        is_default: map.is_default(command),
+                    },
+                ))
             })
-            .map(|command| KeyRow {
-                command,
-                title: menu::title(command),
-                chord: map.primary_chord(command),
-                is_default: map.is_default(command),
-            })
-            .collect()
+            .collect();
+        // Сортировка стабильная: равные по близости и длине остаются в порядке реестра.
+        pairs.sort_by_key(|(rank, title_len, _)| (*rank, *title_len));
+        pairs.into_iter().map(|(_, _, row)| row).collect()
     }
 
     /// Подсветка при листании: не выходит за список при любом фильтре.
@@ -110,12 +129,22 @@ mod tests {
         assert_eq!(rows[1].command, Command::MassRename);
 
         // Round 50: `F2` — основная клавиша переименования, `Shift+F6` — вторая.
-        // Фильтр ищет по основной, поэтому нашлась ровно одна строка.
+        // Round 58: подстроку «f2» носит ещё и `Ctrl+F2` («Подробный»), поэтому
+        // строк две — но первым стоит точное совпадение клавиши.
         screen.query = "f2".to_string();
         let rows = screen.rows(&map);
-        assert_eq!(rows.len(), 1, "{rows:?}");
-        assert_eq!(rows[0].command, Command::Rename);
-        assert_eq!(rows[0].chord, Chord::parse("f2"), "по клавише тоже ищется");
+        // Round 59: «f2» носит и `Shift+F2` («Сравнить каталоги»), поэтому строк
+        // три — по-прежнему первым стоит точное совпадение клавиши.
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        let rename = rows
+            .iter()
+            .find(|row| row.command == Command::Rename)
+            .expect("переименование в списке");
+        assert_eq!(rename.chord, Chord::parse("f2"), "по клавише тоже ищется");
+        assert!(
+            rows.iter().any(|row| row.command == Command::ViewDetailed),
+            "Ctrl+F2 «Подробный» тоже носит подстроку: {rows:?}"
+        );
 
         // Вторая клавиша (`Shift+F6`) в фильтр не входит — искать по ней нельзя,
         // и это не притворство: экран показывает основную, её же и ищет.

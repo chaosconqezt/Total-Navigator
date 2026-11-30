@@ -27,15 +27,20 @@ pub struct Pane {
     pub path: String,
     pub filter: String,
     pub active: bool,
+    /// Краткий вид: только имена, без колонок размера и даты.
+    pub brief: bool,
+    /// «Только выделенные» — подпись в шапке панели.
+    pub marked_only: bool,
     /// Верхняя видимая строка: её ведёт колесо (`tn-shell::scroll`), не вьюха.
     pub scroll: usize,
     pub rows: Vec<Row>,
 }
 
 impl Row {
-    /// Знак отметки. В текстовом экране это `*` в отдельной колонке, в окне —
-    /// та же колонка: красный цвет видно и без знака, но в неактивной панели
-    /// цвет читается как «что-то не то», а не как «это отмечено» (скриншот).
+    /// Знак отметки для **текстового** экрана: `*` в отдельной колонке.
+    ///
+    /// В окне значок не рисуется (round 59): там отметка — цвет строки и полоска
+    /// слева, а второй признак на ту же вещь читался как вторая отметка.
     pub fn marker(&self) -> &'static str {
         if self.style.strip { "*" } else { "" }
     }
@@ -86,6 +91,8 @@ pub fn pane_of(snapshot: &PaneSnapshot) -> Pane {
         path: snapshot.path.clone(),
         filter: snapshot.filter.clone(),
         active: snapshot.active,
+        brief: snapshot.view == tn_core::pane::ViewMode::Brief,
+        marked_only: snapshot.marked_only,
         scroll: snapshot.scroll,
         rows: snapshot.rows.iter().map(row_of).collect(),
     }
@@ -113,6 +120,9 @@ pub fn counts(rows: &[Row]) -> (usize, usize) {
 pub fn summary(pane: &Pane) -> String {
     let (files, dirs) = counts(&pane.rows);
     let mut text = format!("{dirs} кат., {files} файл.");
+    if pane.marked_only {
+        text.push_str(" только отмеченные");
+    }
     if !pane.filter.is_empty() {
         text.push_str(&format!(" фильтр: {}", pane.filter));
     }
@@ -148,7 +158,26 @@ mod tests {
             filter: String::new(),
             scroll: 0,
             rows,
+            view: tn_core::pane::ViewMode::Detailed,
+            marked_only: false,
         }
+    }
+
+    #[test]
+    fn the_brief_view_is_a_flag_and_the_summary_names_the_marked_filter() {
+        // `Ctrl+F1` в окне: режим приходит снимком, а не догадкой вьюхи, и
+        // «только отмеченные» подписано в шапке панели.
+        let mut source = pane(vec![
+            row("..", EntryKind::Parent, true, false, false),
+            row("a.txt", EntryKind::File, false, false, false),
+        ]);
+        source.view = tn_core::pane::ViewMode::Brief;
+        source.marked_only = true;
+        let view = pane_of(&source);
+        assert!(view.brief, "режим дошёл до вида");
+        assert!(view.marked_only);
+        let text = summary(&view);
+        assert!(text.contains("только отмеченные"), "{text}");
     }
 
     #[test]

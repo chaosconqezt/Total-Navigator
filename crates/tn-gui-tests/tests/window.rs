@@ -20,9 +20,10 @@
 
 use std::path::{Path, PathBuf};
 
+use gpui_kit::test::{TestEventExt, TestWindowExt};
 use gpui_kit::{
-    Modifiers, MouseButton, Pixels, ScrollDelta, ScrollEvent, Size, TestAppContext,
-    VisualTestContext, point, px,
+    AppContext as _, Modifiers, MouseButton, Pixels, ScrollDelta, ScrollEvent, Size,
+    TestAppContext, VisualContext as _, VisualTestContext, point, px,
 };
 use tn_core::menu;
 use tn_shell::{Shell, Side};
@@ -474,6 +475,7 @@ fn f3_opens_the_viewer_and_escape_returns_to_the_panels(cx: &mut TestAppContext)
         Some((600, dir.join("file-000.txt"))),
         "F3 в окне открывает просмотр файла под курсором"
     );
+    assert_eq!(cx.windows().len(), 2, "просмотр — отдельное окно");
 
     cx.simulate_keystrokes("down");
     cx.run_until_parked();
@@ -515,6 +517,7 @@ fn f4_opens_the_editor_and_f2_writes_the_file_back(cx: &mut TestAppContext) {
         Some((file.clone(), (0, 0))),
         "F4 в окне открывает редактор файла под курсором"
     );
+    assert_eq!(cx.windows().len(), 2, "правка — отдельное окно");
 
     cx.simulate_keystrokes("a");
     cx.run_until_parked();
@@ -581,6 +584,37 @@ fn ctrl_b_reaches_the_window_and_the_summary_follows_the_branch(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
+fn ctrl_f1_makes_the_panel_brief_and_the_rows_lose_their_columns(cx: &mut TestAppContext) {
+    // Краткий вид — клавиша и модель, а не настройка окна: окно обязано довести
+    // `Ctrl+F1` до оболочки, режим — попасть в снимок панели, а вьюха — знать,
+    // что колонок размера и даты нет.
+    let dir = fixture("brief", 2);
+    init(cx);
+    let (root, mut cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    cx.run_until_parked();
+
+    let before = cx.read(|app| {
+        let shell = root.read(app).shell();
+        shell.pane(Side::Left).view().id()
+    });
+    assert_eq!(before, "detailed", "по умолчанию вид подробный");
+
+    cx.simulate_keystrokes("ctrl-f1");
+    settle(&mut cx, &root);
+    cx.run_until_parked();
+
+    let (mode, brief, marked_only) = cx.read(|app| {
+        let shell = root.read(app).shell();
+        let snapshot = shell.snapshot(Side::Left);
+        let model = tn_ui::view::pane_of(&snapshot);
+        (snapshot.view.id(), model.brief, model.marked_only)
+    });
+    assert_eq!(mode, "brief", "окно довело Ctrl+F1 до оболочки");
+    assert!(brief, "режим дошёл до вида");
+    assert!(!marked_only, "фильтр отметок выключен по умолчанию");
+}
+
+#[gpui_kit::test]
 fn the_editor_palette_opens_the_color_dialog_on_click(cx: &mut TestAppContext) {
     // Палитра HEX-цветов — полоса справа от текста: клик по цвету открывает
     // диалог замены. Без переноса палитры кликать было некуда.
@@ -594,9 +628,10 @@ fn the_editor_palette_opens_the_color_dialog_on_click(cx: &mut TestAppContext) {
     .expect("файл");
 
     init(cx);
-    let (root, mut cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    let (root, cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
     cx.run_until_parked();
 
+    let main_window = cx.window_handle();
     // Первый файл каталога — под курсором после `down` (первая строка — `..`).
     cx.simulate_keystrokes("down");
     cx.simulate_keystrokes("f4");
@@ -604,21 +639,27 @@ fn the_editor_palette_opens_the_color_dialog_on_click(cx: &mut TestAppContext) {
     let open = cx.read(|app| root.read(app).shell().editor().is_some());
     assert!(open, "редактор открылся на style.css");
 
-    let width = f32::from(size(&mut cx).width);
-    // Палитра прижата к правому краю, первый цвет — верхняя строка палитры.
-    let mut y = 40.0;
-    let mut opened = None;
-    while y < 200.0 && opened.is_none() {
-        click_at(&mut cx, width - 70.0, y);
-        cx.run_until_parked();
-        opened = cx.read(|app| {
-            root.read(app)
-                .shell()
-                .dialog()
-                .map(|dialog| dialog.context.clone())
-        });
-        y += 6.0;
-    }
+    // `F4` теперь отдельное окно: палитра живёт в нём, а не в главном.
+    let editor_window = cx
+        .windows()
+        .into_iter()
+        .find(|handle| *handle != main_window)
+        .expect("отдельное окно правки");
+    cx.update_window(editor_window, |_, window, cx| {
+        window.render_frame(cx);
+        // Палитра прижата к правому краю, первый цвет — верхняя строка.
+        let position = point(px(f32::from(window.viewport_size().width) - 70.0), px(40.0));
+        window.pointer_down(position, MouseButton::Left, cx);
+        window.pointer_up(position, MouseButton::Left, cx);
+    })
+    .expect("клик в окне правки");
+    cx.run_until_parked();
+    let opened = cx.read(|app| {
+        root.read(app)
+            .shell()
+            .dialog()
+            .map(|dialog| dialog.context.clone())
+    });
     assert_eq!(
         opened.flatten().as_deref(),
         Some("#FF0000"),

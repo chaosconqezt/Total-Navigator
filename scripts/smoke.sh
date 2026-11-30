@@ -446,6 +446,236 @@ out=$(tn 'palette
 quit
 ')
 expect 'палитра из того же реестра' 'switch_pane' "$out"
+# Заход 3: вид панели, отметки, суммы, разбиение, права, ярлык.
+out=$(tn 'key ctrl-f1
+state
+key ctrl-f2
+quit
+')
+expect 'краткий вид: Ctrl+F1' '"view":"brief"' "$out"
+expect 'подробный вид: Ctrl+F2' '"view":"detailed"' "$out"
+out=$(tn 'cmd mark_files
+cmd filter_marked
+state
+cmd filter_marked
+state
+quit
+')
+expect 'только выделенные включён' '"marked_only":true' "$out"
+expect 'только выделенные снят' '"marked_only":false' "$out"
+out=$(tn 'cmd open_tab_here
+state
+quit
+')
+expect 'новая вкладка из папки под курсором' '"tabs":{"count":2' "$out"
+out=$(tn 'cmd reverse_sort
+state
+quit
+')
+expect 'обратный порядок: направление перевернулось' '"ascending":false' "$out"
+out=$(tn 'cmd target_equals_source
+state
+quit
+')
+expect 'получатель = источнику: одна папка на двух панелях' '"path":"' "$out"
+out=$(tn 'key ctrl-b
+cmd mark_same_path
+state
+cmd unmark_same_path
+state
+quit
+')
+expect 'ветка: отметка «с этим путём»' '"marks":{"count":' "$out"
+out=$(tn 'cmd save_selection
+cmd unmark_files
+cmd restore_selection
+state
+quit
+')
+expect 'сохранение/восстановление выделения' '"marks":{"count":' "$out"
+fresh checksums
+printf '123456789' >"$LEFT/one.bin"
+printf 'one.bin CBF43926\n' >"$LEFT/list.sfv"
+out=$(tn "filter one.bin
+cursor 2
+cmd checksums_count
+wait
+state
+quit
+")
+expect 'суммы: вид отчёта в состоянии' '"kind":"report"' "$out"
+expect 'суммы: CRC-32 в отчёте' 'CBF43926' "$out"
+expect 'суммы: SHA-256 в отчёте' '15E2B0D3' "$out"
+out=$(tn "filter list.sfv
+cursor 2
+cmd checksums_verify
+state
+quit
+")
+expect 'проверка сумм по .sfv: окно отчёта' 'Проверить CRC-суммы' "$out"
+out=$(tn "filter one.bin
+cursor 2
+cmd split_file
+state
+quit
+")
+expect 'разбиение: диалог размера' 'Разбить файл' "$out"
+out=$(tn "filter one.bin
+cursor 2
+cmd attributes
+state
+quit
+")
+expect 'права: диалог с текущими правами' 'Атрибуты: ' "$out"
+out=$(tn "filter one.bin
+cursor 2
+cmd shortcut
+quit
+")
+expect 'ярлык: создан' 'ok' "$out"
+# Ярлык ложится в каталог другой панели — так его видно рядом с целью.
+if [ -L "$RIGHT/one - ярлык.bin" ]; then
+    PASS=$((PASS + 1))
+    printf '  ок    %s\n' 'ярлык: файл-ссылка на месте'
+else
+    FAIL=$((FAIL + 1))
+    printf '  ФЕЙЛ  %s\n' 'ярлык: файл-ссылка на месте'
+fi
+
+# Быстрый заход (round 59): раскладка, списки, переключатели, пресеты.
+fresh quick
+out=$(tn 'cmd panels_stacked
+cmd hide_inactive_pane
+state
+screen
+quit
+')
+expect 'раскладка: панели одна над другой' '"stacked":true' "$out"
+expect 'скрыть неактивную панель' '"hide_inactive":true' "$out"
+out=$(tn 'key ctrl-d
+state
+quit
+')
+expect 'избранное: список с выбором' '"kind":"pick"' "$out"
+expect 'избранное: первая строка — добавление' 'добавить текущий каталог' "$out"
+out=$(tn 'key alt-down
+quit
+')
+expect 'история каталогов: список' 'История каталогов' "$out"
+out=$(tn 'cmd lock_tab
+cd /tmp
+state
+quit
+')
+expect 'блокировка вкладки держит панель' 'locked-tab' "$out"
+out=$(tn 'cmd sync_dirs
+cd /tmp
+state
+quit
+')
+expect 'синхронная смена каталогов' '"sync":true' "$out"
+out=$(tn 'cmd watch_dirs
+poll
+state
+quit
+')
+expect 'слежение за каталогами включено' '"watching":true' "$out"
+mkdir -p "$LEFT/watched"
+out=$(tn 'cmd watch_dirs
+poll
+state
+quit
+')
+expect 'слежение: опрос отвечает' 'same' "$out"
+out=$(tn 'key ctrl-f11
+state
+quit
+')
+expect 'пресет «Программы» ставит маску' '*.sh;*.bin' "$out"
+out=$(tn 'cmd exclude_list
+state
+quit
+')
+expect 'список исключений включён' '"excludes":true' "$out"
+out=$(tn 'cmd edit_path
+quit
+')
+expect 'путь в заголовке панели правится диалогом' 'Путь панели' "$out"
+out=$(tn 'cmd dir_sizes_all
+state
+quit
+')
+expect 'размеры всех подкаталогов — в очередь' '"queued":' "$out"
+# --- Заход 6: сравнение каталогов, выделение в файл, командная строка -------
+fresh compare
+: >"$RIGHT/apple.txt"
+out=$(tn 'key shift-f2
+state
+quit
+')
+expect 'сравнение каталогов открывает отчёт' '"title":"Сравнить каталоги"' "$out"
+expect 'сравнение показывает расхождение' 'weight' "$out"
+out=$(tn 'cmd compare_dirs_recursive
+state
+quit
+')
+expect 'сравнение с подкаталогами' 'Сравнить каталоги (с подкаталогами)' "$out"
+out=$(tn 'key shift-f2
+quit
+' | sed -n 1p)
+expect 'сравнение — вопрос с отчётом' 'question: Сравнить каталоги' "$out"
+
+fresh save-selection
+out=$(tn 'mark apple.txt
+cmd save_selection_file
+quit
+')
+expect 'выделение сохраняется в файл' 'ok' "$out"
+expect 'файл выделения появился' 'apple.txt' "$(cat "$LEFT/tn-selection.txt" 2>/dev/null)"
+out=$(tn 'unmark all
+cmd load_selection_file
+state
+quit
+')
+expect 'выделение читается из файла' '"marks":{"count":1' "$out"
+out=$(tn 'mark apple.txt
+cmd save_selection_file_ansi
+quit
+')
+expect 'ANSI-вариант сохраняется' 'ok' "$out"
+CR=$(tr -cd '\r' <"$LEFT/tn-selection.txt" | wc -c | tr -d ' ')
+expect 'в ANSI-файле переводы строк \r\n' '1' "$CR"
+
+fresh command-line
+out=$(tn 'cmdline set ls apple.txt
+cmdline run
+quit
+')
+expect 'командная строка выполняется' 'question: Команда: ls apple.txt' "$out"
+out=$(tn 'cmdline set env
+cmdline run
+state
+quit
+')
+expect 'вывод команды уходит в отчёт' 'код возврата: 0' "$out"
+out=$(tn 'cmdline set echo hi
+cmdline run
+state
+quit
+')
+expect 'состояние знает про командную строку' '"command_line":{"text":"echo hi","history":1' "$out"
+out=$(tn 'key ctrl-p
+state
+quit
+')
+expect 'Ctrl+P кладёт путь в командную строку' '"command_line":{"text":"' "$out"
+out=$(tn 'cmdline set pwd
+cmdline run
+key ctrl-e
+state
+quit
+')
+expect 'Ctrl+E возвращает прошлую команду' '"text":"pwd"' "$out"
 
 printf '\nитог: %s ок, %s провалов\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

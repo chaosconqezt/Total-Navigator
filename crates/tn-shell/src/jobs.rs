@@ -43,6 +43,9 @@ pub struct Work {
     pub undo: Option<Box<UndoPlan>>,
     /// Счёт размера каталога: обход дерева — тоже файловая работа.
     pub measure: Option<PathBuf>,
+    /// Контрольные суммы: файлы, которые надо посчитать. Работа идёт в том же
+    /// потоке, поэтому гигабайт не останавливает окно.
+    pub digest: Option<Vec<PathBuf>>,
     pub progress: Arc<Progress>,
 }
 
@@ -107,6 +110,44 @@ pub struct Finished {
     pub undo: Option<UndoReport>,
     /// Посчитанный размер каталога: `None`, если это была не задача счёта.
     pub measure: Option<SizeReport>,
+    /// Суммы файлов: `None`, если это была не задача контрольных сумм.
+    pub digest: Option<DigestReport>,
+}
+
+/// Суммы одного файла в отчёте.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DigestEntry {
+    pub path: PathBuf,
+    pub checksums: tn_fs::Checksums,
+}
+
+/// Итог задачи контрольных сумм: посчитанное и то, что не открылось.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DigestReport {
+    pub entries: Vec<DigestEntry>,
+    pub failed: Vec<(PathBuf, String)>,
+}
+
+impl DigestReport {
+    /// Строки для отчёта: по одной на файл, имя — без каталога.
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines: Vec<String> = self
+            .entries
+            .iter()
+            .map(|entry| {
+                let name = entry
+                    .path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| entry.path.display().to_string());
+                entry.checksums.line(&name)
+            })
+            .collect();
+        for (path, why) in &self.failed {
+            lines.push(format!("ошибка  {}: {why}", path.display()));
+        }
+        lines
+    }
 }
 
 /// Сколько весит каталог: файлов и байт. Считается в потоке задач, потому что
@@ -231,9 +272,50 @@ impl Jobs {
                     {
                         break;
                     }
-                    let (result, undo) = match runner(&work) {
-                        Ok((report, undo)) => (Ok(report), undo),
-                        Err(error) => (Err(error), None),
+                    // Суммы — отдельная работа: файлы уже известны, и передавать
+                    // их движку незачем.
+                    let (result, undo, digest) = match work.digest.as_ref() {
+                        Some(files) => {
+                            let control: &dyn Control = work.progress.as_ref();
+                            let mut report = DigestReport::default();
+                            let mut bytes = 0u64;
+                            let mut canceled = false;
+                            for path in files {
+                                if control.is_cancelled() {
+                                    canceled = true;
+                                    break;
+                                }
+                                match tn_fs::checksums(path) {
+                                    Ok(checksums) => {
+                                        bytes += checksums.size;
+                                        report.entries.push(DigestEntry {
+                                            path: path.clone(),
+                                            checksums,
+                                        });
+                                    }
+                                    Err(error) => report
+                                        .failed
+                                        .push((path.clone(), format!("{error}"))),
+                                }
+                            }
+                            let outcome = if canceled {
+                                Err(FsError::Canceled)
+                            } else {
+                                Ok(OpReport {
+                                    files: report.entries.len(),
+                                    bytes,
+                                    ..OpReport::default()
+                                })
+                            };
+                            (outcome, None, Some(report))
+                        }
+                        None => {
+                            let (result, undo) = match runner(&work) {
+                                Ok((report, undo)) => (Ok(report), undo),
+                                Err(error) => (Err(error), None),
+                            };
+                            (result, undo, None)
+                        }
                     };
                     let measure = work.measure.clone().map(|path| {
                         let (files, bytes) = match &result {
@@ -252,6 +334,7 @@ impl Jobs {
                         result,
                         undo,
                         measure,
+                        digest,
                     };
                     if results.send(Event::Done(Box::new(finished))).is_err() {
                         break;
@@ -284,6 +367,7 @@ impl Jobs {
             trash,
             None,
             None,
+            None,
         )
     }
 
@@ -297,7 +381,7 @@ impl Jobs {
         destination: PathBuf,
         policy: ConflictPolicy,
     ) -> u64 {
-        self.enqueue_work(kind, moving, sources, destination, policy, false, None, None)
+        self.enqueue_work(kind, moving, sources, destination, policy, false, None, None, None)
     }
 
     /// Задача «сколько весит каталог»: тот же поток и та же очередь, работа — обход.
@@ -311,6 +395,22 @@ impl Jobs {
             false,
             None,
             Some(path),
+            None,
+        )
+    }
+
+    /// Задача «посчитать суммы»: файлы уже выбраны, работа — чтение в потоке.
+    pub fn enqueue_digest(&mut self, files: Vec<PathBuf>) -> u64 {
+        self.enqueue_work(
+            "checksums",
+            false,
+            files.clone(),
+            PathBuf::new(),
+            ConflictPolicy::Ask,
+            false,
+            None,
+            None,
+            Some(files),
         )
     }
 
@@ -326,6 +426,7 @@ impl Jobs {
             false,
             Some(plan),
             None,
+            None,
         )
     }
 
@@ -340,6 +441,7 @@ impl Jobs {
         trash: bool,
         undo: Option<UndoPlan>,
         measure: Option<PathBuf>,
+        digest: Option<Vec<PathBuf>>,
     ) -> u64 {
         self.next_id += 1;
         let files_total = sources.len();
@@ -356,6 +458,7 @@ impl Jobs {
             trash,
             undo: undo.map(Box::new),
             measure,
+            digest,
             progress: Arc::new(Progress::new()),
         };
         let id = work.id;
@@ -390,6 +493,7 @@ impl Jobs {
                 }),
                 undo: None,
                 measure: None,
+                digest: None,
             });
             return;
         }
@@ -480,6 +584,7 @@ impl Jobs {
                 }),
                 undo: None,
                 measure: None,
+                digest: None,
             };
             self.finish(finished.clone());
             return Cancel::NeverStarted(Box::new(finished));

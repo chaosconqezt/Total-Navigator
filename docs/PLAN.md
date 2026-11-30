@@ -19,6 +19,9 @@
 Полный перечень «признано нужным, но не сделано» — `GAPS.md` §2, с вехой у каждого пункта. Здесь он не
 дублируется.
 
+**Что делается прямо сейчас** — карточки в `docs/tasks/` (`window-crash.md`, `clipboard.md`, `search.md`).
+Карточка живёт, пока задача открыта; закрытая уезжает строкой в эту таблицу и файл удаляется.
+
 ## Как проверить руками
 
 ```bash
@@ -27,7 +30,7 @@
 export RUSTUP_HOME=/var/tmp/rustup CARGO_HOME=/var/tmp/cargo PATH=/var/tmp/cargo/bin:$PATH
 export CARGO_TARGET_DIR=/var/tmp/tn-target
 cd total-navigator
-cargo test                        # 202 (на Windows 205): 57 tn-core, 53 tn-fs, 25 tn-shell, 19 tn-ui, 48 tn-tui (+3 только на Windows)
+cargo test                        # 357 (на Windows 356: тест прав POSIX под cfg(unix)); 0 провалов
 cargo clippy --all-targets        # ноль предупреждений
 
 mkdir -p /tmp/fx/alpha /tmp/fx/nested && : > /tmp/fx/a9.txt && : > /tmp/fx/a10.txt

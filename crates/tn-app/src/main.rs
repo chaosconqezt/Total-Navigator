@@ -72,6 +72,44 @@ fn main() {
         let opened = gpui_kit::open_window(options, cx, move |_window, cx| {
             cx.new(|cx| NavigatorRoot::new(shell, cx))
         });
+        if let Ok((_, content)) = &opened
+            && let Some(keys) = std::env::var_os("TN_AUTOKEY")
+        {
+            let content = content.clone();
+            let keys: Vec<&'static str> = keys
+                .to_string_lossy()
+                .split(',')
+                .map(|key| &*Box::leak(key.trim().to_string().into_boxed_str()))
+                .collect();
+            cx.spawn(async move |cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(2))
+                    .await;
+                for key in keys {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(800))
+                        .await;
+                    cx.update(|app| {
+                        eprintln!("tn: АВТОКЛАВИША {key}");
+                        let keystroke = gpui_kit::Keystroke {
+                            modifiers: Default::default(),
+                            key: key.to_string(),
+                            key_char: None,
+                        };
+                        content.update(app, |root, cx| {
+                            let text = root.handle_press(&keystroke);
+                            eprintln!(
+                                "tn: разобрано как {text:?}, просмотр открыт: {}, правка открыта: {}",
+                                root.shell().viewer().is_some(),
+                                root.shell().editor().is_some()
+                            );
+                            cx.notify();
+                        });
+                    });
+                }
+            })
+            .detach();
+        }
         if let Err(error) = opened {
             eprintln!("tn: не удалось открыть окно: {error}");
             cx.quit();

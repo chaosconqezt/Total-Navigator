@@ -7,23 +7,33 @@
 // способ сказать «нет». Поэтому запрет снимается только для тестов.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod digest;
 pub mod error;
+pub mod image;
+pub mod link;
 pub mod massrename;
 pub mod names;
 pub mod ops;
 pub mod paged;
 pub mod properties;
+pub mod compare;
 pub mod config;
 pub mod scan;
+pub mod split;
 pub mod textfile;
 pub mod watch;
 
+pub use compare::{compare_dirs, compare_files, CompareReport, DirDiffRow};
+pub use digest::{checksums, parse_sfv, verify_sfv, Checksums, VerifyRow};
 pub use error::FsError;
+pub use image::{image_info, info_of, probe_image, ImageInfo};
+pub use link::{create_shortcut, permissions, set_permissions, shortcut_name, Perms};
 pub use names::{check_name, check_windows_name, NameProblem};
 pub use ops::{
     measure, undo, CancelToken, ConflictPolicy, Control, DeleteMode, NameRules, OpReport, UndoPlan,
     UndoReport,
 };
+pub use split::{base_of_part, join_parts, part_index, part_path, split_file, DEFAULT_PART_SIZE};
 pub use scan::{scan_branch, scan_dir, scan_dir_batched, BATCH, FIRST_BATCH, MAX_BRANCH_DEPTH};
 pub use paged::{PagedFile, PREVIEW_PAGE_LINES};
 pub use textfile::{

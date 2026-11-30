@@ -1,0 +1,340 @@
+//! Сравнение двух файлов по содержимому — пункт TC «Сравнить по содержимому…».
+//!
+//! Файлы читаются двумя потоками по 64 КиБ: сравнение не должно поднимать
+//! гигабайты в память и не должно врать про «одинаковые» по одному размеру.
+
+use std::io::Read;
+use std::path::Path;
+
+use crate::error::FsError;
+
+const CHUNK: usize = 64 * 1024;
+
+/// Итог сравнения.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompareReport {
+    /// `true`, если файлы совпали байт в байт.
+    pub same: bool,
+    /// Сколько байт совпало до первого расхождения.
+    pub same_bytes: u64,
+    /// Первый отличающийся байт (с нуля).
+    pub difference: Option<u64>,
+    pub left_size: u64,
+    pub right_size: u64,
+}
+
+impl CompareReport {
+    /// Строка для окна отчёта.
+    pub fn line(&self, left: &str, right: &str) -> String {
+        if self.same {
+            return format!(
+                "одинаковые: {left} и {right} — {} Б, ни одного расхождения",
+                self.left_size
+            );
+        }
+        let at = self.difference.unwrap_or(self.same_bytes);
+        format!(
+            "разные: {left} и {right}\nпервое расхождение в байте {at} (с нуля)\n\
+             совпало {} Б, размеры {} и {} Б",
+            self.same_bytes, self.left_size, self.right_size
+        )
+    }
+}
+
+/// Сравнить два файла.
+pub fn compare_files(left: &Path, right: &Path) -> Result<CompareReport, FsError> {
+    let mut a = std::fs::File::open(left).map_err(|error| FsError::from_io(&error, left))?;
+    let mut b = std::fs::File::open(right).map_err(|error| FsError::from_io(&error, right))?;
+    let left_size = a
+        .metadata()
+        .map_err(|error| FsError::from_io(&error, left))?
+        .len();
+    let right_size = b
+        .metadata()
+        .map_err(|error| FsError::from_io(&error, right))?
+        .len();
+    let mut buffer_a = vec![0u8; CHUNK];
+    let mut buffer_b = vec![0u8; CHUNK];
+    let mut offset = 0u64;
+    loop {
+        let read_a = a
+            .read(&mut buffer_a)
+            .map_err(|error| FsError::from_io(&error, left))?;
+        let read_b = b
+            .read(&mut buffer_b)
+            .map_err(|error| FsError::from_io(&error, right))?;
+        let common = read_a.min(read_b);
+        if let Some(index) = (0..common).position(|index| buffer_a[index] != buffer_b[index]) {
+            return Ok(CompareReport {
+                same: false,
+                same_bytes: offset + index as u64,
+                difference: Some(offset + index as u64),
+                left_size,
+                right_size,
+            });
+        }
+        if read_a != read_b {
+            // Один файл кончился раньше: расхождение — на первом лишнем байте.
+            return Ok(CompareReport {
+                same: false,
+                same_bytes: offset + common as u64,
+                difference: Some(offset + common as u64),
+                left_size,
+                right_size,
+            });
+        }
+        if read_a == 0 {
+            break;
+        }
+        offset += read_a as u64;
+    }
+    Ok(CompareReport {
+        same: true,
+        same_bytes: offset,
+        difference: None,
+        left_size,
+        right_size,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(name: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("tn-compare-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("каталог");
+        path
+    }
+
+    #[test]
+    fn identical_files_report_no_difference() {
+        let dir = dir("same");
+        let left = dir.join("a.bin");
+        let right = dir.join("b.bin");
+        std::fs::write(&left, vec![7u8; 200_000]).expect("файл");
+        std::fs::write(&right, vec![7u8; 200_000]).expect("файл");
+        let report = compare_files(&left, &right).expect("сравнение");
+        assert!(report.same);
+        assert_eq!(report.difference, None);
+        assert_eq!(report.left_size, 200_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_first_different_byte_is_named() {
+        let dir = dir("diff");
+        let left = dir.join("a.bin");
+        let right = dir.join("b.bin");
+        let mut bytes = vec![1u8; 1000];
+        std::fs::write(&left, &bytes).expect("файл");
+        bytes[500] = 2;
+        std::fs::write(&right, &bytes).expect("файл");
+        let report = compare_files(&left, &right).expect("сравнение");
+        assert!(!report.same);
+        assert_eq!(report.difference, Some(500));
+        assert_eq!(report.same_bytes, 500);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_shorter_file_differs_at_its_end_not_by_size_alone() {
+        let dir = dir("short");
+        let left = dir.join("a.bin");
+        let right = dir.join("b.bin");
+        std::fs::write(&left, b"prefix").expect("файл");
+        std::fs::write(&right, b"prefix-and-more").expect("файл");
+        let report = compare_files(&left, &right).expect("сравнение");
+        assert!(!report.same);
+        assert_eq!(report.difference, Some(6));
+        assert_eq!(report.left_size, 6);
+        assert_eq!(report.right_size, 15);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Строка отчёта о сравнении каталогов.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirDiffRow {
+    /// Путь относительно сравниваемых каталогов.
+    pub name: String,
+    /// `same` | `differs` | `left` | `right` | `type`.
+    pub state: &'static str,
+    pub note: String,
+}
+
+impl DirDiffRow {
+    pub fn line(&self) -> String {
+        match self.state {
+            "same" => format!("ok     {}", self.name),
+            "differs" => format!("≠      {}: {}", self.name, self.note),
+            "left" => format!("←      {}: {}", self.name, self.note),
+            "right" => format!("→      {}: {}", self.name, self.note),
+            _ => format!("тип    {}: {}", self.name, self.note),
+        }
+    }
+
+    pub fn same(&self) -> bool {
+        self.state == "same"
+    }
+}
+
+/// Сравнить два каталога по именам и содержимому файлов.
+///
+/// * `recursive` — заходить во вложенные каталоги;
+/// * `hide_same` — не показывать совпавшие строки (в отчёте останутся расхождения).
+pub fn compare_dirs(
+    left: &Path,
+    right: &Path,
+    recursive: bool,
+    hide_same: bool,
+) -> Result<Vec<DirDiffRow>, FsError> {
+    let mut rows = Vec::new();
+    compare_level(left, right, Path::new(""), recursive, hide_same, &mut rows)?;
+    rows.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(rows)
+}
+
+fn read_names(path: &Path) -> Result<std::collections::BTreeMap<String, bool>, FsError> {
+    let mut map = std::collections::BTreeMap::new();
+    let dir = std::fs::read_dir(path).map_err(|error| FsError::from_io(&error, path))?;
+    for entry in dir {
+        let entry = entry.map_err(|error| FsError::from_io(&error, path))?;
+        let is_dir = entry
+            .file_type()
+            .map(|kind| kind.is_dir())
+            .unwrap_or(false);
+        map.insert(entry.file_name().to_string_lossy().to_string(), is_dir);
+    }
+    Ok(map)
+}
+
+fn compare_level(
+    left: &Path,
+    right: &Path,
+    prefix: &Path,
+    recursive: bool,
+    hide_same: bool,
+    rows: &mut Vec<DirDiffRow>,
+) -> Result<(), FsError> {
+    let left_names = read_names(left)?;
+    let right_names = read_names(right)?;
+    let mut names: Vec<&String> = left_names.keys().chain(right_names.keys()).collect();
+    names.sort();
+    names.dedup();
+    for name in names {
+        let relative = prefix.join(name);
+        let shown = relative.display().to_string();
+        match (left_names.get(name), right_names.get(name)) {
+            (Some(left_dir), Some(right_dir)) if left_dir != right_dir => rows.push(DirDiffRow {
+                name: shown,
+                state: "type",
+                note: "слева каталог, справа файл (или наоборот)".to_string(),
+            }),
+            (Some(_), Some(_)) => {
+                let left_path = left.join(name);
+                let right_path = right.join(name);
+                let is_dir = left_names[name];
+                if is_dir {
+                    if recursive {
+                        let mut nested = Vec::new();
+                        compare_level(&left_path, &right_path, &relative, recursive, hide_same, &mut nested)?;
+                        rows.extend(nested);
+                    }
+                    continue;
+                }
+                let report = compare_files(&left_path, &right_path)?;
+                if report.same {
+                    if !hide_same {
+                        rows.push(DirDiffRow {
+                            name: shown,
+                            state: "same",
+                            note: format!("{} Б", report.left_size),
+                        });
+                    }
+                } else {
+                    let at = report.difference.unwrap_or(report.same_bytes);
+                    rows.push(DirDiffRow {
+                        name: shown,
+                        state: "differs",
+                        note: format!("байт {at}, размеры {} и {} Б", report.left_size, report.right_size),
+                    });
+                }
+            }
+            (Some(_), None) => rows.push(DirDiffRow {
+                name: shown,
+                state: "left",
+                note: "только слева".to_string(),
+            }),
+            (None, Some(_)) => rows.push(DirDiffRow {
+                name: shown,
+                state: "right",
+                note: "только справа".to_string(),
+            }),
+            (None, None) => {}
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod dir_tests {
+    use super::*;
+
+    fn dirs(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let base = std::env::temp_dir().join(format!("tn-cmpdirs-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let left = base.join("left");
+        let right = base.join("right");
+        std::fs::create_dir_all(left.join("sub")).expect("каталог");
+        std::fs::create_dir_all(right.join("sub")).expect("каталог");
+        (left, right)
+    }
+
+    #[test]
+    fn equal_folders_say_ok_and_only_left_right_are_named() {
+        let (left, right) = dirs("flat");
+        std::fs::write(left.join("same.txt"), b"abc").expect("файл");
+        std::fs::write(right.join("same.txt"), b"abc").expect("файл");
+        std::fs::write(left.join("only-left.txt"), b"x").expect("файл");
+        let rows = compare_dirs(&left, &right, false, false).expect("сравнение");
+        let states: Vec<(&str, &str)> = rows
+            .iter()
+            .map(|row| (row.name.as_str(), row.state))
+            .collect();
+        assert_eq!(
+            states,
+            vec![("only-left.txt", "left"), ("same.txt", "same")],
+            "{rows:?}"
+        );
+        let _ = std::fs::remove_dir_all(left.parent().expect("корень"));
+    }
+
+    #[test]
+    fn hidden_equal_rows_disappear_and_differences_stay() {
+        let (left, right) = dirs("hide");
+        std::fs::write(left.join("same.txt"), b"abc").expect("файл");
+        std::fs::write(right.join("same.txt"), b"abc").expect("файл");
+        std::fs::write(left.join("diff.txt"), b"abc").expect("файл");
+        std::fs::write(right.join("diff.txt"), b"abd").expect("файл");
+        let rows = compare_dirs(&left, &right, false, true).expect("сравнение");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].state, "differs");
+        assert!(rows[0].note.contains("байт 2"), "{}", rows[0].note);
+        let _ = std::fs::remove_dir_all(left.parent().expect("корень"));
+    }
+
+    #[test]
+    fn subfolders_are_walked_only_when_asked() {
+        let (left, right) = dirs("deep");
+        std::fs::write(left.join("sub/inner.txt"), b"abc").expect("файл");
+        std::fs::write(right.join("sub/inner.txt"), b"abc").expect("файл");
+        let flat = compare_dirs(&left, &right, false, false).expect("сравнение");
+        assert!(flat.is_empty(), "без рекурсии вложенное не сравнивается: {flat:?}");
+        let deep = compare_dirs(&left, &right, true, false).expect("сравнение");
+        assert_eq!(deep.len(), 1, "{deep:?}");
+        assert!(deep[0].name.contains("sub"), "путь от корня: {}", deep[0].name);
+        let _ = std::fs::remove_dir_all(left.parent().expect("корень"));
+    }
+}

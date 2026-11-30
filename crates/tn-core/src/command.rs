@@ -16,6 +16,10 @@ pub enum Command {
     HistoryBack,
     HistoryForward,
     NewTab,
+    /// «Открыть папку в новой вкладке» (`Ctrl+↑`): каталог под курсором — в новой вкладке.
+    OpenTabHere,
+    /// То же, но вкладка открывается на другой панели (`Ctrl+Shift+↑`).
+    OpenTabHereOther,
     CloseTab,
     /// Вернуть закрытую вкладку (`Ctrl+Shift+T`): в TC — привычка, у нас — история закрытий.
     ReopenTab,
@@ -24,7 +28,86 @@ pub enum Command {
     PrevTab,
     Refresh,
     SwitchPane,
+    /// Активировать левую / правую панель (`Левая панель` / `Правая панель`).
+    ActivateLeft,
+    ActivateRight,
+    /// «Панели одна над другой»: панели ставятся друг под друга (переключатель).
+    PanelsStacked,
+    /// «Установить размеры панелей одинаковыми».
+    PanelsEqualSize,
+    /// «Скрыть неактивную панель» (переключатель).
+    HideInactivePane,
+    /// «Синхронная смена каталогов в панелях» (переключатель).
+    SyncDirs,
+    /// «Включить слежение за каталогами» (переключатель).
+    WatchDirs,
+    /// «История каталогов»: список путей панели.
+    HistoryList,
+    /// «История каталогов без прореживания».
+    HistoryListAll,
+    /// «Избранные каталоги».
+    Favorites,
+    /// «Перейти к следующему / предыдущему диску».
+    NextDrive,
+    PrevDrive,
+    /// «Редактировать путь в заголовке панели».
+    EditPath,
+    /// «Активизировать цепочки навигации»: список предков текущего каталога.
+    NavChains,
+    /// «Блокировка/Разблокировка вкладки» и частичная (переключатели).
+    LockTab,
+    PartialLockTab,
+    /// «Новая вкладка для текущей папки в фоне».
+    NewTabBackground,
+    /// «Показать все файлы без подкаталогов (в выделенном)».
+    BranchSelected,
+    /// Пресеты быстрого фильтра: все файлы, программы, изображения, диалог.
+    FilterAll,
+    FilterPrograms,
+    FilterImages,
+    FilterDialog,
+    /// «Использовать список исключений файловых имён» (переключатель).
+    ExcludeList,
+    /// «Подсчитать размеры всех подкаталогов».
+    DirSizesAll,
+    /// «Сравнить каталоги» — отчёт по двум панелям.
+    CompareDirs,
+    /// То же, но с обходом подкаталогов.
+    CompareDirsRecursive,
+    /// То же, но одинаковые файлы в отчёт не попадают.
+    CompareDirsHideSame,
+    /// «Сохранить выделение в файл (Юникод)…» — список путей.
+    SaveSelectionFile,
+    /// То же в ANSI: в терминах проекта — тот же список, но с `\r\n` (как ждёт Windows).
+    SaveSelectionFileAnsi,
+    /// «Загрузить выделение из файла…».
+    LoadSelectionFile,
+    /// «Загрузить выделение из буфера» — из нашего буфера путей.
+    LoadSelectionClipboard,
+    /// Командная строка: путь под курсором кладётся в неё (`Ctrl+P`).
+    CommandLinePath,
+    /// Предыдущая / следующая строка из истории ввода (`Ctrl+E`).
+    CommandLinePrev,
+    CommandLineNext,
+    /// Очистить строку (`Esc` в строке).
+    CommandLineClear,
+    /// Выполнить строку и показать вывод.
+    CommandLineRun,
+    /// Открыть консоль: та же строка, но вывод остаётся в окне отчёта.
+    CommandLineConsole,
+    /// «Открыть каталог/архив под курсором» (`Ctrl+PgDn`).
+    OpenUnderCursor,
+    /// Поменять местами панели: активные вкладки (`Ctrl+U`).
     SwapPanes,
+    /// Поменять местами панели целиком, со всеми вкладками (`Ctrl+Shift+U`).
+    SwapPanesAll,
+    /// «Получатель = Источнику»: правая панель идёт туда же, где левая.
+    TargetEqualsSource,
+    /// «В обратном порядке»: направление текущей сортировки меняется.
+    ReverseSort,
+    /// Открыть каталог под курсором в левой / правой панели (`Ctrl+←`/`Ctrl+→`).
+    OpenInLeft,
+    OpenInRight,
     GoToOtherPane,
     GoToRoot,
     ToggleHidden,
@@ -37,9 +120,40 @@ pub enum Command {
     BranchView,
     /// Выделение по имени: файлы с тем же именем, любое расширение.
     MarkSameName,
+    /// «Выделить все файлы с этим путём» — файлы каталога строки под курсором.
+    MarkSamePath,
+    /// «Снять всё выделение с этим путём».
+    UnmarkSamePath,
     UnmarkSameName,
     /// Выделение по имени+расширению: то же имя целиком, без учёта регистра.
     MarkSameNameExt,
+    /// «Краткий» / «Подробный» — режим вида панели.
+    ViewBrief,
+    ViewDetailed,
+    /// «Показать только выделенные объекты».
+    FilterMarked,
+    /// «Выделить всё (файлы)» / «Снять всё (файлы)» / «Инвертировать (файлы)».
+    MarkFiles,
+    UnmarkFiles,
+    InvertFiles,
+    /// «Перейти к следующему/предыдущему выделенному файлу».
+    NextMarked,
+    PreviousMarked,
+    /// «Сохранить выделение» / «Восстановить выделение».
+    SaveSelection,
+    RestoreSelection,
+    /// «Сравнить по содержимому…»: файл под курсором против файла другой панели.
+    CompareByContent,
+    /// «Посчитать CRC-суммы (SHA, MD5 и пр.)…» и «Проверить CRC-суммы…».
+    ChecksumsCount,
+    ChecksumsVerify,
+    /// «Разбить файл…» и «Собрать файлы…».
+    SplitFile,
+    JoinFiles,
+    /// «Изменить атрибуты…».
+    Attributes,
+    /// «Создать ярлык…».
+    Shortcut,
     UnmarkSameNameExt,
     FocusFilter,
     ClearFilter,
@@ -93,6 +207,8 @@ impl Command {
         Command::HistoryBack,
         Command::HistoryForward,
         Command::NewTab,
+        Command::OpenTabHere,
+        Command::OpenTabHereOther,
         Command::CloseTab,
         Command::ReopenTab,
         Command::CloseAllTabs,
@@ -101,6 +217,14 @@ impl Command {
         Command::Refresh,
         Command::SwitchPane,
         Command::SwapPanes,
+        Command::SwapPanesAll,
+        Command::TargetEqualsSource,
+        Command::ReverseSort,
+        Command::OpenInLeft,
+        Command::CompareDirs, Command::CompareDirsRecursive, Command::CompareDirsHideSame, Command::SaveSelectionFile, Command::SaveSelectionFileAnsi, Command::LoadSelectionFile, Command::LoadSelectionClipboard, Command::CommandLinePath, Command::CommandLinePrev, Command::CommandLineNext, Command::CommandLineClear, Command::CommandLineRun, Command::CommandLineConsole,
+        Command::ActivateLeft, Command::ActivateRight, Command::PanelsStacked, Command::PanelsEqualSize, Command::HideInactivePane, Command::SyncDirs, Command::WatchDirs, Command::HistoryList, Command::HistoryListAll, Command::Favorites, Command::NextDrive, Command::PrevDrive, Command::EditPath, Command::NavChains, Command::LockTab, Command::PartialLockTab, Command::NewTabBackground, Command::BranchSelected, Command::FilterAll, Command::FilterPrograms, Command::FilterImages, Command::FilterDialog, Command::ExcludeList, Command::DirSizesAll, Command::OpenUnderCursor,
+
+        Command::OpenInRight,
         Command::GoToOtherPane,
         Command::GoToRoot,
         Command::ToggleHidden,
@@ -111,8 +235,27 @@ impl Command {
         Command::SortUnsorted,
         Command::BranchView,
         Command::MarkSameName,
+        Command::MarkSamePath,
+        Command::UnmarkSamePath,
         Command::UnmarkSameName,
         Command::MarkSameNameExt,
+        Command::ViewBrief,
+        Command::ViewDetailed,
+        Command::FilterMarked,
+        Command::MarkFiles,
+        Command::UnmarkFiles,
+        Command::InvertFiles,
+        Command::NextMarked,
+        Command::PreviousMarked,
+        Command::SaveSelection,
+        Command::RestoreSelection,
+        Command::CompareByContent,
+        Command::ChecksumsCount,
+        Command::ChecksumsVerify,
+        Command::SplitFile,
+        Command::JoinFiles,
+        Command::Attributes,
+        Command::Shortcut,
         Command::UnmarkSameNameExt,
         Command::FocusFilter,
         Command::ClearFilter,
@@ -167,6 +310,8 @@ impl Command {
             Command::HistoryBack => "history_back",
             Command::HistoryForward => "history_forward",
             Command::NewTab => "new_tab",
+            Command::OpenTabHere => "open_tab_here",
+            Command::OpenTabHereOther => "open_tab_here_other",
             Command::CloseTab => "close_tab",
             Command::ReopenTab => "reopen_tab",
             Command::CloseAllTabs => "close_all_tabs",
@@ -175,6 +320,51 @@ impl Command {
             Command::Refresh => "refresh",
             Command::SwitchPane => "switch_pane",
             Command::SwapPanes => "swap_panes",
+            Command::SwapPanesAll => "swap_panes_all",
+            Command::TargetEqualsSource => "target_equals_source",
+            Command::ReverseSort => "reverse_sort",
+            Command::OpenInLeft => "open_in_left",
+            Command::CompareDirs => "compare_dirs",
+            Command::CompareDirsRecursive => "compare_dirs_recursive",
+            Command::CompareDirsHideSame => "compare_dirs_hide_same",
+            Command::SaveSelectionFile => "save_selection_file",
+            Command::SaveSelectionFileAnsi => "save_selection_file_ansi",
+            Command::LoadSelectionFile => "load_selection_file",
+            Command::LoadSelectionClipboard => "load_selection_clipboard",
+            Command::CommandLinePath => "command_line_path",
+            Command::CommandLinePrev => "command_line_prev",
+            Command::CommandLineNext => "command_line_next",
+            Command::CommandLineClear => "command_line_clear",
+            Command::CommandLineRun => "command_line_run",
+            Command::CommandLineConsole => "command_line_console",
+
+            Command::ActivateLeft => "activate_left",
+            Command::ActivateRight => "activate_right",
+            Command::PanelsStacked => "panels_stacked",
+            Command::PanelsEqualSize => "panels_equal_size",
+            Command::HideInactivePane => "hide_inactive_pane",
+            Command::SyncDirs => "sync_dirs",
+            Command::WatchDirs => "watch_dirs",
+            Command::HistoryList => "history_list",
+            Command::HistoryListAll => "history_list_all",
+            Command::Favorites => "favorites",
+            Command::NextDrive => "next_drive",
+            Command::PrevDrive => "prev_drive",
+            Command::EditPath => "edit_path",
+            Command::NavChains => "nav_chains",
+            Command::LockTab => "lock_tab",
+            Command::PartialLockTab => "partial_lock_tab",
+            Command::NewTabBackground => "new_tab_background",
+            Command::BranchSelected => "branch_selected",
+            Command::FilterAll => "filter_all",
+            Command::FilterPrograms => "filter_programs",
+            Command::FilterImages => "filter_images",
+            Command::FilterDialog => "filter_dialog",
+            Command::ExcludeList => "exclude_list",
+            Command::DirSizesAll => "dir_sizes_all",
+            Command::OpenUnderCursor => "open_under_cursor",
+
+            Command::OpenInRight => "open_in_right",
             Command::GoToOtherPane => "go_to_other_pane",
             Command::GoToRoot => "go_to_root",
             Command::ToggleHidden => "toggle_hidden",
@@ -185,8 +375,27 @@ impl Command {
             Command::SortUnsorted => "sort_unsorted",
             Command::BranchView => "branch_view",
             Command::MarkSameName => "mark_same_name",
+            Command::MarkSamePath => "mark_same_path",
+            Command::UnmarkSamePath => "unmark_same_path",
             Command::UnmarkSameName => "unmark_same_name",
             Command::MarkSameNameExt => "mark_same_name_ext",
+            Command::ViewBrief => "view_brief",
+            Command::ViewDetailed => "view_detailed",
+            Command::FilterMarked => "filter_marked",
+            Command::MarkFiles => "mark_files",
+            Command::UnmarkFiles => "unmark_files",
+            Command::InvertFiles => "invert_files",
+            Command::NextMarked => "next_marked",
+            Command::PreviousMarked => "previous_marked",
+            Command::SaveSelection => "save_selection",
+            Command::RestoreSelection => "restore_selection",
+            Command::CompareByContent => "compare_by_content",
+            Command::ChecksumsCount => "checksums_count",
+            Command::ChecksumsVerify => "checksums_verify",
+            Command::SplitFile => "split_file",
+            Command::JoinFiles => "join_files",
+            Command::Attributes => "attributes",
+            Command::Shortcut => "shortcut",
             Command::UnmarkSameNameExt => "unmark_same_name_ext",
             Command::FocusFilter => "focus_filter",
             Command::ClearFilter => "clear_filter",

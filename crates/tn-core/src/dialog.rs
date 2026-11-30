@@ -50,6 +50,19 @@ pub enum DialogKind {
     /// отдельном всплывающем окне, а его у нас нет; диалог делает то же действие
     /// и проверяется протоколом.
     ColorReplace,
+    /// Отчёт: суммы, итог сравнения, проверка — только чтение, одна кнопка «Ок».
+    Report,
+    /// Разбиение файла: одно поле — размер части.
+    Split,
+    /// Права доступа: одно поле — `rwxr-xr-x` или `755`.
+    Attributes,
+    /// Список с выбором: история, избранное, диски, цепочки навигации.
+    ///
+    /// Пункты лежат в `fields` (строки), курсор — в `pick`. Поле ввода при этом
+    /// не активно: `has_input` для списка — ложь.
+    Pick,
+    /// Путь в заголовке панели: одна строка текста, `Enter` ведёт панель туда.
+    Path,
     /// Свойства элемента: только чтение, одна кнопка «Ок».
     ///
     /// Перенос из первой версии (`fm-fs::properties` + `fm-ui/views/properties.rs`):
@@ -150,6 +163,8 @@ pub struct Dialog {
     /// Поля формы — только у массового переименования. Пусто у остальных
     /// диалогов: там поле одно, и оно живёт в `text`.
     fields: Vec<String>,
+    /// Курсор списка выбора (`DialogKind::Pick`): номер строки в `fields`.
+    pick: usize,
     /// Какое поле формы активно (у него же и каретка).
     active: usize,
 }
@@ -175,6 +190,7 @@ impl Dialog {
             selection: None,
             caret: 0,
             fields: Vec::new(),
+            pick: 0,
             active: 0,
         };
         dialog.caret = dialog.text.len();
@@ -185,10 +201,16 @@ impl Dialog {
             match dialog.kind {
                 DialogKind::Name(NameAction::Rename) => dialog.select_base(),
                 DialogKind::Name(_) | DialogKind::Mask(_) => {}
-                DialogKind::Filter | DialogKind::ColorReplace => dialog.select_all(),
+                DialogKind::Filter
+                | DialogKind::ColorReplace
+                | DialogKind::Attributes
+                | DialogKind::Split
+                | DialogKind::Path => dialog.select_all(),
                 DialogKind::Confirm(_)
                 | DialogKind::Conflict
                 | DialogKind::Properties
+                | DialogKind::Report
+                | DialogKind::Pick
                 | DialogKind::MassRename => {}
             }
         }
@@ -347,6 +369,96 @@ impl Dialog {
     ///
     /// Пустой `text` — важно: поле ввода здесь не нужно, иначе `Enter` уходил бы
     /// в набор, а не в «Ок».
+    /// Разбиение файла: размер части числом байт (можно `1M`, `700K`).
+    pub fn split(name: &str, initial: &str) -> Self {
+        Self::build(
+            DialogKind::Split,
+            &format!("Разбить файл: {name}"),
+            "Размер части (например, 1M):".to_string(),
+            initial.to_string(),
+            vec![Choice::Ok, Choice::Cancel],
+            Some(name.to_string()),
+        )
+    }
+
+    /// Права доступа: одно поле с текущими правами.
+    pub fn attributes(name: &str, current: &str) -> Self {
+        Self::build(
+            DialogKind::Attributes,
+            &format!("Атрибуты: {name}"),
+            format!("Права ({current}) — впишите rwxr-xr-x или 755:"),
+            current.to_string(),
+            vec![Choice::Ok, Choice::Cancel],
+            Some(name.to_string()),
+        )
+    }
+
+    /// Отчёт-окно: заголовок, тело, одна кнопка «Ок».
+    pub fn report(title: &str, body: String, context: Option<String>) -> Self {
+        Self::build(
+            DialogKind::Report,
+            title,
+            body,
+            String::new(),
+            vec![Choice::Ok],
+            context,
+        )
+    }
+
+    /// Список с выбором: `Enter` отдаёт выбранную строку, `Esc` — отказ.
+    pub fn pick(title: &str, items: Vec<String>, context: Option<String>) -> Self {
+        let mut dialog = Self::build(
+            DialogKind::Pick,
+            title,
+            String::new(),
+            String::new(),
+            vec![Choice::Ok, Choice::Cancel],
+            context,
+        );
+        dialog.fields = items;
+        dialog.pick = 0;
+        dialog
+    }
+
+    /// Путь панели: одно поле, уже заполненное текущим каталогом.
+    pub fn path(current: &str) -> Self {
+        Self::build(
+            DialogKind::Path,
+            "Путь панели",
+            "Куда перейти:".to_string(),
+            current.to_string(),
+            vec![Choice::Ok, Choice::Cancel],
+            Some(current.to_string()),
+        )
+    }
+
+    /// Пункты списка выбора.
+    pub fn pick_items(&self) -> &[String] {
+        &self.fields
+    }
+
+    /// Выбранная строка списка.
+    pub fn picked(&self) -> Option<&str> {
+        if !matches!(self.kind, DialogKind::Pick) {
+            return None;
+        }
+        self.fields.get(self.pick).map(String::as_str)
+    }
+
+    /// Стрелка в списке выбора.
+    pub fn pick_step(&mut self, delta: isize) {
+        if self.fields.is_empty() {
+            return;
+        }
+        let count = self.fields.len() as isize;
+        self.pick = (((self.pick as isize + delta) % count + count) % count) as usize;
+    }
+
+    /// Курсор списка — для вида и протокола.
+    pub fn pick_index(&self) -> usize {
+        self.pick
+    }
+
     pub fn properties(name: &str, body: String, context: Option<String>) -> Self {
         Self::build(
             DialogKind::Properties,
@@ -502,12 +614,16 @@ impl Dialog {
                 | DialogKind::MassRename
                 // Замена цвета — тоже поле: в него вписывают новый HEX.
                 | DialogKind::ColorReplace
+                | DialogKind::Path
+                | DialogKind::Split
+                | DialogKind::Attributes
         )
     }
 
     /// У диалога несколько полей (форма), а не одно.
     pub fn is_form(&self) -> bool {
-        !self.fields.is_empty()
+        // У списка выбора `fields` — это строки списка, а не поля формы.
+        !self.fields.is_empty() && !matches!(self.kind, DialogKind::Pick)
     }
 
     /// Есть ли у диалога поле ввода: у подтверждения и конфликта его нет.

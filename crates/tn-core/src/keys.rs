@@ -492,11 +492,32 @@ pub fn default_bindings() -> Vec<(Chord, Command)> {
     bind("ctrl-pageup", Command::Leave);
     bind("tab", Command::SwitchPane);
     bind("ctrl-u", Command::SwapPanes);
+    bind("ctrl-shift-u", Command::SwapPanesAll);
+    bind("alt-down", Command::HistoryList);
+    bind("alt-shift-down", Command::HistoryListAll);
+    bind("ctrl-d", Command::Favorites);
+    bind("ctrl-shift-t", Command::NewTabBackground);
+    bind("ctrl-shift-b", Command::BranchSelected);
+    bind("ctrl-f10", Command::FilterAll);
+    bind("ctrl-f11", Command::FilterPrograms);
+    bind("ctrl-f12", Command::FilterDialog);
+    bind("alt-shift-enter", Command::DirSizesAll);
+    bind("shift-f2", Command::CompareDirs);
+    bind("ctrl-p", Command::CommandLinePath);
+    bind("ctrl-e", Command::CommandLinePrev);
+    // `Ctrl+Enter` — выполнить набранное: строка ввода без клавиши запуска была бы
+    // мёртвой в окне, где мышью в неё не попасть.
+    bind("ctrl-enter", Command::CommandLineRun);
+    bind("ctrl-shift-e", Command::CommandLineClear);
+    bind("ctrl-left", Command::OpenInLeft);
+    bind("ctrl-right", Command::OpenInRight);
     bind("ctrl-i", Command::GoToOtherPane);
     bind("ctrl-\\", Command::GoToRoot);
     bind("alt-left", Command::HistoryBack);
     bind("alt-right", Command::HistoryForward);
     bind("ctrl-t", Command::NewTab);
+    bind("ctrl-up", Command::OpenTabHere);
+    bind("ctrl-shift-up", Command::OpenTabHereOther);
     bind("ctrl-w", Command::CloseTab);
     // Наше: в TC повторного открытия вкладки нет, а `Ctrl+Shift+T` там занят
     // «вкладкой в фоне» (`KEYS.md` §5), поэтому клавиша своя.
@@ -510,6 +531,10 @@ pub fn default_bindings() -> Vec<(Chord, Command)> {
     bind("ctrl-r", Command::Refresh);
     bind("ctrl-h", Command::ToggleHidden);
 
+    bind("ctrl-f1", Command::ViewBrief);
+    bind("ctrl-f2", Command::ViewDetailed);
+    bind("ctrl-shift-f5", Command::Shortcut);
+    bind("num/", Command::RestoreSelection);
     bind("ctrl-f3", Command::SortByName);
     bind("ctrl-1", Command::SortByName);
     bind("ctrl-f4", Command::SortByType);

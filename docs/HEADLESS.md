@@ -42,7 +42,7 @@
 |---|---|---|
 | `screen` | текстовый экран обеих панелей (сначала дожидается чтения каталогов, поэтому показывает то же, что показал бы при синхронном чтении) | блок строк, см. §4 |
 | `screen --sizes` | то же + размеры и даты | блок строк |
-| `state` | состояние машиной: панели, курсор, верхняя строка окна (`scroll`), очередь (`jobs`), путь настроек (`keys_config`) и жалоба на них (`keys_note`), фильтр, сортировка, ветка панели (`branch`) и её счёт (`summary`, напр. `0 Б из 243 Кб, файлов: 0 из 5, папок: 0 из 4`), автопроверка редактора (`editor.check`: `kind`, `status`, `line`, `column`, `message`), его HEX-палитра (`editor.colors`) и признак внешней правки (`editor.external_change`), вкладки (`tabs`), история (`history`), отметки (`marks`), диалог (`dialog`), меню (`menu`), палитра (`palette`), экран настройки клавиш (`keys`), буфер (`clipboard`), итог последней операции (`last_op`), журнал отмены (`undo`: `steps`, `next`, `gap`), счётчики (`stats`) | JSON одной строкой |
+| `state` | состояние машиной: панели, курсор, верхняя строка окна (`scroll`), очередь (`jobs`), путь настроек (`keys_config`) и жалоба на них (`keys_note`), фильтр, сортировка, ветка панели (`branch`), режим вида панели (`view`: `brief`/`detailed`), «только выделенные» (`marked_only`) и её счёт (`summary`, напр. `0 Б из 243 Кб, файлов: 0 из 5, папок: 0 из 4`), автопроверка редактора (`editor.check`: `kind`, `status`, `line`, `column`, `message`), его HEX-палитра (`editor.colors`) и признак внешней правки (`editor.external_change`), вкладки (`tabs`), история (`history`), отметки (`marks`), диалог (`dialog`), меню (`menu`), палитра (`palette`), экран настройки клавиш (`keys`), буфер (`clipboard`), итог последней операции (`last_op`), журнал отмены (`undo`: `steps`, `next`, `gap`), счётчики (`stats`) | JSON одной строкой |
 | `status` | короткая строка: активная панель, строка/всего, отметок, задач (`jobs N` — открытые задачи плюс ждущий ответа перенос) | одна строка |
 | `stats` | счётчики: `scans` (сколько каталогов прочитано целиком), `navigations`, `entries`, `errors`, `stale` (ответы, отброшенные по поколению), `batches` (применено партий — по нему видно двухфазную выдачу) | строка `ключ=значение` |
 | `quit` | закрыть сессию | `bye` |
@@ -121,6 +121,19 @@
 
 `mkdir`, `touch`, `rename`, `delete`, `copy <политика>` выполняют действие сразу: в протоколе роль
 подтверждения играет сама команда, а диалоги проверяются через `key` + `answer`.
+
+### Сравнение, выделение в файл, командная строка
+
+| Команда | Что делает |
+|---|---|
+| `cmd compare_dirs` / `compare_dirs_recursive` / `compare_dirs_hide_same` | отчёт сравнения каталогов диалогом `report`: `prompt` — строки отчёта, последняя — `итого: N строк, расхождений K` |
+| `cmd save_selection_file` / `save_selection_file_ansi` | пишет `tn-selection.txt` в каталоге активной панели; без отметок — `error: nothing-selected` |
+| `cmd load_selection_file` / `load_selection_clipboard` | восстанавливает отметки |
+| `cmdline` | набранная строка (без аргументов) |
+| `cmdline set <текст>` | задать строку целиком |
+| `cmdline run` | выполнить в каталоге панели; ответ — `question: Команда: …`, вывод в `state.dialog.prompt`, код возврата последней строкой |
+
+В `state` появился блок командной строки: `"command_line":{"text":"…","history":N,"output":"…"\|null}`.
 
 ### Меню, палитра, подсказки
 
@@ -235,6 +248,24 @@ status: left 1/5 · marks 2 (0 B) · jobs 0 · tabs 1/1
 `(inactive)`; `status` — одна строка. Символы только ASCII плюс `·` и `↑`/`↓` в шапке: никаких
 рамок и цветов, чтобы диффы в тестах были читаемыми. Порядок по умолчанию — как в TC: по имени,
 по возрастанию, **алфавитно** (`a10.txt` раньше `a9.txt`), папки первыми.
+
+Окна, которые появились в заходе 3, тоже видны машиной: `state.dialog.kind` — `report` (суммы, сравнение,
+проверка `.sfv`), `split` (размер части: `700K`, `2M`, `1024`) и `attributes` (права: `rwxr-xr-x` или `755`);
+поле — в `dialog.text`, отчёт — в `dialog.prompt`. Ввод в поле: `text <строка>`, принятие — `dialog ok`.
+Команды, которые их открывают: `split_file`, `join_files`, `checksums_count`, `checksums_verify`,
+`compare_by_content`, `attributes`, `shortcut`; режимы и отметки — `view_brief`, `view_detailed`,
+`filter_marked`, `mark_files`, `unmark_files`, `invert_files`, `next_marked`, `previous_marked`,
+`save_selection`, `restore_selection`.
+
+Списки с выбором (история, избранное, диски, цепочки навигации) и правка пути — тоже данные:
+`state.dialog.kind` равно `pick` или `path`, строки списка лежат в `dialog.fields`, курсор списка — в
+`dialog.field`; `Enter` (`dialog ok`) отдаёт выбранную строку, `Esc` — отказ. `poll` — опрос слежения за
+каталогами: отвечает `changed` или `same` (включается пунктом «Включить слежение за каталогами»).
+
+Состояние выросло на раскладку и переключатели: `layout.stacked`, `layout.hide_inactive`, `layout.equal`,
+`sync` (синхронная смена каталогов), `watching` (слежение), `excludes` (список исключений),
+`branch_selected` (ветка по выделенному), `favorites` (сколько каталогов в избранном),
+`tabs.locked` / `tabs.partial` (блокировка вкладки).
 
 **Что уже работает (M1–M5):** `screen`, `screen --sizes`, `state`, `status`, `stats`, `key`, `cmd`,
 `cd`, `panel`, `sort <ключ> [asc|desc]`, `filter`, `unfilter`, `hidden on|off`, `refresh`, `cursor`,

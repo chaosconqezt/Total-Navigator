@@ -15,6 +15,25 @@ use crate::filter;
 use crate::mask::MaskSet;
 use crate::sort::{compare_entries, extension_of, SortKey, SortSpec};
 
+/// Как панель показывает строки: пункты TC «Краткий» (`Ctrl+F1`) и «Подробный»
+/// (`Ctrl+F2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewMode {
+    /// Только имена: больше строк на экране.
+    Brief,
+    /// Имена и размеры/время.
+    Detailed,
+}
+
+impl ViewMode {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Brief => "brief",
+            Self::Detailed => "detailed",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Pane {
     location: PathBuf,
@@ -25,8 +44,14 @@ pub struct Pane {
     /// список, не двигая курсор (правило TC), но курсор всегда внутри окна.
     scroll: usize,
     filter: String,
+    /// Маски исключений: имена, которые на панели не показываются никогда.
+    excludes: Vec<String>,
     sort: SortSpec,
     show_hidden: bool,
+    /// Как показывать строки: кратко (только имена) или подробно (с размерами).
+    view: ViewMode,
+    /// «Показать только выделенные объекты»: список сужается до отмеченных.
+    marked_only: bool,
     /// Пройденные каталоги; `history_index` — где мы сейчас. Вперёд от индекса
     /// всегда либо пусто, либо отбрасывается при новом переходе.
     history: Vec<PathBuf>,
@@ -36,6 +61,11 @@ pub struct Pane {
     /// Откуда тянется диапазон отметок (`Shift+↑/↓`): строка, где диапазон начался.
     /// Пока диапазон не начат, его началом считается курсор — как в TC.
     mark_anchor: Option<usize>,
+    /// Отметки такими, какими они были до начала диапазона (`Shift+↑/↓`).
+    ///
+    /// Без этого снимка обратный ход диапазона не снимал бы отметки: в TC
+    /// `Shift+↑` после `Shift+↓` сужает выбор, а не оставляет пройденное.
+    range_base: Option<HashSet<PathBuf>>,
 }
 
 /// Больше 512 шагов назад никто не ходит, а память конечна.
@@ -44,6 +74,7 @@ const HISTORY_LIMIT: usize = 512;
 impl Pane {
     pub fn new(location: PathBuf) -> Self {
         Self {
+            excludes: Vec::new(),
             history: vec![location.clone()],
             location,
             entries: Vec::new(),
@@ -53,9 +84,12 @@ impl Pane {
             filter: String::new(),
             sort: SortSpec::default(),
             show_hidden: false,
+            view: ViewMode::Detailed,
+            marked_only: false,
             history_index: 0,
             marks: HashSet::new(),
             mark_anchor: None,
+            range_base: None,
         }
     }
 
@@ -262,6 +296,28 @@ impl Pane {
         self.rebuild(true);
     }
 
+    /// Режим вида панели (пункты TC «Краткий» / «Подробный»).
+    pub fn view(&self) -> ViewMode {
+        self.view
+    }
+
+    pub fn set_view(&mut self, view: ViewMode) {
+        self.view = view;
+    }
+
+    /// Показаны ли только отмеченные («Показать только выделенные объекты»).
+    pub fn marked_only(&self) -> bool {
+        self.marked_only
+    }
+
+    pub fn set_marked_only(&mut self, value: bool) {
+        if self.marked_only == value {
+            return;
+        }
+        self.marked_only = value;
+        self.rebuild(true);
+    }
+
     pub fn show_hidden(&self) -> bool {
         self.show_hidden
     }
@@ -280,21 +336,32 @@ impl Pane {
     }
 
     /// Отметить диапазон от прежней отметки (или курсора) до новой строки и
-    /// сдвинуть курсор. Отметки диапазона не снимаются: `Shift+↑` после
-    /// `Shift+↓` оставляет отмеченным пройденное, а назад диапазон не сужается —
-    /// так выбор не «мигает» при каждом нажатии.
+    /// сдвинуть курсор.
+    ///
+    /// Диапазон считается от **снимка** отметок на момент его начала: обратный
+    /// ход (`Shift+↑` после `Shift+↓`) сужает выбор, а не оставляет пройденное,
+    /// и снимает то, что поставил сам. Это поведение TC, и раньше его не было.
     pub fn extend_marks(&mut self, delta: isize) -> usize {
         if self.rows.is_empty() {
             return 0;
         }
         let anchor = self.mark_anchor.unwrap_or(self.cursor);
+        let base = match self.range_base.clone() {
+            Some(base) => base,
+            None => {
+                let base = self.marks.clone();
+                self.range_base = Some(base.clone());
+                base
+            }
+        };
         self.move_cursor(delta);
         let (low, high) = if anchor <= self.cursor {
             (anchor, self.cursor)
         } else {
             (self.cursor, anchor)
         };
-        let mut added = 0;
+        // Сначала возвращаем состояние «до диапазона», потом отмечаем текущий.
+        self.marks = base;
         for row in low..=high {
             let Some(entry) = self.rows.get(row) else {
                 continue;
@@ -302,12 +369,11 @@ impl Pane {
             if entry.kind() == EntryKind::Parent {
                 continue;
             }
-            if self.marks.insert(entry.path().to_path_buf()) {
-                added += 1;
-            }
+            self.marks.insert(entry.path().to_path_buf());
         }
         self.mark_anchor = Some(anchor);
-        added
+        // Для `state` и тестов: сколько строк отмечено диапазоном.
+        high.saturating_sub(low)
     }
 
     pub fn toggle_mark_at_cursor(&mut self) -> bool {
@@ -322,6 +388,8 @@ impl Pane {
         // Отметка `Insert` — тоже начало диапазона: следующий `Shift+↓`
         // продолжит выбор отсюда, а не от курсора после сдвига.
         self.mark_anchor = Some(self.cursor);
+        // Insert начинает новый диапазон: его снимок — текущее состояние.
+        self.range_base = None;
         self.toggle_mark_path(&path.1)
     }
 
@@ -470,6 +538,124 @@ impl Pane {
         count
     }
 
+    /// «Выделить всё (файлы/папки)»: всё, кроме `..`.
+    pub fn mark_all_rows(&mut self) -> usize {
+        let mut count = 0;
+        for entry in &self.rows {
+            if entry.kind() == EntryKind::Parent {
+                continue;
+            }
+            if self.marks.insert(entry.path().to_path_buf()) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// «Выделить всё (файлы/папки)» — только файлы: каталоги не трогаем.
+    pub fn mark_files(&mut self) -> usize {
+        let mut count = 0;
+        for entry in &self.rows {
+            if entry.kind() != EntryKind::File {
+                continue;
+            }
+            if self.marks.insert(entry.path().to_path_buf()) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// «Снять всё выделение (файлы/папки)» — только у файлов.
+    pub fn unmark_files(&mut self) -> usize {
+        let mut count = 0;
+        for entry in &self.rows {
+            if entry.kind() != EntryKind::File {
+                continue;
+            }
+            if self.marks.remove(entry.path()) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// «Инвертировать выделение (файлы/папки)» — только у файлов.
+    pub fn invert_files(&mut self) -> usize {
+        let mut count = 0;
+        for entry in &self.rows {
+            if entry.kind() != EntryKind::File {
+                continue;
+            }
+            let path = entry.path().to_path_buf();
+            if self.marks.contains(&path) {
+                self.marks.remove(&path);
+            } else {
+                self.marks.insert(path);
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Следующая отмеченная строка после курсора (с переносом через край).
+    pub fn next_marked(&mut self) -> Option<usize> {
+        let len = self.rows.len();
+        if len == 0 {
+            return None;
+        }
+        for step in 1..=len {
+            let index = (self.cursor + step) % len;
+            if self.marks.contains(self.rows[index].path()) {
+                self.cursor = index;
+                return Some(index);
+            }
+        }
+        None
+    }
+
+    /// Предыдущая отмеченная строка до курсора (с переносом через край).
+    pub fn previous_marked(&mut self) -> Option<usize> {
+        let len = self.rows.len();
+        if len == 0 {
+            return None;
+        }
+        for step in 1..=len {
+            let index = (self.cursor + len - step % len) % len;
+            if self.marks.contains(self.rows[index].path()) {
+                self.cursor = index;
+                return Some(index);
+            }
+        }
+        None
+    }
+
+    /// Отметки как список путей — «Сохранить выделение».
+    pub fn mark_paths(&self) -> Vec<PathBuf> {
+        self.marked().iter().map(|entry| entry.path().to_path_buf()).collect()
+    }
+
+    /// «Восстановить выделение»: отметить то, что ещё существует в списке.
+    pub fn restore_marks(&mut self, paths: &[PathBuf]) -> usize {
+        let alive: HashSet<&Path> = self
+            .rows
+            .iter()
+            .filter(|entry| entry.kind() != EntryKind::Parent)
+            .map(|entry| entry.path())
+            .collect();
+        // Считаются восстановленные, а не только новые: если отметка уже стояла,
+        // выделение всё равно восстановлено, и «ничего не вернулось» было бы
+        // ложью при полном совпадении набора.
+        let mut count = 0;
+        for path in paths {
+            if alive.contains(path.as_path()) {
+                self.marks.insert(path.clone());
+                count += 1;
+            }
+        }
+        count
+    }
+
     /// Имя файла без расширения, приведённое к нижнему регистру.
     fn stem_key(display: &str) -> String {
         match display.rsplit_once('.') {
@@ -524,6 +710,63 @@ impl Pane {
                 Self::stem_key(candidate.display()) == key
             };
             if !same {
+                continue;
+            }
+            let changed = if mark {
+                self.marks.insert(candidate.path().to_path_buf())
+            } else {
+                self.marks.remove(candidate.path())
+            };
+            if changed {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Маски исключений: имена, которые не показываются никогда.
+    pub fn set_excludes(&mut self, masks: Vec<String>) {
+        self.excludes = masks;
+        self.rebuild(true);
+    }
+
+    pub fn excludes(&self) -> &[String] {
+        &self.excludes
+    }
+
+    /// «Выделить все файлы с этим путём» — файлы того же каталога, что и строка
+    /// под курсором.
+    ///
+    /// Осмысленно в ветке (`Ctrl+B`): там строки из разных каталогов лежат
+    /// рядом, и «этот путь» — единственный способ выбрать весь каталог. В
+    /// обычном виде у всех строк путь один, поэтому команда отмечает всё — и
+    /// это честно, а не пустой ход.
+    pub fn mark_same_parent(&mut self) -> usize {
+        self.mark_by_cursor_parent(true)
+    }
+
+    /// «Снять всё выделение с этим путём».
+    pub fn unmark_same_parent(&mut self) -> usize {
+        self.mark_by_cursor_parent(false)
+    }
+
+    fn mark_by_cursor_parent(&mut self, mark: bool) -> usize {
+        let Some(parent) = self
+            .rows
+            .get(self.cursor)
+            .map(|entry| entry.path().parent().map(Path::to_path_buf))
+        else {
+            return 0;
+        };
+        let Some(parent) = parent else {
+            return 0;
+        };
+        let mut count = 0;
+        for candidate in &self.rows {
+            if candidate.kind() != EntryKind::File {
+                continue;
+            }
+            if candidate.path().parent() != Some(parent.as_path()) {
                 continue;
             }
             let changed = if mark {
@@ -625,6 +868,15 @@ impl Pane {
             .iter()
             .filter(|entry| self.show_hidden || !entry.is_hidden())
             .filter(|entry| filter::matches(entry.display(), &self.filter))
+            // Список исключений — тоже маска, поэтому проверка та же.
+            .filter(|entry| {
+                self.excludes.is_empty()
+                    || !self
+                        .excludes
+                        .iter()
+                        .any(|mask| filter::matches(entry.display(), mask))
+            })
+            .filter(|entry| !self.marked_only || self.marks.contains(entry.path()))
             .cloned()
             .collect();
 
@@ -957,5 +1209,81 @@ mod tests {
         assert_eq!(pane.cursor(), 0);
         pane.move_cursor(99);
         assert_eq!(pane.cursor(), pane.rows().len() - 1);
+    }
+
+    #[test]
+    fn the_same_path_marks_only_the_cursor_directory() {
+        // «Выделить все файлы с этим путём»: в ветке строки из разных каталогов
+        // стоят рядом, и команда отмечает только файлы каталога курсора.
+        let mut pane = Pane::new(PathBuf::from("/tmp"));
+        pane.set_entries(vec![
+            FileEntry::new(
+                PathBuf::from("/tmp/one.txt"),
+                EntryKind::File,
+                0,
+                None,
+                None,
+            ),
+            FileEntry::new(
+                PathBuf::from("/tmp/two.txt"),
+                EntryKind::File,
+                0,
+                None,
+                None,
+            ),
+            FileEntry::new(
+                PathBuf::from("/tmp/sub/three.txt"),
+                EntryKind::File,
+                0,
+                None,
+                None,
+            ),
+        ]);
+        // Первая строка списка — `..`: курсор встаёт на первый файл.
+        pane.set_cursor(1);
+        assert_eq!(pane.mark_same_parent(), 2, "два файла корня, вложенный не тронут");
+        assert_eq!(pane.marked_count(), 2);
+        assert_eq!(pane.unmark_same_parent(), 2);
+        assert_eq!(pane.marked_count(), 0);
+    }
+
+    #[test]
+    fn the_range_of_marks_shrinks_when_the_cursor_goes_back() {
+        // `Shift+↓` отмечает, `Shift+↑` сужает выбор и снимает своё же: раньше
+        // диапазон только расширялся, и «обратное выделение» не работало.
+        let mut pane = Pane::new(PathBuf::from("/tmp"));
+        pane.set_entries(vec![
+            entry("a.txt"),
+            entry("b.txt"),
+            entry("c.txt"),
+            entry("d.txt"),
+        ]);
+        pane.set_cursor(1);
+        pane.extend_marks(1);
+        pane.extend_marks(1);
+        assert_eq!(pane.marked_count(), 3, "a, b, c отмечены");
+        pane.extend_marks(-1);
+        assert_eq!(pane.marked_count(), 2, "вернулись — c снят");
+        pane.extend_marks(-1);
+        assert_eq!(pane.marked_count(), 1, "и b тоже");
+        pane.extend_marks(1);
+        assert_eq!(pane.marked_count(), 2, "снова вниз — b вернулся");
+    }
+
+    #[test]
+    fn a_range_survives_a_marked_row_it_passes_over() {
+        // Строка, отмеченная до диапазона, остаётся отмеченной и после сужения:
+        // снимок хранит её, а не «всё, что было в диапазоне».
+        let mut pane = Pane::new(PathBuf::from("/tmp"));
+        pane.set_entries(vec![entry("a.txt"), entry("b.txt"), entry("c.txt")]);
+        pane.set_cursor(1);
+        pane.toggle_mark_at_cursor();
+        pane.mark_anchor = Some(1);
+        pane.range_base = None;
+        pane.extend_marks(1);
+        assert_eq!(pane.marked_count(), 2, "a (Insert) и b (диапазон)");
+        pane.extend_marks(-1);
+        assert_eq!(pane.marked_count(), 1, "b снят, a остался");
+        assert!(pane.is_marked(Path::new("/tmp/a.txt")));
     }
 }

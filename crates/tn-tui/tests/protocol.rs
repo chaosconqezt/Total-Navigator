@@ -375,14 +375,14 @@ fn history_and_tabs_are_per_pane_and_per_tab() {
     );
     // Новая вкладка: у панели две вкладки, у новой — своя история с одним шагом.
     assert!(
-        answers[7].contains("\"tabs\":{\"count\":2,\"active\":1}")
+        answers[7].contains("\"tabs\":{\"count\":2,\"active\":1,\"locked\":false,\"partial\":false}")
             && answers[7].contains("\"history\":{\"length\":1,\"index\":0}"),
         "{}",
         answers[7]
     );
     // Закрыли — вернулись к первой вкладке с её историей.
     assert!(
-        answers[9].contains("\"tabs\":{\"count\":1,\"active\":0}")
+        answers[9].contains("\"tabs\":{\"count\":1,\"active\":0,\"locked\":false,\"partial\":false}")
             && answers[9].contains("\"history\":{\"length\":2,\"index\":1}"),
         "{}",
         answers[9]
@@ -390,7 +390,7 @@ fn history_and_tabs_are_per_pane_and_per_tab() {
     // Ctrl+\ — в корень тома; Ctrl+Shift+W закрывает все вкладки, оставляя активную.
     assert!(answers[11].contains("\"path\":\"/\""), "{}", answers[11]);
     assert!(
-        answers[14].contains("\"tabs\":{\"count\":1,\"active\":0}"),
+        answers[14].contains("\"tabs\":{\"count\":1,\"active\":0,\"locked\":false,\"partial\":false}"),
         "{}",
         answers[14]
     );
@@ -1307,7 +1307,7 @@ fn the_menu_shows_plan_items_with_a_cross() {
         .filter(|line| line.starts_with('✗'))
         .collect();
     assert!(!crossed.is_empty(), "подписи плана помечены: {files}");
-    for title in ["Упаковать…", "Печать", "Изменить атрибуты…"] {
+    for title in ["Упаковать…", "Печать", "Комментарий к файлу…"] {
         assert!(
             crossed.iter().any(|line| line.contains(title)),
             "{title} — пункт плана: {crossed:?}"
@@ -1328,6 +1328,73 @@ fn the_menu_shows_plan_items_with_a_cross() {
     // Меню открылось и стрелки по нему идут.
     let state = answers.last().expect("state");
     assert!(state.contains("\"menu\":{"), "меню открыто: {state}");
+}
+
+#[test]
+fn the_view_mode_hides_the_size_columns_and_the_state_names_it() {
+    // `Ctrl+F1` — «Краткий», `Ctrl+F2` — «Подробный»: режим перенесён из первой
+    // версии. В кратком остаются только имена, и это видно снаружи двумя
+    // способами: `screen --sizes` колонок не рисует, а `state` называет режим.
+    let dir = fixture();
+    let answers = run(
+        &["screen --sizes", "key ctrl-f1", "state", "screen --sizes", "key ctrl-f2", "state"],
+        &dir,
+    );
+    let detailed = &answers[0];
+    assert!(detailed.contains("b.txt"), "{detailed}");
+    assert!(
+        detailed.split_whitespace().count() > detailed.lines().count() + 2,
+        "в подробном режиме есть колонки размера и даты: {detailed}"
+    );
+    let brief_state = &answers[2];
+    assert!(
+        brief_state.contains("\"view\":\"brief\""),
+        "режим в состоянии: {brief_state}"
+    );
+    let brief = &answers[3];
+    let width = brief.lines().map(str::len).sum::<usize>() / brief.lines().count().max(1);
+    let wide = detailed.lines().map(str::len).sum::<usize>() / detailed.lines().count().max(1);
+    assert!(width < wide, "краткий режим уже подробного: {brief}");
+    assert!(
+        answers[5].contains("\"view\":\"detailed\""),
+        "{:?}",
+        answers[5]
+    );
+}
+
+#[test]
+fn marked_only_filter_and_marks_are_visible_through_the_protocol() {
+    // «Только выделенные» (`filter_marked`) и отметки файлов: экран показывает
+    // одну строку из трёх, а `state` говорит про фильтр.
+    let dir = fixture();
+    let answers = run(
+        &[
+            "cmd mark_files",
+            "cmd filter_marked",
+            "state",
+            "screen",
+            "cmd filter_marked",
+            "screen",
+        ],
+        &dir,
+    );
+    assert!(
+        answers[2].contains("\"marked_only\":true"),
+        "фильтр в состоянии: {}",
+        answers[2]
+    );
+    let filtered = &answers[3];
+    let left_half = filtered
+        .split("---- right ----")
+        .next()
+        .expect("левая панель в экране");
+    assert!(left_half.contains("b.txt"), "{filtered}");
+    assert!(
+        !left_half.contains("alpha"),
+        "отмеченных каталогов нет — строки скрыты: {filtered}"
+    );
+    let back = &answers[5];
+    assert!(back.contains("alpha"), "фильтр снят: {back}");
 }
 
 #[test]
@@ -1495,4 +1562,35 @@ fn the_state_reports_a_file_changed_on_disk() {
         "{}",
         answers[1]
     );
+}
+
+#[test]
+fn the_command_line_is_reachable_from_the_protocol() {
+    // Командная строка в простом виде: `cmdline set` кладёт текст, `run` выполняет
+    // его в каталоге панели и открывает отчёт с выводом. Протокол обязан показать
+    // и набранное, и результат — иначе агент не отличит «выполнилось» от «молчит».
+    let dir = fixture();
+    let script = [
+        "cmdline set ls a9.txt",
+        "cmdline run",
+        "state",
+        "cmdline",
+        "quit",
+    ];
+    let answers = run(&script, &dir);
+
+    assert_eq!(answers[0], "ok", "набор в строку: {}", answers[0]);
+    // `run` открывает отчёт вопросом — это и есть «выполнилось, смотри вывод».
+    assert!(
+        answers[1].starts_with("question: Команда: ls a9.txt"),
+        "{}",
+        answers[1]
+    );
+    assert!(
+        answers[2].contains("\"prompt\":") && answers[2].contains("a9.txt"),
+        "вывод команды в отчёте: {}",
+        answers[2]
+    );
+    // Строка остаётся набранной: её видно протоколом, а не только глазами.
+    assert_eq!(answers[3], "ls a9.txt", "{}", answers[3]);
 }

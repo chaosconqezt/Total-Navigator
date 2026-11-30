@@ -20,3 +20,6 @@ pub mod view;
 /// Слой GPUI: собирается фичей `gui`, чтобы обычные тесты не тянули GPU-стек.
 #[cfg(feature = "gui")]
 pub mod gui;
+/// Отдельные окна просмотра и правки (`F3`/`F4`) — перенос первой версии.
+#[cfg(feature = "gui")]
+pub mod windows;

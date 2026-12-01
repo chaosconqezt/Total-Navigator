@@ -294,21 +294,6 @@ fn main() {
                     let _ = writeln!(out, "error: usage: quick [on|off|toggle|wait]");
                 }
             },
-            // Сетка эскизов: `grid <колонки>` задаёт раскладку, `grid` показывает
-            // её знаками — то же, что видит окно, только текстом.
-            "grid" => match rest {
-                "" => {
-                    for line in shell.grid_text(Side::Left) {
-                        let _ = writeln!(out, "{line}");
-                    }
-                }
-                other => match other.parse::<usize>() {
-                    Ok(columns) => report(&mut out, shell.set_grid_columns(columns)),
-                    Err(_) => {
-                        let _ = writeln!(out, "error: usage: grid <число колонок>");
-                    }
-                },
-            },
             // Эскизы: режим вида панели и то, что уже посчитано.
             "thumbs" => match rest {
                 "" => {

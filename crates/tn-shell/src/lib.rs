@@ -331,8 +331,6 @@ pub struct PaneSnapshot {
     pub rows: Vec<RowSnapshot>,
     /// Режим вида: в кратком окно рисует только имена (`Ctrl+F1`/`Ctrl+F2`).
     pub view: tn_core::pane::ViewMode,
-    /// Сколько ячеек в строке, если вид — сетка эскизов (`0` — список).
-    pub grid_columns: usize,
     /// «Только выделенные»: строки уже отфильтрованы моделью, флаг — для вида.
     pub marked_only: bool,
 }
@@ -2106,79 +2104,26 @@ impl Shell {
         self.window_rows
     }
 
-    /// Сетка ли панель: режим эскизов и посчитанное число колонок.
-    pub fn grid_is_active(&self, side: Side) -> bool {
-        self.pane(side).view() == tn_core::pane::ViewMode::Thumbnails
-            && self.pane(side).grid_columns() > 1
-    }
-
-    /// Сколько ячеек в строке сетки — для вьюхи и `state`.
-    pub fn set_grid_columns(&mut self, columns: usize) -> Outcome {
-        // Ноль — это список (сетки нет), верхний предел — чтобы «1000 колонок»
-        // не стали новой ошибкой раскладки: окно всё равно покажет меньше.
-        let columns = columns.min(32);
-        for side in [Side::Left, Side::Right] {
-            self.pane_mut(side).set_grid_columns(columns);
-        }
-        self.ensure_visible_all();
-        Outcome::Done
-    }
-
-    /// Привести прокрутку обеих панелей в порядок: в сетке видно `строки × колонки`.
+    /// Привести прокрутку обеих панелей в порядок.
     fn ensure_visible_all(&mut self) {
         let rows = self.window_rows;
         for side in [Side::Left, Side::Right] {
-            let columns = self.pane(side).grid_columns().max(1);
-            self.pane_mut(side).ensure_visible(rows * columns);
+            self.pane_mut(side).ensure_visible(rows);
         }
     }
 
-    /// Один шаг курсора: в сетке — по ячейкам, в списке — по строкам.
-    fn cursor_step(&mut self, side: Side, dx: isize, dy: isize) -> Outcome {
-        if self.grid_is_active(side) {
-            self.pane_mut(side).move_cursor_grid(dx, dy);
-        } else if dy != 0 {
-            // В списке `dy` — это и есть шаг, а `dx` ничего не значит:
-            // горизонтальные стрелки в списке курсор не двигают (правило TC).
+    /// Один шаг курсора в списке (`dx` в списке не двигает курсор — правило TC).
+    fn cursor_step(&mut self, side: Side, _dx: isize, dy: isize) -> Outcome {
+        if dy != 0 {
             self.pane_mut(side).move_cursor(dy);
         }
         Outcome::Done
     }
 
-    /// Страница в сетке — это видимые ряды, а не строки списка.
     fn cursor_page(&mut self, side: Side, direction: isize) -> Outcome {
-        if self.grid_is_active(side) {
-            let page = self.window_rows as isize * direction;
-            self.pane_mut(side).move_cursor_grid(0, page);
-        } else {
-            let page = self.window_rows as isize * direction;
-            self.pane_mut(side).move_cursor(page);
-        }
+        let page = self.window_rows as isize * direction;
+        self.pane_mut(side).move_cursor(page);
         Outcome::Done
-    }
-
-    /// Сетка как строки текста: ячейки в ряд, курсор помечен `>`.
-    ///
-    /// Это то же, что видит окно, только знаками: агент проверяет раскладку и
-    /// порядок, не поднимая графику.
-    pub fn grid_text(&self, side: Side) -> Vec<String> {
-        let pane = self.pane(side);
-        let columns = pane.grid_columns().max(1);
-        let cursor = pane.cursor();
-        let mut out = Vec::new();
-        let mut line = String::new();
-        for (index, entry) in pane.rows().iter().enumerate() {
-            let mark = if index == cursor { ">" } else { " " };
-            let cell = format!("{mark}[{}]", entry.display());
-            line.push_str(&cell);
-            if (index + 1) % columns == 0 {
-                out.push(std::mem::take(&mut line));
-            }
-        }
-        if !line.is_empty() {
-            out.push(line);
-        }
-        out
     }
 
     /// Сколько весит каталог, если это уже посчитано.
@@ -2336,13 +2281,6 @@ impl Shell {
         }
     }
 
-    /// Сколько ячеек в строке, если панель показывает сетку, иначе `None`.
-    fn grid_columns_of(&self, side: Side) -> Option<usize> {
-        let pane = self.pane(side);
-        let columns = pane.grid_columns();
-        (pane.view() == tn_core::pane::ViewMode::Thumbnails && columns > 1).then_some(columns)
-    }
-
     /// Колесо: прокрутить активную панель на `delta` строк (`wheel down 3`).
     /// Курсор подтягивается только если иначе уехал бы с экрана — правило TC.
     pub fn scroll(&mut self, delta: isize) -> Outcome {
@@ -2356,14 +2294,6 @@ impl Shell {
         }
         let side = self.active;
         let rows = self.window_rows;
-        // В сетке колесо едет рядами: одно «колесо вниз» — ряд ячеек, а не
-        // одна ячейка, и видно в окне `ряды × колонки` файлов.
-        let mut delta = delta;
-        let mut rows = rows;
-        if let Some(columns) = self.grid_columns_of(side) {
-            delta = delta.saturating_mul(columns as isize);
-            rows = rows.saturating_mul(columns);
-        }
         self.pane_mut(side).scroll_by(delta, rows);
         Outcome::Done
     }
@@ -3407,12 +3337,7 @@ impl Shell {
         };
         self.pane_mut(side).set_view(view);
         if view == tn_core::pane::ViewMode::Thumbnails {
-            if self.pane(side).grid_columns() == 0 {
-                self.pane_mut(side).set_grid_columns(3);
-            }
             self.sync_thumbs();
-        } else {
-            self.pane_mut(side).set_grid_columns(0);
         }
         Outcome::Done
     }
@@ -6493,7 +6418,6 @@ impl Shell {
             filter: pane.filter().to_string(),
             scroll: pane.scroll(),
             view: pane.view(),
-            grid_columns: pane.grid_columns(),
             marked_only: pane.marked_only(),
             rows: pane
                 .rows()
@@ -6660,17 +6584,13 @@ impl Shell {
             ),
         };
         let thumbs = format!(
-            "{{\"mode\":\"{}\",\"left\":\"{}\",\"right\":\"{}\",\"cached\":{},\"pending\":{},\"failed\":{},\"grid\":{{\"columns\":{},\"scroll\":{},\"cursor_col\":{},\"cursor_row\":{}}},\"labels\":[{}],\"errors\":[{}]}}",
+            "{{\"mode\":\"{}\",\"left\":\"{}\",\"right\":\"{}\",\"cached\":{},\"pending\":{},\"failed\":{},\"labels\":[{}],\"errors\":[{}]}}",
             self.pane(self.active).view().id(),
             self.pane(Side::Left).view().id(),
             self.pane(Side::Right).view().id(),
             self.thumbs.len(),
             self.thumbs_pending.len(),
             self.thumbs_failed.len(),
-            self.pane(self.active).grid_columns(),
-            self.pane(self.active).scroll(),
-            tn_core::grid::column_of(self.pane(self.active).cursor(), self.pane(self.active).grid_columns().max(1)),
-            tn_core::grid::row_of(self.pane(self.active).cursor(), self.pane(self.active).grid_columns().max(1)),
             self.thumbs_labels()
                 .iter()
                 .take(8)
@@ -9715,61 +9635,7 @@ mod tests {
         assert!(view.lines[0].contains("00 01 02 41"), "{}", view.lines[0]);
         let _ = std::fs::remove_dir_all(&dir);
     }
-    #[test]
-    fn grid_columns_make_rows_and_move_the_cursor_by_rows() {
-        // Сетка: `↓` идёт на ряд, а не на файл; `→` — на соседнюю ячейку.
-        let dir = work_dir("grid-rows");
-        for name in ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"] {
-            std::fs::write(dir.join(name), name).expect("файл");
-        }
-        let mut shell = Shell::new(&dir).expect("оболочка");
-        shell.settle_scans();
-        shell.dispatch(Command::ViewThumbnails);
-        assert!(matches!(shell.set_grid_columns(3), Outcome::Done));
-        assert_eq!(shell.pane(Side::Left).grid_columns(), 3);
-        // Имя столбца и строки в `state` — то же, что видит человек.
-        let state = shell.state_json();
-        assert!(state.contains("\"grid\":{\"columns\":3"), "{state}");
 
-        shell.pane_mut(Side::Left).set_cursor(0);
-        assert!(matches!(shell.dispatch(Command::CursorDown), Outcome::Done));
-        assert_eq!(shell.pane(Side::Left).cursor(), 3, "через ряд: тот же столбец");
-        assert!(matches!(shell.dispatch(Command::CursorRight), Outcome::Done));
-        assert_eq!(shell.pane(Side::Left).cursor(), 4, "соседняя ячейка");
-
-        // Сетка знаками: по три клетки в строке, курсор — `>`.
-        let lines = shell.grid_text(Side::Left);
-        assert_eq!(lines.len(), 2, "{lines:?}");
-        assert!(lines[0].contains("[..] [a.txt] [b.txt]"), "{:?}", lines[0]);
-        assert!(lines[1].contains(">[d.txt]"), "{:?}", lines[1]);
-
-        // Одна колонка снова список: `↓` — на файл вниз.
-        shell.set_grid_columns(1);
-        assert_eq!(shell.pane(Side::Left).cursor(), 4);
-        shell.dispatch(Command::CursorDown);
-        assert_eq!(shell.pane(Side::Left).cursor(), 5, "список: шаг 1");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn grid_wheel_scrolls_whole_rows_and_the_cursor_follows() {
-        let dir = work_dir("grid-wheel");
-        for index in 0..12 {
-            std::fs::write(dir.join(format!("f{index:02}.txt")), "x").expect("файл");
-        }
-        let mut shell = Shell::new(&dir).expect("оболочка");
-        shell.settle_scans();
-        shell.dispatch(Command::ViewThumbnails);
-        shell.set_grid_columns(4);
-        shell.set_window_rows(2);
-        shell.ensure_visible_all();
-        // Одно «колесо вниз» в сетке — ряд: прокрутка кратна колонкам.
-        assert!(matches!(shell.scroll(1), Outcome::Done));
-        let scroll = shell.pane(Side::Left).scroll();
-        assert_eq!(scroll, 4, "ряд из четырёх ячеек");
-        assert_eq!(shell.pane(Side::Left).cursor(), 4, "курсор подтянулся");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
     #[test]
     fn history_menu_thins_the_list_and_keeps_the_journal_whole() {
         // `Alt+↓` — список мест, `Alt+Shift+↓` — журнал без прореживания.

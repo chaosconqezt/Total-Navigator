@@ -58,9 +58,6 @@ pub struct Pane {
     /// Цель курсора из поиска (`Alt+F7`): файл, на который надо встать. Список
     /// приходит из потока чтения, поэтому цель ждёт сборки строк.
     focus: Option<PathBuf>,
-    /// Сколько ячеек в строке сетки эскизов. `0` — сетки нет, обычный список:
-    /// ширину окна знает вьюха, поэтому колонок в модели по умолчанию нет.
-    grid_columns: usize,
     /// Пройденные каталоги; `history_index` — где мы сейчас. Вперёд от индекса
     /// всегда либо пусто, либо отбрасывается при новом переходе.
     history: Vec<PathBuf>,
@@ -96,7 +93,6 @@ impl Pane {
             view: ViewMode::Detailed,
             marked_only: false,
             focus: None,
-            grid_columns: 0,
             history_index: 0,
             marks: HashSet::new(),
             mark_anchor: None,
@@ -292,10 +288,6 @@ impl Pane {
             self.scroll = 0;
             return;
         }
-        if self.grid_columns > 1 {
-            self.ensure_visible_grid(visible);
-            return;
-        }
         let visible = visible.max(1).min(rows);
         if self.cursor < self.scroll {
             self.scroll = self.cursor;
@@ -304,26 +296,6 @@ impl Pane {
         }
         let last_top = rows - visible;
         self.scroll = self.scroll.min(last_top);
-    }
-
-    /// Прокрутка сетки: целыми строками, но курсор всегда виден.
-    ///
-    /// `visible` приходит как число видимых **ячеек** (`строки × колонки`),
-    /// поэтому переводим его в строки сетки. Окно не может начаться с середины
-    /// строки: иначе первый ряд ячеек был бы обрезан.
-    fn ensure_visible_grid(&mut self, visible: usize) {
-        let columns = self.grid_columns;
-        let rows = self.rows.len();
-        let visible_rows = (visible.max(1) / columns).max(1);
-        let cursor_row = self.cursor / columns;
-        let mut first_row = self.scroll / columns;
-        first_row = first_row.min(cursor_row);
-        if cursor_row >= first_row + visible_rows {
-            first_row = cursor_row + 1 - visible_rows;
-        }
-        let last_first = rows.saturating_sub(1) / columns;
-        let last_first = last_first.saturating_sub(visible_rows.saturating_sub(1));
-        self.scroll = first_row.min(last_first) * columns;
     }
 
     /// Сбросить диапазон `Shift+↑/↓`: якорь и снимок отметок.
@@ -367,30 +339,6 @@ impl Pane {
             self.cursor = row.min(self.rows.len() - 1);
         }
         self.clear_range();
-    }
-
-    /// Сколько ячеек в строке, если панель показывает сетку (`0` — список).
-    pub fn grid_columns(&self) -> usize {
-        self.grid_columns
-    }
-
-    /// Задать сетку: `0` — список, `n` — `n` ячеек в строке.
-    ///
-    /// Курсор не переезжает: сетка меняет способ показа, а не выбор файла.
-    pub fn set_grid_columns(&mut self, columns: usize) {
-        self.grid_columns = columns;
-    }
-
-    /// Движение в сетке: стрелки идут по ячейкам, а не по строкам.
-    ///
-    /// Правила — в `tn_core::grid::step`: одна дверь для окна и для протокола,
-    /// иначе «вниз» в окне и в `tn-tui` увело бы в разные места.
-    pub fn move_cursor_grid(&mut self, dx: isize, dy: isize) {
-        let columns = self.grid_columns.max(1);
-        self.cursor = crate::grid::step(self.cursor, dx, dy, columns, self.rows.len());
-        self.clear_range();
-        // Прокрутку приводит в порядок вызывающий: у него есть число видимых
-        // строк (`Shell::dispatch`), а у панели его нет.
     }
 
     pub fn set_cursor_to_path(&mut self, path: &Path) {

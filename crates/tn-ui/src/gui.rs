@@ -27,10 +27,6 @@ use crate::view::{Pane, Row, pane_of};
 /// строки тем же числом, что и отрисовка.
 const ROW_HEIGHT: f32 = 20.0;
 
-/// Высота ячейки сетки: квадрат эскиза/иконки 128×128 и строка имени под ним.
-const GRID_CELL_HEIGHT: f32 = 160.0;
-/// Сторона квадрата эскиза/иконки в сетке.
-const GRID_THUMB: f32 = 128.0;
 /// Кегль окна. Один на всё окно: меню, панели, статус, диалоги — всё одним
 /// размером. 13 px — на пункт меньше предыдущего шага (14) и на три меньше
 /// базового 16: пользователь дважды просил мельче.
@@ -251,75 +247,6 @@ fn row_element(
             );
     }
     row_div.into_any_element()
-}
-
-/// Ячейка сетки эскизов: миниатюра сверху, имя под ней.
-///
-/// Клик по ячейке вешает сама панель: номер файла знает ячейка, а
-/// `click_at` — только `Shell`. Поэтому попадание в сетке считается не по
-/// координате мыши, а по самой ячейке, под которую пришёлся клик.
-fn cell_element(
-    palette: Palette,
-    row: &Row,
-    active: bool,
-    id: String,
-) -> gpui_kit::Stateful<gpui_kit::Div> {
-    let text = row_text_color(palette, row);
-    let mut cell = div()
-        .id(id.clone())
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_w(px(0.))
-        .h(px(GRID_CELL_HEIGHT))
-        .items_center()
-        .gap_1()
-        .cursor_pointer();
-    if row.style.background == Background::Cursor {
-        let bg = if active {
-            fade(palette.accent, CURSOR_FILL)
-        } else {
-            fade(palette.text, CURSOR_FILL_IDLE)
-        };
-        cell = cell.bg(bg);
-    } else {
-        let hover = fade(palette.text, HOVER_TEXT);
-        cell = cell.hover(move |this| this.bg(hover));
-    }
-    // Место под миниатюру есть всегда: без него имена прыгали бы по высоте,
-    // когда эскиз ещё не посчитан (`thumbs wait` в протоколе).
-    let picture = if row.thumb.is_some() && row.kind == tn_core::entry::EntryKind::File {
-        img(std::path::Path::new(&row.path))
-            .id(SharedString::from(format!("grid-{id}")))
-            .flex_none()
-            .w(px(GRID_THUMB))
-            .h(px(GRID_THUMB))
-            .object_fit(ObjectFit::ScaleDown)
-            .into_any_element()
-    } else {
-        let (icon, icon_color) = entry_icon(row.kind, palette, row.style.dim);
-        div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .w(px(GRID_THUMB))
-            .h(px(GRID_THUMB))
-            .text_color(icon_color)
-            .child(Icon::new(icon).w(px(64.)).h(px(64.)))
-            .into_any_element()
-    };
-    cell.child(picture)
-        .child(
-            div()
-                .flex_none()
-                .w_full()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_center()
-                .text_color(text)
-                .child(row.name.clone()),
-        )
 }
 
 /// Заголовок панели: путь, сводка, признак активности.
@@ -874,76 +801,22 @@ fn menu_panel(
         cx: &mut Context<Self>,
     ) -> gpui_kit::Div {
         let model = pane_of(&self.shell.snapshot(side));
-        // Сетка показывает в окне не `rows_visible` строк, а `rows_visible`
-        // рядов по `columns` ячеек — то же число, что знает панель.
-        let grid_columns = model.grid_columns;
-        let grid = model.thumbnails && grid_columns > 1;
-        let visible = if grid {
-            rows_visible.saturating_mul(grid_columns)
-        } else {
-            rows_visible
-        };
-        let window = model.window(visible);
+        let window = model.window(rows_visible);
         let first_visible = window.start;
 
         let mut rows: Vec<gpui_kit::AnyElement> = Vec::new();
-        let mut offset = 0;
-        while offset < window.len() {
+        for offset in 0..window.len() {
             // Идентификатор — по индексу файла в каталоге, а не по месту на
             // экране: иначе ховер «переезжает» на соседнюю строку при прокрутке.
             let file = first_visible + offset;
-            if !grid {
-                rows.push(row_element(
-                    palette,
-                    &model.rows[window.start + offset],
-                    model.active,
-                    model.brief,
-                    model.thumbnails,
-                    format!("{side:?}-row-{file}"),
-                ));
-                offset += 1;
-                continue;
-            }
-            // Ряд сетки: ровно `columns` мест, последний ряд добит пустыми
-            // клетками — иначе имена последнего ряда «поехали» бы влево.
-            let mut line = div()
-                .flex()
-                .flex_row()
-                .w_full()
-                .flex_none()
-                .h(px(GRID_CELL_HEIGHT));
-            for column in 0..grid_columns {
-                let shot = offset + column;
-                let place = first_visible + shot;
-                if shot >= window.len() {
-                    line = line.child(div().flex_1().min_w(px(0.)).h(px(GRID_CELL_HEIGHT)));
-                    continue;
-                }
-                let cell = cell_element(
-                    palette,
-                    &model.rows[window.start + shot],
-                    model.active,
-                    format!("{side:?}-cell-{place}"),
-                );
-                // Клик по ячейке — та же дорога, что по строке: сначала панель
-                // становится активной, потом курсор/отметка по модификаторам.
-                let cell = cell.on_mouse_down(
-                    gpui_kit::MouseButton::Left,
-                    cx.listener(move |this: &mut Self, event: &gpui_kit::MouseDownEvent, _window, cx| {
-                        let (outcome, _) = click_row_with_modifiers(
-                            &mut this.shell,
-                            side,
-                            place + 1,
-                            event.modifiers,
-                        );
-                        this.status = status_text(&outcome);
-                        cx.notify();
-                    }),
-                );
-                line = line.child(cell);
-                offset += 1;
-            }
-            rows.push(line.into_any_element());
+            rows.push(row_element(
+                palette,
+                &model.rows[window.start + offset],
+                model.active,
+                model.brief,
+                model.thumbnails,
+                format!("{side:?}-row-{file}"),
+            ));
         }
         if model.rows.is_empty() {
             // Пустой каталог — это факт, а не пустое место: без строки человек
@@ -965,7 +838,6 @@ fn menu_panel(
         let top = std::rc::Rc::clone(&self.list_top[index]);
         let list_top = std::rc::Rc::clone(&self.list_top[index]);
         let total = model.rows.len();
-        let grid_clicks = grid;
 
         div()
             .flex()
@@ -976,11 +848,6 @@ fn menu_panel(
             .on_mouse_down(
                 gpui_kit::MouseButton::Left,
                 cx.listener(move |this: &mut Self, event: &gpui_kit::MouseDownEvent, _w, cx| {
-                    // В сетке попадание считают сами ячейки: арифметика по
-                    // высоте строки к рядам ячеек не относится.
-                    if grid_clicks {
-                        return;
-                    }
                     if this.shell.active() != side {
                         this.shell.dispatch_switch(side);
                     }

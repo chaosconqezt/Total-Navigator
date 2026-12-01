@@ -1036,24 +1036,5 @@ quit
 ')
 expect 'картинка в F3 видна в состоянии' '"image":"PNG 200×100"' "$out"
 
-# Сетка эскизов: `grid <n>` — ряды по n ячеек, `↓` идёт на ряд, колесо — рядами.
-out=$(tn 'cmd view_thumbnails
-grid 3
-grid
-key down
-grid
-state
-quit
-')
-expect 'сетка: три ячейки в строке' '[banana.txt] [tall.png]' "$out"
-expect 'сетка: стрелка вниз ведёт на ряд' '>[apple.txt]' "$out"
-expect 'сетка видна в состоянии' '"grid":{"columns":3' "$out"
-out=$(tn 'grid 3
-grid 0
-state
-quit
-')
-expect 'нуль колонок — снова список' '"grid":{"columns":0' "$out"
-
 printf '\nитог: %s ок, %s провалов\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

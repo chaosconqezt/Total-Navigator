@@ -279,7 +279,7 @@ pub const SECTIONS: &[MenuSection] = &[
     },
     MenuSection {
         id: "own",
-        title: "Наше",
+        title: "Custom",
         // Раздел для того, чего в TC нет вовсе (round 56). Пользователь: «сделай
         // что-то под наши уникальные пункты, назови как хочешь — на тестировании
         // я сразу вижу своё». Поэтому у наших команд одно место, а не отстойник.
@@ -575,7 +575,7 @@ pub fn title(command: Command) -> &'static str {
         Command::MenuTabs => "Меню «Вкладки»",
         Command::MenuConfig => "Меню «Конфигурация»",
         Command::MenuTools => "Меню «Инструменты»",
-        Command::MenuOwn => "Меню «Наше»",
+        Command::MenuOwn => "Меню «Custom»",
         Command::MenuHelp => "Меню «Справка»",
         Command::ContextMenu => "Показать контекстное меню",
         Command::MenuClose => "Закрыть меню",
@@ -912,7 +912,7 @@ mod tests {
             .find(|section| section.id == "own")
             .expect("раздел «Наше» есть");
         assert!(!RIGHT_SECTIONS.contains(&own.id), "«Наше» стоит слева");
-        assert_eq!(own.title, "Наше");
+        assert_eq!(own.title, "Custom");
     }
 
     #[test]

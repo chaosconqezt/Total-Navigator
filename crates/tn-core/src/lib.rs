@@ -13,7 +13,6 @@ pub mod dialog;
 pub mod edit;
 pub mod entry;
 pub mod filter;
-pub mod grid;
 pub mod highlight;
 pub mod json;
 pub mod indent;

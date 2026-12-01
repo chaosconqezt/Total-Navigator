@@ -35,8 +35,6 @@ pub struct Pane {
     pub brief: bool,
     /// Эскизы (`Ctrl+Shift+F1`): строки рисуются с миниатюрой.
     pub thumbnails: bool,
-    /// Сетка: сколько ячеек в строке (`0` — список с миниатюрой в строке).
-    pub grid_columns: usize,
     /// «Только выделенные» — подпись в шапке панели.
     pub marked_only: bool,
     /// Верхняя видимая строка: её ведёт колесо (`tn-shell::scroll`), не вьюха.
@@ -108,7 +106,6 @@ pub fn pane_of(snapshot: &PaneSnapshot) -> Pane {
         active: snapshot.active,
         brief: snapshot.view == tn_core::pane::ViewMode::Brief,
         thumbnails: snapshot.view == tn_core::pane::ViewMode::Thumbnails,
-        grid_columns: snapshot.grid_columns,
         marked_only: snapshot.marked_only,
         scroll: snapshot.scroll,
         rows: snapshot.rows.iter().map(row_of).collect(),
@@ -178,7 +175,6 @@ mod tests {
             scroll: 0,
             rows,
             view: tn_core::pane::ViewMode::Detailed,
-            grid_columns: 0,
             marked_only: false,
         }
     }

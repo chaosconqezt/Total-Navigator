@@ -60,15 +60,14 @@ fn scroll_bar(
     let total = total.max(1);
     let visible = visible.clamp(1, total);
     let track = track_height.max(1.0);
-    let thumb_height = (track * visible as f32 / total as f32)
-        .clamp(24.0_f32.min(track), track);
+    let thumb_height = (track * visible as f32 / total as f32).clamp(24.0_f32.min(track), track);
     let travel = (track - thumb_height).max(0.0);
     let last = total.saturating_sub(visible).max(1);
     let thumb_top = travel * (scroll.min(last) as f32 / last as f32);
     div()
         .flex_none()
         .relative()
-        .w(px(10.))
+        .w(px(SCROLLBAR_WIDTH))
         .h_full()
         .overflow_hidden()
         .bg(fade(palette.border, 0.5))
@@ -224,12 +223,12 @@ fn chrome_toggle(palette: Palette, text: &str, active: bool) -> gpui_kit::Div {
 }
 
 /// Кликабельная команда шапки (`F2`, `Esc`): тот же ритм, что у переключателя.
+/// Цвет наследуется от полосы: в шапке это текст, в баннере — предупреждение.
 fn chrome_action(palette: Palette, text: &str) -> gpui_kit::Div {
     div()
         .flex_none()
         .cursor_pointer()
         .px_2()
-        .text_color(palette.text)
         .hover(move |this| this.bg(fade(palette.text, CHROME_HOVER)))
         .child(text.to_string())
 }
@@ -280,11 +279,7 @@ fn status_bar(palette: Palette) -> gpui_kit::Div {
 /// Строка текста с кареткой: знак под кареткой (или пробел в конце строки)
 /// рисуется плашкой. Вставленный в текст `▏` сдвигал бы всю строку на символ,
 /// а плашка двигает только фон.
-fn editor_line_text(
-    palette: Palette,
-    text: &str,
-    caret: Option<usize>,
-) -> gpui_kit::Div {
+fn editor_line_text(palette: Palette, text: &str, caret: Option<usize>) -> gpui_kit::Div {
     let Some(index) = caret else {
         return div().child(text.to_string());
     };
@@ -333,7 +328,7 @@ pub struct ViewerWindow {
     root: gpui_kit::Entity<NavigatorRoot>,
     focus: FocusHandle,
     /// Шаг зума и перенос строк — состояние окна, а не модели: это вид, а не файл.
-    zoom: u16,
+    zoom: Zoom,
     wrap: bool,
     /// Смена модели (поиск, прокрутка из другого окна, вотчер) обязана дойти до
     /// этого окна: чтение `Entity` в `render` само подписки не создаёт.
@@ -366,7 +361,7 @@ impl ViewerWindow {
         Self {
             root,
             focus,
-            zoom: ZOOM_DEFAULT,
+            zoom: Zoom::DEFAULT,
             wrap: false,
             _root_changes: root_changes,
         }
@@ -374,12 +369,7 @@ impl ViewerWindow {
 
     /// Зум текста: только строки, шапка и статус остаются одного кегля.
     fn zoom_by(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let index = ZOOM_STEPS
-            .iter()
-            .position(|step| *step == self.zoom)
-            .unwrap_or(1) as isize;
-        let next = (index + delta).clamp(0, ZOOM_STEPS.len() as isize - 1) as usize;
-        self.zoom = ZOOM_STEPS[next];
+        self.zoom.step(delta);
         cx.notify();
     }
 
@@ -402,7 +392,7 @@ impl ViewerWindow {
             Some("ctrl-=") | Some("ctrl-shift-=") | Some("ctrl-+") => self.zoom_by(1, cx),
             Some("ctrl--") => self.zoom_by(-1, cx),
             Some("ctrl-0") => {
-                self.zoom = ZOOM_DEFAULT;
+                self.zoom.reset();
                 cx.notify();
             }
             Some("alt-z") => self.wrap_toggle(cx),
@@ -436,9 +426,12 @@ impl Render for ViewerWindow {
         // Моноширинный шрифт — требование пользователя: имена строк и текст
         // столбиком, как в первой версии. Размер шапки не наследуется от текста.
         let (mono, base) = mono_font(cx);
-        let text_size = px(base * f32::from(self.zoom) / 100.0);
+        // Баннер внешней правки — третья полоса: без её вычета последняя
+        // строка файла пряталась бы под баннером.
+        let external = self.root.read(cx).shell().viewer_external_change();
+        let text_size = px(base * self.zoom.scale());
         let row_height = px(line_height(self.zoom));
-        let rows_visible = text_rows(window, self.zoom);
+        let rows_visible = text_rows(window, self.zoom, external);
         // `render` не обновляет модель: высоту окна отдаём отложенным эффектом.
         // Иначе `set_viewer_rows` входит в `NavigatorRoot` прямо из кадра.
         if self.root.read(cx).shell().viewer_capacity() != rows_visible {
@@ -503,12 +496,10 @@ impl Render for ViewerWindow {
         // ANSI первой версии: кнопка есть только там, где в файле есть цвета.
         let ansi = shell.viewer_ansi_enabled();
         let has_ansi = shell.viewer_has_ansi();
-        let external = shell.viewer_external_change();
         let raw_key = shell
             .shortcut_label(Command::ToggleViewerRaw)
             .unwrap_or_default();
         let wrap = self.wrap;
-        let caption = format!("{} %", self.zoom);
         let track_height = line_height(self.zoom) * rows_visible as f32;
         let markdown_mode = markdown.is_some();
         let position_text = if markdown_mode {
@@ -542,13 +533,12 @@ impl Render for ViewerWindow {
             // В рендере Markdown листает сам `TextView`, модель не двигаем.
             .on_scroll(
                 cx.listener(|this, event: &gpui_kit::ScrollEvent, _window, cx| {
-                    let rows = wheel_rows(event);
-                    if rows == 0 {
+                    if let Some(delta) = wheel_zoom(event) {
+                        this.zoom_by(delta, cx);
                         return;
                     }
-                    if event.modifiers.control {
-                        // Колесо вверх — крупнее: `wheel_rows` уже перевернул знак.
-                        this.zoom_by(if rows < 0 { 1 } else { -1 }, cx);
+                    let rows = wheel_rows(event);
+                    if rows == 0 {
                         return;
                     }
                     let rows_are_ours = {
@@ -568,89 +558,37 @@ impl Render for ViewerWindow {
             )
             // Шапка: название, режим, зум и кнопки — как в первой версии.
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .h(px(BAR_HEIGHT))
-                    .px_2()
-                    .bg(palette.panel)
-                    .border_b_1()
-                    .border_color(palette.border)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(palette.text_muted)
-                            .child(mode),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(palette.text_muted)
-                            .child(caption),
-                    )
+                chrome_bar(palette)
+                    .child(chrome_title(palette, title, false))
+                    .child(chrome_muted(palette, mode))
+                    .child(zoom_badge(palette, self.zoom))
                     // Разметка ↔ исходник: только у `.md`, подпись — из общего
                     // реестра, цвет говорит, какой режим включён сейчас.
                     .children(has_markup.then(|| {
-                        div()
-                            .flex_none()
-                            .cursor_pointer()
-                            .px_2()
-                            .text_color(if raw {
-                                palette.folder
-                            } else {
-                                palette.text_muted
-                            })
-                            .child(tn_core::menu::bottom_title(Command::ToggleViewerRaw))
-                            .on_mouse_down(
-                                gpui_kit::MouseButton::Left,
-                                cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
-                                    this.root.update(cx, |root, cx| {
-                                        root.viewer_toggle_raw();
-                                        cx.notify();
-                                    });
+                        chrome_toggle(
+                            palette,
+                            tn_core::menu::bottom_title(Command::ToggleViewerRaw),
+                            raw,
+                        )
+                        .on_mouse_down(
+                            gpui_kit::MouseButton::Left,
+                            cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
+                                this.root.update(cx, |root, cx| {
+                                    root.viewer_toggle_raw();
                                     cx.notify();
-                                }),
-                            )
+                                });
+                                cx.notify();
+                            }),
+                        )
                     }))
-                    .child(
-                        div()
-                            .flex_none()
-                            .cursor_pointer()
-                            .px_2()
-                            .text_color(if self.wrap {
-                                palette.folder
-                            } else {
-                                palette.text_muted
-                            })
-                            .child("перенос")
-                            .on_mouse_down(
-                                gpui_kit::MouseButton::Left,
-                                cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
-                                    this.wrap_toggle(cx);
-                                }),
-                            ),
-                    )
+                    .child(chrome_toggle(palette, "перенос", self.wrap).on_mouse_down(
+                        gpui_kit::MouseButton::Left,
+                        cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
+                            this.wrap_toggle(cx);
+                        }),
+                    ))
                     .children(has_ansi.then(|| {
-                        div()
-                            .flex_none()
-                            .cursor_pointer()
-                            .px_2()
-                            .text_color(if ansi {
-                                palette.folder
-                            } else {
-                                palette.text_muted
-                            })
-                            .child(if ansi { "ANSI" } else { "без ANSI" })
+                        chrome_toggle(palette, if ansi { "ANSI" } else { "без ANSI" }, ansi)
                             .on_mouse_down(
                                 gpui_kit::MouseButton::Left,
                                 cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
@@ -662,148 +600,121 @@ impl Render for ViewerWindow {
                                 }),
                             )
                     }))
-                    .child(
-                        div()
-                            .flex_none()
-                            .cursor_pointer()
-                            .px_2()
-                            .child("Esc")
-                            .on_mouse_down(
-                                gpui_kit::MouseButton::Left,
-                                cx.listener(|this, _: &gpui_kit::MouseDownEvent, window, cx| {
-                                    this.root.update(cx, |root, cx| {
-                                        root.send_key("escape");
-                                        cx.notify();
-                                    });
-                                    window.remove_window();
-                                }),
-                            ),
-                    ),
+                    .child(chrome_action(palette, "Esc").on_mouse_down(
+                        gpui_kit::MouseButton::Left,
+                        cx.listener(|this, _: &gpui_kit::MouseDownEvent, window, cx| {
+                            // Кнопка и клавиша идут одним путём: окно убираем
+                            // только если модель действительно закрыла просмотр.
+                            let closed = this.root.update(cx, |root, cx| {
+                                root.send_key("escape");
+                                cx.notify();
+                                root.shell().viewer().is_none()
+                            });
+                            if closed {
+                                window.remove_window();
+                            }
+                        }),
+                    )),
             )
             // Файл изменили снаружи: показываем это до `F5`, а не после.
             .children(external.then(|| {
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .h(px(BAR_HEIGHT))
-                    .px_2()
-                    .bg(fade(palette.warning, 0.16))
-                    .text_color(palette.warning)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .child("файл изменён снаружи"),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .cursor_pointer()
-                            .px_2()
-                            .child("Перечитать (F5)")
-                            .on_mouse_down(
-                                gpui_kit::MouseButton::Left,
-                                cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
-                                    this.root.update(cx, |root, cx| {
-                                        root.viewer_reload();
-                                        cx.notify();
-                                    });
-                                    cx.notify();
-                                }),
-                            ),
-                    )
+                external_banner(palette).child(
+                    chrome_action(palette, "Перечитать (F5)").on_mouse_down(
+                        gpui_kit::MouseButton::Left,
+                        cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
+                            this.root.update(cx, |root, cx| {
+                                root.viewer_reload();
+                                cx.notify();
+                            });
+                            cx.notify();
+                        }),
+                    ),
+                )
             }))
             // Рендер Markdown — один прокручиваемый документ без колонки номеров.
             // Исходник и обычный текст — окно строк модели с номерами и полосой.
             // У картинки текстового тела нет: она занимает окно целиком.
             .children(image.is_none().then(|| {
                 if let Some((path, source)) = markdown {
-                div()
-                    .id(SharedString::from(format!(
-                        "viewer-markdown-{}",
-                        path.display()
-                    )))
-                    .flex_1()
-                    .min_h(px(0.))
-                    .w_full()
-                    .overflow_y_scrollbar()
-                    .px_6()
-                    .py_4()
-                    .child(
-                        TextView::markdown(
-                            SharedString::from(format!(
-                                "viewer-document-{}",
-                                path.display()
-                            )),
-                            source,
+                    div()
+                        .id(SharedString::from(format!(
+                            "viewer-markdown-{}",
+                            path.display()
+                        )))
+                        .flex_1()
+                        .min_h(px(0.))
+                        .w_full()
+                        .overflow_y_scrollbar()
+                        .px_6()
+                        .py_4()
+                        .child(
+                            TextView::markdown(
+                                SharedString::from(format!("viewer-document-{}", path.display())),
+                                source,
+                            )
+                            .text_size(text_size)
+                            .text_color(palette.text),
                         )
-                        .text_size(text_size)
-                        .text_color(palette.text),
-                    )
-                    .into_any_element()
-            } else {
-                let mut text_column = div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .overflow_hidden()
-                    .font_family(mono)
-                    .text_size(text_size)
-                    .line_height(row_height);
-                text_column = text_column.children(rows.iter().map(move |row| {
-                    let matched = hit.is_some_and(|line| row.number.trim() == line.to_string());
-                    let color = class_color(palette, row.class).unwrap_or(palette.text);
-                    let mut line = div().flex().flex_row().w_full().px_2();
-                    if wrap {
-                        // Перенос: высота строки свободная, иначе вторая
-                        // половина логической строки обрезалась бы.
-                        line = line.items_start().py_1();
-                    } else {
-                        line = line.h(row_height).items_center();
-                    }
-                    if matched {
-                        line = line.bg(fade(palette.accent, 0.7));
-                    }
-                    let body = div()
+                        .into_any_element()
+                } else {
+                    let mut text_column = div()
+                        .flex()
+                        .flex_col()
                         .flex_1()
                         .min_w(px(0.))
                         .overflow_hidden()
-                        .when(wrap, |this| this.whitespace_normal())
-                        .when(!wrap, |this| this.whitespace_nowrap())
-                        .text_color(color)
-                        // Цвета файла: модель отдаёт строку как есть, а куски
-                        // и оттенки раскладывает окно. Без этого
-                        // `Ctrl+Shift+A` показывал бы сырые `\x1b[31m`.
-                        .child(ansi_line(palette, &row.text, wrap));
-                    line.child(
-                        div()
-                            .w(px(64.))
-                            .flex_shrink_0()
-                            .text_color(palette.text_muted)
-                            .child(row.number.clone()),
-                    )
-                    .child(body)
-                }));
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .w_full()
-                    .child(text_column)
-                    .child(scroll_bar(
-                        palette,
-                        line_count,
-                        rows_visible,
-                        scroll,
-                        track_height,
-                    ))
-                    .into_any_element()
+                        .font_family(mono)
+                        .text_size(text_size)
+                        .line_height(row_height);
+                    text_column = text_column.children(rows.iter().map(move |row| {
+                        let matched = hit.is_some_and(|line| row.number.trim() == line.to_string());
+                        let color = class_color(palette, row.class).unwrap_or(palette.text);
+                        let mut line = div().flex().flex_row().w_full().px_2();
+                        if wrap {
+                            // Перенос: высота строки свободная, иначе вторая
+                            // половина логической строки обрезалась бы.
+                            line = line.items_start().py_1();
+                        } else {
+                            line = line.h(row_height).items_center();
+                        }
+                        if matched {
+                            line = line.bg(fade(palette.accent, 0.7));
+                        }
+                        let body = div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .when(wrap, |this| this.whitespace_normal())
+                            .when(!wrap, |this| this.whitespace_nowrap())
+                            .text_color(color)
+                            // Цвета файла: модель отдаёт строку как есть, а куски
+                            // и оттенки раскладывает окно. Без этого
+                            // `Ctrl+Shift+A` показывал бы сырые `\x1b[31m`.
+                            .child(ansi_line(palette, &row.text, wrap));
+                        line.child(
+                            div()
+                                .w(px(GUTTER_WIDTH))
+                                .flex_shrink_0()
+                                .text_color(palette.text_muted)
+                                .child(row.number.clone()),
+                        )
+                        .child(body)
+                    }));
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .w_full()
+                        .child(text_column)
+                        .child(scroll_bar(
+                            palette,
+                            line_count,
+                            rows_visible,
+                            scroll,
+                            track_height,
+                        ))
+                        .into_any_element()
                 }
             }))
             // Картинка: файл целиком, вписанный в окно; подпись — формат и размеры
@@ -832,23 +743,15 @@ impl Render for ViewerWindow {
                                     .into_any_element()
                             }),
                     )
-                    .child(div().flex_none().text_color(palette.text_muted).child(caption))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(palette.text_muted)
+                            .child(caption),
+                    )
             }))
             // Нижняя строка: где мы в файле.
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .h(px(BAR_HEIGHT))
-                    .px_2()
-                    .border_t_1()
-                    .border_color(palette.border)
-                    .text_color(fade(palette.text_muted, DIM_OPACITY))
-                    .child(position_text)
-                    .child(hint),
-            )
+            .child(status_bar(palette).child(position_text).child(hint))
     }
 }
 
@@ -858,7 +761,7 @@ impl Render for ViewerWindow {
 pub struct EditorWindow {
     root: gpui_kit::Entity<NavigatorRoot>,
     focus: FocusHandle,
-    zoom: u16,
+    zoom: Zoom,
     /// Проверка, внешняя правка и курсор меняются в модели — окно обязано
     /// услышать это, а не ждать следующего нажатия.
     _root_changes: gpui_kit::Subscription,
@@ -898,18 +801,31 @@ impl EditorWindow {
         Self {
             root,
             focus,
-            zoom: ZOOM_DEFAULT,
+            zoom: Zoom::DEFAULT,
             _root_changes: root_changes,
         }
     }
 
     fn zoom_by(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let index = ZOOM_STEPS
-            .iter()
-            .position(|step| *step == self.zoom)
-            .unwrap_or(1) as isize;
-        let next = (index + delta).clamp(0, ZOOM_STEPS.len() as isize - 1) as usize;
-        self.zoom = ZOOM_STEPS[next];
+        self.zoom.step(delta);
+        cx.notify();
+    }
+
+    /// Клик в тексте: колонку считаем по ширине моноширинного знака, модель
+    /// подрезает её по длине строки. Строка и сдвиг — те, что нарисованы.
+    fn click_text(
+        &mut self,
+        row: usize,
+        x: f32,
+        h_offset: usize,
+        char_width: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let column = ((x - GUTTER_WIDTH - 8.0).max(0.0) / char_width).floor() as usize + h_offset;
+        self.root.update(cx, |root, cx| {
+            root.editor_set_cursor(row, column);
+            cx.notify();
+        });
         cx.notify();
     }
 
@@ -925,7 +841,7 @@ impl EditorWindow {
             Some("ctrl-=") | Some("ctrl-shift-=") | Some("ctrl-+") => self.zoom_by(1, cx),
             Some("ctrl--") => self.zoom_by(-1, cx),
             Some("ctrl-0") => {
-                self.zoom = ZOOM_DEFAULT;
+                self.zoom.reset();
                 cx.notify();
             }
             _ => {
@@ -954,9 +870,12 @@ impl Render for EditorWindow {
         }
         let palette = gpui_kit_theme::active_palette(cx);
         let (mono, base) = mono_font(cx);
-        let text_size = px(base * f32::from(self.zoom) / 100.0);
+        // Баннер — третья полоса, как в просмотре: строки считаются без него,
+        // иначе последняя строка уезжала бы под баннер.
+        let external = self.root.read(cx).shell().editor_external_change();
+        let text_size = px(base * self.zoom.scale());
         let row_height = px(line_height(self.zoom));
-        let rows_visible = text_rows(window, self.zoom);
+        let rows_visible = text_rows(window, self.zoom, external);
         // Как и в просмотре: высота окна применяется отложенно, а не из кадра.
         if self.root.read(cx).shell().viewer_capacity() != rows_visible {
             let root = self.root.clone();
@@ -970,6 +889,9 @@ impl Render for EditorWindow {
             });
         }
 
+        // Палитру собираем до чтения модели: её элементы держат слушателей, а
+        // `root.read` ниже занимает `cx` до конца кадра.
+        let colors = color_strip(&self.root, palette, cx);
         let root = self.root.read(cx);
         let shell = root.shell();
         let title = shell.editor_title().unwrap_or_else(|| "правка".to_string());
@@ -994,7 +916,6 @@ impl Render for EditorWindow {
             .map(|editor| editor.line_ending().label())
             .unwrap_or("—");
         let read_only = shell.editor_read_only();
-        let external = shell.editor_external_change();
         let (cursor_row, cursor_col, dirty, total) = match shell.editor() {
             Some(editor) => {
                 let (row, col) = editor.cursor();
@@ -1002,6 +923,19 @@ impl Render for EditorWindow {
             }
             None => (0, 0, false, 0),
         };
+        // Горизонтальный сдвиг за кареткой: строки сдвигаются на одинаковое
+        // число знаков, иначе конец длинной строки уходил бы за край вслепую.
+        let char_width = base * self.zoom.scale() * MONO_ADVANCE;
+        let strip = if shell.editor_colors().is_empty() {
+            0.0
+        } else {
+            COLOR_STRIP_WIDTH
+        };
+        let text_area =
+            f32::from(window.viewport_size().width) - GUTTER_WIDTH - 16.0 - SCROLLBAR_WIDTH - strip;
+        let visible_cols = ((text_area / char_width).floor() as usize).max(1);
+        let h_offset = cursor_col.saturating_sub(visible_cols.saturating_sub(1));
+        let track_height = line_height(self.zoom) * rows_visible as f32;
 
         div()
             .flex()
@@ -1012,30 +946,28 @@ impl Render for EditorWindow {
             .text_size(px(CHROME_SIZE))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
+            // Колесо листает файл, как `editor scroll down 3` в протоколе;
+            // с `Ctrl` — меняет кегль теми же шагами, что `Ctrl+±`.
+            .on_scroll(
+                cx.listener(|this, event: &gpui_kit::ScrollEvent, _window, cx| {
+                    if let Some(delta) = wheel_zoom(event) {
+                        this.zoom_by(delta, cx);
+                        return;
+                    }
+                    let rows = wheel_rows(event);
+                    if rows == 0 {
+                        return;
+                    }
+                    this.root.update(cx, |root, cx| {
+                        root.editor_scroll(rows);
+                        cx.notify();
+                    });
+                    cx.notify();
+                }),
+            )
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .h(px(BAR_HEIGHT))
-                    .px_2()
-                    .bg(palette.panel)
-                    .border_b_1()
-                    .border_color(palette.border)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_color(if dirty {
-                                palette.mark
-                            } else {
-                                palette.text
-                            })
-                            .child(title),
-                    )
+                chrome_bar(palette)
+                    .child(chrome_title(palette, title, dirty))
                     .children(check.map(|label| {
                         div()
                             .flex_none()
@@ -1048,12 +980,8 @@ impl Render for EditorWindow {
                     }))
                     // Кодировка: клик — следующая по списку (`editor_cycle_encoding`).
                     .child(
-                        div()
-                            .flex_none()
+                        chrome_muted(palette, encoding)
                             .cursor_pointer()
-                            .px_2()
-                            .text_color(palette.text_muted)
-                            .child(encoding)
                             .on_mouse_down(
                                 gpui_kit::MouseButton::Left,
                                 cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
@@ -1067,12 +995,8 @@ impl Render for EditorWindow {
                     )
                     // Концы строк: клик переключает LF и CRLF и метит буфер.
                     .child(
-                        div()
-                            .flex_none()
+                        chrome_muted(palette, line_ending)
                             .cursor_pointer()
-                            .px_2()
-                            .text_color(palette.text_muted)
-                            .child(line_ending)
                             .on_mouse_down(
                                 gpui_kit::MouseButton::Left,
                                 cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
@@ -1095,6 +1019,7 @@ impl Render for EditorWindow {
                             } else {
                                 palette.text_muted
                             })
+                            .hover(move |this| this.bg(fade(palette.text, CHROME_HOVER)))
                             .child(if read_only { "RO" } else { "RW" })
                             .on_mouse_down(
                                 gpui_kit::MouseButton::Left,
@@ -1107,90 +1032,55 @@ impl Render for EditorWindow {
                                 }),
                             ),
                     )
+                    .child(zoom_badge(palette, self.zoom))
                     .child(
-                        div()
-                            .flex_none()
-                            .text_color(palette.text_muted)
-                            .child(format!("{} %", self.zoom)),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .cursor_pointer()
-                            .px_2()
-                            .child("F2")
-                            .on_mouse_down(
-                                gpui_kit::MouseButton::Left,
-                                cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
-                                    this.root.update(cx, |root, cx| {
-                                        root.send_key("f2");
-                                        cx.notify();
-                                    });
+                        chrome_action(palette, "F2").on_mouse_down(
+                            gpui_kit::MouseButton::Left,
+                            cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
+                                this.root.update(cx, |root, cx| {
+                                    root.send_key("f2");
                                     cx.notify();
-                                }),
-                            ),
+                                });
+                                cx.notify();
+                            }),
+                        ),
                     )
                     .child(
-                        div()
-                            .flex_none()
-                            .cursor_pointer()
-                            .px_2()
-                            .child("Esc")
-                            .on_mouse_down(
-                                gpui_kit::MouseButton::Left,
-                                cx.listener(|this, _: &gpui_kit::MouseDownEvent, window, cx| {
-                                    this.root.update(cx, |root, cx| {
-                                        root.send_key("escape");
-                                        cx.notify();
-                                    });
+                        chrome_action(palette, "Esc").on_mouse_down(
+                            gpui_kit::MouseButton::Left,
+                            cx.listener(|this, _: &gpui_kit::MouseDownEvent, window, cx| {
+                                // Кнопка — тот же `escape`, что у клавиши: грязный
+                                // буфер модель не закрывает, и окно остаётся.
+                                let closed = this.root.update(cx, |root, cx| {
+                                    root.send_key("escape");
+                                    cx.notify();
+                                    root.shell().editor().is_none()
+                                });
+                                if closed {
                                     window.remove_window();
-                                }),
-                            ),
+                                }
+                            }),
+                        ),
                     ),
             )
             // Баннер внешней правки: те же три выхода, что у окна первой версии.
             .children(external.then(|| {
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .h(px(BAR_HEIGHT))
-                    .px_2()
-                    .bg(fade(palette.warning, 0.16))
-                    .text_color(palette.warning)
+                external_banner(palette)
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .child("файл изменён снаружи"),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .cursor_pointer()
-                            .px_2()
-                            .child("Перечитать")
-                            .on_mouse_down(
-                                gpui_kit::MouseButton::Left,
-                                cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
-                                    this.root.update(cx, |root, cx| {
-                                        root.editor_reload(true);
-                                        cx.notify();
-                                    });
+                        chrome_action(palette, "Перечитать").on_mouse_down(
+                            gpui_kit::MouseButton::Left,
+                            cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
+                                this.root.update(cx, |root, cx| {
+                                    root.editor_reload(true);
                                     cx.notify();
-                                }),
-                            ),
+                                });
+                                cx.notify();
+                            }),
+                        ),
                     )
                     .child(
-                        div()
-                            .flex_none()
-                            .cursor_pointer()
-                            .px_2()
+                        chrome_action(palette, "Перезаписать")
                             .text_color(palette.danger)
-                            .child("Перезаписать")
                             .on_mouse_down(
                                 gpui_kit::MouseButton::Left,
                                 cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
@@ -1203,21 +1093,16 @@ impl Render for EditorWindow {
                             ),
                     )
                     .child(
-                        div()
-                            .flex_none()
-                            .cursor_pointer()
-                            .px_2()
-                            .child("Игнорировать")
-                            .on_mouse_down(
-                                gpui_kit::MouseButton::Left,
-                                cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
-                                    this.root.update(cx, |root, cx| {
-                                        root.editor_ignore_external_change();
-                                        cx.notify();
-                                    });
+                        chrome_action(palette, "Игнорировать").on_mouse_down(
+                            gpui_kit::MouseButton::Left,
+                            cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
+                                this.root.update(cx, |root, cx| {
+                                    root.editor_ignore_external_change();
                                     cx.notify();
-                                }),
-                            ),
+                                });
+                                cx.notify();
+                            }),
+                        ),
                     )
             }))
             .child(
@@ -1238,16 +1123,16 @@ impl Render for EditorWindow {
                             .overflow_hidden()
                             .children(rows.iter().enumerate().map(move |(offset, row)| {
                                 let number = top + offset;
-                                let caret = (number == cursor_row).then(|| {
-                                    let head: String = row.text.chars().take(cursor_col).collect();
-                                    let tail: String = row.text.chars().skip(cursor_col).collect();
-                                    format!("{head}\u{258F}{tail}")
-                                });
-                                let text = caret.unwrap_or_else(|| row.text.clone());
-                                let color = class_color(palette, row.class)
-                                    .unwrap_or(palette.text);
+                                // Каретка — плашкой на знаке под ней, а не вставленным
+                                // символом: строка не сдвигается, а за концом строки
+                                // виден пробел. Строки уже сдвинуты за кареткой.
+                                let caret = (number == cursor_row)
+                                    .then(|| cursor_col.saturating_sub(h_offset));
+                                let text: String = row.text.chars().skip(h_offset).collect();
+                                let color =
+                                    class_color(palette, row.class).unwrap_or(palette.text);
                                 // Маркер ошибки в поле номера: строка с ошибкой — с «!».
-                                let number = if error_line == Some(number + 1) {
+                                let gutter = if error_line == Some(number + 1) {
                                     format!("{}!", row.number.trim_end())
                                 } else {
                                     row.number.clone()
@@ -1258,17 +1143,35 @@ impl Render for EditorWindow {
                                     .w_full()
                                     .h(row_height)
                                     .items_center()
-                                    .px_2();
-                                if number_of(&row.number) == cursor_row {
-                                    line =
-                                        line.bg(fade(palette.accent, 0.55));
+                                    .px_2()
+                                    // Клик ставит каретку на строку и колонку: та же
+                                    // дверь модели, что у `editor goto`, только с колонкой.
+                                    .on_mouse_down(
+                                        gpui_kit::MouseButton::Left,
+                                        cx.listener(
+                                            move |this,
+                                                  event: &gpui_kit::MouseDownEvent,
+                                                  _window,
+                                                  cx| {
+                                                this.click_text(
+                                                    number,
+                                                    f32::from(event.position.x),
+                                                    h_offset,
+                                                    char_width,
+                                                    cx,
+                                                );
+                                            },
+                                        ),
+                                    );
+                                if number == cursor_row {
+                                    line = line.bg(fade(palette.accent, 0.55));
                                 }
                                 line.child(
                                     div()
-                                        .w(px(64.))
+                                        .w(px(GUTTER_WIDTH))
                                         .flex_shrink_0()
                                         .text_color(palette.text_muted)
-                                        .child(number),
+                                        .child(gutter),
                                 )
                                 .child(
                                     div()
@@ -1276,23 +1179,21 @@ impl Render for EditorWindow {
                                         .overflow_hidden()
                                         .whitespace_nowrap()
                                         .text_color(color)
-                                        .child(text),
+                                        .child(editor_line_text(palette, &text, caret)),
                                 )
                             })),
                     )
-                    .children(color_strip(&self.root, palette, cx)),
+                    .child(scroll_bar(
+                        palette,
+                        total,
+                        rows_visible,
+                        top,
+                        track_height,
+                    ))
+                    .children(colors),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .h(px(BAR_HEIGHT))
-                    .px_2()
-                    .border_t_1()
-                    .border_color(palette.border)
-                    .text_color(fade(palette.text_muted, DIM_OPACITY))
+                status_bar(palette)
                     .child(format!(
                         "стр {} кол {} · строк {total} · {encoding} · {line_ending}{}",
                         cursor_row + 1,
@@ -1300,9 +1201,11 @@ impl Render for EditorWindow {
                         if read_only { " · только чтение" } else { "" }
                     ))
                     .child(if dirty {
-                        "изменён · F2 — записать · F5 — перечитать · Esc — закрыть"
+                        // Кегль и колесо — общие для F3 и F4; подпись не дублирует
+                        // `Ctrl+±` из нижней строки просмотра, а говорит о правке.
+                        "изменён · F2 — записать · F5 — перечитать · Ctrl+колесо — кегль · Esc — закрыть"
                     } else {
-                        "сохранён · F2 — записать · F5 — перечитать · Esc — закрыть"
+                        "сохранён · F2 — записать · F5 — перечитать · Ctrl+колесо — кегль · Esc — закрыть"
                     }),
             )
     }
@@ -1375,12 +1278,6 @@ fn color_strip(
             .border_color(palette.border)
             .children(rows),
     )
-}
-
-/// Номер строки из подписи `"{:>6}"`: нужен, чтобы подсветить строку каретки,
-/// не заводя второй счётчик в вьюхе.
-fn number_of(label: &str) -> usize {
-    label.trim().parse::<usize>().unwrap_or(0).saturating_sub(1)
 }
 
 // ---- Открытие окон из главного окна -------------------------------------

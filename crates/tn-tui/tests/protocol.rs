@@ -308,6 +308,59 @@ fn f4_opens_the_editor_and_f2_writes_the_file_back() {
 }
 
 #[test]
+fn the_editor_scrolls_the_window_without_moving_the_caret() {
+    // Колесо в `F4` — та же дверь, что у окна: окно едет, каретка стоит.
+    let dir = fixture();
+    let file = dir.join("b.txt");
+    let text = (1..=30)
+        .map(|line| format!("line {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&file, text).unwrap();
+    let answers = run(
+        &[
+            "cursor 6",
+            "key f4",
+            "edit",
+            "editor scroll down 5",
+            "state",
+            "edit",
+            "editor scroll up 5",
+            "edit",
+            "quit",
+        ],
+        &dir,
+    );
+    assert_eq!(answers[1], "ok", "F4 открывает редактор: {}", answers[1]);
+    assert!(
+        answers[2].contains("     1  line 1\n"),
+        "до прокрутки видна первая строка: {}",
+        answers[2]
+    );
+    assert_eq!(answers[3], "ok", "{}", answers[3]);
+    assert!(
+        answers[4].contains("\"scroll\":5"),
+        "состояние показывает окно редактора: {}",
+        answers[4]
+    );
+    assert!(
+        answers[5].contains("     6  line 6\n"),
+        "после прокрутки первая видимая строка — шестая: {}",
+        answers[5]
+    );
+    assert!(
+        !answers[5].contains("     1  line 1\n"),
+        "первая строка ушла из окна: {}",
+        answers[5]
+    );
+    assert!(
+        answers[7].contains("     1  line 1\n"),
+        "прокрутка вверх возвращает начало: {}",
+        answers[7]
+    );
+}
+
+#[test]
 fn a_directory_under_the_cursor_is_not_a_file_to_view() {
     let dir = fixture();
     let answers = run(&["cursor 1", "key f3", "state", "quit"], &dir);

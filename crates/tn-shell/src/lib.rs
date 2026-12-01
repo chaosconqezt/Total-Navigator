@@ -5135,6 +5135,9 @@ impl Shell {
         let text = tn_fs::decode_file_bytes(&bytes, target);
         if let Some(editor) = self.editor.as_mut() {
             editor.buffer = tn_core::edit::Buffer::from_text(&text);
+            // Новая кодировка — тот же файл с кареткой в начале: окно тоже
+            // возвращаем к началу, иначе строка курсора осталась бы за экраном.
+            editor.scroll = 0;
             editor.encoding = target;
             editor.bytes = bytes;
             editor.external_change = false;
@@ -8335,6 +8338,54 @@ mod tests {
         assert_eq!(shell.press("f2"), Outcome::Done, "F2 записывает");
         assert_eq!(shell.press("escape"), Outcome::Done, "и тогда закрывает");
         assert_eq!(std::fs::read(&file).expect("байты"), b"xone\n");
+    }
+
+    #[test]
+    fn the_editor_scrolls_its_window_without_moving_the_caret() {
+        // Колесо в `F4` двигает окно, а не каретку; любая клавиша возвращает
+        // окно к каретке. Раньше окно вычислялось только из курсора, и такое
+        // разделение было невозможно.
+        let dir = work_dir("editor-scroll");
+        let file = dir.join("note.txt");
+        let text = (1..=40)
+            .map(|line| format!("line {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&file, text).expect("файл");
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+        shell.settle_scans();
+        assert_eq!(shell.open_edit_path(&file), Outcome::Done);
+        // Открытие правки сбрасывает высоту от просмотра: окно сообщает свою.
+        shell.set_viewer_rows(Some(5));
+
+        assert_eq!(shell.editor_window_top(), 0);
+        assert_eq!(shell.editor_scroll(5), Outcome::Done);
+        assert_eq!(shell.editor_window_top(), 5, "окно уехало на пять строк");
+        assert_eq!(
+            shell.editor().expect("открыт").cursor(),
+            (0, 0),
+            "каретка осталась на месте"
+        );
+        assert_eq!(
+            shell.editor_rows()[0].number.trim(),
+            "6",
+            "первая видимая строка — шестая"
+        );
+
+        assert_eq!(shell.editor_press("down"), Some(Outcome::Done));
+        assert_eq!(
+            shell.editor_window_top(),
+            1,
+            "клавиша подтянула окно к каретке"
+        );
+
+        // Клик: строка и колонка с нуля, колонка подрезается по длине строки.
+        assert_eq!(shell.editor_set_cursor(20, 3), Outcome::Done);
+        assert_eq!(shell.editor().expect("открыт").cursor(), (20, 3));
+        assert!(shell.editor_window_top() <= 20);
+        assert!(shell.editor_window_top() + 5 > 20);
+        assert_eq!(shell.editor_set_cursor(39, 999), Outcome::Done);
+        assert_eq!(shell.editor().expect("открыт").cursor(), (39, 7));
     }
 
     #[test]

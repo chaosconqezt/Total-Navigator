@@ -588,6 +588,74 @@ fn f4_opens_the_editor_and_f2_writes_the_file_back(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_editor_wheel_scrolls_the_window_and_ctrl_wheel_changes_the_zoom(cx: &mut TestAppContext) {
+    // Колесо в `F4` — не украшение: оно листает буфер, а `Ctrl+колесо` меняет
+    // кегль тем же шагом, что в `F3`. Раньше обработчика не было вовсе.
+    let dir = fixture("editor-wheel", 1);
+    let file = dir.join("file-000.txt");
+    let text = (1..=80)
+        .map(|line| format!("line {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&file, text).expect("файл");
+    init(cx);
+    let (root, cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    cx.run_until_parked();
+    let main_window = cx.window_handle();
+
+    cx.simulate_keystrokes("down");
+    cx.simulate_keystrokes("f4");
+    cx.run_until_parked();
+    let editor_window = cx
+        .windows()
+        .into_iter()
+        .find(|handle| *handle != main_window)
+        .expect("отдельное окно правки");
+    let position = point(px(200.), px(120.));
+
+    cx.update_window(editor_window, |_, window, cx| {
+        window.dispatch_event(
+            gpui_kit::PlatformInput::Scroll(ScrollEvent {
+                position,
+                delta: ScrollDelta::Lines(point(0., -3.)),
+                ..Default::default()
+            }),
+            cx,
+        );
+    })
+    .expect("колесо в окне правки");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read(|app| root.read(app).shell().editor_window_top()),
+        3,
+        "колесо вниз на три строки двигает окно"
+    );
+
+    let before = cx.read(|app| root.read(app).shell().viewer_capacity());
+    cx.update_window(editor_window, |_, window, cx| {
+        window.dispatch_event(
+            gpui_kit::PlatformInput::Scroll(ScrollEvent {
+                position,
+                delta: ScrollDelta::Lines(point(0., 3.)),
+                modifiers: Modifiers {
+                    control: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            cx,
+        );
+    })
+    .expect("Ctrl+колесо в окне правки");
+    cx.run_until_parked();
+    let after = cx.read(|app| root.read(app).shell().viewer_capacity());
+    assert!(
+        after < before,
+        "Ctrl+колесо увеличивает кегль: строк было {before}, стало {after}"
+    );
+}
+
+#[gpui_kit::test]
 fn ctrl_b_reaches_the_window_and_the_summary_follows_the_branch(cx: &mut TestAppContext) {
     // Ветка — клавиша, а не пункт протокола: окно обязано довести `Ctrl+B` до
     // оболочки, и сводка под панелью обязана считать то же, что видно.

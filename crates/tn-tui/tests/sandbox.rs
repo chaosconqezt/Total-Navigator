@@ -196,15 +196,26 @@ fn the_program_cannot_write_outside_its_sandbox() {
         "rename ..\\..\\evil.txt",
         "rename evil.",
     ];
-    let mut script = String::new();
+    let mut script = String::from("cursor 2\n");
     for escape in escapes {
         script.push_str(escape);
         script.push('\n');
     }
     script.push_str("quit\n");
     let blocks = sandbox.run(&script);
-    assert_eq!(blocks.len(), escapes.len() + 1, "по ответу на команду: {blocks:?}");
-    for (escape, block) in escapes.iter().zip(blocks.iter()) {
+    assert_eq!(
+        blocks.len(),
+        escapes.len() + 2,
+        "по ответу на команду: {blocks:?}"
+    );
+    // Курсор встаёт на созданный в первом прогоне `ok-dir`: `rename` без
+    // выбранной строки отвечает `nothing-selected` и до проверки имени не доходит.
+    assert_eq!(
+        blocks.first().map(String::as_str),
+        Some("ok"),
+        "курсор встал на файл: {blocks:?}"
+    );
+    for (escape, block) in escapes.iter().zip(blocks.iter().skip(1)) {
         assert!(
             block.starts_with("error: bad-name"),
             "{escape:?} должен быть отвергнут по имени, ответ: {block:?}"

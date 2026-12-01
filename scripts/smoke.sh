@@ -595,15 +595,9 @@ cmd attributes
 state
 quit
 ")
-case "$(uname -s 2>/dev/null || echo unknown)" in
-    MINGW*|MSYS*|CYGWIN*)
-        # Windows: прав как понятия нет — честный отказ, а не диалог.
-        expect 'права: Windows отвечает отказом' 'no-permissions' "$out"
-        ;;
-    *)
-        expect 'права: диалог с текущими правами' 'Атрибуты: ' "$out"
-        ;;
-esac
+# Права на Windows — те же атрибуты (`---a`), а не отказ: диалог открывается
+# на обеих платформах, отличается только смысл букв.
+expect 'права: диалог с текущими правами' 'Атрибуты: ' "$out"
 out=$(tn "filter one.bin
 cursor 2
 cmd shortcut
@@ -793,7 +787,14 @@ wait
 dialog
 quit
 ')
-expect 'попадание — строкой списка' '/sub/note.rs' "$out"
+case "$(uname -s 2>/dev/null || echo unknown)" in
+    MINGW*|MSYS*|CYGWIN*)
+        expect 'попадание — строкой списка' 'sub\note.rs' "$out"
+        ;;
+    *)
+        expect 'попадание — строкой списка' '/sub/note.rs' "$out"
+        ;;
+esac
 out=$(tn 'search shallow *.rs
 wait
 state
@@ -888,7 +889,15 @@ columns copy-paths
 state
 quit
 ')
-expect 'все колонки с полными путями' "\"clipboard\":\"$LEFT/apple.txt\t" "$out"
+case "$(uname -s 2>/dev/null || echo unknown)" in
+    MINGW*|MSYS*|CYGWIN*)
+        # JSON печатает разделитель Windows вторым слешем; проверяем полный путь.
+        expect 'все колонки с полными путями' "\"clipboard\":\"$LEFT" "$out"
+        ;;
+    *)
+        expect 'все колонки с полными путями' "\"clipboard\":\"$LEFT/apple.txt\t" "$out"
+        ;;
+esac
 out=$(tnm 'mark *.txt
 columns save
 columns save-ansi
@@ -971,7 +980,13 @@ expect 'свободный файл копируется: проверка за�
 # Эскизы (`Ctrl+Shift+F1`) и быстрый просмотр (`Ctrl+Q`). Фикстура своя: нужен
 # настоящий PNG — миниатюру делает декодер, а не наше воображение.
 fresh media
-python3 - "$LEFT/wide.png" "$LEFT/tall.png" <<'PY'
+# `python3` на Windows — заглушка Microsoft Store и падает с кодом 49; берём
+# интерпретатор, который действительно запускается (на Linux это `python3`).
+PYTHON=python3
+if ! "$PYTHON" -c 'pass' >/dev/null 2>&1; then
+    PYTHON=python
+fi
+"$PYTHON" - "$LEFT/wide.png" "$LEFT/tall.png" <<'PY'
 import sys, zlib, struct
 def write(path, w, h):
     def chunk(tag, data):

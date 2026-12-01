@@ -219,6 +219,45 @@ fn f3_opens_the_file_under_the_cursor_and_escape_closes_it() {
 }
 
 #[test]
+fn view_raw_switches_markdown_to_source_and_back() {
+    // `view raw` — та же дверь, что у `Ctrl+Shift+M` в окне: рендер прячет
+    // маркеры, исходник отдаёт строки файла. Промах у обычного текста честный.
+    let dir = fixture();
+    let file = dir.join("notes.md");
+    std::fs::write(&file, b"# Title\n\nplain\n").unwrap();
+    let open = format!("view open {}", file.display());
+    let answers = run(
+        &[
+            open.as_str(),
+            "view",
+            "view raw on",
+            "state",
+            "view",
+            "view raw toggle",
+            "view",
+            "view raw off",
+            "view",
+            "quit",
+        ],
+        &dir,
+    );
+
+    assert_eq!(answers[0], "ok", "{}", answers[0]);
+    assert!(answers[1].contains("1  Title"), "{}", answers[1]);
+    assert_eq!(answers[2], "ok", "{}", answers[2]);
+    assert!(
+        answers[3].contains("\"markup\":true") && answers[3].contains("\"raw\":true"),
+        "{}",
+        answers[3]
+    );
+    assert!(answers[4].contains("1  # Title"), "{}", answers[4]);
+    assert_eq!(answers[5], "ok", "{}", answers[5]);
+    assert!(answers[6].contains("1  Title"), "{}", answers[6]);
+    assert_eq!(answers[7], "ok", "{}", answers[7]);
+    assert!(answers[8].contains("1  Title"), "{}", answers[8]);
+}
+
+#[test]
 fn f4_opens_the_editor_and_f2_writes_the_file_back() {
     // Приёмка `F4`: набрали, записали, закрыли. Кодировка и концы строк — из
     // первой версии: файл возвращается тем же, каким был, плюс правка.

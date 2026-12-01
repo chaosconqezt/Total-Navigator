@@ -26,7 +26,7 @@ use gpui_kit::{
     TestAppContext, VisualContext as _, VisualTestContext, point, px,
 };
 use tn_core::menu;
-use tn_shell::{Shell, Side};
+use tn_shell::{Outcome, Shell, Side};
 use tn_ui::gui::NavigatorRoot;
 
 type Root = gpui_kit::Entity<NavigatorRoot>;
@@ -487,6 +487,39 @@ fn f3_opens_the_viewer_and_escape_returns_to_the_panels(cx: &mut TestAppContext)
     assert!(
         cx.read(|app| root.read(app).shell().viewer().is_none()),
         "Esc закрывает просмотр"
+    );
+}
+
+#[gpui_kit::test]
+fn a_markdown_viewer_renders_and_switches_to_the_source(cx: &mut TestAppContext) {
+    // `.md` в живом окне идёт через `TextView::markdown`, а `Ctrl+Shift+M`
+    // возвращает исходник. Тест ловит две вещи, которые видны только в окне:
+    // рендер не падает без слоя выделения и клавиша доходит до модели.
+    let dir = fixture("viewer-md", 1);
+    std::fs::write(dir.join("readme.md"), b"# Title\n\nplain **text**\n").expect("файл");
+    init(cx);
+    let mut shell = settled_shell(&dir);
+    assert_eq!(
+        shell.open_view_path(&dir.join("readme.md")),
+        Outcome::Done,
+        "просмотр открыт моделью"
+    );
+    assert!(shell.viewer_has_markup(), "`.md` размечен");
+    let (root, cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(shell, cx));
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 2, "просмотр — отдельное окно");
+
+    cx.simulate_keystrokes("ctrl-shift-m");
+    cx.run_until_parked();
+    assert!(
+        cx.read(|app| root.read(app).shell().viewer_raw_enabled()),
+        "Ctrl+Shift+M включает исходник"
+    );
+    cx.simulate_keystrokes("ctrl-shift-m");
+    cx.run_until_parked();
+    assert!(
+        !cx.read(|app| root.read(app).shell().viewer_raw_enabled()),
+        "повторное нажатие возвращает рендер"
     );
 }
 

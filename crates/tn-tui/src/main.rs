@@ -546,6 +546,21 @@ fn main() {
                     "encoding-next" => shell.editor_cycle_encoding(),
                     "eol" => shell.editor_set_line_ending(arg),
                     "toggle-eol" => shell.editor_toggle_line_ending(),
+                    // Колесо в окне правки: окно едет, каретка стоит. Число
+                    // строк — как у `wheel`: по умолчанию три.
+                    "scroll" => {
+                        let mut parts = arg.split_whitespace();
+                        let direction = parts.next().unwrap_or("");
+                        let count = parts
+                            .next()
+                            .and_then(|count| count.parse::<isize>().ok())
+                            .map_or(3, |count| count.abs().max(1));
+                        match direction {
+                            "up" => shell.editor_scroll(-count),
+                            "down" => shell.editor_scroll(count),
+                            other => Outcome::Error(format!("bad-scroll: {other}")),
+                        }
+                    }
                     "readonly" => match arg {
                         "on" => shell.editor_set_read_only(true),
                         "off" => shell.editor_set_read_only(false),
@@ -560,7 +575,7 @@ fn main() {
                     }
                     // Отказ — той же формы, что у `view`: агент видит, что можно.
                     _ => Outcome::Error(
-                        "usage: editor [reload|reload-force|save|overwrite|goto <строка>|encoding <метка>|encoding-next|eol <метка>|toggle-eol|readonly on|off|toggle|ignore-change|watch]"
+                        "usage: editor [reload|reload-force|save|overwrite|goto <строка>|scroll up|down [строк]|encoding <метка>|encoding-next|eol <метка>|toggle-eol|readonly on|off|toggle|ignore-change|watch]"
                             .to_string(),
                     ),
                 };
@@ -820,6 +835,15 @@ fn main() {
                             let _ = writeln!(out, "error: bad-ansi: {other}");
                         }
                     },
+                    // Разметка Markdown ↔ исходник; у обычного текста переключать нечего.
+                    "raw" => match arg {
+                        "on" => report(&mut out, shell.viewer_set_raw(true)),
+                        "off" => report(&mut out, shell.viewer_set_raw(false)),
+                        "toggle" | "" => report(&mut out, shell.viewer_toggle_raw()),
+                        other => {
+                            let _ = writeln!(out, "error: bad-raw: {other}");
+                        }
+                    },
                     // Путь и запрос берутся из `arg`: в них бывают пробелы.
                     "open" if !arg.is_empty() => {
                         report(&mut out, shell.open_view_path(Path::new(arg)))
@@ -828,7 +852,7 @@ fn main() {
                     _ => report(
                         &mut out,
                         Outcome::Error(
-                            "usage: view [open <путь>|search <текст>|goto <строка>|ansi on|off|toggle|reload|watch|close]"
+                            "usage: view [open <путь>|search <текст>|goto <строка>|ansi on|off|toggle|raw on|off|toggle|reload|watch|close]"
                                 .to_string(),
                         ),
                     ),

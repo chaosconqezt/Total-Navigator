@@ -2,8 +2,8 @@
 //!
 //! Это не CommonMark: поддерживается ровно то, что встречается в README,
 //! заметках и документации — заголовки, списки, цитаты, блоки кода,
-//! горизонтальные линии и базовый инлайн (`**`, `*`, `` ` ``, ссылки).
-//! Таблицы, HTML и вложенные блоки намеренно не разбираются: их место —
+//! горизонтальные линии, таблицы и базовый инлайн (`**`, `*`, `` ` ``, ссылки).
+//! HTML и вложенные блоки намеренно не разбираются: их место —
 //! отдельные пункты roadmap. Разбор не знает про UI и не меняет текст.
 
 /// Строка после разбора.
@@ -27,6 +27,14 @@ pub enum MarkdownKind {
     Code,
     Rule,
     Blank,
+    /// Строка таблицы: ячейки уже без разметки, ширины общие на всю таблицу.
+    TableRow {
+        cells: Vec<String>,
+        widths: Vec<usize>,
+        header: bool,
+    },
+    /// Линия под шапкой таблицы.
+    TableRule { widths: Vec<usize> },
 }
 
 /// Инлайн-фрагмент строки.
@@ -44,8 +52,10 @@ pub enum MarkdownSpan {
 pub fn parse(lines: &[String]) -> Vec<MarkdownLine> {
     let mut parsed = Vec::with_capacity(lines.len());
     let mut fence = None;
+    let mut index = 0;
 
-    for raw in lines {
+    while index < lines.len() {
+        let raw = &lines[index];
         let trimmed = raw.trim_start();
         if let Some(marker) = fence {
             if is_fence(trimmed, marker) {
@@ -54,17 +64,137 @@ pub fn parse(lines: &[String]) -> Vec<MarkdownLine> {
             } else {
                 parsed.push(code_line(raw));
             }
+            index += 1;
             continue;
         }
         if let Some(marker) = fence_marker(trimmed) {
             fence = Some(marker);
             parsed.push(code_marker());
+            index += 1;
+            continue;
+        }
+        // Таблица — блок, а не строка: ширины колонок общие, иначе столбцы
+        // «пляшут» от строки к строке.
+        if let Some(end) = table_end(lines, index) {
+            push_table(&lines[index..end], &mut parsed);
+            index = end;
             continue;
         }
         parsed.push(parse_line(raw));
+        index += 1;
     }
 
     parsed
+}
+
+/// Конец таблицы (не включая): шапка, линия под ней и строки с тем же числом
+/// колонок. `None` — обычный текст, даже если в строке есть `|`.
+fn table_end(lines: &[String], start: usize) -> Option<usize> {
+    let header = table_cells(lines.get(start)?)?;
+    let separator = lines.get(start + 1)?;
+    if !is_table_separator(separator) {
+        return None;
+    }
+    if table_cells(separator)?.len() != header.len() {
+        return None;
+    }
+    let mut end = start + 2;
+    while let Some(line) = lines.get(end) {
+        if is_table_separator(line) {
+            break;
+        }
+        let Some(cells) = table_cells(line) else {
+            break;
+        };
+        if cells.len() != header.len() {
+            break;
+        }
+        end += 1;
+    }
+    Some(end)
+}
+
+/// Складывает блок таблицы в те же по длине строки: шапка, линия, тело.
+fn push_table(block: &[String], parsed: &mut Vec<MarkdownLine>) {
+    let Some(header) = block.first().and_then(|line| table_cells(line)) else {
+        return;
+    };
+    let mut rows: Vec<Vec<String>> = vec![header.iter().map(|cell| plain_inline(cell)).collect()];
+    for line in block.iter().skip(2) {
+        if let Some(cells) = table_cells(line) {
+            rows.push(cells.iter().map(|cell| plain_inline(cell)).collect());
+        }
+    }
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let mut widths = vec![0usize; columns];
+    for row in &rows {
+        for (index, cell) in row.iter().enumerate() {
+            widths[index] = widths[index].max(cell.chars().count());
+        }
+    }
+    let table_rule = MarkdownLine {
+        kind: MarkdownKind::TableRule {
+            widths: widths.clone(),
+        },
+        indent: 0,
+        spans: Vec::new(),
+    };
+    for (index, row) in rows.into_iter().enumerate() {
+        parsed.push(MarkdownLine {
+            kind: MarkdownKind::TableRow {
+                cells: row,
+                widths: widths.clone(),
+                header: index == 0,
+            },
+            indent: 0,
+            spans: Vec::new(),
+        });
+        if index == 0 {
+            parsed.push(table_rule.clone());
+        }
+    }
+}
+
+/// Ячейки строки таблицы: без крайних `|`, с обрезанными пробелами.
+fn table_cells(line: &str) -> Option<Vec<String>> {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') {
+        return None;
+    }
+    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    let cells: Vec<String> = inner.split('|').map(|cell| cell.trim().to_string()).collect();
+    if cells.is_empty() {
+        None
+    } else {
+        Some(cells)
+    }
+}
+
+/// Линия `| --- | :---: |`: только дефисы и двоеточия, хотя бы один дефис.
+fn is_table_separator(line: &str) -> bool {
+    let Some(cells) = table_cells(line) else {
+        return false;
+    };
+    cells.iter().all(|cell| {
+        !cell.is_empty()
+            && cell.chars().all(|character| matches!(character, '-' | ':'))
+            && cell.contains('-')
+    })
+}
+
+/// Текст ячейки без маркеров: таблица выравнивается по видимым буквам.
+fn plain_inline(text: &str) -> String {
+    inline(text)
+        .into_iter()
+        .map(|span| match span {
+            MarkdownSpan::Text(text)
+            | MarkdownSpan::Strong(text)
+            | MarkdownSpan::Emphasis(text)
+            | MarkdownSpan::Code(text)
+            | MarkdownSpan::Link(text) => text,
+        })
+        .collect()
 }
 
 fn parse_line(raw: &str) -> MarkdownLine {
@@ -313,6 +443,150 @@ fn next_span(text: &str) -> Option<(MarkdownSpan, usize)> {
     None
 }
 
+/// Начертание куска строки при показе разметки.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunStyle {
+    Text,
+    Strong,
+    Emphasis,
+    Code,
+    Link,
+}
+
+/// Кусок строки: текст уже без маркеров, вьюха только раскрашивает.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Run {
+    pub text: String,
+    pub style: RunStyle,
+}
+
+/// Строка, готовая к показу: `runs` склеиваются в `text`, поэтому номер строки
+/// и поиск остаются по исходнику, а глаз видит разметку.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RenderedLine {
+    pub text: String,
+    pub runs: Vec<Run>,
+}
+
+/// Отступ вложенности списков и цитат: два пробела на уровень.
+const INDENT: &str = "  ";
+/// Длина горизонтальной линии: в сточном просмотре она не переносится.
+const RULE_WIDTH: usize = 48;
+
+/// Показ строки разметки: маркеры скрыты, вложенность — отступом, инлайн — кусками.
+///
+/// Это не CommonMark, а тот же набор, что разбирает `parse`: то, чего разбор не
+/// знает, остаётся текстом как есть.
+pub fn render(line: &MarkdownLine) -> RenderedLine {
+    let indent = INDENT.repeat(line.indent as usize);
+    let (prefix, spans) = match &line.kind {
+        MarkdownKind::Blank => return RenderedLine::default(),
+        // Ограда блока кода — служебная строка файла, в показе её нет.
+        MarkdownKind::Code if line.spans.is_empty() => return RenderedLine::default(),
+        MarkdownKind::Rule => {
+            return RenderedLine {
+                text: "─".repeat(RULE_WIDTH),
+                runs: vec![Run {
+                    text: "─".repeat(RULE_WIDTH),
+                    style: RunStyle::Text,
+                }],
+            };
+        }
+        MarkdownKind::TableRow {
+            cells,
+            widths,
+            header,
+        } => return render_table_row(cells, widths, *header),
+        MarkdownKind::TableRule { widths } => return render_table_rule(widths),
+        MarkdownKind::Heading(_) | MarkdownKind::Text | MarkdownKind::Code => {
+            (String::new(), &line.spans)
+        }
+        MarkdownKind::Quote => (format!("{indent}│ "), &line.spans),
+        MarkdownKind::Bullet => (format!("{indent}• "), &line.spans),
+        MarkdownKind::Ordered(marker) => (format!("{indent}{marker} "), &line.spans),
+    };
+
+    let mut runs = Vec::with_capacity(spans.len() + 1);
+    if !prefix.is_empty() {
+        runs.push(Run {
+            text: prefix,
+            style: RunStyle::Text,
+        });
+    }
+    for span in spans {
+        let (text, style) = match span {
+            MarkdownSpan::Text(text) => (text, RunStyle::Text),
+            MarkdownSpan::Strong(text) => (text, RunStyle::Strong),
+            MarkdownSpan::Emphasis(text) => (text, RunStyle::Emphasis),
+            MarkdownSpan::Code(text) => (text, RunStyle::Code),
+            MarkdownSpan::Link(text) => (text, RunStyle::Link),
+        };
+        if text.is_empty() {
+            continue;
+        }
+        runs.push(Run {
+            text: text.clone(),
+            style,
+        });
+    }
+    let text = runs.iter().map(|run| run.text.as_str()).collect();
+    RenderedLine { text, runs }
+}
+
+fn render_table_row(cells: &[String], widths: &[usize], header: bool) -> RenderedLine {
+    let mut runs = vec![Run {
+        text: "│ ".to_string(),
+        style: RunStyle::Text,
+    }];
+    for (index, width) in widths.iter().enumerate() {
+        let cell = cells.get(index).map(String::as_str).unwrap_or("");
+        let mut text = cell.to_string();
+        let length = text.chars().count();
+        if length < *width {
+            text.push_str(&" ".repeat(width - length));
+        }
+        runs.push(Run {
+            text,
+            // Шапка — единственное, что в таблице жирное: тело читается как данные.
+            style: if header {
+                RunStyle::Strong
+            } else {
+                RunStyle::Text
+            },
+        });
+        if index + 1 < widths.len() {
+            runs.push(Run {
+                text: " │ ".to_string(),
+                style: RunStyle::Text,
+            });
+        }
+    }
+    runs.push(Run {
+        text: " │".to_string(),
+        style: RunStyle::Text,
+    });
+    let text = runs.iter().map(|run| run.text.as_str()).collect();
+    RenderedLine { text, runs }
+}
+
+fn render_table_rule(widths: &[usize]) -> RenderedLine {
+    let mut text = String::from("├");
+    for (index, width) in widths.iter().enumerate() {
+        if index > 0 {
+            text.push('┼');
+        }
+        text.push_str(&"─".repeat(width + 2));
+    }
+    text.push('┤');
+    RenderedLine {
+        runs: vec![Run {
+            text: text.clone(),
+            style: RunStyle::Text,
+        }],
+        text,
+    }
+}
+
 /// Тон строки для просмотрщика: разметка решает, как строка выглядит в `F3`.
 ///
 /// Тон отдаётся только там, где он что-то значит: обычный текст, пункты
@@ -323,7 +597,8 @@ pub fn line_class(kind: &MarkdownKind) -> crate::highlight::LineClass {
         MarkdownKind::Heading(level) => LineClass::Heading(*level),
         MarkdownKind::Quote => LineClass::Quote,
         MarkdownKind::Code => LineClass::Code,
-        MarkdownKind::Rule => LineClass::Rule,
+        MarkdownKind::Rule | MarkdownKind::TableRule { .. } => LineClass::Rule,
+        MarkdownKind::TableRow { .. } => LineClass::Plain,
         MarkdownKind::Text
         | MarkdownKind::Bullet
         | MarkdownKind::Ordered(_)
@@ -411,5 +686,97 @@ mod tests {
                 MarkdownSpan::Text(" **open".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn rendered_lines_hide_markers_and_keep_text_in_the_runs() {
+        use super::{Run, RunStyle, render};
+
+        let lines: Vec<String> = [
+            "# Title",
+            "- item **bold**",
+            "  1. nested",
+            "> quoted",
+            "---",
+            "```",
+            "code",
+            "```",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let parsed = parse(&lines);
+
+        let title = render(&parsed[0]);
+        assert_eq!(title.text, "Title", "решётка не показывается");
+        let item = render(&parsed[1]);
+        assert_eq!(item.text, "• item bold");
+        assert_eq!(
+            item.runs,
+            vec![
+                Run {
+                    text: "• ".to_string(),
+                    style: RunStyle::Text,
+                },
+                Run {
+                    text: "item ".to_string(),
+                    style: RunStyle::Text,
+                },
+                Run {
+                    text: "bold".to_string(),
+                    style: RunStyle::Strong,
+                },
+            ]
+        );
+        assert_eq!(render(&parsed[2]).text, "  1. nested");
+        assert_eq!(render(&parsed[3]).text, "│ quoted");
+        assert_eq!(render(&parsed[4]).text, "─".repeat(super::RULE_WIDTH));
+        assert_eq!(render(&parsed[5]).text, "", "ограда кода скрыта");
+        assert_eq!(render(&parsed[6]).text, "code");
+
+        // Инвариант показа: куски — это ровно текст строки, без потерь и добавок.
+        for line in &parsed {
+            let rendered = render(line);
+            let glued: String = rendered.runs.iter().map(|run| run.text.as_str()).collect();
+            assert_eq!(glued, rendered.text, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn tables_keep_columns_aligned_and_hide_pipes() {
+        use super::{MarkdownKind, render};
+
+        let lines: Vec<String> = [
+            "| Name | Value |",
+            "| --- | ---: |",
+            "| a | 1 |",
+            "| longer | 22 |",
+            "",
+            "plain | not a table",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let parsed = parse(&lines);
+
+        assert_eq!(parsed.len(), lines.len(), "номер строки — по файлу");
+        assert!(matches!(
+            parsed[0].kind,
+            MarkdownKind::TableRow { header: true, .. }
+        ));
+        assert!(matches!(parsed[1].kind, MarkdownKind::TableRule { .. }));
+        assert!(matches!(
+            parsed[2].kind,
+            MarkdownKind::TableRow { header: false, .. }
+        ));
+        assert_eq!(
+            parsed[5].kind,
+            MarkdownKind::Text,
+            "без линии под шапкой строка с `|` — просто текст"
+        );
+
+        assert_eq!(render(&parsed[0]).text, "│ Name   │ Value │");
+        assert_eq!(render(&parsed[1]).text, "├────────┼───────┤");
+        assert_eq!(render(&parsed[3]).text, "│ longer │ 22    │");
     }
 }

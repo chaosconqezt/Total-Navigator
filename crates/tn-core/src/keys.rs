@@ -577,6 +577,8 @@ pub fn default_bindings() -> Vec<(Chord, Command)> {
     bind("f6", Command::Move);
     bind("f7", Command::CreateDir);
     bind("f8", Command::Delete);
+    // В просмотре та же дверь, что у кнопки: переключатель разметки/исходника.
+    bind("ctrl-shift-m", Command::ToggleViewerRaw);
     bind("shift-delete", Command::DeletePermanent);
     bind("ctrl-c", Command::ClipboardCopy);
     bind("ctrl-x", Command::ClipboardCut);

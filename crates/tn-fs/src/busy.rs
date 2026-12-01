@@ -107,7 +107,12 @@ mod tests {
             permissions.set_mode(0o644);
         }
         #[cfg(not(unix))]
-        permissions.set_readonly(false);
+        {
+            // На Windows снятие «только чтение» — обычный способ вернуть права;
+            // lint про Unix-«мир-записываемость» здесь не применим.
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+        }
         let _ = std::fs::set_permissions(&path, permissions);
         let _ = std::fs::remove_dir_all(&dir);
     }

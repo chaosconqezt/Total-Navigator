@@ -437,8 +437,11 @@ struct MassRenameInput {
 pub struct ViewerRow {
     /// Номер строки с номерами для текста, смещение для hex — как в файле.
     pub number: String,
+    /// Что видно. Для `.md` маркеры уже скрыты, строки с номерами — как в файле.
     pub text: String,
     pub class: tn_core::highlight::LineClass,
+    /// Куски разметки (жирный, курсив, код, ссылка). Пусто у обычного текста.
+    pub runs: Vec<tn_core::markdown::Run>,
 }
 
 /// Открытый просмотр файла.
@@ -451,6 +454,10 @@ pub struct Viewer {
     path: PathBuf,
     lines: Vec<String>,
     classes: Vec<tn_core::highlight::LineClass>,
+    /// Разбор `.md`: показ берёт из него готовую строку, исходник остаётся в `lines`.
+    markup: Option<Vec<tn_core::markdown::MarkdownLine>>,
+    /// Показывать исходник вместо разметки: переключатель «Разметка / Исходник».
+    raw: bool,
     scroll: usize,
     bytes: u64,
     encoding: tn_fs::TextEncoding,
@@ -558,6 +565,38 @@ impl Viewer {
         self.ansi_touched = true;
     }
 
+    /// Есть ли у файла разметка: переключатель «Разметка / Исходник» живёт только тут.
+    pub fn has_markup(&self) -> bool {
+        self.markup.is_some()
+    }
+
+    /// Показывать исходник вместо красивого рендера Markdown.
+    pub fn raw(&self) -> bool {
+        self.raw
+    }
+
+    /// Исходный текст файла без разметки: строки как есть, разделённые `\n`.
+    /// Это то, что читает `TextView::markdown` и отдаёт `view raw` в протоколе.
+    pub fn raw_text(&self) -> String {
+        self.lines.join("\n")
+    }
+
+    fn toggle_raw(&mut self) -> bool {
+        if self.markup.is_none() {
+            return false;
+        }
+        self.raw = !self.raw;
+        true
+    }
+
+    fn set_raw(&mut self, raw: bool) -> bool {
+        if self.markup.is_none() {
+            return false;
+        }
+        self.raw = raw;
+        true
+    }
+
     /// Сколько совпадений нашлось и какое из них текущее (с единицы).
     pub fn matches(&self) -> usize {
         self.matches.len()
@@ -584,6 +623,7 @@ impl Viewer {
                     number: String::new(),
                     text: self.lines[index].clone(),
                     class: tn_core::highlight::LineClass::Plain,
+                    runs: Vec::new(),
                 })
                 .collect();
         }
@@ -595,18 +635,36 @@ impl Viewer {
                 number: String::new(),
                 text: "файл пуст".to_string(),
                 class: tn_core::highlight::LineClass::Plain,
+                runs: Vec::new(),
             }];
         }
         let end = (self.scroll + visible).min(self.lines.len());
         let mut rows: Vec<ViewerRow> = (self.scroll..end)
-            .map(|index| ViewerRow {
-                number: format!("{:>6}", index + 1),
-                text: if self.ansi {
-                    self.lines[index].clone()
-                } else {
-                    tn_core::highlight::strip_ansi(&self.lines[index])
-                },
-                class: self.classes.get(index).copied().unwrap_or_default(),
+            .map(|index| {
+                // `.md` показывается разметкой: маркеры скрыты, куски
+                // (жирный, курсив, код, ссылка) раскладывает окно. Исходник
+                // остаётся в `lines` — по нему идут поиск и номера строк, а
+                // переключатель «Исходник» берёт его без разбора.
+                let (text, runs) = match self.markup.as_ref().filter(|_| !self.raw) {
+                    Some(markup) => markup
+                        .get(index)
+                        .map(tn_core::markdown::render)
+                        .map_or((String::new(), Vec::new()), |line| (line.text, line.runs)),
+                    None => (
+                        if self.ansi {
+                            self.lines[index].clone()
+                        } else {
+                            tn_core::highlight::strip_ansi(&self.lines[index])
+                        },
+                        Vec::new(),
+                    ),
+                };
+                ViewerRow {
+                    number: format!("{:>6}", index + 1),
+                    text,
+                    class: self.classes.get(index).copied().unwrap_or_default(),
+                    runs,
+                }
             })
             .collect();
         if self.truncated && end == self.lines.len() {
@@ -617,6 +675,7 @@ impl Viewer {
                     self.bytes
                 ),
                 class: tn_core::highlight::LineClass::Plain,
+                runs: Vec::new(),
             });
         }
         rows
@@ -635,6 +694,7 @@ impl Viewer {
                 number: String::new(),
                 text: row.label(),
                 class: tn_core::highlight::LineClass::Plain,
+                runs: Vec::new(),
             })
             .collect()
     }
@@ -795,18 +855,15 @@ impl Editor {
         self.check.error_line()
     }
 
+    /// Сколько строк можно прокрутить: последняя строка остаётся на экране.
+    fn max_scroll(&self, visible: usize) -> usize {
+        self.buffer.line_count().saturating_sub(visible.max(1))
+    }
+
     /// Видимые строки редактора: номер, текст, признак курсорной строки.
     pub fn rows(&self, visible: usize) -> Vec<ViewerRow> {
         let visible = visible.max(1);
-        let cursor_row = self.buffer.cursor().0;
-        // Окно держит курсор в поле зрения: правка должна быть видна там, куда смотрят.
-        let top = if cursor_row < self.scroll {
-            cursor_row
-        } else if cursor_row >= self.scroll + visible {
-            cursor_row + 1 - visible
-        } else {
-            self.scroll
-        };
+        let top = self.scroll.min(self.max_scroll(visible));
         let end = (top + visible).min(self.buffer.line_count());
         (top..end)
             .map(|index| ViewerRow {
@@ -816,25 +873,33 @@ impl Editor {
                     self.buffer.line(index).unwrap_or(""),
                     false,
                 ),
+                runs: Vec::new(),
             })
             .collect()
     }
 
     /// Верх окна, который редактор показывает: он же нужен вьюхе для каретки.
     pub fn window_top(&self, visible: usize) -> usize {
+        self.scroll.min(self.max_scroll(visible))
+    }
+
+    /// Колесо мыши двигает окно, а каретку оставляет на месте — как в первой
+    /// версии. Любая клавиша вернёт окно к каретке (`follow_cursor`).
+    pub fn scroll_by(&mut self, delta: isize, visible: usize) {
+        let max = self.max_scroll(visible) as isize;
+        self.scroll = (self.scroll as isize + delta).clamp(0, max) as usize;
+    }
+
+    /// Каретка всегда в поле зрения: окно подтягивается к ней, а не наоборот.
+    fn follow_cursor(&mut self, visible: usize) {
         let visible = visible.max(1);
         let cursor_row = self.buffer.cursor().0;
         if cursor_row < self.scroll {
-            cursor_row
+            self.scroll = cursor_row;
         } else if cursor_row >= self.scroll + visible {
-            cursor_row + 1 - visible
-        } else {
-            self.scroll
+            self.scroll = cursor_row + 1 - visible;
         }
-    }
-
-    fn follow_cursor(&mut self, visible: usize) {
-        self.scroll = self.window_top(visible);
+        self.scroll = self.scroll.min(self.max_scroll(visible));
     }
 }
 
@@ -2000,6 +2065,7 @@ impl Shell {
             Command::View => self.open_view(),
             Command::ReloadViewer => self.viewer_reload(),
             Command::ToggleViewerAnsi => self.viewer_toggle_ansi(),
+            Command::ToggleViewerRaw => self.viewer_toggle_raw(),
             Command::Edit => self.open_edit(),
             Command::ReloadEditor => self.editor_reload(),
             Command::OverwriteEditor => self.editor_overwrite(),
@@ -2713,6 +2779,12 @@ impl Shell {
 
     pub fn bottom_bar(&self) -> Vec<String> {
         menu::bottom_bar(&self.map)
+    }
+
+    /// Подпись клавиши команды по эффективной карте (`KEYS.md` §1).
+    /// Вьюха не пишет `Ctrl+Shift+M` строкой: переназначение обязано дойти до окна.
+    pub fn shortcut_label(&self, command: Command) -> Option<String> {
+        self.map.primary_label(command)
     }
 
     pub fn palette_open(&mut self) -> Outcome {
@@ -4256,6 +4328,8 @@ impl Shell {
                 path: path.to_path_buf(),
                 lines,
                 classes,
+                markup: None,
+                raw: false,
                 scroll: 0,
                 bytes: size,
                 encoding: tn_fs::TextEncoding::Utf8,
@@ -4295,17 +4369,18 @@ impl Shell {
                     lines.pop();
                 }
                 // `.md` разбирается как разметка (`tn_core::markdown`, перенос из
-                // первой версии): заголовки, цитаты и код получают свой тон.
-                let classes = if is_markdown(path) {
-                    tn_core::markdown::parse(&lines)
+                // первой версии): заголовки, цитаты и код получают свой тон,
+                // а показ идёт по `render` — маркеры скрыты.
+                let markup = is_markdown(path).then(|| tn_core::markdown::parse(&lines));
+                let classes = match markup.as_ref() {
+                    Some(markup) => markup
                         .iter()
                         .map(|line| tn_core::markdown::line_class(&line.kind))
-                        .collect()
-                } else {
-                    lines
+                        .collect(),
+                    None => lines
                         .iter()
                         .map(|line| tn_core::highlight::classify(line, diff))
-                        .collect()
+                        .collect(),
                 };
                 // ANSI первой версии: если в файле есть цвета и человек ещё не
                 // трогал переключатель — показываем цветами, а не кашей из `\x1b`.
@@ -4314,6 +4389,8 @@ impl Shell {
                     path: path.to_path_buf(),
                     lines,
                     classes,
+                    markup,
+                    raw: false,
                     scroll: 0,
                     bytes: file.size,
                     encoding: file.encoding,
@@ -4341,6 +4418,8 @@ impl Shell {
                     path: path.clone(),
                     lines: Vec::new(),
                     classes: Vec::new(),
+                    markup: None,
+                    raw: false,
                     scroll: 0,
                     bytes: size,
                     encoding: tn_fs::TextEncoding::Utf8,
@@ -4537,6 +4616,40 @@ impl Shell {
         Outcome::Done
     }
 
+    /// Есть ли у открытого файла разметка: кнопка «Исходник» живёт только тут.
+    pub fn viewer_has_markup(&self) -> bool {
+        self.viewer.as_ref().is_some_and(|viewer| viewer.has_markup())
+    }
+
+    /// Показывать исходник вместо разметки Markdown.
+    pub fn viewer_raw_enabled(&self) -> bool {
+        self.viewer.as_ref().is_some_and(|viewer| viewer.raw())
+    }
+
+    /// `Ctrl+Shift+M` в просмотре: красивый рендер ↔ исходник с номерами строк.
+    pub fn viewer_toggle_raw(&mut self) -> Outcome {
+        let Some(viewer) = self.viewer.as_mut() else {
+            return Outcome::Error("no-viewer".to_string());
+        };
+        if viewer.toggle_raw() {
+            Outcome::Done
+        } else {
+            Outcome::Error("not-markdown".to_string())
+        }
+    }
+
+    /// Явная установка режима: `view raw on|off` в протоколе и кнопка окна.
+    pub fn viewer_set_raw(&mut self, raw: bool) -> Outcome {
+        let Some(viewer) = self.viewer.as_mut() else {
+            return Outcome::Error("no-viewer".to_string());
+        };
+        if viewer.set_raw(raw) {
+            Outcome::Done
+        } else {
+            Outcome::Error("not-markdown".to_string())
+        }
+    }
+
     /// Переход к строке в просмотре (с единицы): тот же `scroll_to_line`, что
     /// у первой версии. Для hex-дампа строкой считается строка дампа.
     pub fn viewer_goto_line(&mut self, line: usize) -> Outcome {
@@ -4597,6 +4710,7 @@ impl Shell {
         // файла: `F5` не должен возвращать цвета и забывать «найдено 3/7».
         let ansi = viewer.ansi();
         let ansi_touched = viewer.ansi_touched;
+        let raw = viewer.raw();
         let query = viewer.query.clone();
         let current = viewer.current;
         let existing_rows = self.viewer_rows;
@@ -4611,6 +4725,9 @@ impl Shell {
             // снова включает показ: уважаем прежний выбор, если он был сделан.
             if ansi_touched {
                 viewer.set_ansi(ansi);
+            }
+            if raw {
+                viewer.set_raw(true);
             }
             if !query.is_empty() {
                 viewer.search(&query);
@@ -4851,6 +4968,32 @@ impl Shell {
             Some(editor) => editor.window_top(self.viewer_rows_count()),
             None => 0,
         }
+    }
+
+    /// Колесо в окне правки: листает окно, каретка стоит на месте.
+    ///
+    /// Одна дверь для окна и протокола (`editor scroll up|down`), как у колеса
+    /// панели: считать строки по высоте главного окна здесь нельзя.
+    pub fn editor_scroll(&mut self, delta: isize) -> Outcome {
+        let visible = self.viewer_rows_count();
+        let Some(editor) = self.editor.as_mut() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        editor.scroll_by(delta, visible);
+        Outcome::Done
+    }
+
+    /// Клик мышью в тексте: каретка на строку и колонку (обе с нуля).
+    /// Колонку окно считает по ширине моноширинного знака, модель подрезает
+    /// её по длине строки — так клик за концом строки ставит каретку в конец.
+    pub fn editor_set_cursor(&mut self, row: usize, col: usize) -> Outcome {
+        let visible = self.viewer_rows_count();
+        let Some(editor) = self.editor.as_mut() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        editor.buffer.set_cursor(row, col);
+        editor.follow_cursor(visible);
+        Outcome::Done
     }
 
     /// `F2` в редакторе: записать файл той же кодировкой и теми же концами строк.
@@ -6678,7 +6821,7 @@ impl Shell {
         );
         let viewer_state = match &self.viewer {
             Some(viewer) => format!(
-                "{{\"path\":\"{}\",\"lines\":{},\"scroll\":{},\"bytes\":{},\"binary\":{},\"truncated\":{},\"encoding\":\"{}\",\"line_ending\":\"{}\",\"query\":\"{}\",\"matches\":{},\"current\":{},\"hit\":{},\"ansi\":{},\"has_ansi\":{},\"external_change\":{},\"image\":{}}}",
+                "{{\"path\":\"{}\",\"lines\":{},\"scroll\":{},\"bytes\":{},\"binary\":{},\"truncated\":{},\"encoding\":\"{}\",\"line_ending\":\"{}\",\"query\":\"{}\",\"matches\":{},\"current\":{},\"hit\":{},\"ansi\":{},\"has_ansi\":{},\"markup\":{},\"raw\":{},\"external_change\":{},\"image\":{}}}",
                 escape(&viewer.path().display().to_string()),
                 viewer.line_count(),
                 viewer.scroll(),
@@ -6699,6 +6842,8 @@ impl Shell {
                 },
                 viewer.ansi(),
                 viewer.has_ansi(),
+                viewer.has_markup(),
+                viewer.raw(),
                 viewer.external_change,
                 match viewer.image_info() {
                     Some(info) => format!("\"{}\"", info.label()),
@@ -6736,9 +6881,10 @@ impl Shell {
                     })
                     .collect();
                 format!(
-                    "{{\"path\":\"{}\",\"lines\":{},\"row\":{},\"col\":{},\"dirty\":{},\"encoding\":\"{}\",\"line_ending\":\"{}\",\"truncated\":{},\"check\":{},\"external_change\":{},\"read_only\":{},\"colors\":[{}]}}",
+                    "{{\"path\":\"{}\",\"lines\":{},\"scroll\":{},\"row\":{},\"col\":{},\"dirty\":{},\"encoding\":\"{}\",\"line_ending\":\"{}\",\"truncated\":{},\"check\":{},\"external_change\":{},\"read_only\":{},\"colors\":[{}]}}",
                     escape(&editor.path().display().to_string()),
                     editor.buffer().line_count(),
+                    editor.scroll(),
                     row,
                     col,
                     editor.is_dirty(),
@@ -7915,6 +8061,20 @@ mod tests {
             "обычный текст остаётся без тона: {classes:?}"
         );
 
+        // Показ идёт по разметке: маркеры скрыты, номера строк — по файлу.
+        let rows = shell.viewer().expect("просмотр открыт").rows(20);
+        assert_eq!(rows[0].text, "Title", "решётка не показывается");
+        assert_eq!(rows[2].text, "plain text");
+        assert_eq!(rows[4].text, "│ quote", "цитата без `>`");
+        assert_eq!(rows[7].text, "code");
+        assert_eq!(rows[6].text, "", "ограда блока кода скрыта");
+        assert_eq!(
+            rows[0].runs.len(),
+            1,
+            "заголовок — один кусок, номер строки отдельно: {:?}",
+            rows[0].runs
+        );
+
         // Тот же файл без расширения `.md` — просто текст: разметка не угадывается.
         let plain = dir.join("notes.txt");
         std::fs::write(&plain, b"# Title\n").expect("файл");
@@ -7926,6 +8086,67 @@ mod tests {
                 .all(|row| row.class == LineClass::Plain),
             "разметка по содержимому не угадывается"
         );
+        assert!(
+            shell
+                .viewer()
+                .expect("просмотр открыт")
+                .rows(5)
+                .iter()
+                .all(|row| row.runs.is_empty()),
+            "у обычного текста разметки нет"
+        );
+    }
+
+    #[test]
+    fn raw_toggle_returns_the_markdown_source_without_losing_lines() {
+        // Переключатель «Разметка / Исходник»: рендер скрывает маркеры, исходник
+        // отдаёт строки как в файле — по ним же идут поиск и `F8`.
+        let dir = work_dir("viewer-md-raw");
+        let file = dir.join("README.md");
+        std::fs::write(&file, b"# Title\n\nplain **text**\n").expect("файл");
+        let mut shell = Shell::new(&dir).expect("оболочка");
+        assert!(matches!(shell.open_view_path(&file), Outcome::Done));
+        assert!(shell.viewer_has_markup(), "`.md` размечен");
+        assert!(!shell.viewer_raw_enabled(), "по умолчанию — красивый рендер");
+        assert_eq!(
+            shell.viewer().expect("просмотр открыт").rows(20)[0].text,
+            "Title",
+            "маркер заголовка скрыт"
+        );
+
+        assert_eq!(shell.viewer_toggle_raw(), Outcome::Done);
+        assert!(shell.viewer_raw_enabled(), "исходник включён");
+        let raw = shell.viewer().expect("просмотр открыт").rows(20);
+        assert_eq!(raw[0].text, "# Title", "исходник с маркером");
+        assert_eq!(raw[2].text, "plain **text**", "инлайн не разобран");
+        assert_eq!(
+            shell.viewer().expect("просмотр открыт").raw_text(),
+            "# Title\n\nplain **text**",
+            "текст отдан без потерь"
+        );
+        assert_eq!(shell.viewer_search("**text**"), Outcome::Done);
+        assert_eq!(shell.viewer().expect("просмотр открыт").hit(), Some(3));
+
+        // `F5` не должен молча вернуть рендер: выбор режима — наш, не файловый.
+        assert_eq!(shell.viewer_reload(), Outcome::Done);
+        assert!(shell.viewer_raw_enabled(), "перечитывание сохраняет исходник");
+        assert_eq!(shell.viewer_toggle_raw(), Outcome::Done);
+        assert!(!shell.viewer_raw_enabled());
+    }
+
+    #[test]
+    fn raw_toggle_is_rejected_where_there_is_no_markup() {
+        let dir = work_dir("viewer-plain-raw");
+        let file = dir.join("notes.txt");
+        std::fs::write(&file, b"# not markdown by extension\n").expect("файл");
+        let mut shell = Shell::new(&dir).expect("оболочка");
+        assert!(matches!(shell.open_view_path(&file), Outcome::Done));
+        assert!(!shell.viewer_has_markup());
+        assert_eq!(
+            shell.viewer_toggle_raw(),
+            Outcome::Error("not-markdown".to_string())
+        );
+        assert!(!shell.viewer_raw_enabled());
     }
 
     #[test]
@@ -9304,7 +9525,9 @@ mod tests {
             .unwrap_or_default();
         let index = items
             .iter()
-            .position(|item| item.ends_with("sub/b.rs"))
+            // Отчёт поиска печатает путь как `Path::display`: на Windows это
+            // `sub\b.rs`. Проверяем попадание, а не разделитель платформы.
+            .position(|item| item.replace('\\', "/").ends_with("sub/b.rs"))
             .expect("попадание в подкаталоге есть в списке");
         for _ in 0..index {
             shell.dialog_pick_step(1);

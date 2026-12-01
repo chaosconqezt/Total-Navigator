@@ -52,6 +52,7 @@ tn-core  →  tn-fs  →  tn-shell  →  { tn-tui, tn-ui → tn-app }
 | Скан каталога, вотчер, имена | `tn-fs/src/{scan,watch,names}.rs` |
 | Операции, корзина, undo-отчёт, размеры | `tn-fs/src/ops.rs` (`copy`/`move`/`remove`/`measure`) |
 | Поиск файлов и содержимого | `tn-fs/src/search.rs` |
+| Разбор и показ Markdown (маркеры, куски, тон) | `tn-core/src/markdown.rs` (`parse`, `render`, `line_class`) |
 | Диспетчер команд, панели, вкладки, очередь задач | `tn-shell/src/lib.rs::Shell` |
 | Снимок панели для вьюх | `tn_shell::Shell::snapshot` → `PaneSnapshot` |
 | Роль строки (без цветов) | `tn-ui/src/roles.rs::row_style` |

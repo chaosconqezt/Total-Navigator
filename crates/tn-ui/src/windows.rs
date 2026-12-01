@@ -11,6 +11,8 @@
 //! панелями и закрывает их; в TC `F3`/`F4` открывают окно, которое можно
 //! отодвинуть и смотреть рядом с панелями.
 
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::text::TextView;
 use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -21,27 +23,65 @@ use gpui_kit::{
 use crate::gui::{NavigatorRoot, Palette, ansi_color, class_color, fade, hex_color, wheel_rows};
 use crate::input::{Press, chord_text};
 use crate::roles::DIM_OPACITY;
+use tn_core::command::Command;
 
-/// Строка файла кусками: если в ней есть ANSI — по цвету на фрагмент, иначе
-/// одна деталь. Вырезанные коды приходят уже вырезанными из модели, поэтому
-/// здесь только раскладка, а не разбор.
-///
-/// Начертание (`bold`, `underline`) пока не переносим: в логе важно, что
-/// строка красная, а не каким шрифтом она набрана.
-fn text_parts(palette: Palette, text: &str) -> Vec<gpui_kit::Div> {
+/// Строка файла с ANSI-цветами: куски идут в один flex-ряд, поэтому цвета
+/// остаются на одной строке, а не встают столбиком. Длинный кусок переносится
+/// внутри себя (`min_w(0)`), иначе абзац лога уехал бы за край.
+fn ansi_line(palette: Palette, text: &str, wrap: bool) -> gpui_kit::Div {
     if !tn_core::highlight::has_ansi(text) {
-        return vec![div().child(text.to_string())];
+        return div().child(text.to_string());
     }
-    tn_core::highlight::parse_ansi(text)
-        .into_iter()
-        .map(|span| {
-            let part = div().child(span.text);
-            match span.style.color {
-                Some(color) => part.text_color(ansi_color(palette, color)),
-                None => part,
-            }
-        })
-        .collect()
+    let mut line = div().flex().flex_row().flex_wrap();
+    for span in tn_core::highlight::parse_ansi(text) {
+        let mut part = div().child(span.text);
+        part = if wrap {
+            part.min_w(px(0.))
+        } else {
+            part.flex_shrink_0()
+        };
+        if let Some(color) = span.style.color {
+            part = part.text_color(ansi_color(palette, color));
+        }
+        line = line.child(part);
+    }
+    line
+}
+
+/// Вертикальный скроллбар для оконного показа строк: модель двигает окно
+/// строками, а полоса показывает, где это окно стоит в файле.
+fn scroll_bar(
+    palette: Palette,
+    total: usize,
+    visible: usize,
+    scroll: usize,
+    track_height: f32,
+) -> gpui_kit::Div {
+    let total = total.max(1);
+    let visible = visible.clamp(1, total);
+    let track = track_height.max(1.0);
+    let thumb_height = (track * visible as f32 / total as f32)
+        .clamp(24.0_f32.min(track), track);
+    let travel = (track - thumb_height).max(0.0);
+    let last = total.saturating_sub(visible).max(1);
+    let thumb_top = travel * (scroll.min(last) as f32 / last as f32);
+    div()
+        .flex_none()
+        .relative()
+        .w(px(10.))
+        .h_full()
+        .overflow_hidden()
+        .bg(fade(palette.border, 0.5))
+        .child(
+            div()
+                .absolute()
+                .right(px(2.))
+                .top(px(thumb_top))
+                .w(px(6.))
+                .h(px(thumb_height))
+                .rounded(px(3.))
+                .bg(palette.text_muted),
+        )
 }
 
 /// Высота шапки и нижней строки: одна на оба окна, чтобы они не «дышали».
@@ -51,10 +91,53 @@ const BAR_HEIGHT: f32 = 26.0;
 const CHROME_SIZE: f32 = 13.0;
 /// Высота строки текста при зуме 100 %.
 const LINE_HEIGHT: f32 = 18.0;
+/// Ширина колонки номеров: одна у просмотра и правки, иначе каретка и строки
+/// начинались бы на разной вертикали.
+const GUTTER_WIDTH: f32 = 64.0;
+/// Полоса HEX-палитры справа от текста в правке.
+const COLOR_STRIP_WIDTH: f32 = 140.0;
+/// Ширина вертикального скроллбара.
+const SCROLLBAR_WIDTH: f32 = 10.0;
+/// Доля кегля, которую занимает моноширинный знак: нужна только для оценки
+/// горизонтального сдвига и колонки под мышью, а не для вёрстки.
+const MONO_ADVANCE: f32 = 0.6;
+/// Ховер кнопки шапки: слабее строки списка, чтобы не спорить с текстом.
+const CHROME_HOVER: f32 = 0.08;
 /// Шаги зума — как в первой версии (`theme::EDITOR_ZOOM_STEPS`).
 const ZOOM_STEPS: [u16; 5] = [90, 100, 110, 125, 150];
 /// Зум по умолчанию.
 const ZOOM_DEFAULT: u16 = 100;
+
+/// Зум текста — состояние окна, а не файла. Одна арифметика на `F3` и `F4`:
+/// шаги, границы и множитель не должны разъезжаться между окнами.
+#[derive(Clone, Copy)]
+struct Zoom(u16);
+
+impl Zoom {
+    const DEFAULT: Self = Self(ZOOM_DEFAULT);
+
+    fn percent(self) -> u16 {
+        self.0
+    }
+
+    fn scale(self) -> f32 {
+        f32::from(self.0) / 100.0
+    }
+
+    /// Следующий шаг вверх (`1`) или вниз (`-1`); за границей стоит на месте.
+    fn step(&mut self, delta: isize) {
+        let index = ZOOM_STEPS
+            .iter()
+            .position(|step| *step == self.0)
+            .unwrap_or(1) as isize;
+        let next = (index + delta).clamp(0, ZOOM_STEPS.len() as isize - 1) as usize;
+        self.0 = ZOOM_STEPS[next];
+    }
+
+    fn reset(&mut self) {
+        self.0 = ZOOM_DEFAULT;
+    }
+}
 
 /// Шрифт текста: моноширинный из темы (`Consolas` на Windows, `Menlo` на macOS,
 /// `DejaVu Sans Mono` на Linux). Имена шрифтов не пишем руками — тема уже
@@ -69,16 +152,161 @@ fn mono_font(cx: &gpui_kit::App) -> (SharedString, f32) {
 
 /// Высота строки растёт вместе с зумом: иначе при 125–150 % соседние строки
 /// наезжают друг на друга, хотя сама буква уже выросла.
-fn line_height(zoom: u16) -> f32 {
-    LINE_HEIGHT * f32::from(zoom) / 100.0
+fn line_height(zoom: Zoom) -> f32 {
+    LINE_HEIGHT * zoom.scale()
 }
 
 /// Сколько строк текста помещается между шапкой и нижней строкой. Модель
 /// получает это число: иначе прокрутка считала бы по высоте главного окна и
 /// прятала конец файла за краем.
-fn text_rows(window: &Window, zoom: u16) -> usize {
-    let available = (f32::from(window.viewport_size().height) - BAR_HEIGHT * 2.0).max(0.0);
+fn text_rows(window: &Window, zoom: Zoom, banner: bool) -> usize {
+    let bars = if banner { 3.0 } else { 2.0 };
+    let available = (f32::from(window.viewport_size().height) - BAR_HEIGHT * bars).max(0.0);
     ((available / line_height(zoom)).floor() as usize).max(1)
+}
+
+/// Колесо с `Ctrl` — это кегль, а не прокрутка. Одна и та же реакция у обоих
+/// окон: вверх крупнее, вниз мельче.
+fn wheel_zoom(event: &gpui_kit::ScrollEvent) -> Option<isize> {
+    if !event.modifiers.control {
+        return None;
+    }
+    let rows = wheel_rows(event);
+    (rows != 0).then_some(if rows < 0 { 1 } else { -1 })
+}
+
+/// Верхняя шапка окна `F3`/`F4`: одна высота, отступы и граница.
+fn chrome_bar(palette: Palette) -> gpui_kit::Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .h(px(BAR_HEIGHT))
+        .px_2()
+        .bg(palette.panel)
+        .border_b_1()
+        .border_color(palette.border)
+}
+
+/// Название файла в шапке: `flex_1` и многоточие по краю, а не перенос шапки.
+fn chrome_title(palette: Palette, title: String, dirty: bool) -> gpui_kit::Div {
+    div()
+        .flex_1()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_color(if dirty { palette.mark } else { palette.text })
+        .child(title)
+}
+
+/// Немая подпись шапки: режим, кодировка, концы строк.
+fn chrome_muted(palette: Palette, text: impl Into<SharedString>) -> gpui_kit::Div {
+    div()
+        .flex_none()
+        .text_color(palette.text_muted)
+        .child(text.into())
+}
+
+/// Кликабельный переключатель: включённый — цветом папки, выключенный — немой.
+fn chrome_toggle(palette: Palette, text: &str, active: bool) -> gpui_kit::Div {
+    div()
+        .flex_none()
+        .cursor_pointer()
+        .px_2()
+        .text_color(if active {
+            palette.folder
+        } else {
+            palette.text_muted
+        })
+        .hover(move |this| this.bg(fade(palette.text, CHROME_HOVER)))
+        .child(text.to_string())
+}
+
+/// Кликабельная команда шапки (`F2`, `Esc`): тот же ритм, что у переключателя.
+fn chrome_action(palette: Palette, text: &str) -> gpui_kit::Div {
+    div()
+        .flex_none()
+        .cursor_pointer()
+        .px_2()
+        .text_color(palette.text)
+        .hover(move |this| this.bg(fade(palette.text, CHROME_HOVER)))
+        .child(text.to_string())
+}
+
+/// Бейдж кегля: `125 %`.
+fn zoom_badge(palette: Palette, zoom: Zoom) -> gpui_kit::Div {
+    div()
+        .flex_none()
+        .text_color(palette.text_muted)
+        .child(format!("{} %", zoom.percent()))
+}
+
+/// Баннер «файл изменён снаружи»: текст и три выхода добавляет окно.
+fn external_banner(palette: Palette) -> gpui_kit::Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .h(px(BAR_HEIGHT))
+        .px_2()
+        .bg(fade(palette.warning, 0.16))
+        .text_color(palette.warning)
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child("файл изменён снаружи"),
+        )
+}
+
+/// Нижняя строка окна: где мы в файле и что можно нажать.
+fn status_bar(palette: Palette) -> gpui_kit::Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .h(px(BAR_HEIGHT))
+        .px_2()
+        .border_t_1()
+        .border_color(palette.border)
+        .text_color(fade(palette.text_muted, DIM_OPACITY))
+}
+
+/// Строка текста с кареткой: знак под кареткой (или пробел в конце строки)
+/// рисуется плашкой. Вставленный в текст `▏` сдвигал бы всю строку на символ,
+/// а плашка двигает только фон.
+fn editor_line_text(
+    palette: Palette,
+    text: &str,
+    caret: Option<usize>,
+) -> gpui_kit::Div {
+    let Some(index) = caret else {
+        return div().child(text.to_string());
+    };
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(index).collect();
+    let at = chars.next();
+    let tail: String = chars.collect();
+    let mut line = div().flex().flex_row();
+    if !head.is_empty() {
+        line = line.child(div().flex_none().child(head));
+    }
+    line = line.child(
+        div()
+            .flex_none()
+            .bg(palette.accent)
+            .text_color(palette.content)
+            .child(at.map_or_else(|| " ".to_string(), |ch| ch.to_string())),
+    );
+    if !tail.is_empty() {
+        line = line.child(div().flex_none().child(tail));
+    }
+    line
 }
 
 /// Геометрия окна: своё окно на весь экран не нужно, но и крошечным его делать
@@ -241,26 +469,63 @@ impl Render for ViewerWindow {
         let image = shell
             .viewer_image()
             .map(|(path, info)| (path.to_path_buf(), info.clone()));
-        let rows = if image.is_some() {
+        let has_markup = shell.viewer_has_markup();
+        let raw = shell.viewer_raw_enabled();
+        // Красивый рендер Markdown: `TextView` получает исходник целиком, а не
+        // окно строк с номерами. Строки модели нужны исходнику и обычному тексту.
+        let markdown = shell
+            .viewer()
+            .filter(|viewer| viewer.has_markup() && !viewer.raw())
+            .map(|viewer| (viewer.path().to_path_buf(), viewer.raw_text()));
+        let rows = if image.is_some() || markdown.is_some() {
             Vec::new()
         } else {
             shell.viewer_rows()
         };
-        let (position, mode, line_count) = match shell.viewer() {
+        let (position, mode, line_count, scroll) = match shell.viewer() {
             Some(viewer) => (
                 (viewer.scroll() + 1).min(viewer.line_count().max(1)),
-                if viewer.binary() { "hex" } else { "текст" },
+                if viewer.binary() {
+                    "hex"
+                } else if markdown.is_some() {
+                    "разметка"
+                } else if viewer.has_markup() {
+                    "исходник"
+                } else {
+                    "текст"
+                },
                 viewer.line_count(),
+                viewer.scroll(),
             ),
-            None => (0, "—", 0),
+            None => (0, "—", 0, 0),
         };
         let hit = shell.viewer().and_then(|viewer| viewer.hit());
         // ANSI первой версии: кнопка есть только там, где в файле есть цвета.
         let ansi = shell.viewer_ansi_enabled();
         let has_ansi = shell.viewer_has_ansi();
         let external = shell.viewer_external_change();
+        let raw_key = shell
+            .shortcut_label(Command::ToggleViewerRaw)
+            .unwrap_or_default();
         let wrap = self.wrap;
         let caption = format!("{} %", self.zoom);
+        let track_height = line_height(self.zoom) * rows_visible as f32;
+        let markdown_mode = markdown.is_some();
+        let position_text = if markdown_mode {
+            format!("{line_count} строк · разметка")
+        } else {
+            format!("строка {position} из {line_count}")
+        };
+        // Подпись клавиши — из эффективной карты, а не строкой: переназначение
+        // `Ctrl+Shift+M` обязано дойти до этой подсказки.
+        let raw_hint = if has_markup && !raw_key.is_empty() {
+            format!("{raw_key} — исходник · ")
+        } else {
+            String::new()
+        };
+        let hint = format!(
+            "Ctrl+колесо / Ctrl+± — кегль · Alt+Z — перенос · {raw_hint}Ctrl+Shift+A — ANSI · F5 — перечитать · F8 — ошибка · Esc — закрыть"
+        );
 
         div()
             .flex()
@@ -272,11 +537,26 @@ impl Render for ViewerWindow {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
             // Колесо листает файл так же, как `wheel down 3` в протоколе:
-            // строки считает модель, окно только пересылает.
+            // строки считает модель, окно только пересылает. С `Ctrl` колесо
+            // делает то же, что `Ctrl+±`: кегль текста, а не прокрутка.
+            // В рендере Markdown листает сам `TextView`, модель не двигаем.
             .on_scroll(
                 cx.listener(|this, event: &gpui_kit::ScrollEvent, _window, cx| {
                     let rows = wheel_rows(event);
                     if rows == 0 {
+                        return;
+                    }
+                    if event.modifiers.control {
+                        // Колесо вверх — крупнее: `wheel_rows` уже перевернул знак.
+                        this.zoom_by(if rows < 0 { 1 } else { -1 }, cx);
+                        return;
+                    }
+                    let rows_are_ours = {
+                        let root = this.root.read(cx);
+                        let shell = root.shell();
+                        !shell.viewer_has_markup() || shell.viewer_raw_enabled()
+                    };
+                    if !rows_are_ours {
                         return;
                     }
                     this.root.update(cx, |root, cx| {
@@ -318,6 +598,30 @@ impl Render for ViewerWindow {
                             .text_color(palette.text_muted)
                             .child(caption),
                     )
+                    // Разметка ↔ исходник: только у `.md`, подпись — из общего
+                    // реестра, цвет говорит, какой режим включён сейчас.
+                    .children(has_markup.then(|| {
+                        div()
+                            .flex_none()
+                            .cursor_pointer()
+                            .px_2()
+                            .text_color(if raw {
+                                palette.folder
+                            } else {
+                                palette.text_muted
+                            })
+                            .child(tn_core::menu::bottom_title(Command::ToggleViewerRaw))
+                            .on_mouse_down(
+                                gpui_kit::MouseButton::Left,
+                                cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
+                                    this.root.update(cx, |root, cx| {
+                                        root.viewer_toggle_raw();
+                                        cx.notify();
+                                    });
+                                    cx.notify();
+                                }),
+                            )
+                    }))
                     .child(
                         div()
                             .flex_none()
@@ -413,53 +717,95 @@ impl Render for ViewerWindow {
                             ),
                     )
             }))
-            // Текст: моноширинный, номер строки своей колонкой.
-            .child(
+            // Рендер Markdown — один прокручиваемый документ без колонки номеров.
+            // Исходник и обычный текст — окно строк модели с номерами и полосой.
+            // У картинки текстового тела нет: она занимает окно целиком.
+            .children(image.is_none().then(|| {
+                if let Some((path, source)) = markdown {
                 div()
+                    .id(SharedString::from(format!(
+                        "viewer-markdown-{}",
+                        path.display()
+                    )))
+                    .flex_1()
+                    .min_h(px(0.))
+                    .w_full()
+                    .overflow_y_scrollbar()
+                    .px_6()
+                    .py_4()
+                    .child(
+                        TextView::markdown(
+                            SharedString::from(format!(
+                                "viewer-document-{}",
+                                path.display()
+                            )),
+                            source,
+                        )
+                        .text_size(text_size)
+                        .text_color(palette.text),
+                    )
+                    .into_any_element()
+            } else {
+                let mut text_column = div()
                     .flex()
                     .flex_col()
                     .flex_1()
-                    .min_h(px(0.))
+                    .min_w(px(0.))
                     .overflow_hidden()
                     .font_family(mono)
                     .text_size(text_size)
-                    .line_height(row_height)
-                    .children(rows.iter().map(move |row| {
-                        let matched = hit.is_some_and(|line| row.number.trim() == line.to_string());
-                        let color = class_color(palette, row.class)
-                            .unwrap_or(palette.text);
-                        let mut line = div().flex().flex_row().w_full().px_2();
-                        if wrap {
-                            // Перенос: высота строки свободная, иначе вторая
-                            // половина логической строки обрезалась бы.
-                            line = line.items_start().py_1();
-                        } else {
-                            line = line.h(row_height).items_center();
-                        }
-                        if matched {
-                            line = line.bg(fade(palette.accent, 0.7));
-                        }
-                        line.child(
-                            div()
-                                .w(px(64.))
-                                .flex_shrink_0()
-                                .text_color(palette.text_muted)
-                                .child(row.number.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .overflow_hidden()
-                                .when(wrap, |this| this.whitespace_normal())
-                                .when(!wrap, |this| this.whitespace_nowrap())
-                                .text_color(color)
-                                // Цвета файла: модель отдаёт строку как есть, а
-                                // куски и оттенки раскладывает окно. Без этого
-                                // `Ctrl+Shift+A` показывал бы сырые `\x1b[31m`.
-                                .children(text_parts(palette, &row.text)),
-                        )
-                    })),
-            )
+                    .line_height(row_height);
+                text_column = text_column.children(rows.iter().map(move |row| {
+                    let matched = hit.is_some_and(|line| row.number.trim() == line.to_string());
+                    let color = class_color(palette, row.class).unwrap_or(palette.text);
+                    let mut line = div().flex().flex_row().w_full().px_2();
+                    if wrap {
+                        // Перенос: высота строки свободная, иначе вторая
+                        // половина логической строки обрезалась бы.
+                        line = line.items_start().py_1();
+                    } else {
+                        line = line.h(row_height).items_center();
+                    }
+                    if matched {
+                        line = line.bg(fade(palette.accent, 0.7));
+                    }
+                    let body = div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .when(wrap, |this| this.whitespace_normal())
+                        .when(!wrap, |this| this.whitespace_nowrap())
+                        .text_color(color)
+                        // Цвета файла: модель отдаёт строку как есть, а куски
+                        // и оттенки раскладывает окно. Без этого
+                        // `Ctrl+Shift+A` показывал бы сырые `\x1b[31m`.
+                        .child(ansi_line(palette, &row.text, wrap));
+                    line.child(
+                        div()
+                            .w(px(64.))
+                            .flex_shrink_0()
+                            .text_color(palette.text_muted)
+                            .child(row.number.clone()),
+                    )
+                    .child(body)
+                }));
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .w_full()
+                    .child(text_column)
+                    .child(scroll_bar(
+                        palette,
+                        line_count,
+                        rows_visible,
+                        scroll,
+                        track_height,
+                    ))
+                    .into_any_element()
+                }
+            }))
             // Картинка: файл целиком, вписанный в окно; подпись — формат и размеры
             // (то же, что в заголовке окна, но перед глазами).
             .children(image.map(|(path, info)| {
@@ -500,10 +846,8 @@ impl Render for ViewerWindow {
                     .border_t_1()
                     .border_color(palette.border)
                     .text_color(fade(palette.text_muted, DIM_OPACITY))
-                    .child(format!("строка {position} из {line_count}"))
-                    .child(
-                        "Ctrl+= / Ctrl+- — кегль · Alt+Z — перенос · Ctrl+Shift+A — ANSI · F5 — перечитать · F8 — ошибка · Esc — закрыть",
-                    ),
+                    .child(position_text)
+                    .child(hint),
             )
     }
 }

@@ -202,6 +202,8 @@ pub enum Command {
     ReloadViewer,
     /// Показать или вырезать ANSI-последовательности в просмотре (`Ctrl+Shift+A`).
     ToggleViewerAnsi,
+    /// Показать исходник вместо разметки Markdown (`Ctrl+Shift+M`).
+    ToggleViewerRaw,
     /// Перечитать файл редактора с диска (`F5`): буфер заменяется тем, что на диске.
     ReloadEditor,
     /// Записать поверх изменившегося файла: сознательная перезапись вместо отказа.
@@ -310,6 +312,7 @@ impl Command {
         Command::PreviousMarked,
         Command::ReloadViewer,
         Command::ToggleViewerAnsi,
+        Command::ToggleViewerRaw,
         Command::ReloadEditor,
         Command::OverwriteEditor,
         Command::ToggleReadOnly,
@@ -505,6 +508,7 @@ impl Command {
             Command::Edit => "edit",
             Command::ReloadViewer => "reload_viewer",
             Command::ToggleViewerAnsi => "toggle_viewer_ansi",
+            Command::ToggleViewerRaw => "toggle_viewer_raw",
             Command::ReloadEditor => "reload_editor",
             Command::OverwriteEditor => "overwrite_editor",
             Command::ToggleReadOnly => "toggle_read_only",

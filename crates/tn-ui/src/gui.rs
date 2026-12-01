@@ -1239,6 +1239,12 @@ fn menu_panel(
         self.status = status_text(&outcome);
     }
 
+    /// `Ctrl+Shift+M` и кнопка «Исходник»: разметка Markdown ↔ исходный текст.
+    pub(crate) fn viewer_toggle_raw(&mut self) {
+        let outcome = self.shell.viewer_toggle_raw();
+        self.status = status_text(&outcome);
+    }
+
     /// `F5` и кнопка «Перечитать» в баннере просмотра.
     pub(crate) fn viewer_reload(&mut self) {
         let outcome = self.shell.viewer_reload();
@@ -1261,6 +1267,19 @@ fn menu_panel(
     /// Переключатель «только чтение» в шапке окна правки.
     pub(crate) fn editor_toggle_read_only(&mut self) {
         let outcome = self.shell.editor_toggle_read_only();
+        self.status = status_text(&outcome);
+    }
+
+    /// Колесо в окне правки: окно едет, каретка стоит — та же модель, что у
+    /// протокола `editor scroll`.
+    pub(crate) fn editor_scroll(&mut self, rows: isize) {
+        let outcome = self.shell.editor_scroll(rows);
+        self.status = status_text(&outcome);
+    }
+
+    /// Клик по тексту: каретка на строку и колонку, обе с нуля.
+    pub(crate) fn editor_set_cursor(&mut self, row: usize, col: usize) {
+        let outcome = self.shell.editor_set_cursor(row, col);
         self.status = status_text(&outcome);
     }
 

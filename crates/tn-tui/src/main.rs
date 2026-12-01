@@ -383,6 +383,46 @@ fn main() {
                     let _ = writeln!(out, "error: no-input-field");
                 }
             }
+            // Редактор: те же двери, что у окна F4 — по одной на возможность.
+            "editor" => {
+                let (sub, arg) = match rest.split_once(' ') {
+                    Some((sub, arg)) => (sub, arg.trim()),
+                    None => (rest, ""),
+                };
+                let outcome = match sub {
+                    "reload" => shell.editor_reload(),
+                    "reload-force" => shell.editor_reload_force(),
+                    "save" => shell.editor_save(),
+                    "overwrite" => shell.editor_overwrite(),
+                    "goto" => match arg.parse::<usize>() {
+                        Ok(line) => shell.editor_goto_line(line),
+                        Err(_) => Outcome::Error(format!("bad-line: {arg}")),
+                    },
+                    "encoding" => shell.editor_set_encoding(arg),
+                    // Следующая кодировка по списку: то, что делает клик в шапке.
+                    "encoding-next" => shell.editor_cycle_encoding(),
+                    "eol" => shell.editor_set_line_ending(arg),
+                    "toggle-eol" => shell.editor_toggle_line_ending(),
+                    "readonly" => match arg {
+                        "on" => shell.editor_set_read_only(true),
+                        "off" => shell.editor_set_read_only(false),
+                        "toggle" | "" => shell.editor_toggle_read_only(),
+                        other => Outcome::Error(format!("bad-readonly: {other}")),
+                    },
+                    "ignore-change" => shell.editor_ignore_external_change(),
+                    // Явный опрос отпечатка: тест и агент не ждут `WATCH_EVERY`.
+                    "watch" => {
+                        shell.watch_editor_now();
+                        Outcome::Done
+                    }
+                    // Отказ — той же формы, что у `view`: агент видит, что можно.
+                    _ => Outcome::Error(
+                        "usage: editor [reload|reload-force|save|overwrite|goto <строка>|encoding <метка>|encoding-next|eol <метка>|toggle-eol|readonly on|off|toggle|ignore-change|watch]"
+                            .to_string(),
+                    ),
+                };
+                report(&mut out, outcome);
+            }
             "mkdir" => report(&mut out, shell.create_dir_here(rest)),
             "touch" => report(&mut out, shell.create_file_here(rest)),
             "rename" => report(&mut out, shell.rename_cursor(rest)),
@@ -580,28 +620,55 @@ fn main() {
             },
             // Просмотр (`F3`): экран печатается отдельной командой, потому что
             // панели под ним остаются на месте — как в окне, где просмотр — слой.
-            "view" => match rest {
-                "" => {
-                    let _ = write!(out, "{}", shell.render_viewer());
-                }
-                "close" => report(&mut out, shell.viewer_close()),
-                "next" => report(&mut out, shell.viewer_next_match(1)),
-                "prev" => report(&mut out, shell.viewer_next_match(-1)),
-                "problem" => report(&mut out, shell.viewer_next_problem(1)),
-                "problem-prev" => report(&mut out, shell.viewer_next_problem(-1)),
-                other => match other.strip_prefix("open ") {
-                    Some(path) => report(&mut out, shell.open_view_path(Path::new(path.trim()))),
-                    None => match other.strip_prefix("search ") {
-                        Some(query) => report(&mut out, shell.viewer_search(query)),
-                        None => {
-                            let _ = writeln!(
-                                out,
-                                "error: usage: view [open <путь>|search <текст>|close]"
-                            );
+            "view" => {
+                let (sub, arg) = match rest.split_once(' ') {
+                    Some((sub, arg)) => (sub, arg.trim()),
+                    None => (rest, ""),
+                };
+                match sub {
+                    "" => {
+                        let _ = write!(out, "{}", shell.render_viewer());
+                    }
+                    "close" => report(&mut out, shell.viewer_close()),
+                    "next" => report(&mut out, shell.viewer_next_match(1)),
+                    "prev" => report(&mut out, shell.viewer_next_match(-1)),
+                    "problem" => report(&mut out, shell.viewer_next_problem(1)),
+                    "problem-prev" => report(&mut out, shell.viewer_next_problem(-1)),
+                    // Возможности окна `F3` из первой версии.
+                    "reload" => report(&mut out, shell.viewer_reload()),
+                    // Явный опрос отпечатка: тест и агент не ждут `WATCH_EVERY`.
+                    "watch" => {
+                        shell.watch_viewer_now();
+                        report(&mut out, Outcome::Done);
+                    }
+                    "goto" => match arg.parse::<usize>() {
+                        Ok(line) => report(&mut out, shell.viewer_goto_line(line)),
+                        Err(_) => {
+                            let _ = writeln!(out, "error: bad-line: {arg}");
                         }
                     },
-                },
-            },
+                    "ansi" => match arg {
+                        "on" => report(&mut out, shell.viewer_set_ansi(true)),
+                        "off" => report(&mut out, shell.viewer_set_ansi(false)),
+                        "toggle" | "" => report(&mut out, shell.viewer_toggle_ansi()),
+                        other => {
+                            let _ = writeln!(out, "error: bad-ansi: {other}");
+                        }
+                    },
+                    // Путь и запрос берутся из `arg`: в них бывают пробелы.
+                    "open" if !arg.is_empty() => {
+                        report(&mut out, shell.open_view_path(Path::new(arg)))
+                    }
+                    "search" if !arg.is_empty() => report(&mut out, shell.viewer_search(arg)),
+                    _ => report(
+                        &mut out,
+                        Outcome::Error(
+                            "usage: view [open <путь>|search <текст>|goto <строка>|ansi on|off|toggle|reload|watch|close]"
+                                .to_string(),
+                        ),
+                    ),
+                }
+            }
 
             "quit" => {
                 let _ = writeln!(out, "bye");

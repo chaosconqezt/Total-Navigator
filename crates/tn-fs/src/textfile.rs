@@ -235,6 +235,41 @@ pub fn write_text_file(
     })
 }
 
+/// Отпечаток содержимого: FNV-1a 64 по байтам.
+///
+/// Метки файла мало: правка с тем же размером и той же секундой не меняет
+/// `FileStamp`, а содержимое уже другое. Свёртка ловит именно это.
+pub fn content_hash(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Отпечаток содержимого файла на диске, потоком (файл целиком в память не берём).
+pub fn file_content_hash(path: impl AsRef<Path>) -> Result<u64, FsError> {
+    use std::io::Read as _;
+    let path = path.as_ref().to_path_buf();
+    let mut file = std::fs::File::open(&path).map_err(|error| FsError::from_io(&error, &path))?;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|error| FsError::from_io(&error, &path))?;
+        if read == 0 {
+            break;
+        }
+        for byte in &buffer[..read] {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    Ok(hash)
+}
+
 /// Метаданные файла для проверки перед перезаписью.
 pub fn file_stamp(path: impl AsRef<Path>) -> Result<FileStamp, FsError> {
     let path = path.as_ref().to_path_buf();

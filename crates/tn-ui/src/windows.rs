@@ -18,9 +18,31 @@ use gpui_kit::{
     WindowBounds, WindowOptions, div, px, size,
 };
 
-use crate::gui::{NavigatorRoot, Palette, class_color, fade, hex_color, wheel_rows};
+use crate::gui::{NavigatorRoot, Palette, ansi_color, class_color, fade, hex_color, wheel_rows};
 use crate::input::{Press, chord_text};
 use crate::roles::DIM_OPACITY;
+
+/// Строка файла кусками: если в ней есть ANSI — по цвету на фрагмент, иначе
+/// одна деталь. Вырезанные коды приходят уже вырезанными из модели, поэтому
+/// здесь только раскладка, а не разбор.
+///
+/// Начертание (`bold`, `underline`) пока не переносим: в логе важно, что
+/// строка красная, а не каким шрифтом она набрана.
+fn text_parts(palette: Palette, text: &str) -> Vec<gpui_kit::Div> {
+    if !tn_core::highlight::has_ansi(text) {
+        return vec![div().child(text.to_string())];
+    }
+    tn_core::highlight::parse_ansi(text)
+        .into_iter()
+        .map(|span| {
+            let part = div().child(span.text);
+            match span.style.color {
+                Some(color) => part.text_color(ansi_color(palette, color)),
+                None => part,
+            }
+        })
+        .collect()
+}
 
 /// Высота шапки и нижней строки: одна на оба окна, чтобы они не «дышали».
 const BAR_HEIGHT: f32 = 26.0;
@@ -133,6 +155,13 @@ impl ViewerWindow {
         cx.notify();
     }
 
+    /// Перенос длинных строк: `Alt+Z` и клик по «перенос» в шапке делают одно
+    /// и то же — это состояние окна, модель о нём не знает.
+    fn wrap_toggle(&mut self, cx: &mut Context<Self>) {
+        self.wrap = !self.wrap;
+        cx.notify();
+    }
+
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let modifiers = event.keystroke.modifiers;
         let text = chord_text(Press::new(
@@ -148,10 +177,7 @@ impl ViewerWindow {
                 self.zoom = ZOOM_DEFAULT;
                 cx.notify();
             }
-            Some("alt-z") => {
-                self.wrap = !self.wrap;
-                cx.notify();
-            }
+            Some("alt-z") => self.wrap_toggle(cx),
             _ => {
                 // Всё остальное — модели: там же, где протокол, живут стрелки,
                 // страницы, поиск, `F8` по ошибкам и `Esc`.
@@ -219,6 +245,10 @@ impl Render for ViewerWindow {
             None => (0, "—", 0),
         };
         let hit = shell.viewer().and_then(|viewer| viewer.hit());
+        // ANSI первой версии: кнопка есть только там, где в файле есть цвета.
+        let ansi = shell.viewer_ansi_enabled();
+        let has_ansi = shell.viewer_has_ansi();
+        let external = shell.viewer_external_change();
         let wrap = self.wrap;
         let caption = format!("{} %", self.zoom);
 
@@ -281,13 +311,43 @@ impl Render for ViewerWindow {
                     .child(
                         div()
                             .flex_none()
+                            .cursor_pointer()
+                            .px_2()
                             .text_color(if self.wrap {
                                 palette.folder
                             } else {
                                 palette.text_muted
                             })
-                            .child("перенос"),
+                            .child("перенос")
+                            .on_mouse_down(
+                                gpui_kit::MouseButton::Left,
+                                cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
+                                    this.wrap_toggle(cx);
+                                }),
+                            ),
                     )
+                    .children(has_ansi.then(|| {
+                        div()
+                            .flex_none()
+                            .cursor_pointer()
+                            .px_2()
+                            .text_color(if ansi {
+                                palette.folder
+                            } else {
+                                palette.text_muted
+                            })
+                            .child(if ansi { "ANSI" } else { "без ANSI" })
+                            .on_mouse_down(
+                                gpui_kit::MouseButton::Left,
+                                cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
+                                    this.root.update(cx, |root, cx| {
+                                        root.viewer_toggle_ansi();
+                                        cx.notify();
+                                    });
+                                    cx.notify();
+                                }),
+                            )
+                    }))
                     .child(
                         div()
                             .flex_none()
@@ -306,6 +366,43 @@ impl Render for ViewerWindow {
                             ),
                     ),
             )
+            // Файл изменили снаружи: показываем это до `F5`, а не после.
+            .children(external.then(|| {
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .h(px(BAR_HEIGHT))
+                    .px_2()
+                    .bg(fade(palette.warning, 0.16))
+                    .text_color(palette.warning)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child("файл изменён снаружи"),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .cursor_pointer()
+                            .px_2()
+                            .child("Перечитать (F5)")
+                            .on_mouse_down(
+                                gpui_kit::MouseButton::Left,
+                                cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
+                                    this.root.update(cx, |root, cx| {
+                                        root.viewer_reload();
+                                        cx.notify();
+                                    });
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+            }))
             // Текст: моноширинный, номер строки своей колонкой.
             .child(
                 div()
@@ -346,7 +443,10 @@ impl Render for ViewerWindow {
                                 .when(wrap, |this| this.whitespace_normal())
                                 .when(!wrap, |this| this.whitespace_nowrap())
                                 .text_color(color)
-                                .child(row.text.clone()),
+                                // Цвета файла: модель отдаёт строку как есть, а
+                                // куски и оттенки раскладывает окно. Без этого
+                                // `Ctrl+Shift+A` показывал бы сырые `\x1b[31m`.
+                                .children(text_parts(palette, &row.text)),
                         )
                     })),
             )
@@ -364,7 +464,7 @@ impl Render for ViewerWindow {
                     .text_color(fade(palette.text_muted, DIM_OPACITY))
                     .child(format!("строка {position} из {line_count}"))
                     .child(
-                        "Ctrl+= / Ctrl+- — кегль · Alt+Z — перенос · F8 — ошибка · Esc — закрыть",
+                        "Ctrl+= / Ctrl+- — кегль · Alt+Z — перенос · Ctrl+Shift+A — ANSI · F5 — перечитать · F8 — ошибка · Esc — закрыть",
                     ),
             )
     }
@@ -501,6 +601,18 @@ impl Render for EditorWindow {
         let top = shell.editor_window_top();
         let check = shell.editor_check_label();
         let error_line = shell.editor_error_line();
+        // Шапка первой версии показывала кодировку и концы строк: у нас это две
+        // кликабельные подписи — дропдауна в окне нет, а функция та же.
+        let encoding = shell
+            .editor()
+            .map(|editor| editor.encoding().label())
+            .unwrap_or("—");
+        let line_ending = shell
+            .editor()
+            .map(|editor| editor.line_ending().label())
+            .unwrap_or("—");
+        let read_only = shell.editor_read_only();
+        let external = shell.editor_external_change();
         let (cursor_row, cursor_col, dirty, total) = match shell.editor() {
             Some(editor) => {
                 let (row, col) = editor.cursor();
@@ -552,6 +664,67 @@ impl Render for EditorWindow {
                             })
                             .child(label)
                     }))
+                    // Кодировка: клик — следующая по списку (`editor_cycle_encoding`).
+                    .child(
+                        div()
+                            .flex_none()
+                            .cursor_pointer()
+                            .px_2()
+                            .text_color(palette.text_muted)
+                            .child(encoding)
+                            .on_mouse_down(
+                                gpui_kit::MouseButton::Left,
+                                cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
+                                    this.root.update(cx, |root, cx| {
+                                        root.editor_cycle_encoding();
+                                        cx.notify();
+                                    });
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                    // Концы строк: клик переключает LF и CRLF и метит буфер.
+                    .child(
+                        div()
+                            .flex_none()
+                            .cursor_pointer()
+                            .px_2()
+                            .text_color(palette.text_muted)
+                            .child(line_ending)
+                            .on_mouse_down(
+                                gpui_kit::MouseButton::Left,
+                                cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
+                                    this.root.update(cx, |root, cx| {
+                                        root.editor_toggle_line_ending();
+                                        cx.notify();
+                                    });
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                    // Режим «только чтение»: красный `RO`, пока запись запрещена.
+                    .child(
+                        div()
+                            .flex_none()
+                            .cursor_pointer()
+                            .px_2()
+                            .text_color(if read_only {
+                                palette.danger
+                            } else {
+                                palette.text_muted
+                            })
+                            .child(if read_only { "RO" } else { "RW" })
+                            .on_mouse_down(
+                                gpui_kit::MouseButton::Left,
+                                cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
+                                    this.root.update(cx, |root, cx| {
+                                        root.editor_toggle_read_only();
+                                        cx.notify();
+                                    });
+                                    cx.notify();
+                                }),
+                            ),
+                    )
                     .child(
                         div()
                             .flex_none()
@@ -593,6 +766,78 @@ impl Render for EditorWindow {
                             ),
                     ),
             )
+            // Баннер внешней правки: те же три выхода, что у окна первой версии.
+            .children(external.then(|| {
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .h(px(BAR_HEIGHT))
+                    .px_2()
+                    .bg(fade(palette.warning, 0.16))
+                    .text_color(palette.warning)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child("файл изменён снаружи"),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .cursor_pointer()
+                            .px_2()
+                            .child("Перечитать")
+                            .on_mouse_down(
+                                gpui_kit::MouseButton::Left,
+                                cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
+                                    this.root.update(cx, |root, cx| {
+                                        root.editor_reload(true);
+                                        cx.notify();
+                                    });
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .cursor_pointer()
+                            .px_2()
+                            .text_color(palette.danger)
+                            .child("Перезаписать")
+                            .on_mouse_down(
+                                gpui_kit::MouseButton::Left,
+                                cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
+                                    this.root.update(cx, |root, cx| {
+                                        root.editor_overwrite();
+                                        cx.notify();
+                                    });
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .cursor_pointer()
+                            .px_2()
+                            .child("Игнорировать")
+                            .on_mouse_down(
+                                gpui_kit::MouseButton::Left,
+                                cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
+                                    this.root.update(cx, |root, cx| {
+                                        root.editor_ignore_external_change();
+                                        cx.notify();
+                                    });
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+            }))
             .child(
                 div()
                     .flex()
@@ -667,14 +912,15 @@ impl Render for EditorWindow {
                     .border_color(palette.border)
                     .text_color(fade(palette.text_muted, DIM_OPACITY))
                     .child(format!(
-                        "стр {} кол {} · строк {total}",
+                        "стр {} кол {} · строк {total} · {encoding} · {line_ending}{}",
                         cursor_row + 1,
-                        cursor_col + 1
+                        cursor_col + 1,
+                        if read_only { " · только чтение" } else { "" }
                     ))
                     .child(if dirty {
-                        "изменён · F2 — записать · Esc — закрыть"
+                        "изменён · F2 — записать · F5 — перечитать · Esc — закрыть"
                     } else {
-                        "сохранён · F2 — записать · Esc — закрыть"
+                        "сохранён · F2 — записать · F5 — перечитать · Esc — закрыть"
                     }),
             )
     }

@@ -167,6 +167,20 @@ pub enum Command {
     UnmarkSameExtension,
     View,
     Edit,
+    /// Перечитать файл просмотра с диска (`F5` в окне `F3`).
+    ReloadViewer,
+    /// Показать или вырезать ANSI-последовательности в просмотре (`Ctrl+Shift+A`).
+    ToggleViewerAnsi,
+    /// Перечитать файл редактора с диска (`F5`): буфер заменяется тем, что на диске.
+    ReloadEditor,
+    /// Записать поверх изменившегося файла: сознательная перезапись вместо отказа.
+    OverwriteEditor,
+    /// Режим «только чтение» в редакторе (переключатель).
+    ToggleReadOnly,
+    /// Сменить концы строк `LF` ↔ `CRLF` (переключатель, как клик в статусе v0).
+    ToggleLineEnding,
+    /// Принять внешнее изменение как новую точку отсчёта, не перечитывая буфер.
+    IgnoreExternalChange,
     Copy,
     Move,
     Delete,
@@ -247,6 +261,13 @@ impl Command {
         Command::InvertFiles,
         Command::NextMarked,
         Command::PreviousMarked,
+        Command::ReloadViewer,
+        Command::ToggleViewerAnsi,
+        Command::ReloadEditor,
+        Command::OverwriteEditor,
+        Command::ToggleReadOnly,
+        Command::ToggleLineEnding,
+        Command::IgnoreExternalChange,
         Command::SaveSelection,
         Command::RestoreSelection,
         Command::CompareByContent,
@@ -409,6 +430,13 @@ impl Command {
             Command::UnmarkSameExtension => "unmark_same_extension",
             Command::View => "view",
             Command::Edit => "edit",
+            Command::ReloadViewer => "reload_viewer",
+            Command::ToggleViewerAnsi => "toggle_viewer_ansi",
+            Command::ReloadEditor => "reload_editor",
+            Command::OverwriteEditor => "overwrite_editor",
+            Command::ToggleReadOnly => "toggle_read_only",
+            Command::ToggleLineEnding => "toggle_line_ending",
+            Command::IgnoreExternalChange => "ignore_external_change",
             Command::Copy => "copy",
             Command::Move => "move",
             Command::Delete => "delete",

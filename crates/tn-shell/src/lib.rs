@@ -410,6 +410,18 @@ pub struct Viewer {
     matches: Vec<usize>,
     /// Где мы внутри `matches`.
     current: Option<usize>,
+    /// Метка файла на момент чтения: по ней видно правку снаружи.
+    stamp: Option<tn_fs::FileStamp>,
+    /// Файл изменили снаружи после чтения — окно показывает это, а не молчит.
+    external_change: bool,
+    /// Показывать ANSI-цвета. `false` — escape-последовательности вырезаны,
+    /// текст читается как текст; `true` — строка отдаётся как есть, чтобы
+    /// окно раскрасило её `parse_ansi`.
+    ansi: bool,
+    /// Человек трогал переключатель: автоопределение больше не вмешивается.
+    ansi_touched: bool,
+    /// В файле вообще есть ANSI-последовательности.
+    has_ansi: bool,
 }
 
 impl Viewer {
@@ -454,6 +466,26 @@ impl Viewer {
         &self.query
     }
 
+    /// Показывать ANSI-цвета (первая версия: `Ctrl+Shift+A` в просмотре).
+    pub fn ansi(&self) -> bool {
+        self.ansi
+    }
+
+    /// В файле есть ANSI-последовательности: окно рисует кнопку только тогда.
+    pub fn has_ansi(&self) -> bool {
+        self.has_ansi
+    }
+
+    fn toggle_ansi(&mut self) {
+        self.ansi = !self.ansi;
+        self.ansi_touched = true;
+    }
+
+    fn set_ansi(&mut self, ansi: bool) {
+        self.ansi = ansi;
+        self.ansi_touched = true;
+    }
+
     /// Сколько совпадений нашлось и какое из них текущее (с единицы).
     pub fn matches(&self) -> usize {
         self.matches.len()
@@ -485,7 +517,11 @@ impl Viewer {
         let mut rows: Vec<ViewerRow> = (self.scroll..end)
             .map(|index| ViewerRow {
                 number: format!("{:>6}", index + 1),
-                text: self.lines[index].clone(),
+                text: if self.ansi {
+                    self.lines[index].clone()
+                } else {
+                    tn_core::highlight::strip_ansi(&self.lines[index])
+                },
                 class: self.classes.get(index).copied().unwrap_or_default(),
             })
             .collect();
@@ -613,6 +649,17 @@ pub struct Editor {
     /// Контракт тот же — «правку снаружи видно без перечитывания руками», — а
     /// новой зависимости и плавающих тестов не появляется.
     external_change: bool,
+    /// Свёртка содержимого, с которым синхронизирован буфер: метки мало, правка
+    /// того же размера в ту же секунду её не меняет.
+    content_hash: u64,
+    /// Байты файла как они лежали на диске: по ним кодировка меняется без
+    /// повторного чтения. После первой правки освобождаются: буфер уже свой.
+    bytes: Vec<u8>,
+    /// Режим «только чтение»: `F2` и смена концов строк отказывают.
+    readonly: bool,
+    /// Метка, которую человек сознательно принял кнопкой «Игнорировать»:
+    /// баннер внешней правки больше не повторяется, а `F2` всё равно спросит.
+    ignored_stamp: Option<tn_fs::FileStamp>,
 }
 
 impl Editor {
@@ -838,6 +885,8 @@ pub struct Shell {
     last_watch: Instant,
     /// Когда в прошлый раз сравнивался отпечаток файла редактора.
     last_editor_watch: Instant,
+    /// Те же часы для просмотра: своя частота, свой файл.
+    last_viewer_watch: Instant,
 }
 
 impl Shell {
@@ -912,6 +961,7 @@ impl Shell {
             watch: None,
             last_watch: Instant::now(),
             last_editor_watch: Instant::now(),
+            last_viewer_watch: Instant::now(),
         };
         shell.load(Side::Left, left, false)?;
         shell.load(Side::Right, right, false)?;
@@ -1313,6 +1363,8 @@ impl Shell {
             "shift-n" => Some(self.viewer_next_match(-1)),
             "f8" => Some(self.viewer_next_problem(1)),
             "shift-f8" => Some(self.viewer_next_problem(-1)),
+            "f5" => Some(self.viewer_reload()),
+            "ctrl-shift-a" => Some(self.viewer_toggle_ansi()),
             _ => None,
         }
     }
@@ -1806,7 +1858,14 @@ impl Shell {
                 }
             }
             Command::View => self.open_view(),
+            Command::ReloadViewer => self.viewer_reload(),
+            Command::ToggleViewerAnsi => self.viewer_toggle_ansi(),
             Command::Edit => self.open_edit(),
+            Command::ReloadEditor => self.editor_reload(),
+            Command::OverwriteEditor => self.editor_overwrite(),
+            Command::ToggleReadOnly => self.editor_toggle_read_only(),
+            Command::ToggleLineEnding => self.editor_toggle_line_ending(),
+            Command::IgnoreExternalChange => self.editor_ignore_external_change(),
             Command::Undo => self.undo(),
             Command::DirSize => self.dir_size(),
             Command::MarkUpExtend => self.mark_extend(-1),
@@ -3467,6 +3526,11 @@ impl Shell {
                 query: String::new(),
                 matches: Vec::new(),
                 current: None,
+                stamp: tn_fs::file_stamp(path).ok(),
+                external_change: false,
+                ansi: false,
+                ansi_touched: false,
+                has_ansi: false,
             });
             return Outcome::Done;
         }
@@ -3502,6 +3566,9 @@ impl Shell {
                         .map(|line| tn_core::highlight::classify(line, diff))
                         .collect()
                 };
+                // ANSI первой версии: если в файле есть цвета и человек ещё не
+                // трогал переключатель — показываем цветами, а не кашей из `\x1b`.
+                let has_ansi = lines.iter().any(|line| tn_core::highlight::has_ansi(line));
                 self.viewer = Some(Viewer {
                     path: path.to_path_buf(),
                     lines,
@@ -3517,12 +3584,18 @@ impl Shell {
                     query: String::new(),
                     matches: Vec::new(),
                     current: None,
+                    stamp: Some(file.stamp),
+                    external_change: false,
+                    ansi: has_ansi,
+                    ansi_touched: false,
+                    has_ansi,
                 });
                 Outcome::Done
             }
             // Двоичный файл — не отказ, а другой вид: hex-дамп, как в первой версии.
             Err(tn_fs::FsError::NotText { path }) => {
                 let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+                let stamp = tn_fs::file_stamp(&path).ok();
                 self.viewer = Some(Viewer {
                     path: path.clone(),
                     lines: Vec::new(),
@@ -3542,6 +3615,11 @@ impl Shell {
                     query: String::new(),
                     matches: Vec::new(),
                     current: None,
+                    stamp,
+                    external_change: false,
+                    ansi: false,
+                    ansi_touched: false,
+                    has_ansi: false,
                 });
                 Outcome::Done
             }
@@ -3682,6 +3760,124 @@ impl Shell {
         }
     }
 
+    /// Включены ли ANSI-цвета в просмотре.
+    pub fn viewer_ansi_enabled(&self) -> bool {
+        self.viewer.as_ref().is_some_and(|viewer| viewer.ansi())
+    }
+
+    /// Есть ли в открытом файле ANSI: окно рисует переключатель только тогда.
+    pub fn viewer_has_ansi(&self) -> bool {
+        self.viewer.as_ref().is_some_and(|viewer| viewer.has_ansi())
+    }
+
+    /// `Ctrl+Shift+A` в просмотре: цвета против вырезанных последовательностей.
+    pub fn viewer_toggle_ansi(&mut self) -> Outcome {
+        let Some(viewer) = self.viewer.as_mut() else {
+            return Outcome::Error("no-viewer".to_string());
+        };
+        viewer.toggle_ansi();
+        Outcome::Done
+    }
+
+    /// Явная установка: `on`/`off` из протокола и кнопки окна.
+    pub fn viewer_set_ansi(&mut self, ansi: bool) -> Outcome {
+        let Some(viewer) = self.viewer.as_mut() else {
+            return Outcome::Error("no-viewer".to_string());
+        };
+        viewer.set_ansi(ansi);
+        Outcome::Done
+    }
+
+    /// Переход к строке в просмотре (с единицы): тот же `scroll_to_line`, что
+    /// у первой версии. Для hex-дампа строкой считается строка дампа.
+    pub fn viewer_goto_line(&mut self, line: usize) -> Outcome {
+        let visible = self.viewer_rows_count();
+        let Some(viewer) = self.viewer.as_mut() else {
+            return Outcome::Error("no-viewer".to_string());
+        };
+        let last = viewer.line_count().max(1);
+        if line == 0 || line > last {
+            return Outcome::Error(format!("line-out-of-range: {line} (1..={last})"));
+        }
+        viewer.scroll_to(line - 1, visible);
+        Outcome::Done
+    }
+
+    /// Файл изменили снаружи после чтения: окно показывает это, а не молчит.
+    pub fn viewer_external_change(&self) -> bool {
+        self.viewer
+            .as_ref()
+            .is_some_and(|viewer| viewer.external_change)
+    }
+
+    /// Сравнить метку файла просмотра с той, что была при чтении.
+    pub fn watch_viewer_now(&mut self) -> bool {
+        let Some(viewer) = self.viewer.as_mut() else {
+            return false;
+        };
+        let changed = match tn_fs::file_stamp(&viewer.path) {
+            Ok(stamp) => Some(stamp) != viewer.stamp,
+            // Файл исчез — это тоже изменение снаружи.
+            Err(_) => true,
+        };
+        viewer.external_change = changed;
+        changed
+    }
+
+    /// Тот же опрос, но не чаще `WATCH_EVERY`: его двигает кадр.
+    pub fn poll_viewer_watch(&mut self) -> bool {
+        if self.viewer.is_none() || self.last_viewer_watch.elapsed() < WATCH_EVERY {
+            return false;
+        }
+        self.last_viewer_watch = Instant::now();
+        self.watch_viewer_now()
+    }
+
+    /// `F5` в просмотре: перечитать файл с диска, сохранив место чтения.
+    ///
+    /// Правок здесь нет, поэтому «несохранённого» не бывает: перечитываем
+    /// сразу. Место и число видимых строк возвращаются на прежнее, иначе
+    /// перечитывание большого лога отбрасывало бы человека в начало.
+    pub fn viewer_reload(&mut self) -> Outcome {
+        let Some(viewer) = self.viewer.as_ref() else {
+            return Outcome::Error("no-viewer".to_string());
+        };
+        let path = viewer.path.clone();
+        let scroll = viewer.scroll();
+        // Выбор человека и найденный запрос — часть состояния просмотра, а не
+        // файла: `F5` не должен возвращать цвета и забывать «найдено 3/7».
+        let ansi = viewer.ansi();
+        let ansi_touched = viewer.ansi_touched;
+        let query = viewer.query.clone();
+        let current = viewer.current;
+        let existing_rows = self.viewer_rows;
+        let outcome = self.open_view_path(&path);
+        if !matches!(outcome, Outcome::Done) {
+            return outcome;
+        }
+        self.viewer_rows = existing_rows;
+        let visible = self.viewer_rows_count();
+        if let Some(viewer) = self.viewer.as_mut() {
+            // Перечитывание строит новый `Viewer`, поэтому «цвета есть в файле»
+            // снова включает показ: уважаем прежний выбор, если он был сделан.
+            if ansi_touched {
+                viewer.set_ansi(ansi);
+            }
+            if !query.is_empty() {
+                viewer.search(&query);
+                if let (Some(index), Some(last)) = (current, viewer.matches.len().checked_sub(1)) {
+                    viewer.current = Some(index.min(last));
+                }
+            }
+            // Место чтения — это смещение, а не номер строки: `scroll_to`
+            // центрирует цель, здесь нужен ровно прежний верх окна.
+            let last = viewer.line_count().saturating_sub(visible);
+            viewer.scroll = scroll.min(last);
+            viewer.external_change = false;
+        }
+        Outcome::Done
+    }
+
     pub fn viewer_close(&mut self) -> Outcome {
         match self.viewer.take() {
             Some(_) => {
@@ -3724,6 +3920,10 @@ impl Shell {
                     check_pending: false,
                     colors: Vec::new(),
                     external_change: false,
+                    content_hash: tn_fs::content_hash(&file.bytes),
+                    bytes: file.bytes,
+                    readonly: false,
+                    ignored_stamp: None,
                 });
                 self.viewer = None;
                 self.refresh_editor_check();
@@ -3806,7 +4006,8 @@ impl Shell {
             return false;
         };
         let changed = match tn_fs::file_stamp(&editor.path) {
-            Ok(stamp) => stamp != editor.stamp,
+            // Принятую метку не показываем второй раз: человек уже ответил.
+            Ok(stamp) => stamp != editor.stamp && Some(stamp) != editor.ignored_stamp,
             // Файл исчез: это тоже изменение снаружи.
             Err(_) => true,
         };
@@ -3908,21 +4109,40 @@ impl Shell {
     /// Если файл изменили снаружи, запись не проходит: молча затереть чужую
     /// правку хуже, чем сказать о ней (`FS-SAFETY.md` §2).
     pub fn editor_save(&mut self) -> Outcome {
+        self.save_editor(false)
+    }
+
+    /// Сознательная перезапись (`OverwriteEditor`): человек увидел баннер
+    /// «файл изменён снаружи» и решил, что его правка важнее чужой.
+    pub fn editor_overwrite(&mut self) -> Outcome {
+        self.save_editor(true)
+    }
+
+    fn save_editor(&mut self, force: bool) -> Outcome {
         let visible = self.viewer_rows_count();
         let Some(editor) = self.editor.as_mut() else {
             return Outcome::Error("no-editor".to_string());
         };
+        if editor.readonly {
+            return Outcome::Error("read-only".to_string());
+        }
         if editor.truncated {
             return Outcome::Error("truncated-file: saving a partial buffer is disabled".to_string());
         }
-        let current = match tn_fs::file_stamp(&editor.path) {
-            Ok(stamp) => stamp,
-            Err(error) => {
-                return Outcome::Error(format!("{}: {error}", error.code()));
+        if !force {
+            let current = match tn_fs::file_stamp(&editor.path) {
+                Ok(stamp) => stamp,
+                Err(error) => {
+                    return Outcome::Error(format!("{}: {error}", error.code()));
+                }
+            };
+            // Метки мало: та же длина и та же секунда не значат тот же файл.
+            let same_bytes = tn_fs::file_content_hash(&editor.path)
+                .map(|hash| hash == editor.content_hash)
+                .unwrap_or(false);
+            if current != editor.stamp || !same_bytes {
+                return Outcome::Error("changed-on-disk".to_string());
             }
-        };
-        if current != editor.stamp {
-            return Outcome::Error("changed-on-disk".to_string());
         }
         match tn_fs::write_text_file(
             &editor.path,
@@ -3932,7 +4152,10 @@ impl Shell {
         ) {
             Ok(written) => {
                 editor.stamp = written.stamp;
+                editor.content_hash = tn_fs::content_hash(&written.bytes);
+                editor.bytes.clear();
                 editor.external_change = false;
+                editor.ignored_stamp = None;
                 editor.buffer.mark_saved();
                 editor.follow_cursor(visible);
                 // Панель обязана увидеть новый размер: перечитываем каталог.
@@ -3955,6 +4178,204 @@ impl Shell {
         }
         self.editor = None;
         self.viewer_rows = None;
+        Outcome::Done
+    }
+
+    // ---- Возможности редактора из первой версии (F4) ---------------------
+
+    /// Режим «только чтение» этого окна.
+    pub fn editor_read_only(&self) -> bool {
+        self.editor.as_ref().is_some_and(|editor| editor.readonly)
+    }
+
+    /// Переключатель «только чтение»: правки и смена концов строк запрещены,
+    /// перечитывание с диска — разрешено.
+    pub fn editor_toggle_read_only(&mut self) -> Outcome {
+        let Some(editor) = self.editor.as_mut() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        editor.readonly = !editor.readonly;
+        Outcome::Done
+    }
+
+    /// Явная установка режима: так окно и протокол не зависят от текущего флага.
+    pub fn editor_set_read_only(&mut self, read_only: bool) -> Outcome {
+        let Some(editor) = self.editor.as_mut() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        editor.readonly = read_only;
+        Outcome::Done
+    }
+
+    /// Смена кодировки открытого файла.
+    ///
+    /// Только на чистом буфере: после правки текст уже не те байты на диске, и
+    /// «перекодировать» его значило бы выдумать содержимое. Байты берём из кэша
+    /// чтения, а если он уже освобождён — перечитываем файл, но только когда он
+    /// не изменился снаружи.
+    pub fn editor_set_encoding(&mut self, label: &str) -> Outcome {
+        let Some(target) = tn_fs::TextEncoding::from_label(label) else {
+            return Outcome::Error(format!("unknown-encoding: {label}"));
+        };
+        let Some(editor) = self.editor.as_ref() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        if editor.truncated {
+            return Outcome::Error("truncated-file".to_string());
+        }
+        if editor.encoding == target {
+            return Outcome::Done;
+        }
+        if editor.is_dirty() {
+            return Outcome::Error("encoding-locked: save or reload first".to_string());
+        }
+        let stamp = editor.stamp;
+        let path = editor.path.clone();
+        let bytes = if editor.bytes.is_empty() {
+            match tn_fs::read_text_file(&path, EDIT_LIMIT) {
+                Ok(file) if file.stamp == stamp => file.bytes,
+                Ok(_) => return Outcome::Error("changed-on-disk".to_string()),
+                Err(error) => return Outcome::Error(format!("{}: {error}", error.code())),
+            }
+        } else {
+            editor.bytes.clone()
+        };
+        let text = tn_fs::decode_file_bytes(&bytes, target);
+        if let Some(editor) = self.editor.as_mut() {
+            editor.buffer = tn_core::edit::Buffer::from_text(&text);
+            editor.encoding = target;
+            editor.bytes = bytes;
+            editor.external_change = false;
+        }
+        self.refresh_editor_check();
+        self.refresh_editor_colors();
+        Outcome::Done
+    }
+
+    /// Следующая кодировка по списку: компактная замена выпадающему списку
+    /// первой версии, где окно не рисует собственный дропдаун.
+    pub fn editor_cycle_encoding(&mut self) -> Outcome {
+        let Some(current) = self.editor.as_ref().map(|editor| editor.encoding()) else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        let all = tn_fs::TextEncoding::ALL;
+        let index = all
+            .iter()
+            .position(|encoding| *encoding == current)
+            .unwrap_or(0);
+        let next = all[(index + 1) % all.len()];
+        self.editor_set_encoding(next.label())
+    }
+
+    /// Смена концов строк: файл переписывается только при `F2`, но буфер уже
+    /// считается изменённым — иначе «ничего не произошло» было бы неправдой.
+    pub fn editor_set_line_ending(&mut self, label: &str) -> Outcome {
+        let Some(ending) = tn_fs::LineEnding::from_label(label) else {
+            return Outcome::Error(format!("unknown-line-ending: {label}"));
+        };
+        let Some(editor) = self.editor.as_mut() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        if editor.readonly {
+            return Outcome::Error("read-only".to_string());
+        }
+        if editor.line_ending == ending {
+            return Outcome::Done;
+        }
+        editor.line_ending = ending;
+        editor.buffer.mark_dirty();
+        Outcome::Done
+    }
+
+    /// Клик по концу строки в статусе первой версии: `LF` ↔ `CRLF`.
+    pub fn editor_toggle_line_ending(&mut self) -> Outcome {
+        let Some(current) = self.editor.as_ref().map(|editor| editor.line_ending) else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        let next = match current {
+            tn_fs::LineEnding::Lf => tn_fs::LineEnding::Crlf,
+            tn_fs::LineEnding::Crlf => tn_fs::LineEnding::Lf,
+        };
+        self.editor_set_line_ending(next.label())
+    }
+
+    /// Переход к строке (нумерация с единицы, как в диалоге `Ctrl+G`).
+    pub fn editor_goto_line(&mut self, line: usize) -> Outcome {
+        let visible = self.viewer_rows_count();
+        let Some(editor) = self.editor.as_mut() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        let last = editor.buffer.line_count().max(1);
+        if line == 0 || line > last {
+            return Outcome::Error(format!("line-out-of-range: {line} (1..={last})"));
+        }
+        editor.buffer.set_cursor(line - 1, 0);
+        editor.follow_cursor(visible);
+        Outcome::Done
+    }
+
+    /// `F5`: перечитать файл с диска. Черновик не теряем молча — без `force`
+    /// отказываем, а решение «перечитать и потерять правки» принимает диалог.
+    pub fn editor_reload(&mut self) -> Outcome {
+        self.reload_editor(false)
+    }
+
+    /// То же, но сознательно поверх несохранённых правок.
+    pub fn editor_reload_force(&mut self) -> Outcome {
+        self.reload_editor(true)
+    }
+
+    fn reload_editor(&mut self, force: bool) -> Outcome {
+        let Some(editor) = self.editor.as_ref() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        if !force && editor.is_dirty() {
+            return Outcome::Error("unsaved: reload refuses to drop the buffer".to_string());
+        }
+        let path = editor.path.clone();
+        let cursor = editor.cursor();
+        let readonly = editor.readonly;
+        let visible = self.viewer_rows_count();
+        match tn_fs::read_text_file(&path, EDIT_LIMIT) {
+            Ok(file) => {
+                self.editor = Some(Editor {
+                    path,
+                    buffer: tn_core::edit::Buffer::from_text(&file.text),
+                    encoding: file.encoding,
+                    line_ending: file.line_ending,
+                    stamp: file.stamp,
+                    scroll: 0,
+                    truncated: file.truncated,
+                    check: tn_core::check::CheckStatus::Unsupported,
+                    check_pending: false,
+                    colors: Vec::new(),
+                    external_change: false,
+                    content_hash: tn_fs::content_hash(&file.bytes),
+                    bytes: file.bytes,
+                    readonly,
+                    ignored_stamp: None,
+                });
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.buffer.set_cursor(cursor.0, cursor.1);
+                    editor.follow_cursor(visible);
+                }
+                self.refresh_editor_check();
+                self.refresh_editor_colors();
+                Outcome::Done
+            }
+            Err(error) => Outcome::Error(format!("{}: {error}", error.code())),
+        }
+    }
+
+    /// «Игнорировать» в баннере внешней правки: метка на диске становится
+    /// точкой отсчёта, буфер остаётся наш. `F2` после этого всё равно спросит.
+    pub fn editor_ignore_external_change(&mut self) -> Outcome {
+        let Some(editor) = self.editor.as_mut() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        let stamp = tn_fs::file_stamp(&editor.path).ok();
+        editor.ignored_stamp = stamp;
+        editor.external_change = false;
         Outcome::Done
     }
 
@@ -4054,13 +4475,15 @@ impl Shell {
                 }
                 Outcome::Done
             }
-            "ctrl-b" => {
+            // `Ctrl+M` — привычка первой версии, `Ctrl+B` — наша: обе ведут к паре.
+            "ctrl-b" | "ctrl-m" => {
                 if editor.buffer.jump_to_bracket() {
                     Outcome::Done
                 } else {
                     return None;
                 }
             }
+            "f5" => return Some(self.editor_reload()),
             "ctrl-z" => {
                 if editor.buffer.undo() {
                     editor.check_pending = true;
@@ -4470,6 +4893,7 @@ impl Shell {
             self.refresh_editor_check();
         }
         self.poll_editor_watch();
+        self.poll_viewer_watch();
     }
 
     /// Подтянуть очередь и чтение с бюджетом времени — для кадра окна.
@@ -4504,6 +4928,7 @@ impl Shell {
         }
         self.poll_watch();
         self.poll_editor_watch();
+        self.poll_viewer_watch();
         // Отложенная автопроверка: крупный файл проверяется раз в кадр, а не на
         // каждую букву — и кадр знает, что работа ещё есть.
         let pending_check = self
@@ -4952,10 +5377,14 @@ impl Shell {
             out.push('\n');
         }
         for row in self.viewer_rows() {
+            // Текстовый экран — не окно: цветов в нём нет, а управляющие байты
+            // ломали бы кадр. Цвета показывает окно (`Ctrl+Shift+A`), протокол
+            // всегда отдаёт текст.
+            let text = tn_core::highlight::strip_ansi(&row.text);
             if row.number.is_empty() {
-                out.push_str(&row.text);
+                out.push_str(&text);
             } else {
-                out.push_str(&format!("{}  {}", row.number, row.text));
+                out.push_str(&format!("{}  {}", row.number, text));
             }
             out.push('\n');
         }
@@ -5319,7 +5748,7 @@ impl Shell {
         );
         let viewer_state = match &self.viewer {
             Some(viewer) => format!(
-                "{{\"path\":\"{}\",\"lines\":{},\"scroll\":{},\"bytes\":{},\"binary\":{},\"truncated\":{},\"encoding\":\"{}\",\"line_ending\":\"{}\",\"query\":\"{}\",\"matches\":{},\"current\":{},\"hit\":{}}}",
+                "{{\"path\":\"{}\",\"lines\":{},\"scroll\":{},\"bytes\":{},\"binary\":{},\"truncated\":{},\"encoding\":\"{}\",\"line_ending\":\"{}\",\"query\":\"{}\",\"matches\":{},\"current\":{},\"hit\":{},\"ansi\":{},\"has_ansi\":{},\"external_change\":{}}}",
                 escape(&viewer.path().display().to_string()),
                 viewer.line_count(),
                 viewer.scroll(),
@@ -5337,7 +5766,10 @@ impl Shell {
                 match viewer.hit() {
                     Some(hit) => hit.to_string(),
                     None => "null".to_string(),
-                }
+                },
+                viewer.ansi(),
+                viewer.has_ansi(),
+                viewer.external_change
             ),
             None => "null".to_string(),
         };
@@ -5370,7 +5802,7 @@ impl Shell {
                     })
                     .collect();
                 format!(
-                    "{{\"path\":\"{}\",\"lines\":{},\"row\":{},\"col\":{},\"dirty\":{},\"encoding\":\"{}\",\"line_ending\":\"{}\",\"truncated\":{},\"check\":{},\"external_change\":{},\"colors\":[{}]}}",
+                    "{{\"path\":\"{}\",\"lines\":{},\"row\":{},\"col\":{},\"dirty\":{},\"encoding\":\"{}\",\"line_ending\":\"{}\",\"truncated\":{},\"check\":{},\"external_change\":{},\"read_only\":{},\"colors\":[{}]}}",
                     escape(&editor.path().display().to_string()),
                     editor.buffer().line_count(),
                     row,
@@ -5381,6 +5813,7 @@ impl Shell {
                     editor.truncated(),
                     check,
                     editor.external_change,
+                    editor.readonly,
                     colors.join(",")
                 )
             }
@@ -5712,6 +6145,253 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("каталог теста");
         dir
+    }
+
+    // ---- Перенос возможностей редактора из первой версии (F4) ------------
+
+    fn shell_with_editor(name: &str, contents: &[u8]) -> (Shell, PathBuf) {
+        let dir = work_dir(name);
+        let path = dir.join("edit.txt");
+        std::fs::write(&path, contents).expect("файл");
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+        assert!(matches!(shell.open_edit_path(&path), Outcome::Done));
+        (shell, path)
+    }
+
+    #[test]
+    fn read_only_refuses_f2_and_line_endings_but_still_reloads() {
+        let (mut shell, path) = shell_with_editor("readonly", b"one\ntwo\n");
+        assert!(!shell.editor_read_only());
+        assert!(matches!(shell.editor_set_read_only(true), Outcome::Done));
+        shell.editor_type("X");
+        assert_eq!(shell.editor_save(), Outcome::Error("read-only".to_string()));
+        assert_eq!(
+            shell.editor_toggle_line_ending(),
+            Outcome::Error("read-only".to_string())
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("файл цел"),
+            b"one\ntwo\n",
+            "режим «только чтение» ничего не записал"
+        );
+        // Перечитывание — не правка: оно разрешено и снимает грязь.
+        assert!(matches!(shell.editor_reload_force(), Outcome::Done));
+        assert!(!shell.editor().map(|editor| editor.is_dirty()).unwrap_or(true));
+    }
+
+    #[test]
+    fn switching_encoding_needs_a_clean_buffer_and_redecodes_the_same_bytes() {
+        // «Привет» в Windows-1251: без смены кодировки это не текст, а мусор.
+        let (mut shell, _path) = shell_with_editor("encoding", &[0xCF, 0xF0, 0xE8, 0xE2, 0xE5, 0xF2]);
+        assert!(matches!(shell.editor_set_encoding("Windows-1251"), Outcome::Done));
+        let text = shell.editor().map(|editor| editor.buffer().text()).unwrap_or_default();
+        assert_eq!(text, "Привет");
+        assert_eq!(
+            shell.editor().map(|editor| editor.encoding().label()),
+            Some("Windows-1251")
+        );
+
+        // Грязный буфер: текст уже не те байты, перекодировать нечего.
+        shell.editor_type("!");
+        assert!(matches!(
+            shell.editor_set_encoding("UTF-8"),
+            Outcome::Error(ref message) if message.starts_with("encoding-locked")
+        ));
+        assert_eq!(
+            shell.editor().map(|editor| editor.encoding().label()),
+            Some("Windows-1251"),
+            "отказ не меняет кодировку"
+        );
+    }
+
+    #[test]
+    fn a_save_refuses_a_file_changed_on_disk_and_overwrite_wins_when_asked() {
+        let (mut shell, path) = shell_with_editor("conflict", b"mine\n");
+        shell.editor_type("!");
+        std::fs::write(&path, b"theirs\n").expect("правка снаружи");
+        assert_eq!(
+            shell.editor_save(),
+            Outcome::Error("changed-on-disk".to_string())
+        );
+        assert_eq!(std::fs::read(&path).expect("файл"), b"theirs\n", "чужое не затёрто");
+        // Сознательная перезапись — единственный путь поверх чужого изменения.
+        assert!(matches!(shell.editor_overwrite(), Outcome::Done));
+        assert_eq!(std::fs::read(&path).expect("файл"), b"!mine\n");
+        assert!(!shell.editor().map(|editor| editor.is_dirty()).unwrap_or(true));
+    }
+
+    #[test]
+    fn reload_refuses_a_dirty_buffer_and_force_replaces_it() {
+        let (mut shell, path) = shell_with_editor("reload", b"old\n");
+        shell.editor_type("draft");
+        assert!(matches!(
+            shell.editor_reload(),
+            Outcome::Error(ref message) if message.starts_with("unsaved")
+        ));
+        assert_eq!(
+            shell.editor().map(|editor| editor.buffer().text()).unwrap_or_default(),
+            "draftold\n",
+            "черновик на месте после отказа"
+        );
+        std::fs::write(&path, b"fresh\n").expect("правка снаружи");
+        assert!(matches!(shell.editor_reload_force(), Outcome::Done));
+        assert_eq!(
+            shell.editor().map(|editor| editor.buffer().text()).unwrap_or_default(),
+            "fresh\n"
+        );
+    }
+
+    #[test]
+    fn goto_line_is_one_based_and_keeps_the_cursor_inside_the_file() {
+        let (mut shell, _path) = shell_with_editor("goto", b"a\nb\nc\n");
+        assert!(matches!(shell.editor_goto_line(3), Outcome::Done));
+        assert_eq!(shell.editor().map(|editor| editor.cursor()), Some((2, 0)));
+        assert!(matches!(
+            shell.editor_goto_line(0),
+            Outcome::Error(ref message) if message.starts_with("line-out-of-range")
+        ));
+        assert!(matches!(
+            shell.editor_goto_line(99),
+            Outcome::Error(ref message) if message.starts_with("line-out-of-range")
+        ));
+        assert_eq!(shell.editor().map(|editor| editor.cursor()), Some((2, 0)), "отказ не двигает каретку");
+    }
+
+    #[test]
+    fn ignore_external_change_hides_the_banner_once_and_keeps_the_buffer() {
+        let (mut shell, path) = shell_with_editor("ignore", b"mine\n");
+        shell.editor_type("!");
+        std::fs::write(&path, b"theirs\n").expect("правка снаружи");
+        assert!(shell.watch_editor_now(), "правка снаружи видна");
+        assert!(shell.editor_external_change());
+        assert!(matches!(shell.editor_ignore_external_change(), Outcome::Done));
+        assert!(!shell.watch_editor_now(), "принятую метку не показываем второй раз");
+        assert_eq!(
+            shell.editor().map(|editor| editor.buffer().text()).unwrap_or_default(),
+            "!mine\n",
+            "буфер остался наш"
+        );
+        // Баннер скрыт, но `F2` всё равно откажет: чужое не затирается молча.
+        assert_eq!(
+            shell.editor_save(),
+            Outcome::Error("changed-on-disk".to_string())
+        );
+    }
+
+    #[test]
+    fn line_endings_switch_marks_dirty_and_survives_a_save() {
+        let (mut shell, path) = shell_with_editor("eol", b"one\ntwo\n");
+        assert_eq!(
+            shell.editor().map(|editor| editor.line_ending()),
+            Some(tn_fs::LineEnding::Lf)
+        );
+        assert!(matches!(shell.editor_toggle_line_ending(), Outcome::Done));
+        assert_eq!(
+            shell.editor().map(|editor| editor.line_ending()),
+            Some(tn_fs::LineEnding::Crlf)
+        );
+        assert!(
+            shell.editor().map(|editor| editor.is_dirty()).unwrap_or(false),
+            "смена концов строк — изменение файла"
+        );
+        assert!(matches!(shell.editor_save(), Outcome::Done));
+        let written = std::fs::read(&path).expect("файл");
+        assert_eq!(written, b"one\r\ntwo\r\n");
+        // Неизвестное имя — отказ, а не «ближайшее похожее».
+        assert!(matches!(
+            shell.editor_set_line_ending("CR"),
+            Outcome::Error(ref message) if message.starts_with("unknown-line-ending")
+        ));
+    }
+
+    // ---- Перенос возможностей просмотра из первой версии (F3) -------------
+
+    fn shell_with_viewer(name: &str, contents: &[u8]) -> (Shell, PathBuf) {
+        let dir = work_dir(name);
+        let path = dir.join("view.txt");
+        std::fs::write(&path, contents).expect("файл");
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+        assert!(matches!(shell.open_view_path(&path), Outcome::Done));
+        (shell, path)
+    }
+
+    /// Файл из `lines` строк: окно просмотра прокручивается только когда строк
+    /// заведомо больше, чем влезает в экран.
+    fn numbered(lines: usize) -> Vec<u8> {
+        (1..=lines)
+            .map(|number| format!("line {number}\n"))
+            .collect::<String>()
+            .into_bytes()
+    }
+
+    #[test]
+    fn the_viewer_notices_a_change_made_on_disk_and_reloads_in_place() {
+        let (mut shell, path) = shell_with_viewer("view-watch", &numbered(60));
+        assert!(!shell.watch_viewer_now(), "сразу после чтения изменений нет");
+        std::fs::write(&path, numbered(61)).expect("правка снаружи");
+        assert!(shell.watch_viewer_now(), "правка снаружи видна");
+        assert!(shell.viewer_external_change());
+        // F5: перечитываем, место чтения сохраняется.
+        assert!(matches!(shell.viewer_goto_line(40), Outcome::Done));
+        let before = shell.viewer().map(|viewer| viewer.scroll());
+        assert!(matches!(shell.viewer_reload(), Outcome::Done));
+        assert_eq!(
+            shell.viewer().map(|viewer| viewer.line_count()),
+            Some(61),
+            "перечитали новый файл"
+        );
+        assert_eq!(shell.viewer().map(|viewer| viewer.scroll()), before, "место чтения не потеряно");
+        assert!(!shell.viewer_external_change(), "после перечитывания флага нет");
+    }
+
+    #[test]
+    fn ansi_colors_are_on_for_a_colored_log_and_off_after_the_toggle() {
+        let (mut shell, _path) =
+            shell_with_viewer("view-ansi", b"\x1b[31mERROR\x1b[0m ok\nplain\n");
+        assert!(shell.viewer_has_ansi(), "в файле есть последовательности");
+        assert!(shell.viewer_ansi_enabled(), "автоопределение включает цвета");
+        let colored = shell.viewer_rows().first().map(|row| row.text.clone());
+        assert!(
+            colored.as_deref().is_some_and(|text| text.contains('\u{1b}')),
+            "цвета отдаются как есть: {colored:?}"
+        );
+        assert!(matches!(shell.viewer_toggle_ansi(), Outcome::Done));
+        assert!(!shell.viewer_ansi_enabled());
+        let plain = shell.viewer_rows().first().map(|row| row.text.clone());
+        assert_eq!(plain.as_deref(), Some("ERROR ok"), "последовательности вырезаны");
+        // Явная установка — та же дверь, что у протокола и кнопки окна.
+        assert!(matches!(shell.viewer_set_ansi(true), Outcome::Done));
+        assert!(shell.viewer_ansi_enabled());
+    }
+
+    #[test]
+    fn a_plain_file_does_not_claim_to_have_ansi() {
+        let (shell, _path) = shell_with_viewer("view-plain", b"just text\n");
+        assert!(!shell.viewer_has_ansi());
+        assert!(!shell.viewer_ansi_enabled());
+    }
+
+    #[test]
+    fn viewer_goto_line_is_one_based_and_keeps_scroll_inside_the_file() {
+        let (mut shell, _path) = shell_with_viewer("view-goto", &numbered(60));
+        // Целевая строка встаёт в середину окна, поэтому далёкая строка
+        // обязательно сдвигает окно, а отказ его не трогает.
+        assert!(matches!(shell.viewer_goto_line(40), Outcome::Done));
+        let scrolled = shell.viewer().map(|viewer| viewer.scroll()).unwrap_or(0);
+        assert!(scrolled > 0, "окно уехало к строке 40");
+        assert!(
+            scrolled <= 39,
+            "строка 40 попала в видимую часть: scroll={scrolled}"
+        );
+        assert!(matches!(
+            shell.viewer_goto_line(0),
+            Outcome::Error(ref message) if message.starts_with("line-out-of-range")
+        ));
+        assert!(matches!(
+            shell.viewer_goto_line(99),
+            Outcome::Error(ref message) if message.starts_with("line-out-of-range")
+        ));
+        assert_eq!(shell.viewer().map(|viewer| viewer.scroll()), Some(scrolled), "отказ не двигает окно");
     }
 
         #[test]
@@ -6263,6 +6943,50 @@ mod tests {
                 .iter()
                 .all(|row| row.class == LineClass::Plain),
             "разметка по содержимому не угадывается"
+        );
+    }
+
+    #[test]
+    fn reload_keeps_the_search_and_the_colour_choice() {
+        // `F5` перечитывает файл, но состояние просмотра — наше, а не файловое:
+        // выключенные цвета не включаются обратно, а найденное остаётся найдённым.
+        let dir = work_dir("viewer-reload");
+        let file = dir.join("ansi.log");
+        let text: String = (1..=20)
+            .map(|n| {
+                if n == 7 {
+                    format!("\u{1b}[31mneedle\u{1b}[0m {n}\n")
+                } else {
+                    format!("line {n}\n")
+                }
+            })
+            .collect();
+        std::fs::write(&file, text.as_bytes()).expect("файл");
+
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+        assert!(matches!(shell.open_view_path(&file), Outcome::Done));
+        assert!(shell.viewer_has_ansi(), "в файле есть escape-последовательности");
+        assert!(shell.viewer_ansi_enabled(), "цвета есть — показываем их");
+
+        assert_eq!(shell.viewer_set_ansi(false), Outcome::Done);
+        assert_eq!(shell.viewer_search("needle"), Outcome::Done);
+        assert_eq!(shell.viewer().expect("открыт").matches(), 1);
+
+        assert_eq!(shell.viewer_reload(), Outcome::Done);
+        assert!(
+            !shell.viewer_ansi_enabled(),
+            "выключенные цвета не включаются обратно после F5"
+        );
+        let viewer = shell.viewer().expect("открыт");
+        assert_eq!(viewer.matches(), 1, "запрос переживает перечитывание");
+        assert_eq!(viewer.current_match(), Some(1));
+        assert!(
+            shell
+                .viewer_rows()
+                .iter()
+                .any(|row| row.text.contains("needle") && !row.text.contains('\u{1b}')),
+            "файл перечитан и показывает текст без кодов: {:?}",
+            shell.viewer_rows()
         );
     }
 

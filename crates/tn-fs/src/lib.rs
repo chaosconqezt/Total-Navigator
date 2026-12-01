@@ -37,7 +37,7 @@ pub use split::{base_of_part, join_parts, part_index, part_path, split_file, DEF
 pub use scan::{scan_branch, scan_dir, scan_dir_batched, BATCH, FIRST_BATCH, MAX_BRANCH_DEPTH};
 pub use paged::{PagedFile, PREVIEW_PAGE_LINES};
 pub use textfile::{
-    decode_file_bytes, detect_encoding, file_stamp, read_text_file, write_text_file, FileStamp,
-    LineEnding, TextEncoding, TextFile, WrittenText,
+    content_hash, decode_file_bytes, detect_encoding, file_content_hash, file_stamp,
+    read_text_file, write_text_file, FileStamp, LineEnding, TextEncoding, TextFile, WrittenText,
 };
 pub use watch::DirStamp;

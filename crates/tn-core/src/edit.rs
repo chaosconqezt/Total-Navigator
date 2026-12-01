@@ -109,6 +109,12 @@ impl Buffer {
         was
     }
 
+    /// Изменилось то, что живёт не в строках: кодировка, концы строк.
+    /// Текст тот же, но файл на диске уже не совпадает с буфером.
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
     /// Курсор на позицию; колонка подрезается по длине строки.
     pub fn set_cursor(&mut self, row: usize, col: usize) {
         self.row = row.min(self.lines.len().saturating_sub(1));

@@ -1,0 +1,240 @@
+//! Протокол просмотра: перенос возможностей окна `F3` из первой версии.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+use std::{
+    fs,
+    io::Write,
+    path::PathBuf,
+    process::{Command, Stdio},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "tn-viewer-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        for name in ["left", "right", "config"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+        }
+        Self(root)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    fn write(&self, name: &str, bytes: &[u8]) {
+        fs::write(self.path(name), bytes).unwrap();
+    }
+
+    fn run(&self, script: &[&str]) -> Vec<String> {
+        let mut process = Command::new(env!("CARGO_BIN_EXE_tn-tui"))
+            .args([
+                "--left",
+                self.path("left").to_str().unwrap(),
+                "--right",
+                self.path("right").to_str().unwrap(),
+            ])
+            .env("TN_CONFIG_DIR", self.path("config"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            let input = process.stdin.as_mut().unwrap();
+            for command in script {
+                writeln!(input, "{command}").unwrap();
+            }
+        }
+        let output = process.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        let mut answers = Vec::new();
+        let mut answer = String::new();
+        for line in text.lines() {
+            if line == "." {
+                answers.push(std::mem::take(&mut answer).trim_end().to_string());
+            } else {
+                answer.push_str(line);
+                answer.push('\n');
+            }
+        }
+        assert_eq!(answers.len(), script.len(), "one response per command: {text}");
+        answers
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Живая сессия: нужна там, где между командами меняется диск.
+struct Session {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    lines: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl Session {
+    fn open(f: &Fixture) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_tn-tui"))
+            .args([
+                "--left",
+                f.path("left").to_str().unwrap(),
+                "--right",
+                f.path("right").to_str().unwrap(),
+            ])
+            .env("TN_CONFIG_DIR", f.path("config"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let lines = std::io::BufReader::new(child.stdout.take().unwrap());
+        Self { child, stdin, lines }
+    }
+
+    fn send(&mut self, line: &str) -> String {
+        writeln!(self.stdin, "{line}").unwrap();
+        self.stdin.flush().unwrap();
+        let mut answer = String::new();
+        loop {
+            use std::io::BufRead as _;
+            let mut buffer = String::new();
+            assert!(
+                self.lines.read_line(&mut buffer).unwrap() > 0,
+                "сессия закрылась на {line}"
+            );
+            if buffer.trim_end() == "." {
+                break;
+            }
+            answer.push_str(&buffer);
+        }
+        answer
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn numbered(lines: usize) -> Vec<u8> {
+    (1..=lines)
+        .map(|number| format!("line {number}\n"))
+        .collect::<String>()
+        .into_bytes()
+}
+
+const OPEN: [&str; 2] = ["cursor 2", "key f3"];
+
+#[test]
+fn f3_shows_the_file_and_f5_reloads_it_where_you_left_off() {
+    let f = Fixture::new();
+    f.write("left/file.txt", &numbered(60));
+    let mut session = Session::open(&f);
+    for line in OPEN {
+        session.send(line);
+    }
+    assert!(session.send("view goto 40").trim() == "ok");
+    let before = session.send("state");
+    assert!(before.contains("\"scroll\":"), "{before}");
+    // Файл поправили снаружи, пока окно открыто.
+    f.write("left/file.txt", &numbered(61));
+    assert_eq!(session.send("view watch").trim(), "ok");
+    assert!(
+        session.send("state").contains("\"external_change\":true"),
+        "правка снаружи видна"
+    );
+    assert_eq!(session.send("key f5").trim(), "ok");
+    let after = session.send("state");
+    assert!(after.contains("\"lines\":61"), "перечитан новый файл: {after}");
+    assert!(
+        !after.contains("\"external_change\":true"),
+        "после перечитывания флага нет: {after}"
+    );
+    session.send("quit");
+}
+
+#[test]
+fn ansi_colors_can_be_switched_off_and_on_from_the_protocol() {
+    let f = Fixture::new();
+    f.write("left/log.txt", b"\x1b[31mERROR\x1b[0m ok\nplain\n");
+    let mut script = OPEN.to_vec();
+    script.extend(["state", "view ansi off", "view", "view ansi on", "view", "quit"]);
+    let replies = f.run(&script);
+    assert!(replies[2].contains("\"has_ansi\":true"), "{}", replies[2]);
+    assert!(replies[2].contains("\"ansi\":true"), "автоопределение включило цвета: {}", replies[2]);
+    assert_eq!(replies[3], "ok");
+    assert!(
+        !replies[4].contains('\u{1b}'),
+        "выключенные цвета не сыплют escape-последовательностями"
+    );
+    assert_eq!(replies[5], "ok");
+    assert!(
+        replies[6].contains("ERROR") && !replies[6].contains('\u{1b}'),
+        "экран протокола — текст: цвета раскладывает окно, а не кадр: {}",
+        replies[6]
+    );
+}
+
+#[test]
+fn viewer_goto_line_is_one_based_and_reports_the_range() {
+    let f = Fixture::new();
+    f.write("left/file.txt", &numbered(30));
+    let mut script = OPEN.to_vec();
+    script.extend(["view goto 25", "state", "view goto 0", "view goto 999", "quit"]);
+    let replies = f.run(&script);
+    assert_eq!(replies[2], "ok");
+    let viewer = replies[3].split("\"viewer\":").nth(1).unwrap_or_default();
+    assert!(!viewer.starts_with("{\"path\"") || !viewer.contains("\"scroll\":0,"), "окно уехало: {viewer}");
+    assert!(replies[4].starts_with("error: line-out-of-range: 0"), "{}", replies[4]);
+    assert!(replies[5].starts_with("error: line-out-of-range: 999"), "{}", replies[5]);
+}
+
+#[test]
+fn the_first_version_switch_is_reachable_through_the_command_registry() {
+    let f = Fixture::new();
+    f.write("left/log.txt", b"\x1b[32mok\x1b[0m\n");
+    let mut script = OPEN.to_vec();
+    script.extend(["cmd toggle_viewer_ansi", "state", "cmd reload_viewer", "quit"]);
+    let replies = f.run(&script);
+    assert_eq!(replies[2], "ok");
+    assert!(replies[3].contains("\"ansi\":false"), "{}", replies[3]);
+    assert_eq!(replies[4], "ok");
+}
+
+#[test]
+fn a_missing_viewer_says_so_instead_of_pretending() {
+    let f = Fixture::new();
+    let replies = f.run(&["view goto 3", "view ansi off", "quit"]);
+    assert_eq!(replies[0], "error: no-viewer");
+    assert_eq!(replies[1], "error: no-viewer");
+}
+
+#[test]
+fn both_windows_reject_unknown_subcommands_with_usage() {
+    // Окна одной семьи: на незнакомую подкоманду и просмотр, и правка отвечают
+    // одинаково — `error: usage: ...`, чтобы агент видел список, а не «неизвестно».
+    let fixture = Fixture::new();
+    let answers = fixture.run(&["view nonsense", "editor nonsense", "quit"]);
+    assert!(
+        answers[0].starts_with("error: usage: view ["),
+        "просмотр объясняет, что можно: {}",
+        answers[0]
+    );
+    assert!(
+        answers[1].starts_with("error: usage: editor ["),
+        "правка объясняет, что можно: {}",
+        answers[1]
+    );
+}

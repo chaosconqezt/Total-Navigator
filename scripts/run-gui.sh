@@ -31,23 +31,26 @@ if [ "$(uname -s)" = "Linux" ]; then
     pkg-config --exists xkbcommon 2>/dev/null || MISSING="$MISSING xkbcommon"
     pkg-config --exists xkbcommon-x11 2>/dev/null || MISSING="$MISSING xkbcommon-x11"
     pkg-config --exists wayland-client 2>/dev/null || MISSING="$MISSING wayland-client"
+    # fontconfig тянет yeslogic-fontconfig-sys: без .pc падает его build.rs.
+    pkg-config --exists fontconfig 2>/dev/null || MISSING="$MISSING fontconfig"
     if [ -n "$MISSING" ]; then
         echo "не хватает системных пакетов:$MISSING" >&2
         echo "поставить их (дистрибутив: $DISTRO):" >&2
         case "$DISTRO" in
             arch)
-                echo "  sudo pacman -S libxkbcommon wayland libxcb libx11 vulkan-icd-loader mesa" >&2
+                echo "  sudo pacman -S pkgconf fontconfig libxkbcommon wayland libxcb libx11 vulkan-icd-loader mesa" >&2
                 ;;
             fedora)
-                echo "  sudo dnf install libxkbcommon-devel libxkbcommon-x11-devel wayland-devel \\" >&2
-                echo "      libX11-devel libxcb-devel vulkan-loader mesa-vulkan-drivers" >&2
+                echo "  sudo dnf install pkgconf-pkg-config fontconfig-devel libxkbcommon-devel libxkbcommon-x11-devel \\" >&2
+                echo "      wayland-devel libX11-devel libxcb-devel vulkan-loader mesa-vulkan-drivers" >&2
                 ;;
             suse)
-                echo "  sudo zypper install libxkbcommon-devel libxkbcommon-x11-devel wayland-devel \\" >&2
-                echo "      libX11-devel libxcb-devel libvulkan1 Mesa-libvulkan1" >&2
+                echo "  sudo zypper install pkg-config fontconfig-devel libxkbcommon-devel libxkbcommon-x11-devel \\" >&2
+                echo "      wayland-devel libX11-devel libxcb-devel libvulkan1 Mesa-libvulkan1" >&2
                 ;;
             *)
-                echo "  sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \\" >&2
+                echo "  sudo apt-get install -y pkg-config libfontconfig1-dev \\" >&2
+                echo "      libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \\" >&2
                 echo "      libx11-dev libx11-xcb-dev libxcb1-dev libvulkan1 mesa-vulkan-drivers" >&2
                 ;;
         esac

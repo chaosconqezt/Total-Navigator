@@ -26,43 +26,7 @@ cargo run -p tn-app --features gui -- .
 
 Все примеры — dev-сборка (`target/debug`); release специально не собираем, чтобы не компилировать дважды.
 
-### Linux: что доустановить для окна
-
 ```bash
-# Arch / Manjaro / EndeavourOS
-sudo pacman -S --needed base-devel pkgconf libxkbcommon wayland libxcb libx11 \
-    vulkan-icd-loader mesa
-
-# Debian / Ubuntu
-sudo apt-get install -y build-essential pkg-config \
-    libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
-    libx11-dev libx11-xcb-dev libxcb1-dev \
-    libvulkan1 mesa-vulkan-drivers      # или другой Vulkan-ICD
-
-# Fedora
-sudo dnf install gcc pkgconf-pkg-config libxkbcommon-devel libxkbcommon-x11-devel \
-    wayland-devel libX11-devel libxcb-devel vulkan-loader mesa-vulkan-drivers
-```
-
-Проще одной командой: `./scripts/run-gui.sh ~/Downloads` — определяет дистрибутив, говорит, каких
-пакетов не хватает, собирает и запускает. Если автоопределение врёт — `TN_DISTRO=arch ./scripts/run-gui.sh`.
-
-GPUI рисует через `wgpu`, поэтому нужен рабочий Vulkan (или GL-фолбэк платформы).
-На машине с малым объёмом памяти сборка графического стека может быть убита OOM:
-тогда `CARGO_BUILD_JOBS=1 cargo build -p tn-app --features gui`.
-
-### Windows
-
-Системных пакетов не нужно:
-
-```powershell
-cargo run -p tn-tui -- --left . --right ..      # текстовый фронтенд, собирается сразу
-cargo run -p tn-app --features gui -- .
-```
-
-Тесты на Windows:
-
-```powershell
 cargo test                                       # всё, что без графики
 cargo test -p tn-fs --test sandbox               # программа не выходит из своей папки
 cargo test -p tn-tui --test sandbox              # то же через сам бинарь и протокол
@@ -70,6 +34,35 @@ cargo test -p tn-tui --test sandbox              # то же через сам �
 
 `scripts/*.sh` — это POSIX `sh`: на Windows запускайте их из Git Bash или WSL, либо делайте то же
 руками теми командами, что внутри.
+
+### Linux: что доустановить для окна
+
+`tn-tui` собирается без системных пакетов. Окну нужны заголовки X11/Wayland, xkbcommon,
+fontconfig и Vulkan:
+
+```bash
+# Debian / Ubuntu
+sudo apt-get install -y pkg-config libfontconfig1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+    libwayland-dev libx11-dev libx11-xcb-dev libxcb1-dev libvulkan1 mesa-vulkan-drivers
+
+# Arch
+sudo pacman -S pkgconf fontconfig libxkbcommon wayland libxcb libx11 vulkan-icd-loader mesa
+
+# Fedora
+sudo dnf install pkgconf-pkg-config fontconfig-devel libxkbcommon-devel libxkbcommon-x11-devel \
+    wayland-devel libX11-devel libxcb-devel vulkan-loader mesa-vulkan-drivers
+
+# openSUSE
+sudo zypper install pkg-config fontconfig-devel libxkbcommon-devel libxkbcommon-x11-devel \
+    wayland-devel libX11-devel libxcb-devel libvulkan1 Mesa-libvulkan1
+```
+
+Проверка: `pkg-config --exists fontconfig xkbcommon wayland-client` молчит — всё на месте.
+`scripts/run-gui.sh` проверяет то же и печатает команду для вашего дистрибутива.
+
+В WSL сборка через `/mnt/c` медленная: рабочую копию держите в Linux-каталоге, а target — на
+ext4 (`export CARGO_TARGET_DIR=/var/tmp/tn-target`). Windows-овский `_target` через `/mnt` не
+берите: drvfs тормозит, права NTFS, и в одном каталоге смешиваются сборки двух ОС.
 
 ### macOS
 

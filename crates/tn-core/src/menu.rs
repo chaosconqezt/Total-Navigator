@@ -339,6 +339,14 @@ pub const NOT_IN_MENU: &[(&str, &str)] = &[
     ("create_file", "Shift+F4; на скрине меню «Файлы» нет"),
     ("delete", "F8; на скрине меню «Файлы» нет «Удалить»"),
     ("delete_permanent", "Shift+Delete; на скрине меню «Файлы» нет"),
+    // Клавиши окна правки (`F4`): меню панелей их не показывает, жить им там негде.
+    ("reload_editor", "F5 в окне правки: перечитывание файла, а не каталога"),
+    ("reload_viewer", "F5 в окне просмотра: перечитывание показанного файла"),
+    ("toggle_viewer_ansi", "Ctrl+Shift+A: переключатель цветов в просмотре, не пункт меню"),
+    ("overwrite_editor", "ответ на баннер «файл изменён снаружи», не пункт меню"),
+    ("toggle_read_only", "режим окна правки, переключатель в его шапке"),
+    ("toggle_line_ending", "клик по концам строк в статусе окна правки"),
+    ("ignore_external_change", "кнопка баннера «изменён снаружи»"),
 ];
 
 /// Разделы, которые имеет смысл показать на элементе под курсором
@@ -377,6 +385,13 @@ pub fn bottom_title(command: Command) -> &'static str {
     match command {
         Command::View => "Просмотр",
         Command::Edit => "Правка",
+        Command::ReloadViewer => "Перечитать просмотр",
+        Command::ToggleViewerAnsi => "ANSI-цвета",
+        Command::ReloadEditor => "Перечитать файл",
+        Command::OverwriteEditor => "Перезаписать файл",
+        Command::ToggleReadOnly => "Только чтение",
+        Command::ToggleLineEnding => "Концы строк",
+        Command::IgnoreExternalChange => "Игнорировать изменение",
         Command::Copy => "Копирование",
         Command::Move => "Перемещение",
         Command::CreateDir => "Каталог",
@@ -391,6 +406,13 @@ pub fn title(command: Command) -> &'static str {
     match command {
         Command::View => "Просмотр",
         Command::Edit => "Правка",
+        Command::ReloadEditor => "Перечитать файл",
+        Command::ReloadViewer => "Перечитать просмотр",
+        Command::ToggleViewerAnsi => "ANSI-цвета",
+        Command::OverwriteEditor => "Перезаписать файл",
+        Command::ToggleReadOnly => "Только чтение",
+        Command::ToggleLineEnding => "Концы строк",
+        Command::IgnoreExternalChange => "Игнорировать изменение",
         Command::Copy => "Копировать",
         Command::Move => "Перенести",
         Command::Delete => "Удалить",

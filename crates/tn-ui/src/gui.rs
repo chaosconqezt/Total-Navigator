@@ -250,6 +250,23 @@ fn line(palette: Palette, text: impl Into<String>, strong: bool) -> gpui_kit::Di
 ///
 /// Модель (`tn_core::highlight`) говорит тон, семейная тема даёт цвета. Просмотр
 /// лога без этого был бы просто стеной текста, а первая версия это уже умела.
+/// Оттенок ANSI-цвета из базовой палитры файла: модель (`parse_ansi`) говорит
+/// «красный», тема говорит, каким красным. Новых цветов не выдумываем — берём
+/// роли, которые уже есть: иначе окно просмотра пестрело бы мимо темы.
+pub(crate) fn ansi_color(palette: Palette, color: tn_core::highlight::AnsiColor) -> Hsla {
+    use tn_core::highlight::AnsiColor;
+    match color {
+        AnsiColor::Black | AnsiColor::BrightBlack => palette.text_muted,
+        AnsiColor::Red | AnsiColor::BrightRed => palette.danger,
+        AnsiColor::Green | AnsiColor::BrightGreen => palette.success,
+        AnsiColor::Yellow | AnsiColor::BrightYellow => palette.warning,
+        AnsiColor::Blue | AnsiColor::BrightBlue => palette.folder,
+        AnsiColor::Magenta | AnsiColor::BrightMagenta => palette.accent,
+        AnsiColor::Cyan | AnsiColor::BrightCyan => palette.mark,
+        AnsiColor::White | AnsiColor::BrightWhite => palette.text,
+    }
+}
+
 pub(crate) fn class_color(palette: Palette, class: tn_core::highlight::LineClass) -> Option<Hsla> {
     use tn_core::highlight::{DiffKind, LineClass, LogLevel};
     match class {
@@ -953,6 +970,59 @@ fn menu_panel(
     /// Клик по HEX-палитре в окне правки: та же команда, что у протокола.
     pub(crate) fn pick_color(&mut self, index: usize) {
         let outcome = self.shell.editor_pick_color(index);
+        self.status = status_text(&outcome);
+    }
+
+    /// `Ctrl+Shift+A` в окне просмотра: ANSI-цвета или вырезанные коды.
+    pub(crate) fn viewer_toggle_ansi(&mut self) {
+        let outcome = self.shell.viewer_toggle_ansi();
+        self.status = status_text(&outcome);
+    }
+
+    /// `F5` и кнопка «Перечитать» в баннере просмотра.
+    pub(crate) fn viewer_reload(&mut self) {
+        let outcome = self.shell.viewer_reload();
+        self.status = status_text(&outcome);
+    }
+
+    /// Кодировка по кругу: заменяет выпадающий список первой версии —
+    /// у нас его нет, а функция остаётся и идёт тем же путём, что протокол.
+    pub(crate) fn editor_cycle_encoding(&mut self) {
+        let outcome = self.shell.editor_cycle_encoding();
+        self.status = status_text(&outcome);
+    }
+
+    /// Клик по концам строк: `LF` ↔ `CRLF`, как в статусе окна первой версии.
+    pub(crate) fn editor_toggle_line_ending(&mut self) {
+        let outcome = self.shell.editor_toggle_line_ending();
+        self.status = status_text(&outcome);
+    }
+
+    /// Переключатель «только чтение» в шапке окна правки.
+    pub(crate) fn editor_toggle_read_only(&mut self) {
+        let outcome = self.shell.editor_toggle_read_only();
+        self.status = status_text(&outcome);
+    }
+
+    /// `F5` (`force = false`) и кнопка «Перечитать» в баннере (`force = true`).
+    pub(crate) fn editor_reload(&mut self, force: bool) {
+        let outcome = if force {
+            self.shell.editor_reload_force()
+        } else {
+            self.shell.editor_reload()
+        };
+        self.status = status_text(&outcome);
+    }
+
+    /// Сознательная перезапись из баннера: файл изменён снаружи, человек решил.
+    pub(crate) fn editor_overwrite(&mut self) {
+        let outcome = self.shell.editor_overwrite();
+        self.status = status_text(&outcome);
+    }
+
+    /// «Игнорировать» в баннере: метка принята, буфер остаётся наш.
+    pub(crate) fn editor_ignore_external_change(&mut self) {
+        let outcome = self.shell.editor_ignore_external_change();
         self.status = status_text(&outcome);
     }
 

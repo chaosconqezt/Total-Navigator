@@ -459,8 +459,6 @@ fn main() {
                 // Опрос слежения за каталогами: без него `watching` — только флаг.
                 let changed = shell.poll_dirs();
                 let _ = writeln!(out, "{}", if changed { "changed" } else { "same" });
-                let _ = writeln!(out, ".");
-                let _ = out.flush();
             }
             "wait" => {
                 // Ждём очередь задач: последняя завершённая работа и есть ответ.

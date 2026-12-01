@@ -91,8 +91,8 @@ pub fn parse_sfv(text: &str) -> Vec<SfvEntry> {
         let is_crc = |text: &str| text.len() == 8 && text.chars().all(|c| c.is_ascii_hexdigit());
         let (crc32, name) = if is_crc(first) {
             (first, rest)
-        } else if let Some(last) = rest.split_whitespace().last() {
-            (last, first)
+        } else if let Some((name, last)) = line.rsplit_once(char::is_whitespace) {
+            (last, name.trim_end())
         } else {
             continue;
         };

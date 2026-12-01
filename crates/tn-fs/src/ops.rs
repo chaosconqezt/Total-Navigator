@@ -78,13 +78,14 @@ pub enum FileId {
 }
 
 /// Снимок источника: что именно мы берём в операцию.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
     pub path: PathBuf,
     pub is_dir: bool,
     pub is_symlink: bool,
     pub size: u64,
     pub id: FileId,
+    pub modified: Option<std::time::SystemTime>,
 }
 
 #[cfg(unix)]
@@ -145,6 +146,7 @@ pub fn snapshot(path: &Path) -> Result<Snapshot, FsError> {
         is_symlink: metadata.file_type().is_symlink(),
         size: metadata.len(),
         id: file_id(&metadata, path),
+        modified: metadata.modified().ok(),
     })
 }
 
@@ -152,7 +154,7 @@ impl Snapshot {
     /// Тот ли это ещё элемент: файл могли подменить, пока мы работали.
     pub fn still_same(&self) -> bool {
         match snapshot(&self.path) {
-            Ok(now) => now.id == self.id,
+            Ok(now) => now.id == self.id && now.size == self.size && now.modified == self.modified,
             Err(_) => false,
         }
     }
@@ -184,6 +186,8 @@ pub struct PendingConflict {
 /// Итог операции: что сделано, что пропущено, что осталось на диске.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OpReport {
+    /// Error after a partial result; completed changes remain available for undo.
+    pub error: Option<FsError>,
     pub files: usize,
     pub dirs: usize,
     pub bytes: u64,
@@ -212,6 +216,7 @@ impl OpReport {
     }
 
     fn merge(&mut self, other: OpReport) {
+        if other.error.is_some() { self.error = other.error; }
         self.files += other.files;
         self.dirs += other.dirs;
         self.bytes += other.bytes;
@@ -273,7 +278,11 @@ fn run_copy(
             report.canceled = true;
             return Ok(report);
         }
-        let part = one_entry(source, destination, policy, control, moving, &mut report)?;
+        let part = match one_entry(source, destination, policy, control, moving, &mut report) {
+            Ok(part) => part,
+            Err(error) if report.items() > 0 => { report.error = Some(error); return Ok(report); },
+            Err(error) => return Err(error),
+        };
         report.merge(part);
         if report.pending.is_some() {
             return Ok(report);
@@ -374,7 +383,11 @@ fn one_entry(
 
     let existed = std::fs::symlink_metadata(&target).is_ok() && !same_entry(&shot, &target);
     let overwriting = existed;
-    let copied = copy_tree(source, &target, control, &mut out)?;
+    if policy == ConflictPolicy::Merge && shot.is_dir && existed {
+        ensure_disjoint_merge(source, &target)?;
+    }
+    let allow_overwrite = policy == ConflictPolicy::Overwrite;
+    let copied = copy_tree(source, &target, control, &mut out, allow_overwrite)?;
     if !copied {
         // Отмена посреди копирования: недописанный `.tn-part-*` остаётся видимым.
         report.canceled = true;
@@ -403,7 +416,12 @@ fn one_entry(
         }
     }
     if moving {
-        out.moved.push((source.to_path_buf(), target));
+        if overwriting && shot.is_dir {
+            out.merged.push(target);
+        } else {
+            if overwriting { out.overwritten.push(target.clone()); }
+            out.moved.push((source.to_path_buf(), target));
+        }
     } else if overwriting {
         if shot.is_dir {
             // Каталог уже был: внутри теперь и старые файлы, и наши — отменить
@@ -419,6 +437,25 @@ fn one_entry(
         out.created.push(target);
     }
     Ok(out)
+}
+
+fn ensure_disjoint_merge(source: &Path, target: &Path) -> Result<(), FsError> {
+    let entries = std::fs::read_dir(source).map_err(|e| FsError::from_io(&e, source))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| FsError::from_io(&e, source))?;
+        let from = entry.path();
+        let to = target.join(entry.file_name());
+        match std::fs::symlink_metadata(&to) {
+            Ok(dest) => {
+                let src = std::fs::symlink_metadata(&from).map_err(|e| FsError::from_io(&e, &from))?;
+                if src.is_dir() && dest.is_dir() { ensure_disjoint_merge(&from, &to)?; }
+                else { return Err(FsError::AlreadyExists { path: to }); }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+            Err(e) => return Err(FsError::from_io(&e, &to)),
+        }
+    }
+    Ok(())
 }
 
 /// Канонический вид цели, даже если её ещё нет: родитель есть всегда.
@@ -463,6 +500,7 @@ fn copy_tree(
     target: &Path,
     control: &dyn Control,
     report: &mut OpReport,
+    allow_overwrite: bool,
 ) -> Result<bool, FsError> {
     if control.is_cancelled() {
         return Ok(false);
@@ -477,7 +515,9 @@ fn copy_tree(
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent).map_err(|error| FsError::from_io(&error, parent))?;
         }
-        let _ = std::fs::remove_file(target);
+        if allow_overwrite && std::fs::symlink_metadata(target).is_ok() {
+            std::fs::remove_file(target).map_err(|e| FsError::from_io(&e, target))?;
+        }
         symlink(&link, target)?;
         report.files += 1;
         control.add_file();
@@ -485,19 +525,27 @@ fn copy_tree(
     }
 
     if shot.is_dir {
-        std::fs::create_dir_all(target).map_err(|error| FsError::from_io(&error, target))?;
+        let created = match std::fs::create_dir(target) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(e) => return Err(FsError::from_io(&e, target)),
+        };
+        if created {
+            let permissions = std::fs::metadata(source).map_err(|e| FsError::from_io(&e, source))?.permissions();
+            std::fs::set_permissions(target, permissions).map_err(|e| FsError::from_io(&e, target))?;
+        }
         report.dirs += 1;
         let reader = std::fs::read_dir(source).map_err(|error| FsError::from_io(&error, source))?;
         for child in reader {
             let child = child.map_err(|error| FsError::from_io(&error, source))?;
-            if !copy_tree(&child.path(), &target.join(child.file_name()), control, report)? {
+            if !copy_tree(&child.path(), &target.join(child.file_name()), control, report, allow_overwrite)? {
                 return Ok(false);
             }
         }
         return Ok(true);
     }
 
-    if !copy_file(source, target, control, report)? {
+    if !copy_file(source, target, control, report, allow_overwrite)? {
         return Ok(false);
     }
     report.files += 1;
@@ -516,6 +564,7 @@ fn copy_file(
     target: &Path,
     control: &dyn Control,
     report: &mut OpReport,
+    allow_overwrite: bool,
 ) -> Result<bool, FsError> {
     let parent = target.parent().ok_or_else(|| FsError::Io {
         path: Some(target.to_path_buf()),
@@ -523,14 +572,24 @@ fn copy_file(
     })?;
     std::fs::create_dir_all(parent).map_err(|error| FsError::from_io(&error, parent))?;
 
-    let part = part_path(parent);
-    if !write_part(source, &part, control)? {
+    let (part, complete) = write_part(source, part_path(parent), control)?;
+    if !complete {
         // Недописанное имя оставляем на месте: решение об удалении — за пользователем.
         report.parts_left.push(part);
         return Ok(false);
     }
     // 5. Публикация.
-    publish(&part, target)?;
+    if allow_overwrite {
+        publish(&part, target)?;
+    } else {
+        // Hard-link creation is atomic and fails if the final name is occupied.
+        // On filesystems without hard links fail closed, never fall back to replacing rename.
+        if let Err(error) = std::fs::hard_link(&part, target) {
+            let _ = std::fs::remove_file(&part);
+            return Err(FsError::from_io(&error, target));
+        }
+        std::fs::remove_file(&part).map_err(|e| FsError::from_io(&e, &part))?;
+    }
     Ok(true)
 }
 
@@ -539,15 +598,22 @@ fn copy_file(
 /// `cancelled` — проверка отмены перед каждым блоком. Она вынесена параметром,
 /// чтобы её можно было вызвать детерминированно в тесте: гонка «поток отменил
 /// ровно посередине» иначе делала бы тест плавающим.
-fn write_part(source: &Path, part: &Path, control: &dyn Control) -> Result<bool, FsError> {
+fn write_part(
+    source: &Path,
+    part: PathBuf,
+    control: &dyn Control,
+) -> Result<(PathBuf, bool), FsError> {
     let mut input = std::fs::File::open(source).map_err(|error| FsError::from_io(&error, source))?;
-    let mut output = std::fs::File::create(part).map_err(|error| FsError::from_io(&error, part))?;
+    // Временное имя создаётся только эксклюзивно: `File::create` заменил бы чужой
+    // файл с таким именем и пошёл бы по подложенной ссылке. Имя предсказуемо,
+    // поэтому на редком совпадении берём следующее, а не перезаписываем.
+    let (part, mut output) = create_part(&part)?;
 
     let mut buffer = vec![0u8; 256 * 1024];
     loop {
         if control.is_cancelled() {
             drop(output);
-            return Ok(false);
+            return Ok((part, false));
         }
         let read = input
             .read(&mut buffer)
@@ -557,17 +623,48 @@ fn write_part(source: &Path, part: &Path, control: &dyn Control) -> Result<bool,
         }
         output
             .write_all(&buffer[..read])
-            .map_err(|error| FsError::from_io(&error, part))?;
+            .map_err(|error| FsError::from_io(&error, &part))?;
         // Счётчик двигается после записи блока: прогресс не обгоняет диск.
         control.add_bytes(read as u64);
     }
     // 4. Сброс: без него публикация могла бы показать пустой файл после сбоя питания.
-    output.sync_all().map_err(|error| FsError::from_io(&error, part))?;
+    output
+        .sync_all()
+        .map_err(|error| FsError::from_io(&error, &part))?;
     drop(output);
+    // Права источника переносятся до публикации и не молча: копия с чужими
+    // правами — это не та копия, которую просили.
     if let Ok(metadata) = std::fs::metadata(source) {
-        let _ = std::fs::set_permissions(part, metadata.permissions());
+        std::fs::set_permissions(&part, metadata.permissions())
+            .map_err(|error| FsError::from_io(&error, &part))?;
     }
-    Ok(true)
+    Ok((part, true))
+}
+
+/// Эксклюзивное создание временного файла: 0600 на Unix, без следования ссылкам.
+fn create_part(part: &Path) -> Result<(PathBuf, std::fs::File), FsError> {
+    let mut candidate = part.to_path_buf();
+    for _ in 0..64 {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let parent = candidate.parent().unwrap_or(Path::new(".")).to_path_buf();
+                candidate = part_path(&parent);
+            }
+            Err(error) => return Err(FsError::from_io(&error, &candidate)),
+        }
+    }
+    Err(FsError::Io {
+        path: Some(candidate),
+        message: "не удалось занять временное имя для копии".to_string(),
+    })
 }
 
 /// Подмена назначения готовым временным именем: сначала резерв, потом rename,
@@ -909,7 +1006,7 @@ mod tests {
 
         // Разрешаем два блока, отменяем перед третьим — детерминированно.
         let probe = Probe::stopping_after(2);
-        let finished = write_part(&source, &part, &probe).expect("запись без ошибок");
+        let (part, finished) = write_part(&source, part, &probe).expect("запись без ошибок");
 
         assert!(!finished, "отмена видна по результату");
         assert!(part.exists(), "недописанное имя остаётся на месте");
@@ -933,7 +1030,7 @@ mod tests {
         let part = dir.join(".tn-part-2-1");
 
         let probe = Probe::default();
-        let finished = write_part(&source, &part, &probe).expect("запись без ошибок");
+        let (part, finished) = write_part(&source, part, &probe).expect("запись без ошибок");
         assert!(finished);
         assert_eq!(probe.bytes(), 300 * 1024, "счётчик дошёл до конца файла");
         assert_eq!(
@@ -952,7 +1049,7 @@ mod tests {
         // Отмена перед третьим блоком: 512 KiB на диске и столько же в счётчике —
         // иначе прогресс в интерфейсе врал бы про уже сделанное.
         let probe = Probe::stopping_after(2);
-        let finished = write_part(&source, &part, &probe).expect("запись без ошибок");
+        let (part, finished) = write_part(&source, part, &probe).expect("запись без ошибок");
         assert!(!finished);
         let on_disk = std::fs::metadata(&part).expect("метаданные").len();
         assert_eq!(on_disk, 2 * 256 * 1024);
@@ -961,7 +1058,7 @@ mod tests {
         // Полная копия: счётчик равен размеру, файл посчитан один раз.
         let whole = dir.join(".tn-part-9-2");
         let probe = Probe::default();
-        assert!(write_part(&source, &whole, &probe).expect("запись без ошибок"));
+        assert!(write_part(&source, whole, &probe).expect("запись без ошибок").1);
         assert_eq!(probe.bytes(), 1024 * 1024);
     }
 
@@ -1009,7 +1106,7 @@ mod tests {
         let mut report = OpReport::default();
         // Уровень файла: вызываем напрямую, потому что `copy()` отсекает отмену
         // ещё до создания временного имени и остатка не будет.
-        let finished = copy_file(&source, &target, &cancel, &mut report).expect("без ошибок");
+        let finished = copy_file(&source, &target, &cancel, &mut report, false).expect("без ошибок");
 
         assert!(!finished, "отмена видна по результату");
         assert_eq!(report.parts_left.len(), 1, "остаток назван, а не забыт");
@@ -1049,6 +1146,8 @@ pub struct UndoPlan {
     /// Что залито в чужой каталог или затёрто: вернуть нельзя, не тронув чужого.
     pub merged: Vec<PathBuf>,
     pub overwritten: usize,
+    /// Snapshots of outputs; refuse destructive undo after external changes.
+    pub guards: Vec<(PathBuf, Vec<Snapshot>)>,
 }
 
 impl UndoPlan {
@@ -1063,6 +1162,8 @@ impl UndoPlan {
             permanent: if trash { Vec::new() } else { report.removed.clone() },
             merged: report.merged.clone(),
             overwritten: report.overwritten.len(),
+            guards: report.created.iter().chain(report.moved.iter().map(|(_, to)| to))
+                .filter_map(|path| tree_snapshot(path).ok().map(|entries| (path.clone(), entries))).collect(),
         }
     }
 
@@ -1110,6 +1211,8 @@ impl UndoPlan {
             }
         }
         // Планы старой операции склеиваются в новую: имя — последнее.
+        self.guards.extend(other.guards);
+        self.overwritten += other.overwritten;
         self.kind = other.kind;
     }
 
@@ -1145,6 +1248,27 @@ impl UndoPlan {
     }
 }
 
+// Never follow directory symlinks while checking an undo boundary.
+fn tree_snapshot(root: &Path) -> Result<Vec<Snapshot>, FsError> {
+    let shot = snapshot(root)?;
+    let is_dir = shot.is_dir && !shot.is_symlink;
+    let mut result = vec![shot];
+    if is_dir {
+        let mut children: Vec<PathBuf> = std::fs::read_dir(root)
+            .map_err(|e| FsError::from_io(&e, root))?
+            .map(|entry| entry.map(|e| e.path())).collect::<Result<_, _>>()
+            .map_err(|e| FsError::from_io(&e, root))?;
+        children.sort();
+        for child in children { result.extend(tree_snapshot(&child)?); }
+    }
+    Ok(result)
+}
+
+fn undo_output_unchanged(plan: &UndoPlan, path: &Path) -> bool {
+    plan.guards.iter().find(|(root, _)| root == path)
+        .is_some_and(|(_, expected)| tree_snapshot(path).is_ok_and(|now| now == *expected))
+}
+
 /// Что вышло из отмены.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UndoReport {
@@ -1171,7 +1295,12 @@ pub fn undo(plan: &UndoPlan, control: &dyn Control) -> Result<UndoReport, FsErro
 
     for (from, to) in plan.moved.iter().rev() {
         if control.is_cancelled() {
+            report.failed.push((to.clone(), "undo canceled".to_string()));
             return Ok(report);
+        }
+        if !undo_output_unchanged(plan, to) {
+            report.failed.push((to.clone(), "output changed or уже нет; not touched".to_string()));
+            continue;
         }
         if !to.exists() {
             report.failed.push((to.clone(), "уже нет на новом месте".to_string()));
@@ -1191,13 +1320,26 @@ pub fn undo(plan: &UndoPlan, control: &dyn Control) -> Result<UndoReport, FsErro
                 report.restored += 1;
                 control.add_file();
             }
+            Err(error) if is_cross_device(&error) && from.file_name() == to.file_name() => {
+                let parent = from.parent().unwrap_or(Path::new("."));
+                match move_entries(std::slice::from_ref(to), parent, ConflictPolicy::Ask, control) {
+                    Ok(result) if result.pending.is_none() && !result.canceled && result.error.is_none() => { report.restored += 1; },
+                    Ok(_) => report.failed.push((to.clone(), "cross-device undo incomplete".to_string())),
+                    Err(error) => report.failed.push((to.clone(), error.to_string())),
+                }
+            }
             Err(error) => report.failed.push((to.clone(), error.to_string())),
         }
     }
 
     for path in plan.created.iter().rev() {
         if control.is_cancelled() {
+            report.failed.push((path.clone(), "undo canceled".to_string()));
             return Ok(report);
+        }
+        if !undo_output_unchanged(plan, path) {
+            report.failed.push((path.clone(), "output changed or уже нет; not touched".to_string()));
+            continue;
         }
         match std::fs::symlink_metadata(path) {
             Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {

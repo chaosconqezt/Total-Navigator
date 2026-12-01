@@ -191,6 +191,15 @@ pub fn read_text_file(path: impl AsRef<Path>, limit: u64) -> Result<TextFile, Fs
         return Err(FsError::NotText { path });
     }
 
+    if encoding.is_utf16() && !truncated {
+        let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|b| {
+            if encoding == TextEncoding::Utf16Le { u16::from_le_bytes([b[0], b[1]]) }
+            else { u16::from_be_bytes([b[0], b[1]]) }
+        }).collect();
+        if bytes.len() % 2 != 0 || String::from_utf16(&units).is_err() {
+            return Err(FsError::Io { path: Some(path), message: "invalid UTF-16; refusing lossy editing".to_string() });
+        }
+    }
     let decoded = decode_bytes(&bytes, encoding);
     Ok(TextFile {
         text: normalize_newlines(&decoded),
@@ -362,19 +371,34 @@ fn write_bytes_atomically(path: &Path, contents: &[u8]) -> Result<(), FsError> {
             message: "у файла нет каталога".to_string(),
         });
     };
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let temporary = parent.join(format!(
-        ".tn-part-{}-{name}",
-        std::process::id()
-    ));
-    if let Err(error) = std::fs::write(&temporary, contents) {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(FsError::from_io(&error, path));
-    }
-    if let Err(error) = std::fs::rename(&temporary, path) {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    // Resolve an existing symlink: saving edits its target, not the link itself.
+    let resolved = std::fs::canonicalize(path).map_err(|e| FsError::from_io(&e, path))?;
+    let path = resolved.as_path();
+    let parent = path.parent().unwrap_or(parent);
+    let metadata = std::fs::metadata(path).map_err(|e| FsError::from_io(&e, path))?;
+    let (temporary, mut file) = loop {
+        let temporary = parent.join(format!(".tn-part-{}-edit-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
+        match options.open(&temporary) {
+            Ok(file) => break (temporary, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(FsError::from_io(&e, path)),
+        }
+    };
+    let result = (|| {
+        file.write_all(contents)?;
+        file.set_permissions(metadata.permissions())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary, path)
+    })();
+    if let Err(error) = result {
         let _ = std::fs::remove_file(&temporary);
         return Err(FsError::from_io(&error, path));
     }

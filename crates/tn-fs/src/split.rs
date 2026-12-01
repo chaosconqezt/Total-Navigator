@@ -31,14 +31,28 @@ pub fn split_file(path: &Path, part_size: u64) -> Result<Vec<PathBuf>, FsError> 
         return Err(FsError::Io { path: None, message: "нулевой размер части".to_string() });
     }
     let mut source = std::fs::File::open(path).map_err(|error| FsError::from_io(&error, path))?;
+    let size = source.metadata().map_err(|e| FsError::from_io(&e, path))?.len();
+    let count = size.div_ceil(part_size);
+    for index in 1..=count {
+        let part = part_path(path, usize::try_from(index).map_err(|_| FsError::Io { path: Some(path.to_path_buf()), message: "too many parts".to_string() })?);
+        match std::fs::symlink_metadata(&part) {
+            Ok(_) => return Err(FsError::AlreadyExists { path: part }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+            Err(e) => return Err(FsError::from_io(&e, &part)),
+        }
+    }
     let mut parts = Vec::new();
     let mut buffer = vec![0u8; 64 * 1024];
     let mut index = 1;
     loop {
+        let first_read = source.read(&mut buffer[..(part_size.min(64 * 1024)) as usize])
+            .map_err(|error| FsError::from_io(&error, path))?;
+        if first_read == 0 { break; }
         let part = part_path(path, index);
-        let mut target =
-            std::fs::File::create(&part).map_err(|error| FsError::from_io(&error, &part))?;
-        let mut written = 0u64;
+        let mut target = std::fs::OpenOptions::new().write(true).create_new(true)
+            .open(&part).map_err(|error| FsError::from_io(&error, &part))?;
+        target.write_all(&buffer[..first_read]).map_err(|error| FsError::from_io(&error, &part))?;
+        let mut written = first_read as u64;
         while written < part_size {
             let want = (part_size - written).min(buffer.len() as u64) as usize;
             let read = source
@@ -90,15 +104,17 @@ pub fn base_of_part(path: &Path) -> Option<PathBuf> {
 pub fn join_parts(first: &Path) -> Result<PathBuf, FsError> {
     let base = base_of_part(first)
         .ok_or_else(|| FsError::Io { path: None, message: "это не часть файла".to_string() })?;
-    let mut target =
-        std::fs::File::create(&base).map_err(|error| FsError::from_io(&error, &base))?;
+    // Check the selected part before creating the result; never replace an existing file.
+    std::fs::File::open(first).map_err(|error| FsError::from_io(&error, first))?;
+    let mut target = std::fs::OpenOptions::new().write(true).create_new(true)
+        .open(&base).map_err(|error| FsError::from_io(&error, &base))?;
     let mut index = part_index(first).unwrap_or(1);
     loop {
         let part = part_path(&base, index);
         let mut source = match std::fs::File::open(&part) {
             Ok(file) => file,
             Err(error) => {
-                if index == 1 {
+                if index == part_index(first).unwrap_or(1) || error.kind() != std::io::ErrorKind::NotFound {
                     return Err(FsError::from_io(&error, &part));
                 }
                 break;

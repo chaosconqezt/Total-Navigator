@@ -64,7 +64,8 @@ where
 
 /// Один элемент каталога. `None` — элемент исчез или метаданные не читаются.
 fn entry_of(item: &std::fs::DirEntry) -> Option<FileEntry> {
-    let metadata = item.metadata().ok()?;
+    // Follow the target for navigation, but keep the original path for operations.
+    let metadata = std::fs::metadata(item.path()).or_else(|_| item.metadata()).ok()?;
     let kind = if metadata.is_dir() {
         EntryKind::Dir
     } else {
@@ -119,7 +120,7 @@ fn walk_branch(root: &Path, relative: &Path, depth: usize, out: &mut Vec<FileEnt
         if entry.is_dir() {
             // Ссылка на каталог — не контейнер для обхода: она может вести наружу
             // и обратно. Так же решено в первой версии.
-            if entry.kind() == EntryKind::Dir {
+            if item.file_type().is_ok_and(|kind| kind.is_dir()) {
                 walk_branch(&item.path(), &child, depth + 1, out);
             }
             continue;

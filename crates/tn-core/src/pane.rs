@@ -150,7 +150,18 @@ impl Pane {
     /// Данные скана. Курсор сохраняется по пути (I1): после сортировки, фильтра и
     /// перечитывания пользователь остаётся на том же файле.
     pub fn set_entries(&mut self, entries: Vec<FileEntry>) {
+        self.set_entries_partial(entries);
+        self.prune_missing_marks();
+    }
+
+    /// Replace the first batch without discarding marks for later batches.
+    pub fn set_entries_partial(&mut self, entries: Vec<FileEntry>) {
         self.entries = entries;
+        self.rebuild(true);
+    }
+
+    /// Only a completed scan can prove that a marked path disappeared.
+    pub fn prune_missing_marks(&mut self) {
         // Отметка исчезнувшего файла — призрак: он попал бы в операцию и упал бы там.
         // Чистим только при замене данных: сортировка и фильтр состав файлов не меняют.
         let alive: HashSet<PathBuf> = self

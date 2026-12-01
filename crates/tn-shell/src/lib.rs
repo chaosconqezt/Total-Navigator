@@ -137,6 +137,7 @@ struct PendingScan {
     /// Применена ли первая партия: по ней панель переезжает и получает данные,
     /// следующие партии только дополняют список.
     applied: bool,
+    cursor_before_scan: Option<PathBuf>,
 }
 
 /// Счётчики для `stats` и диагностики.
@@ -780,6 +781,7 @@ pub struct Shell {
     /// Начало прерванной конфликтом операции: её отчёт ещё не полон, но план
     /// отмены уже копится, чтобы отмена не потеряла первую половину.
     pending_undo: Option<UndoPlan>,
+    queued_undo: Vec<(u64, UndoPlan)>,
     /// Операция, которую отменить нельзя, и причина — чтобы `Ctrl+Z` не молчал.
     undo_gap: Option<String>,
     /// Сколько строк панели видно на экране. Это свойство **окна**, а не
@@ -898,6 +900,7 @@ impl Shell {
             views: HashMap::new(),
             undo_log: Vec::new(),
             pending_undo: None,
+            queued_undo: Vec::new(),
             undo_gap: None,
             viewer: None,
             editor: None,
@@ -965,6 +968,7 @@ impl Shell {
             // перечитывание, где панель уже стоит на месте.
             moving: self.pane(side).location() != path,
             applied: false,
+            cursor_before_scan: self.pane(side).cursor_path().map(Path::to_path_buf),
         });
         self.scans
             .request_mode(path.to_path_buf(), epoch, self.branch[side.index()]);
@@ -1025,15 +1029,22 @@ impl Shell {
                     if !applied {
                         if record {
                             pane.navigate_to(answer.path.clone());
-                        } else {
+                        } else if moving {
                             pane.reset_location(answer.path.clone());
                         }
                         pane.set_sort(spec);
-                        pane.set_entries(batch.entries);
+                        pane.set_entries_partial(batch.entries);
                         self.pending_scans[index].applied = true;
                     } else {
                         pane.append_entries(batch.entries);
                     }
+                    if !moving {
+                        let previous = self.pending_scans[index].cursor_before_scan.clone();
+                        if let Some(path) = previous && self.pane(side).cursor() == 0 {
+                            self.pane_mut(side).set_cursor_to_path(&path);
+                        }
+                    }
+                    if batch.last { self.pane_mut(side).prune_missing_marks(); }
                 }
                 if batch.last {
                     if fresh {
@@ -2899,7 +2910,13 @@ impl Shell {
             text.push_str(&line);
             text.push_str(if ansi { "\r\n" } else { "\n" });
         }
-        match std::fs::write(&target, text) {
+        let saved = std::fs::OpenOptions::new().write(true).create_new(true).open(&target)
+            .and_then(|mut file| {
+                use std::io::Write;
+                file.write_all(text.as_bytes())?;
+                file.sync_all()
+            });
+        match saved {
             Ok(()) => {
                 self.last_op = Some(LastOp {
                     kind: "save-selection",
@@ -3895,6 +3912,9 @@ impl Shell {
         let Some(editor) = self.editor.as_mut() else {
             return Outcome::Error("no-editor".to_string());
         };
+        if editor.truncated {
+            return Outcome::Error("truncated-file: saving a partial buffer is disabled".to_string());
+        }
         let current = match tn_fs::file_stamp(&editor.path) {
             Ok(stamp) => stamp,
             Err(error) => {
@@ -4187,6 +4207,9 @@ impl Shell {
 
     pub fn rename_cursor(&mut self, new_name: &str) -> Outcome {
         let side = self.active;
+        if self.pane(side).cursor_entry().is_some_and(|entry| entry.kind() == EntryKind::Parent) {
+            return Outcome::Error("nothing-selected".to_string());
+        }
         let Some(path) = self.pane(side).cursor_path().map(Path::to_path_buf) else {
             return Outcome::Error("empty-pane".to_string());
         };
@@ -4308,6 +4331,10 @@ impl Shell {
         let was_filter = self.dialog.as_ref().is_some_and(Dialog::is_filter);
         self.dialog = None;
         self.pending_op = None;
+        if let Some(plan) = self.pending_undo.take() && !plan.is_empty() {
+            self.undo_log.push(plan);
+            if self.undo_log.len() > Self::UNDO_DEPTH { self.undo_log.remove(0); }
+        }
         // Форма массового переименования закрыта — её снимок тоже.
         self.mass_rename = None;
         if was_filter {
@@ -4554,6 +4581,14 @@ impl Shell {
     /// разбирает столько, сколько успевает за бюджет). Правила применения у них
     /// обязаны быть одни, иначе `wait` и окно покажут разное.
     fn take_job_result(&mut self, finished: jobs::Finished) -> Option<Outcome> {
+        if let Some(index) = self.queued_undo.iter().position(|(id, _)| *id == finished.id) {
+            let (_, plan) = self.queued_undo.remove(index);
+            if finished.undo.is_none() && finished.result.as_ref().is_ok_and(|report| report.canceled) {
+                self.undo_log.push(plan);
+                self.refresh_both();
+                return Some(Outcome::Error("canceled".to_string()));
+            }
+        }
         {
             // Счёт размера: ничего не менялось, поэтому нет ни журнала отмены,
             // ни `last_op` — только число, которое теперь видно в строке.
@@ -4662,10 +4697,7 @@ impl Shell {
         match self.jobs.cancel(id) {
             Cancel::Unknown => Outcome::Error(format!("no-such-job: {id}")),
             Cancel::Stopping => Outcome::Done,
-            Cancel::NeverStarted(finished) => match finished.result {
-                Ok(report) => report_outcome(finished.kind, &report, finished.sources.len()),
-                Err(error) => Outcome::Error(format!("{}: {error}", error.code())),
-            },
+            Cancel::NeverStarted(finished) => self.take_job_result(*finished).unwrap_or(Outcome::Done),
         }
     }
 
@@ -4855,7 +4887,8 @@ impl Shell {
         // Отменяем то, что можно, и запоминаем, что осталось невозвратным: `Ctrl+Z`
         // не должен делать вид, что вернул всё.
         self.undo_gap = plan.blocked_note();
-        let id = self.jobs.enqueue_undo(plan);
+        let id = self.jobs.enqueue_undo(plan.clone());
+        self.queued_undo.push((id, plan));
         Outcome::Queued(id)
     }
 
@@ -5448,6 +5481,9 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 /// Что ответить на операцию: конфликт и отмена должны быть слышны, а не тонуть в `ok`.
 fn report_outcome(kind: &str, report: &OpReport, planned: usize) -> Outcome {
     let _ = (kind, planned);
+    if let Some(error) = &report.error {
+        return Outcome::Error(format!("{}: {error}; partial operation retained for undo", error.code()));
+    }
     if let Some(pending) = &report.pending {
         return Outcome::Error(format!("needs-decision: {}", pending.destination.display()));
     }
@@ -5774,6 +5810,9 @@ mod tests {
         );
 
         // ANSI-вариант: ASCII-безопасные пути и `\\r\\n` — и то же содержимое.
+        assert!(matches!(shell.save_selection_file(true), Outcome::Error(_)));
+        assert_eq!(std::fs::read_to_string(dir.join(SELECTION_FILE)).expect("unchanged"), saved);
+        std::fs::remove_file(dir.join(SELECTION_FILE)).expect("explicitly remove old selection");
         assert!(matches!(shell.save_selection_file(true), Outcome::Done));
         let ansi = std::fs::read(dir.join(SELECTION_FILE)).expect("файл выделения");
         assert!(ansi.windows(2).any(|pair| pair == b"\r\n"), "переводы строк ANSI");
@@ -6711,6 +6750,7 @@ mod tests {
             waiter: true,
             moving: false,
             applied: false,
+            cursor_before_scan: None,
         });
 
         // Первая партия: две строки и `..`.
@@ -7044,7 +7084,7 @@ mod tests {
         assert_eq!(shell.pane(Side::Left).rows().iter().filter(|entry| entry.name().to_string_lossy().starts_with("source.bin.")).count(), 4);
         // Собираем обратно в другой каталог.
         let back = work_dir("split-back");
-        std::fs::rename(dir.join("source.bin"), back.join("source.bin")).expect("убрать оригинал");
+        std::fs::remove_file(dir.join("source.bin")).expect("убрать оригинал");
         for part in std::fs::read_dir(&dir).expect("каталог").flatten() {
             let name = part.file_name().to_string_lossy().to_string();
             if name.starts_with("source.bin.") {

@@ -1,0 +1,3 @@
+- Never spawn subagents or delegate tasks to background agents.
+- Do not run parallel background tasks.
+- Perform all searching, analysis, file edits, and terminal commands strictly sequentially in the main single thread.

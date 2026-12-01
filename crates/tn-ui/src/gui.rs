@@ -27,6 +27,19 @@ use crate::view::{Pane, Row, pane_of};
 /// строки тем же числом, что и отрисовка.
 const ROW_HEIGHT: f32 = 20.0;
 
+/// Высота полосы меню: она стоит над панелями и отдаёт им остаток высоты.
+/// Одна константа на полосу и на якорь выпадающего меню — иначе они расходятся
+/// на пару пикселей, и меню «висит» над разделом или под ним.
+const MENU_BAR_HEIGHT: f32 = 22.0;
+
+/// Наименьшая ширина выпадающего меню.
+///
+/// Раньше ширину задавало полотно (`viewport / 2` — полокна): короткое меню
+/// «Инструменты» растягивалось на 600 px и читалось как пустая панель. Теперь
+/// ширина — по содержимому, а нижняя граница — столько, чтобы длинные подписи TC
+/// («Декодировать (MIME, UUE, XXE, BinHex, yEnc)…») не переносились.
+const MENU_MIN_WIDTH: f32 = 360.0;
+
 /// Кегль окна. Один на всё окно: меню, панели, статус, диалоги — всё одним
 /// размером. 13 px — на пункт меньше предыдущего шага (14) и на три меньше
 /// базового 16: пользователь дважды просил мельче.
@@ -35,7 +48,7 @@ const FONT_SIZE: f32 = 13.0;
 /// Высота «хрома» вокруг списка: меню-бар, заголовки панелей, строка состояния
 /// и нижняя строка. Считается один раз здесь, чтобы окно и мысль о нём не
 /// расходились: строки списка занимают всё остальное.
-const CHROME_HEIGHT: f32 = 156.0;
+const CHROME_HEIGHT: f32 = 152.0;
 
 /// Сколько строк панели видно в окне такой высоты.
 ///
@@ -521,7 +534,6 @@ impl NavigatorRoot {
 fn menu_panel(
     &self,
     palette: Palette,
-    half_width: f32,
     viewport_width: f32,
     cx: &mut Context<Self>,
 ) -> Option<gpui_kit::Div> {
@@ -544,17 +556,17 @@ fn menu_panel(
     });
     let anchor = measured
         .unwrap_or(self.menu_anchor)
-        .min((viewport_width - half_width).max(0.0));
+        .min((viewport_width - MENU_MIN_WIDTH).max(0.0));
     Some(
         div()
             .absolute()
-            .top(px(24.))
+            .top(px(MENU_BAR_HEIGHT))
             .left(px(anchor))
-            // Ширина — по содержимому, но не меньше половины окна: длинные
-            // подписи TC («Декодировать (MIME, UUE, XXE, BinHex, yEnc)…») не
-            // должны ни переноситься, ни обрезаться.
-            .min_w(px(half_width))
-            .h_full()
+            // Высота и ширина — по содержимому. Раньше здесь стояли `h_full()` и
+            // `min_w(полокна)`: меню из пяти пунктов рисовалось панелью во всё
+            // окно и читалось как «сломанная вёрстка» (живой скриншот, 007b).
+            .min_w(px(MENU_MIN_WIDTH))
+            .text_size(px(FONT_SIZE))
             .py_1()
             .flex()
             .flex_col()
@@ -595,7 +607,10 @@ fn menu_panel(
                     .flex_row()
                     .items_center()
                     .px_2()
-                    .py_1()
+                    // Высота строки — та же, что у строки панели: меню и списки
+                    // должны читаться одной сеткой (живой скриншот: «очень
+                    // большое расстояние между пунктами»).
+                    .h(px(ROW_HEIGHT))
                     .w_full()
                     .text_color(text_color)
                     // Крестик в своей колонке: названия начинаются на одной оси,
@@ -1115,7 +1130,7 @@ fn menu_panel(
             .items_center()
             .gap_3()
             .px_2()
-            .py_1()
+            .h(px(MENU_BAR_HEIGHT))
             .bg(palette.content)
             .border_b_1()
             .border_color(palette.border)
@@ -1595,7 +1610,7 @@ impl Render for NavigatorRoot {
                     .whitespace_nowrap()
                     .child(summary_text(&self.shell, Side::Right)),
             );
-        let menu_open = self.menu_panel(palette, viewport / 2.0, viewport, cx);
+        let menu_open = self.menu_panel(palette, viewport, cx);
         let palette_open = palette_panel(&self.shell, palette);
         let keys_open = keys_panel(&self.shell, palette);
         let dialog_open = self.dialog_panel(palette, cx);

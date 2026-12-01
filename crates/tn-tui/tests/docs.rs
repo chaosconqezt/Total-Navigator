@@ -388,3 +388,40 @@ fn collect_mentions(dir: &Path, missing: &mut BTreeSet<String>) {
         }
     }
 }
+
+/// Строки протокола, которые в таблицах выглядят командой, но ею не являются:
+/// это нажатия (`space` через `key space`) и имена диалогов. Список короткий и
+/// именованный намеренно: новое имя здесь — повод перечитать правило.
+/// Сравнение идёт по первому слову, поэтому `Num +` попадает сюда как `Num`.
+const KEY_ROWS: &[&str] = &["space", "F2", "F5", "F7", "F8", "Shift+F4", "Num"];
+
+#[test]
+fn every_protocol_command_in_the_docs_exists_in_the_protocol() {
+    // Повод — 007: сетку убрали, а `docs/HEADLESS.md` продолжал обещать `grid <n>`
+    // и `grid`. Агент послал бы команду и получил отказ. Правило читает документ
+    // и ищет строковый литерал команды в разборе `tn-tui`.
+    let doc = read("docs/HEADLESS.md");
+    let source = read("crates/tn-tui/src/main.rs");
+    let mut missing = Vec::new();
+    for line in doc.lines() {
+        let Some(cell) = line.strip_prefix("| `") else {
+            continue;
+        };
+        let Some(end) = cell.find('`') else {
+            continue;
+        };
+        let first = cell[..end].split_whitespace().next().unwrap_or("");
+        if first.is_empty() || KEY_ROWS.contains(&first) {
+            continue;
+        }
+        if !source.contains(&format!("\"{first}\"")) {
+            missing.push(first.to_string());
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "протокол документирует команды, которых нет в `tn-tui`: {}\n\
+         Команда удалена из кода — удалите строку из HEADLESS.md (или наоборот).",
+        missing.join(", ")
+    );
+}

@@ -282,10 +282,8 @@ status: left 1/5 · marks 2 (0 B) · jobs 0 · tabs 1/1
 | `quick` | содержимое быстрого просмотра: `kind` (`dir`/`image`/`text`/`hex`), `note`, строки |
 | `quick on\|off\|toggle` (`Ctrl+Q`) | включить, выключить, переключить |
 | `quick wait` | дождаться чтения (содержимое готовит очередь задач) |
-| `grid <n>` | сетка эскизов: `n` ячеек в строке (`3` — три в ряд, `0` — снова список, больше 32 зажимается) |
-| `grid` | снимок сетки знаками: ряды по `n` клеток, клетка курсора — `>[имя]`; то же, что видит окно, только текстом |
 
-Состояние: `state.thumbs{mode,left,right,cached,pending,failed,grid{columns,scroll,cursor_col,cursor_row},labels[],errors[]}` — режим каждой
+Состояние: `state.thumbs{mode,left,right,cached,pending,failed,labels[],errors[]}` — режим каждой
 панели, сколько миниатюр в памяти и почему какая-то не получилась; `state.quick{on,path,kind,note,lines}`
 — что показывает быстрый просмотр. Миниатюры и первые строки считает поток задач, поэтому в протоколе
 после `thumbs`/`quick` идёт `wait`: окно делает то же самое на кадре.

@@ -162,3 +162,47 @@ fn the_cursor_is_a_tint_not_a_slab() {
         "фон курсора должен быть тентом акцента (активный) и нейтралью (пассивный)"
     );
 }
+
+/// Кусок исходника между двумя маркерами: правила ниже смотрят на одну функцию,
+/// а не на файл целиком — иначе `h_full()` в панели списка считался бы меню.
+fn slice(source: &str, from: &str, to: &str) -> String {
+    let start = source.find(from).unwrap_or_else(|| panic!("нет `{from}`"));
+    let rest = &source[start..];
+    let end = rest.find(to).unwrap_or_else(|| panic!("нет `{to}`"));
+    rest[..end].to_string()
+}
+
+#[test]
+fn the_menu_lives_on_the_panel_grid() {
+    // Живой скриншот (007b): «меню ужасное, расстояние между пунктами очень
+    // большое; панель меню рендерится всегда огромная». Обе вещи были заданы
+    // числами в коде: у строки `py_1()`, у панели `h_full()` и `min_w(полокна)`.
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("gui.rs");
+    let source = fs::read_to_string(&path).expect("gui.rs читается");
+
+    let panel = slice(&source, "fn menu_panel(", "fn menu_bar(");
+    assert!(
+        panel.contains(".h(px(ROW_HEIGHT))"),
+        "строка меню должна быть высотой со строку панели (`h(px(ROW_HEIGHT))`)"
+    );
+    // Именно вызов, иначе правило срабатывает на комментарий, где `h_full()`
+    // вспомянут как то, что убрали.
+    assert!(
+        !panel.contains(".h_full()"),
+        "панель меню снова растягивается на всё окно: высота — по содержимому"
+    );
+    assert!(
+        panel.contains(".min_w(px(MENU_MIN_WIDTH))"),
+        "ширина меню задаётся MENU_MIN_WIDTH, а не полотном окна"
+    );
+    assert!(
+        panel.contains(".top(px(MENU_BAR_HEIGHT))"),
+        "меню должно начинаться ровно под полосой меню — та же константа"
+    );
+
+    let bar = slice(&source, "fn menu_bar(", "fn dialog_panel(");
+    assert!(
+        bar.contains(".h(px(MENU_BAR_HEIGHT))"),
+        "полоса меню — фиксированной высоты `MENU_BAR_HEIGHT`"
+    );
+}

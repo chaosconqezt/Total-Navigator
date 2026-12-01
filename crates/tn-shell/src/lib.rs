@@ -1624,7 +1624,6 @@ impl Shell {
         }
         match command {
             // Сетка эскизов: стрелки идут по ячейкам, а не по строкам списка
-            // (`tn_core::grid::step` — одна дверь для окна и протокола).
             Command::CursorUp => self.cursor_step(side, 0, -1),
             Command::CursorDown => self.cursor_step(side, 0, 1),
             Command::PageUp => self.cursor_page(side, -1),

@@ -174,7 +174,7 @@ fn the_model_learns_the_window_size_before_it_draws(cx: &mut TestAppContext) {
     // Модель держала курсор в окне из 12 строк (это окно текстового экрана), а
     // окно рисовало 40 — на высоком окне курсор уезжал за нижний край. Теперь
     // число строк приходит из размера окна, и оно явно больше протокольных 12.
-    let dir = fixture("rows", 5);
+    let dir = fixture("rows", 60);
     init(cx);
     let (root, cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
     cx.run_until_parked();
@@ -183,13 +183,20 @@ fn the_model_learns_the_window_size_before_it_draws(cx: &mut TestAppContext) {
         rows > 12,
         "окно выше текстового экрана: строк {rows}, а протокол показывает 12"
     );
-    // И ровно столько строк считается окном прокрутки: клик в нижнюю часть
-    // списка попадает в строку, а не за его пределы.
-    let size = size(cx);
-    let visible_rows = (f32::from(size.height) - 126.0) / 20.0;
-    assert!(
-        (rows as f32 - visible_rows).abs() <= 1.0,
-        "строк {rows} против расчётных {visible_rows}"
+    // И ровно столько строк считается окном прокрутки: уводим курсор в конец
+    // списка и смотрим, где он оказался на экране. Если модель думает про своё
+    // число строк, а окно рисует другое, курсор встанет на чужой строке — на
+    // этом и уезжал за нижний край.
+    for _ in 0..200 {
+        cx.simulate_keystrokes("down");
+    }
+    cx.run_until_parked();
+    let cursor = cursor_row(cx, &root, Side::Left);
+    let scroll = scroll_of(cx, &root, Side::Left);
+    assert_eq!(
+        cursor - scroll,
+        rows - 1,
+        "курсор в конце списка ({cursor}) стоит на последней видимой строке окна из {rows} строк, прокрутка {scroll}"
     );
 }
 

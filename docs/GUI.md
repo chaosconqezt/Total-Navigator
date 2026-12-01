@@ -173,11 +173,18 @@ X впереди». Отвергнуто: раздел «План» — подп
 `titles_stand_on_one_axis_and_keys_end_on_one`, `a_missing_item_is_marked_and_cannot_be_chosen`;
 в окне — `a_menu_item_without_a_function_cannot_be_chosen` (`tn-shell`), снаружи — протокольный
 `the_menu_shows_plan_items_with_a_cross`.
+
+Сетка меню — панельная (round 71: «в строках между пунктами расстояние как в панелях папок, а меню
+не повторяет размер текста — рендерится всегда огромная»). Полоса разделов — `MENU_BAR_HEIGHT` 22 px
+(раньше высоту задавал кегль по умолчанию), пункт меню — `.h(px(ROW_HEIGHT))` 20 px, то есть шаг
+строки панели, без `py_1`; выпадающая панель стоит по содержимому (`h_full` убран), сверху
+`MENU_BAR_HEIGHT`, шириной от `MENU_MIN_WIDTH` 360 px, кегль окна `FONT_SIZE`. Правило —
+`ui_rules::the_menu_lives_on_the_panel_grid`.
 | двойной клик по папке не открывал её | двойного клика в окне не было вовсе, только одиночный. Теперь второй клик по той же строке в пределах 400 мс — это `Enter` (`input::is_double_click`); тесты `a_double_click_opens_the_folder_under_the_mouse`, `a_single_click_does_not_enter_the_folder` |
 
 Тесты окна живут отдельным пакетом (им нужен GPU-стек); агент запускает их и читает вывод:
 `cargo test -p tn-gui-tests --profile guicheck` (нужны те же системные библиотеки, что и для окна) —
-сейчас их десять.
+сейчас их восемнадцать.
 
 ### Сводка панелей и ветка (round 58)
 

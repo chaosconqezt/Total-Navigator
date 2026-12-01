@@ -99,7 +99,7 @@
 
 | Что | Как |
 |---|---|
-| Диапазон `Shift+↓` жил дольше, чем должен | `Pane::clear_range()` — единственная дверь сброса (`mark_anchor`/`range_base`); её зовут `move_cursor`, `set_cursor`, `move_cursor_grid`, `set_cursor_to_path`, `set_sort`, `set_filter`, `reset_location` и все массовые операции. Внутренние движения, которым якорь нужен, идут мимо: `move_cursor_raw` (`extend_marks`), `move_cursor_keep_anchor` (`Shell::advance_after_mark`) |
+| Диапазон `Shift+↓` жил дольше, чем должен | `Pane::clear_range()` — единственная дверь сброса (`mark_anchor`/`range_base`); её зовут `move_cursor`, `set_cursor`, `set_cursor_to_path`, `set_sort`, `set_filter`, `reset_location` и все массовые операции. Внутренние движения, которым якорь нужен, идут мимо: `move_cursor_raw` (`extend_marks`), `move_cursor_keep_anchor` (`Shell::advance_after_mark`) |
 | Возврат на `..` оставлял отметку | `extend_marks` пропускает строку `..`, поэтому обратный ход к `..` восстанавливает снимок без лишней отметки |
 | У отметки было два признака | `RowStyle` без поля `strip`: отметка — только цвет имени (`NameColor::Marked` → `palette.mark`), ни заливки, ни полоски слева. Знак `*` остался только у текстового экрана, где цвета не видно |
 | Курсор съедал цвета имён | фон — тент акцента (`fade(accent, 0.35)`, у пассивной `0.18`), слева акцентная рамка; сплошной `palette.accent` под текстом больше не рисуется |

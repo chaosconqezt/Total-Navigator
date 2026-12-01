@@ -7,6 +7,8 @@
 // способ сказать «нет». Поэтому запрет снимается только для тестов.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod busy;
+pub mod drives;
 pub mod digest;
 pub mod error;
 pub mod image;
@@ -16,14 +18,20 @@ pub mod names;
 pub mod ops;
 pub mod paged;
 pub mod properties;
+pub mod attributes;
 pub mod compare;
 pub mod config;
 pub mod scan;
+pub mod quick;
+pub mod search;
+pub mod thumb;
 pub mod split;
 pub mod textfile;
 pub mod watch;
 
 pub use compare::{compare_dirs, compare_files, CompareReport, DirDiffRow};
+pub use busy::{busy_note, BUSY_NOTE};
+pub use drives::{drive_label, drives, root_of};
 pub use digest::{checksums, parse_sfv, verify_sfv, Checksums, VerifyRow};
 pub use error::FsError;
 pub use image::{image_info, info_of, probe_image, ImageInfo};

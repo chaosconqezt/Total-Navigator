@@ -45,6 +45,12 @@ tn() {
     printf '%s' "$1" | "$BIN" --left "$LEFT" --right "$RIGHT" 2>&1
 }
 
+# То же, но с буфером обмена в памяти: `tn-tui` без окна системного буфера не
+# трогает (как в ssh), поэтому «что легло в буфер» видно только так.
+tnm() {
+    printf '%s' "$1" | TN_CLIPBOARD=memory "$BIN" --left "$LEFT" --right "$RIGHT" 2>&1
+}
+
 # expect <название> <подстрока> <вывод>
 expect() {
     name=$1
@@ -147,6 +153,37 @@ status
 quit
 ')
 expect 'Ctrl+Shift+A снимает всё' 'marks 0' "$out"
+
+# Заход 68: диапазон `Shift+↓` живёт до первого постороннего действия.
+# Возврат на `..` и назад: `..` не отмечается, лишней отметки не остаётся.
+out=$(tn 'key shift-down
+key shift-up
+status
+quit
+')
+expect 'возврат на .. ничего не отмечает' 'marks 0' "$out"
+
+# Массовая операция рвёт снимок диапазона: `Ctrl+Shift+A` снял всё, и новый
+# `Shift+↓` считает с чистого листа, а не с прежнего диапазона.
+out=$(tn 'key shift-down
+key shift-down
+key ctrl-shift-a
+key shift-down
+status
+quit
+')
+expect 'массовая операция рвёт диапазон' 'marks 2' "$out"
+
+# `Insert` ставит отметку и уводит курсор, но диапазон продолжается от
+# отмеченной строки: `Shift+↓` сразу после `Insert` даёт три строки.
+out=$(tn 'key down
+key down
+key insert
+key shift-down
+status
+quit
+')
+expect 'диапазон продолжается после Insert' 'marks 3' "$out"
 
 # ---- фильтр -----------------------------------------------------------------
 fresh filter
@@ -348,6 +385,33 @@ expect 'меню по скрину TC: свойства на месте' 'Пок
 expect 'меню по скрину TC: пункт без функции с крестиком' '✗ Печать' "$out"
 expect 'меню по скрину TC: выход последним' 'Alt+F4' "$out"
 expect_not 'меню по скрину TC: файловых операций в меню нет' '  Копировать' "$out"
+# Alt-мнемоники меню-бара (round 61): буква открывает раздел по имени, а не по
+# номеру — перестановка разделов не ломает клавишу.
+out=$(tn 'key alt-v
+state
+quit
+')
+expect 'Alt+V открывает «Вид»' '"section_id":"show"' "$out"
+out=$(tn 'menu tools_menu
+state
+quit
+')
+expect 'menu <id> открывает раздел по имени' '"section_id":"tools_menu"' "$out"
+out=$(tn 'menu nosuch
+quit
+')
+expect 'неизвестное имя раздела — ошибка' 'error: no-section' "$out"
+# Атрибуты: на Unix диалог показывает права, буква `s` (системный) — честный отказ.
+out=$(tn 'cmd attributes
+state
+quit
+')
+# Подсказка диалога разная на Unix (права) и Windows (буквы атрибутов), поэтому
+# проверяется сам диалог и то, что поле заполнено текущим значением.
+expect 'диалог атрибутов открывается' '"kind":"attributes"' "$out"
+expect 'в поле — текущее значение' '"text":"' "$out"
+# Применение прав проверяется в `tn-shell` (там курсор точно на файле): здесь
+# курсор стоит на `..`, и `640` на каталоге снял бы обход у всей фикстуры.
 out=$(tn 'menu at 1
 menu
 quit
@@ -666,6 +730,14 @@ state
 quit
 ')
 expect 'выделение читается из файла' '"marks":{"count":1' "$out"
+# Юникод-вариант уже лежит в том же файле, и перезапись запрещена намеренно:
+# чужой файл не затираем (`saving_selection_refuses_to_replace_an_existing_user_file`).
+out=$(tn 'mark apple.txt
+cmd save_selection_file_ansi
+quit
+')
+expect 'ANSI поверх старого файла — честный отказ' 'already-exists' "$out"
+rm -f "$LEFT/tn-selection.txt"
 out=$(tn 'mark apple.txt
 cmd save_selection_file_ansi
 quit
@@ -704,6 +776,284 @@ state
 quit
 ')
 expect 'Ctrl+E возвращает прошлую команду' '"text":"pwd"' "$out"
+
+# Поиск файлов `Alt+F7`: маска в подкаталогах, содержимое с номером строки,
+# «без подкаталогов», предел и отмена. Фикстура своя: нужен файл в подкаталоге
+# и строка с текстом.
+fresh search
+printf 'fn main() {}\n// needle here\n' >"$LEFT/sub/note.rs"
+out=$(tn 'search *.rs
+wait
+state
+quit
+')
+expect 'поиск по маске видит подкаталоги' '"mask":"*.rs","content":"","subdirs":true,"hits":1' "$out"
+out=$(tn 'search *.rs
+wait
+dialog
+quit
+')
+expect 'попадание — строкой списка' '/sub/note.rs' "$out"
+out=$(tn 'search shallow *.rs
+wait
+state
+quit
+')
+expect 'без подкаталогов — только текущий каталог' '"subdirs":false,"hits":0' "$out"
+out=$(tn 'search content needle
+wait
+state
+dialog
+quit
+')
+expect 'поиск по содержимому: номер строки' ':2: // needle here' "$out"
+expect 'итог поиска в состоянии' '"content":"needle","subdirs":true,"hits":1' "$out"
+# Предел: 10 000 попаданий — фикстура из 10 001 файла (создаётся один раз).
+mkdir -p "$LEFT/many"
+i=0
+while [ "$i" -lt 10001 ]; do : >"$LEFT/many/f$i.txt"; i=$((i + 1)); done
+out=$(tn 'search *.txt
+wait
+state
+quit
+')
+expect 'предел попаданий честно виден' '"truncated":true' "$out"
+rm -rf "$LEFT/many"
+# Пауза очереди делает проверку детерминированной: задача ждёт, а не бежит.
+out=$(tn 'pause
+search *.rs
+search cancel
+resume
+wait
+state
+quit
+')
+expect 'отмена поиска видна в состоянии' '"cancelled":true' "$out"
+# Esc без открытого фильтра — тоже отмена (клавиша, а не только протокол).
+out=$(tn 'pause
+search *.rs
+key escape
+resume
+wait
+state
+quit
+')
+expect 'Esc останавливает обход' '"cancelled":true' "$out"
+out=$(tn 'search
+dialog
+quit
+')
+expect 'форма поиска: три поля' 'Маска (*.rs;*.toml)' "$out"
+expect 'форма поиска: поле содержимого' 'Текст в содержимом' "$out"
+out=$(tn 'search *.rs
+wait
+key down
+dialog
+quit
+')
+expect 'список попаданий листается' '>' "$out"
+
+# Системный буфер (`Инструменты`, десять пунктов TC). Он отдельный от файлового
+# буфера операций: `clipboard copy` — про файлы, `clipboard names` — про текст.
+fresh clipboard
+out=$(tn 'mark *.txt
+clipboard names
+quit
+')
+expect 'без системного буфера — честный отказ' 'error: no-clipboard' "$out"
+out=$(tnm 'mark *.txt
+clipboard names
+state
+quit
+')
+expect 'имена отмеченных файлов — по строке' '"clipboard":"apple.txt\nbanana.txt"' "$out"
+out=$(tnm 'clipboard target-path
+state
+quit
+')
+expect 'путь получателя — вторая панель' "\"clipboard\":\"$RIGHT\"" "$out"
+out=$(tnm 'clipboard source-path
+state
+quit
+')
+expect 'путь источника — активная панель' "\"clipboard\":\"$LEFT\"" "$out"
+out=$(tnm 'mark *.txt
+columns copy
+state
+quit
+')
+expect 'все колонки: имя, размер, дата через табуляцию' 'apple.txt\t0 B\t' "$out"
+out=$(tnm 'mark *.txt
+columns copy-paths
+state
+quit
+')
+expect 'все колонки с полными путями' "\"clipboard\":\"$LEFT/apple.txt\t" "$out"
+out=$(tnm 'mark *.txt
+columns save
+columns save-ansi
+quit
+')
+expect 'колонки сохранены в файл' 'ok' "$out"
+if [ -f "$LEFT/tn-columns.txt" ]; then
+    PASS=$((PASS + 1))
+    printf '  ок    файл колонок в Юникоде создан\n'
+else
+    FAIL=$((FAIL + 1))
+    printf '  ФЕЙЛ  файл колонок в Юникоде создан — нет tn-columns.txt\n'
+fi
+CR=$(tr -cd '\r' <"$LEFT/tn-columns-ansi.txt" | wc -c | tr -d ' ')
+expect 'в ANSI-файле колонок переводы строк CRLF' '2' "$CR"
+HIGH=$(LC_ALL=C tr -d '\0-\177' <"$LEFT/tn-columns-ansi.txt" | wc -c | tr -d ' ')
+expect 'в ANSI-файле нет байтов >127' '0' "$HIGH"
+
+# Диски: `Alt+F1`/`Alt+F2` — список для своей панели, `drives` — тот же список текстом.
+fresh drives
+out=$(tn 'drives
+quit
+')
+expect 'диски: список начинается с номера 1' '1	' "$out"
+out=$(tn 'key alt-f1
+screen
+quit
+')
+expect 'диски: Alt+F1 открывает выбор диска' 'Выбор диска' "$out"
+out=$(tn 'key alt-f2
+key enter
+state
+quit
+')
+if printf '%s' "$out" | grep -q "\"right\":{\"path\":\"$RIGHT\""; then
+    FAIL=$((FAIL + 1))
+    printf '  ФЕЙЛ  диски: Alt+F2 уводит правую панель на выбранный диск — правая панель не двинулась\n'
+else
+    PASS=$((PASS + 1))
+    printf '  ок    диски: Alt+F2 уводит правую панель на выбранный диск\n'
+fi
+
+# История `Alt+↓`: короткий список мест и журнал целиком (`Alt+Shift+↓`).
+fresh hist
+out=$(tn "cd $LEFT/sub
+cd $LEFT
+cd $RIGHT
+history
+quit
+")
+expect 'история: текущий каталог помечен' "* $RIGHT" "$out"
+SHORT=$(printf '%s' "$out" | grep -c "^[0-9]*	")
+expect 'история: короткий список без повторов' '3' "$SHORT"
+out=$(tn "cd $LEFT/sub
+cd $LEFT
+cd $RIGHT
+history all
+quit
+")
+FULL=$(printf '%s' "$out" | grep -c "^[0-9]*	")
+expect 'история целиком: журнал с повтором' '4' "$FULL"
+out=$(tn "cd $LEFT/sub
+cd $LEFT
+cd $RIGHT
+key alt-down
+key 2
+state
+quit
+")
+expect 'история: цифра выбирает строку списка' "\"path\":\"$LEFT\"" "$out"
+
+# Занятость файла: на Linux не видна, поэтому проверяется, что она не мешает.
+fresh busy
+out=$(tn 'cursor 4
+copy skip
+quit
+')
+expect 'свободный файл копируется: проверка занятости молчит' 'ok' "$out"
+
+# Эскизы (`Ctrl+Shift+F1`) и быстрый просмотр (`Ctrl+Q`). Фикстура своя: нужен
+# настоящий PNG — миниатюру делает декодер, а не наше воображение.
+fresh media
+python3 - "$LEFT/wide.png" "$LEFT/tall.png" <<'PY'
+import sys, zlib, struct
+def write(path, w, h):
+    def chunk(tag, data):
+        body = tag + data
+        return struct.pack('>I', len(data)) + body + struct.pack('>I', zlib.crc32(body) & 0xffffffff)
+    raw = b''.join(b'\x00' + bytes([(x * 5 + y) % 256 for x in range(w * 3)]) for y in range(h))
+    png = (b'\x89PNG\r\n\x1a\n'
+           + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0))
+           + chunk(b'IDAT', zlib.compress(raw))
+           + chunk(b'IEND', b''))
+    open(path, 'wb').write(png)
+write(sys.argv[1], 200, 100)
+write(sys.argv[2], 50, 150)
+PY
+out=$(tn 'cmd view_thumbnails
+wait
+thumbs
+state
+quit
+')
+expect 'режим эскизов включён' '"view":"thumbnails"' "$out"
+expect 'миниатюра посчитана декодером' 'PNG 200×100 → 96×48' "$out"
+expect 'пропорции второй миниатюры' 'PNG 50×150 → 32×96' "$out"
+expect 'не картинка — честный отказ' 'error	' "$out"
+out=$(tn 'cmd view_thumbnails
+cmd view_thumbnails
+state
+quit
+')
+expect 'повторное нажатие возвращает подробный вид' '"view":"detailed"' "$out"
+out=$(tn 'quick on
+key down
+quick wait
+quick
+quit
+')
+expect 'быстрый просмотр: каталог или файл' 'kind: ' "$out"
+out=$(tn 'quick on
+key end
+quick wait
+quick
+quit
+')
+expect 'быстрый просмотр картинки — карточка' 'PNG 200×100' "$out"
+out=$(tn 'quick on
+quick off
+state
+quit
+')
+expect 'быстрый просмотр выключается' '"quick":{"on":false' "$out"
+out=$(tn 'key end
+key f3
+view
+quit
+')
+expect 'картинка в F3 — карточка формата, а не hex' 'PNG 200×100' "$out"
+expect 'картинка в F3: подвал говорит про окно' '-- картинка: показана в окне' "$out"
+out=$(tn 'key end
+key f3
+state
+quit
+')
+expect 'картинка в F3 видна в состоянии' '"image":"PNG 200×100"' "$out"
+
+# Сетка эскизов: `grid <n>` — ряды по n ячеек, `↓` идёт на ряд, колесо — рядами.
+out=$(tn 'cmd view_thumbnails
+grid 3
+grid
+key down
+grid
+state
+quit
+')
+expect 'сетка: три ячейки в строке' '[banana.txt] [tall.png]' "$out"
+expect 'сетка: стрелка вниз ведёт на ряд' '>[apple.txt]' "$out"
+expect 'сетка видна в состоянии' '"grid":{"columns":3' "$out"
+out=$(tn 'grid 3
+grid 0
+state
+quit
+')
+expect 'нуль колонок — снова список' '"grid":{"columns":0' "$out"
 
 printf '\nитог: %s ок, %s провалов\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

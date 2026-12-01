@@ -11,8 +11,9 @@
 
 use std::time::Instant;
 
+use gpui_kit::component::{Icon, IconName};
 use gpui_kit::prelude::*;
-use gpui_kit::{Hsla, IntoElement, Keystroke, Window, div, px};
+use gpui_kit::{Hsla, IntoElement, Keystroke, ObjectFit, SharedString, Window, div, img, px};
 
 use tn_core::dialog::Dialog;
 use tn_core::menu;
@@ -25,6 +26,11 @@ use crate::view::{Pane, Row, pane_of};
 /// Высота строки списка в пикселях: одна на все панели, чтобы клик считал номер
 /// строки тем же числом, что и отрисовка.
 const ROW_HEIGHT: f32 = 20.0;
+
+/// Высота ячейки сетки: квадрат эскиза/иконки 128×128 и строка имени под ним.
+const GRID_CELL_HEIGHT: f32 = 160.0;
+/// Сторона квадрата эскиза/иконки в сетке.
+const GRID_THUMB: f32 = 128.0;
 /// Кегль окна. Один на всё окно: меню, панели, статус, диалоги — всё одним
 /// размером. 13 px — на пункт меньше предыдущего шага (14) и на три меньше
 /// базового 16: пользователь дважды просил мельче.
@@ -33,7 +39,7 @@ const FONT_SIZE: f32 = 13.0;
 /// Высота «хрома» вокруг списка: меню-бар, заголовки панелей, строка состояния
 /// и нижняя строка. Считается один раз здесь, чтобы окно и мысль о нём не
 /// расходились: строки списка занимают всё остальное.
-const CHROME_HEIGHT: f32 = 126.0;
+const CHROME_HEIGHT: f32 = 156.0;
 
 /// Сколько строк панели видно в окне такой высоты.
 ///
@@ -99,33 +105,71 @@ pub(crate) fn wheel_rows(event: &gpui_kit::ScrollEvent) -> isize {
     }
 }
 
-/// Насколько плотно заливается отмеченная строка: цвет, но не «плашка».
-const MARKED_FILL: f32 = 0.18;
-/// Насколько заметен ховер строки: слабее курсора, иначе их не различить.
-const HOVER_FILL: f32 = 0.35;
+/// Заливка курсора активной панели: мягкий акцент без рамки слева,
+/// чтобы таблица не сдвигалась, а текст любого цвета оставался читаемым.
+const CURSOR_FILL: f32 = 0.25;
+/// Курсор неактивной панели: нейтраль от текста — не спорит с активной панелью.
+const CURSOR_FILL_IDLE: f32 = 0.08;
+/// Ховер строки: лёгкая нейтраль от текста, слабее неактивного курсора.
+const HOVER_TEXT: f32 = 0.05;
+/// Плашка заголовка активной панели: мягкий тент акцента, без подчёркивания.
+const PANE_HEADER_TINT: f32 = 0.18;
+/// Мягкий акцент: ховер пункта меню и текущая строка в списке выбора.
+const SOFT_ACCENT_FILL: f32 = 0.35;
+
+/// Клик по строке или ячейке с учётом модификаторов (`Shift` — диапазон,
+/// `Ctrl` — точечное переключение отметки). Возвращает `(Outcome, allow_double_click)`.
+fn click_row_with_modifiers(
+    shell: &mut Shell,
+    side: Side,
+    row_one_based: usize,
+    modifiers: gpui_kit::Modifiers,
+) -> (Outcome, bool) {
+    if modifiers.shift {
+        (shell.click_range(side, row_one_based), false)
+    } else if modifiers.control {
+        (shell.click_mark(side, row_one_based), false)
+    } else {
+        (shell.click_at(side, row_one_based), true)
+    }
+}
+
+fn entry_icon(kind: tn_core::entry::EntryKind, palette: Palette, dim: bool) -> (IconName, Hsla) {
+    let (icon, base) = match kind {
+        tn_core::entry::EntryKind::Parent => (IconName::ArrowUp, palette.text_muted),
+        tn_core::entry::EntryKind::Dir => (IconName::Folder, palette.folder),
+        tn_core::entry::EntryKind::File => (IconName::File, palette.text_muted),
+    };
+    let color = if dim { fade(base, DIM_OPACITY) } else { base };
+    (icon, color)
+}
+
+fn row_text_color(palette: Palette, row: &Row) -> Hsla {
+    let name = match row.style.name {
+        NameColor::Normal | NameColor::Directory => palette.text,
+        NameColor::Marked => palette.accent,
+        NameColor::Parent => palette.text_muted,
+    };
+    if row.style.dim {
+        fade(name, DIM_OPACITY)
+    } else {
+        name
+    }
+}
 
 fn row_element(
     palette: Palette,
     row: &Row,
     active: bool,
     brief: bool,
+    thumbnails: bool,
     id: String,
 ) -> gpui_kit::AnyElement {
-    let name = match row.style.name {
-        NameColor::Normal => palette.text,
-        NameColor::Directory => palette.folder,
-        NameColor::Marked => palette.mark,
-        NameColor::Parent => palette.text_muted,
-    };
-    let text = if row.style.dim {
-        fade(name, DIM_OPACITY)
-    } else {
-        name
-    };
+    let text = row_text_color(palette, row);
     // `id` нужен интерактивности (`hover`), поэтому он есть у каждой строки —
     // иначе тип элемента менялся бы на середине цепочки.
     let mut row_div = div()
-        .id(id)
+        .id(id.clone())
         .flex()
         .flex_row()
         .w_full()
@@ -134,26 +178,53 @@ fn row_element(
         .items_center()
         .cursor_pointer();
     if row.style.background == Background::Cursor {
-        // Курсор неактивной панели виден, но не спорит с активной: иначе две
-        // одинаково яркие полосы, и непонятно, куда придут `F5` и `Enter` (TC).
-        // Заливка курсора — акцент семейной темы (`roles::cursor_background`).
-        let color = palette.accent;
-        row_div = row_div.bg(if active { color } else { fade(color, DIM_OPACITY) });
+        // Активный курсор — мягкий акцент, неактивный — нейтраль: так сразу
+        // видно, куда придут `F5`/`Enter`, а таблица не скачет (рамки слева нет).
+        let bg = if active {
+            fade(palette.accent, CURSOR_FILL)
+        } else {
+            fade(palette.text, CURSOR_FILL_IDLE)
+        };
+        row_div = row_div.bg(bg);
     }
-    // Отметка — только цвет: заливка строки и полоска слева. Значок `*` убран
-    // по просьбе пользователя (round 59): два признака на одну вещь читались
-    // как две разные отметки.
-    // Ховер: мышь показывает, куда попадёт клик. У строки под курсором заливка
-    // своя и сильнее, поэтому ховер на неё не накладывается.
-    if !row.style.strip && row.style.background != Background::Cursor {
-        let hover = fade(palette.accent, HOVER_FILL);
+    // Отметка — только цвет имени (`roles::NameColor::Marked`): ни заливки, ни
+    // полоски слева. Значок `*` убран в round 59, полоска — в round 68: два
+    // признака на одну вещь читались как две разные отметки.
+    // Ховер: мышь показывает, куда попадёт клик. У строки под курсором своя
+    // заливка, поэтому ховер на неё не накладывается; отмеченным он не мешает —
+    // цвет имени ховер не меняет.
+    if row.style.background != Background::Cursor {
+        let hover = fade(palette.text, HOVER_TEXT);
         row_div = row_div.hover(move |this| this.bg(hover));
     }
-    if row.style.strip {
-        row_div = row_div
-            .bg(fade(palette.mark, MARKED_FILL))
-            .border_l_2()
-            .border_color(palette.mark);
+    // Эскизы: миниатюра слева от имени. Рисуем только там, где модель уже
+    // посчитала эскиз (`row.thumb`), — значит, файл точно картинка, и строка
+    // не ждёт ни декодера, ни отказа. Уменьшает картинку GPU (`ScaleDown`).
+    if thumbnails
+        && row.thumb.is_some()
+        && row.kind == tn_core::entry::EntryKind::File
+    {
+        row_div = row_div.child(
+            img(std::path::Path::new(&row.path))
+                .id(SharedString::from(format!("thumb-{id}")))
+                .flex_none()
+                .w(px(ROW_HEIGHT - 4.0))
+                .h(px(ROW_HEIGHT - 4.0))
+                .object_fit(ObjectFit::ScaleDown),
+        );
+    } else {
+        let (icon, icon_color) = entry_icon(row.kind, palette, row.style.dim);
+        row_div = row_div.child(
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(ROW_HEIGHT - 6.0))
+                .h(px(ROW_HEIGHT - 6.0))
+                .text_color(icon_color)
+                .child(Icon::new(icon)),
+        );
     }
     row_div = row_div.child(
         div()
@@ -182,6 +253,75 @@ fn row_element(
     row_div.into_any_element()
 }
 
+/// Ячейка сетки эскизов: миниатюра сверху, имя под ней.
+///
+/// Клик по ячейке вешает сама панель: номер файла знает ячейка, а
+/// `click_at` — только `Shell`. Поэтому попадание в сетке считается не по
+/// координате мыши, а по самой ячейке, под которую пришёлся клик.
+fn cell_element(
+    palette: Palette,
+    row: &Row,
+    active: bool,
+    id: String,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let text = row_text_color(palette, row);
+    let mut cell = div()
+        .id(id.clone())
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w(px(0.))
+        .h(px(GRID_CELL_HEIGHT))
+        .items_center()
+        .gap_1()
+        .cursor_pointer();
+    if row.style.background == Background::Cursor {
+        let bg = if active {
+            fade(palette.accent, CURSOR_FILL)
+        } else {
+            fade(palette.text, CURSOR_FILL_IDLE)
+        };
+        cell = cell.bg(bg);
+    } else {
+        let hover = fade(palette.text, HOVER_TEXT);
+        cell = cell.hover(move |this| this.bg(hover));
+    }
+    // Место под миниатюру есть всегда: без него имена прыгали бы по высоте,
+    // когда эскиз ещё не посчитан (`thumbs wait` в протоколе).
+    let picture = if row.thumb.is_some() && row.kind == tn_core::entry::EntryKind::File {
+        img(std::path::Path::new(&row.path))
+            .id(SharedString::from(format!("grid-{id}")))
+            .flex_none()
+            .w(px(GRID_THUMB))
+            .h(px(GRID_THUMB))
+            .object_fit(ObjectFit::ScaleDown)
+            .into_any_element()
+    } else {
+        let (icon, icon_color) = entry_icon(row.kind, palette, row.style.dim);
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(GRID_THUMB))
+            .h(px(GRID_THUMB))
+            .text_color(icon_color)
+            .child(Icon::new(icon).w(px(64.)).h(px(64.)))
+            .into_any_element()
+    };
+    cell.child(picture)
+        .child(
+            div()
+                .flex_none()
+                .w_full()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_center()
+                .text_color(text)
+                .child(row.name.clone()),
+        )
+}
+
 /// Заголовок панели: путь, сводка, признак активности.
 ///
 /// Активная панель помечена **заливкой**, а не только цветом текста: по цвету
@@ -200,18 +340,9 @@ fn pane_header(pane: &Pane, palette: Palette) -> impl IntoElement {
         .px_2()
         .py_1()
         .text_color(title_color)
-        // Плашка активной панели не должна менять высоту заголовка: рамка есть
-        // всегда, у неактивной она прозрачная. Иначе при `Tab` панели «скачут»
-        // на два пикселя — ровно это и было на живой машине.
-        .border_b_2()
-        .border_color(if pane.active {
-            palette.accent
-        } else {
-            fade(palette.content, 0.0)
-        })
-        .when(pane.active, |this| {
-            this.bg(palette.accent)
-        })
+        // Активная — мягкий тент акцента под текстом, пассивная — без заливки
+        // и без подчёркивания: высота одинакова, ничего не скачет при `Tab`.
+        .when(pane.active, |this| this.bg(fade(palette.accent, PANE_HEADER_TINT)))
         .child(pane.path.clone())
         .child(crate::view::summary(pane))
 }
@@ -567,7 +698,7 @@ fn menu_panel(
                 } else if menu_line.item.is_some() {
                     // Ховер виден, но слабее выбора: иначе не понять, что
                     // подсвечено мышью, а что выбрано клавиатурой.
-                    let hover = fade(palette.accent, HOVER_FILL);
+                    let hover = fade(palette.accent, SOFT_ACCENT_FILL);
                     row = row.hover(move |this| this.bg(hover));
                 }
                 // Мышь ведёт себя как в TC (round 57, с живой машины: «меню не
@@ -685,6 +816,52 @@ fn menu_panel(
         self.shell.tick_budgeted(tn_shell::FRAME_BUDGET).more
     }
 
+    /// Панель быстрого просмотра (`Ctrl+Q`): заголовок, подпись и первые строки.
+    ///
+    /// Ничего не читает: содержимое уже пришло из очереди задач (`tn-shell`),
+    /// поэтому кадр не ждёт диска.
+    fn quick_element(&self, palette: Palette) -> gpui_kit::AnyElement {
+        let (title, note, lines) = match self.shell.quick_view() {
+            Some(view) => (view.title(), view.note.clone(), view.lines.clone()),
+            None => (
+                "Быстрый просмотр".to_string(),
+                "…".to_string(),
+                Vec::new(),
+            ),
+        };
+        let mut column = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .p_1()
+            .gap_1()
+            .bg(palette.content)
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(palette.accent)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(fade(palette.text_muted, DIM_OPACITY))
+                    .child(note),
+            );
+        for line in lines {
+            column = column.child(
+                div()
+                    .flex_none()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_color(palette.text)
+                    .child(line),
+            );
+        }
+        column.into_any_element()
+    }
+
     /// Панель как элемент: клик по строке ставит курсор, клик по пустому месту
     /// делает панель активной. Номер строки считается той же формулой
     /// (`input::click_row`), что и попадание мыши: окно отрисовки знает своё
@@ -697,19 +874,77 @@ fn menu_panel(
         cx: &mut Context<Self>,
     ) -> gpui_kit::Div {
         let model = pane_of(&self.shell.snapshot(side));
-        let window = model.window(rows_visible);
+        // Сетка показывает в окне не `rows_visible` строк, а `rows_visible`
+        // рядов по `columns` ячеек — то же число, что знает панель.
+        let grid_columns = model.grid_columns;
+        let grid = model.thumbnails && grid_columns > 1;
+        let visible = if grid {
+            rows_visible.saturating_mul(grid_columns)
+        } else {
+            rows_visible
+        };
+        let window = model.window(visible);
         let first_visible = window.start;
 
-        let mut rows: Vec<gpui_kit::AnyElement> = model.rows[window.clone()]
-            .iter()
-            .enumerate()
-            .map(|(offset, row)| {
-                // Идентификатор — по индексу файла в каталоге, а не по месту на
-                // экране: иначе ховер «переезжает» на соседнюю строку при прокрутке.
-                let file = first_visible + offset;
-                row_element(palette, row, model.active, model.brief, format!("{side:?}-row-{file}"))
-            })
-            .collect();
+        let mut rows: Vec<gpui_kit::AnyElement> = Vec::new();
+        let mut offset = 0;
+        while offset < window.len() {
+            // Идентификатор — по индексу файла в каталоге, а не по месту на
+            // экране: иначе ховер «переезжает» на соседнюю строку при прокрутке.
+            let file = first_visible + offset;
+            if !grid {
+                rows.push(row_element(
+                    palette,
+                    &model.rows[window.start + offset],
+                    model.active,
+                    model.brief,
+                    model.thumbnails,
+                    format!("{side:?}-row-{file}"),
+                ));
+                offset += 1;
+                continue;
+            }
+            // Ряд сетки: ровно `columns` мест, последний ряд добит пустыми
+            // клетками — иначе имена последнего ряда «поехали» бы влево.
+            let mut line = div()
+                .flex()
+                .flex_row()
+                .w_full()
+                .flex_none()
+                .h(px(GRID_CELL_HEIGHT));
+            for column in 0..grid_columns {
+                let shot = offset + column;
+                let place = first_visible + shot;
+                if shot >= window.len() {
+                    line = line.child(div().flex_1().min_w(px(0.)).h(px(GRID_CELL_HEIGHT)));
+                    continue;
+                }
+                let cell = cell_element(
+                    palette,
+                    &model.rows[window.start + shot],
+                    model.active,
+                    format!("{side:?}-cell-{place}"),
+                );
+                // Клик по ячейке — та же дорога, что по строке: сначала панель
+                // становится активной, потом курсор/отметка по модификаторам.
+                let cell = cell.on_mouse_down(
+                    gpui_kit::MouseButton::Left,
+                    cx.listener(move |this: &mut Self, event: &gpui_kit::MouseDownEvent, _window, cx| {
+                        let (outcome, _) = click_row_with_modifiers(
+                            &mut this.shell,
+                            side,
+                            place + 1,
+                            event.modifiers,
+                        );
+                        this.status = status_text(&outcome);
+                        cx.notify();
+                    }),
+                );
+                line = line.child(cell);
+                offset += 1;
+            }
+            rows.push(line.into_any_element());
+        }
         if model.rows.is_empty() {
             // Пустой каталог — это факт, а не пустое место: без строки человек
             // гадает, дочитался ли список или окно замерло.
@@ -730,6 +965,7 @@ fn menu_panel(
         let top = std::rc::Rc::clone(&self.list_top[index]);
         let list_top = std::rc::Rc::clone(&self.list_top[index]);
         let total = model.rows.len();
+        let grid_clicks = grid;
 
         div()
             .flex()
@@ -740,6 +976,11 @@ fn menu_panel(
             .on_mouse_down(
                 gpui_kit::MouseButton::Left,
                 cx.listener(move |this: &mut Self, event: &gpui_kit::MouseDownEvent, _w, cx| {
+                    // В сетке попадание считают сами ячейки: арифметика по
+                    // высоте строки к рядам ячеек не относится.
+                    if grid_clicks {
+                        return;
+                    }
                     if this.shell.active() != side {
                         this.shell.dispatch_switch(side);
                     }
@@ -775,8 +1016,18 @@ fn menu_panel(
                         );
                     }
                     // `click_row` считает с нуля, протокол — с единицы.
-                    let outcome = this.shell.click_at(side, row + 1);
+                    let (outcome, allow_double_click) = click_row_with_modifiers(
+                        &mut this.shell,
+                        side,
+                        row + 1,
+                        event.modifiers,
+                    );
                     this.status = status_text(&outcome);
+                    if !allow_double_click {
+                        this.last_click = None;
+                        cx.notify();
+                        return;
+                    }
                     // Второй клик по той же строке — «открыть»: каталог входит внутрь,
                     // `..` поднимается выше, файл честно отвечает «просмотр не сделан».
                     // Раньше двойного клика не было вовсе: папка не открывалась.
@@ -838,6 +1089,90 @@ fn menu_panel(
     }
 
     /// Меню-бар: клик по разделу открывает меню на нём — то же, что `F9` + стрелки.
+    /// Тулбар с квадратными кнопками-иконками под строкой меню.
+    fn toolbar(&self, palette: Palette, cx: &mut Context<Self>) -> gpui_kit::Div {
+        use tn_core::command::Command;
+        const BUTTONS: &[(Command, IconName)] = &[
+            (Command::Refresh, IconName::RotateCw),
+            (Command::HistoryBack, IconName::ArrowLeft),
+            (Command::HistoryForward, IconName::ArrowRight),
+            (Command::KeySettings, IconName::Settings),
+            (Command::MarkAll, IconName::Check),
+            (Command::MassRename, IconName::Copy),
+            (Command::Attributes, IconName::Info),
+            (Command::ToggleHidden, IconName::Eye),
+            (Command::SearchFiles, IconName::Search),
+            (Command::CompareByContent, IconName::PanelLeft),
+            (Command::QuickView, IconName::PanelRight),
+        ];
+        let pane = self.shell.pane(self.shell.active());
+        let can_back = pane.history_index() > 0;
+        let can_forward = pane.history_index() + 1 < pane.history().len();
+        let show_hidden = pane.show_hidden();
+        let quick_view = self.shell.quick_view().is_some();
+        let hover_bg = fade(palette.text, HOVER_TEXT);
+        let active_bg = fade(palette.accent, PANE_HEADER_TINT);
+
+        let mut bar = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .w_full()
+            .h(px(30.))
+            .px_2()
+            .gap_1()
+            .bg(palette.content)
+            .border_b_1()
+            .border_color(palette.border);
+
+        for (index, (command, icon)) in BUTTONS.iter().enumerate() {
+            let command = *command;
+            let enabled = match command {
+                Command::HistoryBack => can_back,
+                Command::HistoryForward => can_forward,
+                _ => true,
+            };
+            let toggled = match command {
+                Command::ToggleHidden => show_hidden,
+                Command::QuickView => quick_view,
+                _ => false,
+            };
+            let color = if !enabled {
+                fade(palette.text_muted, DIM_OPACITY)
+            } else if toggled {
+                palette.accent
+            } else {
+                palette.text_muted
+            };
+            let mut button = div()
+                .id(SharedString::from(format!("toolbar-{index}")))
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(24.))
+                .h(px(24.))
+                .rounded(px(4.))
+                .text_color(color)
+                .when(toggled, |this| this.bg(active_bg))
+                .child(Icon::new(icon.clone()));
+            if enabled {
+                button = button
+                    .cursor_pointer()
+                    .hover(move |this| this.bg(hover_bg).text_color(palette.text))
+                    .on_mouse_down(
+                        gpui_kit::MouseButton::Left,
+                        cx.listener(move |this: &mut Self, _: &gpui_kit::MouseDownEvent, _w, cx| {
+                            let outcome = this.shell.dispatch(command);
+                            this.status = status_text(&outcome);
+                            cx.notify();
+                        }),
+                    );
+            }
+            bar = bar.child(button);
+        }
+        bar
+    }
+
     ///
     /// Разделы идут слева подряд, а `RIGHT_SECTIONS` («Справка») прижаты к правому
     /// краю, как в TC: между ними распорка на всю оставшуюся ширину.
@@ -961,7 +1296,65 @@ fn menu_panel(
                     .into_any_element()
             })
             .collect();
-        Some(dialog_body(dialog, palette).child(div().flex().flex_row().gap_3().children(buttons)))
+        // Список выбора (`DialogKind::Pick`): история `Alt+↓`, избранное, цепочки,
+        // попадания поиска. Без него окно показывало заголовок и две кнопки —
+        // выбирать было не из чего, хотя протокол список печатал.
+        let picks: Vec<(usize, String, bool)> = if matches!(
+            dialog.kind,
+            tn_core::dialog::DialogKind::Pick
+        ) {
+            dialog
+                .pick_items()
+                .iter()
+                .enumerate()
+                .map(|(index, item)| (index, item.clone(), index == dialog.pick_index()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut body = dialog_body(dialog, palette);
+        if !picks.is_empty() {
+            for (index, item, current) in picks {
+                let color = if current {
+                    palette.accent
+                } else {
+                    palette.text
+                };
+                let row = div()
+                    .id(SharedString::from(format!("pick-{index}")))
+                    .flex()
+                    .flex_row()
+                    .w_full()
+                    .px_1()
+                    .gap_2()
+                    .cursor_pointer()
+                    .text_color(color)
+                    .when(current, |this| this.bg(fade(palette.accent, SOFT_ACCENT_FILL)))
+                    .hover(move |this| this.bg(fade(palette.text, HOVER_TEXT)))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(palette.text_muted)
+                            .child(if index < 9 {
+                                format!("{}.", index + 1)
+                            } else {
+                                "  ".to_string()
+                            }),
+                    )
+                    .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().child(item));
+                // Клик по строке — выбор и сразу `Enter`: то же, что цифра в TUI.
+                body = body.child(row.on_mouse_down(
+                    gpui_kit::MouseButton::Left,
+                    cx.listener(move |this: &mut Self, _: &gpui_kit::MouseDownEvent, _w, cx| {
+                        this.shell.dialog_pick_to(index);
+                        let outcome = this.shell.dialog_accept();
+                        this.status = status_text(&outcome);
+                        cx.notify();
+                    }),
+                ));
+            }
+        }
+        Some(body.child(div().flex().flex_row().gap_3().children(buttons)))
     }
 
     /// Одно нажатие окна → одна строка протокола → `tn-shell::press`.
@@ -1225,17 +1618,28 @@ impl Render for NavigatorRoot {
                     .h_full()
                     .bg(palette.text_muted),
             )
-            .child(self.pane_element(Side::Right, rows_visible, palette, cx));
+            .child(self.pane_element(Side::Right, rows_visible, palette, cx))
+            // Быстрый просмотр (`Ctrl+Q`) — третья колонка справа, как в TC:
+            // панель под курсором не меняется, а содержимое видно рядом.
+            .when(self.shell.quick_is_on(), |this| {
+                this.child(div().w(px(1.)).h_full().bg(palette.text_muted))
+                    .child(self.quick_element(palette))
+            });
         let menu = self.menu_bar(palette, cx);
+        let toolbar = self.toolbar(palette, cx);
         // Нижняя полоса клавиш — как в TC (скриншот round 57): ячейки одинаковой
         // ширины на всю строку, с тонкими разделителями, а не строка слева с
         // точками. Flex распределяет остаток ширины между ячейками сам.
+        let bottom_hover = fade(palette.text, HOVER_TEXT);
         let bottom_cells: Vec<gpui_kit::AnyElement> = self
             .shell
             .bottom_bar()
             .into_iter()
-            .map(|hint| {
+            .zip(menu::bottom_bar_commands().iter().copied())
+            .enumerate()
+            .map(|(index, (hint, command))| {
                 div()
+                    .id(SharedString::from(format!("fbar-{index}")))
                     .flex_1()
                     .min_w(px(0.))
                     .flex()
@@ -1246,6 +1650,16 @@ impl Render for NavigatorRoot {
                     .whitespace_nowrap()
                     .border_r_1()
                     .border_color(palette.border)
+                    .cursor_pointer()
+                    .hover(move |this| this.bg(bottom_hover))
+                    .on_mouse_down(
+                        gpui_kit::MouseButton::Left,
+                        cx.listener(move |this: &mut Self, _: &gpui_kit::MouseDownEvent, _w, cx| {
+                            let outcome = this.shell.dispatch(command);
+                            this.status = status_text(&outcome);
+                            cx.notify();
+                        }),
+                    )
                     .child(hint)
                     .into_any_element()
             })
@@ -1329,6 +1743,7 @@ impl Render for NavigatorRoot {
                 }
             }))
             .child(menu)
+            .child(toolbar)
             .child(panes)
             .child(summaries)
             // Строка состояния фиксированной высоты: длинный текст итога не

@@ -13,6 +13,10 @@ use crate::roles::{RowFlags, RowStyle, row_style};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
     pub name: String,
+    /// Полный путь: по нему окно рисует миниатюру в режиме эскизов.
+    pub path: String,
+    /// Подпись готового эскиза — показывается вместо размера, если он есть.
+    pub thumb: Option<String>,
     pub size: String,
     pub date: String,
     pub style: RowStyle,
@@ -29,6 +33,10 @@ pub struct Pane {
     pub active: bool,
     /// Краткий вид: только имена, без колонок размера и даты.
     pub brief: bool,
+    /// Эскизы (`Ctrl+Shift+F1`): строки рисуются с миниатюрой.
+    pub thumbnails: bool,
+    /// Сетка: сколько ячеек в строке (`0` — список с миниатюрой в строке).
+    pub grid_columns: usize,
     /// «Только выделенные» — подпись в шапке панели.
     pub marked_only: bool,
     /// Верхняя видимая строка: её ведёт колесо (`tn-shell::scroll`), не вьюха.
@@ -39,10 +47,15 @@ pub struct Pane {
 impl Row {
     /// Знак отметки для **текстового** экрана: `*` в отдельной колонке.
     ///
-    /// В окне значок не рисуется (round 59): там отметка — цвет строки и полоска
-    /// слева, а второй признак на ту же вещь читался как вторая отметка.
+    /// В окне значка нет (round 59), а с round 68 нет и полоски: отметка там —
+    /// только цвет имени. Текстовый экран цвета не показывает, поэтому у него
+    /// остаётся знак — иначе отметку в протоколе не увидеть.
     pub fn marker(&self) -> &'static str {
-        if self.style.strip { "*" } else { "" }
+        if self.style.name == crate::roles::NameColor::Marked {
+            "*"
+        } else {
+            ""
+        }
     }
 }
 
@@ -79,6 +92,8 @@ pub fn row_of(snapshot: &RowSnapshot) -> Row {
     ));
     Row {
         name: snapshot.name.clone(),
+        path: snapshot.path.clone(),
+        thumb: snapshot.thumb.clone(),
         size: snapshot.size.clone(),
         date: snapshot.date.clone(),
         style,
@@ -92,6 +107,8 @@ pub fn pane_of(snapshot: &PaneSnapshot) -> Pane {
         filter: snapshot.filter.clone(),
         active: snapshot.active,
         brief: snapshot.view == tn_core::pane::ViewMode::Brief,
+        thumbnails: snapshot.view == tn_core::pane::ViewMode::Thumbnails,
+        grid_columns: snapshot.grid_columns,
         marked_only: snapshot.marked_only,
         scroll: snapshot.scroll,
         rows: snapshot.rows.iter().map(row_of).collect(),
@@ -138,6 +155,8 @@ mod tests {
     fn row(name: &str, kind: EntryKind, cursor: bool, marked: bool, hidden: bool) -> RowSnapshot {
         RowSnapshot {
             name: name.to_string(),
+            path: format!("/tmp/demo/{name}"),
+            thumb: None,
             size: if kind == EntryKind::Dir || kind == EntryKind::Parent {
                 "<dir>".to_string()
             } else {
@@ -159,6 +178,7 @@ mod tests {
             scroll: 0,
             rows,
             view: tn_core::pane::ViewMode::Detailed,
+            grid_columns: 0,
             marked_only: false,
         }
     }
@@ -195,7 +215,12 @@ mod tests {
         assert_eq!(view.rows[0].style.background, Background::Cursor);
         assert_eq!(view.rows[1].style.name, NameColor::Directory);
         assert_eq!(view.rows[2].style.name, NameColor::Marked);
-        assert!(view.rows[2].style.dim && view.rows[2].style.strip);
+        assert!(view.rows[2].style.dim, "скрытый и отмеченный — бледный, но отмечен");
+        assert_eq!(
+            view.rows[2].style.name,
+            crate::roles::NameColor::Marked,
+            "отметка видна только цветом имени"
+        );
         assert_eq!(view.rows[3].style.name, NameColor::Normal);
     }
 

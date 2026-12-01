@@ -49,17 +49,18 @@ pub enum NameColor {
 }
 
 /// Полный вид строки.
+///
+/// Полоски у отметки нет (round 68): отметка — **только цвет имени**. Два
+/// признака на одну вещь (цвет и полоса слева) читались как две разные отметки.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RowStyle {
     pub background: Background,
     pub name: NameColor,
-    /// Полоска отметки слева: её цвет берётся из темы, не отсюда.
-    pub strip: bool,
     /// Скрытые файлы бледнее, но не теряют отметку.
     pub dim: bool,
 }
 
-/// Правило приоритета: курсор решает заливку, отметка — цвет имени и полоску,
+/// Правило приоритета: курсор решает заливку, отметка — цвет имени,
 /// остальное — каталог/родитель, а бледность добавляется последней и ничего не отменяет.
 pub fn row_style(flags: RowFlags) -> RowStyle {
     let background = if flags.cursor {
@@ -79,7 +80,6 @@ pub fn row_style(flags: RowFlags) -> RowStyle {
     RowStyle {
         background,
         name,
-        strip: flags.marked,
         dim: flags.hidden,
     }
 }
@@ -118,13 +118,14 @@ mod tests {
     }
 
     #[test]
-    fn mark_paints_the_name_and_adds_a_strip_even_for_directories() {
+    fn mark_paints_only_the_name_even_for_directories() {
+        // Отметка — цвет имени и ничего больше: ни заливки, ни полоски.
         let dir_marked = row_style(RowFlags::of(EntryKind::Dir, false, true, false));
         assert_eq!(dir_marked.name, NameColor::Marked);
-        assert!(dir_marked.strip);
+        assert_eq!(dir_marked.background, Background::None);
         let plain_dir = row_style(RowFlags::of(EntryKind::Dir, false, false, false));
         assert_eq!(plain_dir.name, NameColor::Directory);
-        assert!(!plain_dir.strip);
+        assert_eq!(plain_dir.background, Background::None);
     }
 
     #[test]
@@ -132,7 +133,6 @@ mod tests {
         let hidden_marked = row_style(RowFlags::of(EntryKind::File, false, true, true));
         assert!(hidden_marked.dim);
         assert_eq!(hidden_marked.name, NameColor::Marked);
-        assert!(hidden_marked.strip);
         let hidden_plain = row_style(RowFlags::of(EntryKind::File, false, false, true));
         assert_eq!(hidden_plain.name, NameColor::Normal);
         assert!(hidden_plain.dim);

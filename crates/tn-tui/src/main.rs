@@ -36,8 +36,19 @@ fn main() {
         }
     }
 
+    // Буфер обмена в протоколе. По умолчанию — `NullClipboard`: у `tn-tui` нет
+    // окна и нет повода лезть в буфер системы, поэтому «Копировать имена
+    // в буфер» отвечает `error: no-clipboard` — как на машине без сессии.
+    // `TN_CLIPBOARD=memory` подставляет буфер в памяти: так агент проверяет,
+    // **что** легло в буфер, не трогая чужой системный.
     let mut shell = match Shell::new_at(&left, &right) {
-        Ok(shell) => shell,
+        Ok(shell) => {
+            if std::env::var("TN_CLIPBOARD").is_ok_and(|value| value == "memory") {
+                shell.with_clipboard(Box::new(tn_core::clipboard::MemoryClipboard::new()))
+            } else {
+                shell
+            }
+        }
         Err(error) => {
             eprintln!("tn-tui: {}: {error}", error.code());
             std::process::exit(1);
@@ -207,12 +218,121 @@ fn main() {
                 };
                 report(&mut out, shell.delete_selection(mode));
             }
+            // Внутренний буфер файловых операций (`copy`/`cut`/`clear`) и
+            // системный буфер (`Инструменты`, десять пунктов TC) — разные двери.
             "clipboard" => match rest {
                 "copy" => report(&mut out, shell.clipboard_set(false)),
                 "cut" => report(&mut out, shell.clipboard_set(true)),
                 "clear" => report(&mut out, shell.clipboard_clear()),
+                "names" => report(&mut out, shell.dispatch(Command::ClipboardNames)),
+                "names-paths" => report(&mut out, shell.dispatch(Command::ClipboardNamesPaths)),
+                "names-unc" => report(&mut out, shell.dispatch(Command::ClipboardNamesUnc)),
+                "source-path" => report(&mut out, shell.dispatch(Command::ClipboardSourcePath)),
+                "target-path" => report(&mut out, shell.dispatch(Command::ClipboardTargetPath)),
                 _ => {
-                    let _ = writeln!(out, "error: usage: clipboard copy|cut|clear");
+                    let _ = writeln!(
+                        out,
+                        "error: usage: clipboard copy|cut|clear|names|names-paths|names-unc|source-path|target-path"
+                    );
+                }
+            },
+            // «Все колонки»: имя (или путь), размер, дата через табуляцию.
+            "columns" => match rest {
+                "save" => report(&mut out, shell.dispatch(Command::ColumnsSave)),
+                "save-ansi" => report(&mut out, shell.dispatch(Command::ColumnsSaveAnsi)),
+                "copy" => report(&mut out, shell.dispatch(Command::ColumnsCopy)),
+                "copy-paths" => report(&mut out, shell.dispatch(Command::ColumnsCopyPaths)),
+                "copy-unc" => report(&mut out, shell.dispatch(Command::ColumnsCopyUnc)),
+                _ => {
+                    let _ = writeln!(
+                        out,
+                        "error: usage: columns save|save-ansi|copy|copy-paths|copy-unc"
+                    );
+                }
+            },
+            // Терминал открывает система: pty не делаем.
+            "terminal" => report(&mut out, shell.open_terminal_here()),
+            // Быстрый просмотр `Ctrl+Q`: включить, выключить, дождаться, показать.
+            "quick" => match rest {
+                "" => match shell.quick_view() {
+                    Some(view) => {
+                        let _ = writeln!(out, "kind: {}", view.kind);
+                        let _ = writeln!(out, "path: {}", view.path.display());
+                        let _ = writeln!(out, "note: {}", view.note);
+                        for (index, line) in view.lines.iter().enumerate() {
+                            let _ = writeln!(out, "{:>2}\t{line}", index + 1);
+                        }
+                    }
+                    None => {
+                        let _ = writeln!(out, "none");
+                    }
+                },
+                "on" => report(&mut out, shell.quick_set(true)),
+                "off" => report(&mut out, shell.quick_set(false)),
+                "toggle" => report(&mut out, shell.quick_toggle()),
+                // Дождаться чтения: содержимое готовит очередь задач.
+                "wait" => {
+                    shell.settle_scans();
+                    report(
+                        &mut out,
+                        shell.wait_jobs(std::time::Duration::from_secs(30)),
+                    );
+                    match shell.quick_view() {
+                        Some(view) => {
+                            let _ = writeln!(out, "kind: {}", view.kind);
+                            let _ = writeln!(out, "note: {}", view.note);
+                            for line in view.lines.iter().take(4) {
+                                let _ = writeln!(out, "{line}");
+                            }
+                        }
+                        None => {
+                            let _ = writeln!(out, "none");
+                        }
+                    }
+                }
+                _ => {
+                    let _ = writeln!(out, "error: usage: quick [on|off|toggle|wait]");
+                }
+            },
+            // Сетка эскизов: `grid <колонки>` задаёт раскладку, `grid` показывает
+            // её знаками — то же, что видит окно, только текстом.
+            "grid" => match rest {
+                "" => {
+                    for line in shell.grid_text(Side::Left) {
+                        let _ = writeln!(out, "{line}");
+                    }
+                }
+                other => match other.parse::<usize>() {
+                    Ok(columns) => report(&mut out, shell.set_grid_columns(columns)),
+                    Err(_) => {
+                        let _ = writeln!(out, "error: usage: grid <число колонок>");
+                    }
+                },
+            },
+            // Эскизы: режим вида панели и то, что уже посчитано.
+            "thumbs" => match rest {
+                "" => {
+                    let labels = shell.thumbs_labels();
+                    if labels.is_empty() {
+                        let _ = writeln!(out, "none");
+                    }
+                    for (path, label) in labels {
+                        let _ = writeln!(out, "{path}\t{label}");
+                    }
+                    for (path, why) in shell.thumbs_failures() {
+                        let _ = writeln!(out, "error\t{path}\t{why}");
+                    }
+                }
+                "refresh" => report(&mut out, shell.dispatch(Command::ThumbsRefresh)),
+                "wait" => {
+                    // Миниатюры считает очередь задач: ждём её, потом показываем.
+                    report(&mut out, shell.wait_jobs(std::time::Duration::from_secs(30)));
+                    for (path, label) in shell.thumbs_labels() {
+                        let _ = writeln!(out, "{path}\t{label}");
+                    }
+                }
+                _ => {
+                    let _ = writeln!(out, "error: usage: thumbs [refresh|wait]");
                 }
             },
             "undo" => report(&mut out, shell.undo()),
@@ -227,6 +347,25 @@ fn main() {
                     }
                 };
                 report(&mut out, shell.paste(policy));
+            }
+            // Поиск файлов `Alt+F7`: форма, запуск по маске, отмена и закрытие.
+            // `state` показывает `search{hits,scanned,truncated,cancelled,running}`.
+            "search" => {
+                let (sub, arg) = match rest.split_once(' ') {
+                    Some((sub, arg)) => (sub, arg.trim()),
+                    None => (rest, ""),
+                };
+                let outcome = match sub {
+                    // Без аргумента — форма: маска, содержимое, «с подкаталогами».
+                    "" => shell.search_open(),
+                    "cancel" => shell.search_cancel(),
+                    "close" => shell.search_close(),
+                    "content" => shell.search_start("", arg, true),
+                    "shallow" => shell.search_start(arg, "", false),
+                    // `search <маска>`: обход от текущего каталога активной панели.
+                    _ => shell.search_start(rest, "", true),
+                };
+                report(&mut out, outcome);
             }
             "menu" => match rest {
                 "open" => report(&mut out, shell.menu_open()),
@@ -250,6 +389,12 @@ fn main() {
                     for line in shell.menu_lines() {
                         let _ = writeln!(out, "{line}");
                     }
+                }
+                // `menu <id>` — Alt-мнемоника по имени раздела (`files`, `mark`, …):
+                // так проверяется то, что делает `Alt+Ф` в окне. Имена без пробелов
+                // и дефисов, поэтому известные действия выше не перехватываются.
+                other if !other.contains(' ') && !other.contains('-') => {
+                    report(&mut out, shell.menu_open_section(other))
                 }
                 other => {
                     let _ = writeln!(out, "error: unknown-menu-action: {other}");
@@ -332,6 +477,19 @@ fn main() {
                         {
                             let mark = if index == dialog.active_field() { ">" } else { " " };
                             let _ = writeln!(out, "{mark}{label}: {value}");
+                        }
+                    }
+                    // Список выбора: пункты — строки списка, курсор помечен `>`.
+                    // Без этого найденное по `Alt+F7` не увидеть в протоколе.
+                    if dialog.kind == tn_core::dialog::DialogKind::Pick {
+                        for (index, item) in dialog.pick_items().iter().enumerate() {
+                            let mark = if index == dialog.pick_index() { ">" } else { " " };
+                            // Номер виден для первых девяти: по нему выбирают цифрой.
+                            if index < 9 {
+                                let _ = writeln!(out, "{mark}{}. {item}", index + 1);
+                            } else {
+                                let _ = writeln!(out, "{mark}   {item}");
+                            }
                         }
                     }
                     let choices: Vec<String> = dialog
@@ -532,11 +690,33 @@ fn main() {
                     let _ = writeln!(out, "error: usage: tab new|close|reopen|next|prev");
                 }
             },
+            // Диски: список для перехода (`Alt+F1`/`Alt+F2` — та же дверь).
+            "drives" => match rest {
+                "" => {
+                    // Пути и подписи — те же, что в меню `Alt+F1`: считает `tn-shell`.
+                    for (index, label) in shell.drive_labels().iter().enumerate() {
+                        let _ = writeln!(out, "{}\t{label}", index + 1);
+                    }
+                }
+                "left" => report(&mut out, shell.dispatch(Command::DrivesLeft)),
+                "right" => report(&mut out, shell.dispatch(Command::DrivesRight)),
+                _ => {
+                    let _ = writeln!(out, "error: usage: drives [left|right]");
+                }
+            },
             "history" => match rest {
                 "back" => report(&mut out, shell.dispatch(Command::HistoryBack)),
                 "forward" => report(&mut out, shell.dispatch(Command::HistoryForward)),
+                // Список меню `Alt+↓`: строки от свежего к старому, с номерами
+                // для цифрового выбора; `* ` — каталог, в котором стоим.
+                "" | "all" => {
+                    let all = rest == "all";
+                    for (index, item) in shell.history_items(all).iter().enumerate() {
+                        let _ = writeln!(out, "{}\t{item}", index + 1);
+                    }
+                }
                 _ => {
-                    let _ = writeln!(out, "error: usage: history back|forward");
+                    let _ = writeln!(out, "error: usage: history [all|back|forward]");
                 }
             },
             "mark" | "unmark" => {
@@ -708,6 +888,7 @@ fn dialog_title_id(dialog: &tn_core::dialog::Dialog) -> &'static str {
         DialogKind::Pick => "pick",
         DialogKind::Path => "path",
         DialogKind::Attributes => "attributes",
+        DialogKind::Search => "search",
     }
 }
 

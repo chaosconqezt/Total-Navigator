@@ -48,15 +48,20 @@ fn main() {
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
 
+    // Системный буфер — шов `SystemClipboard`: без него «Копировать имена
+    // в буфер» отвечает `no-clipboard`, а не молчит. `arboard` не паникует,
+    // если графической сессии нет: отказ придёт на первой записи.
     let shell = match Shell::new_at(&start, &start) {
-        Ok(shell) => shell,
+        Ok(shell) => shell.with_clipboard(Box::new(tn_platform::ArboardClipboard::default())),
         Err(error) => {
             eprintln!("tn: {}: {error}", start.display());
             std::process::exit(2);
         }
     };
 
-    gpui_kit::application().run(move |cx| {
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx| {
         gpui_kit::init(cx);
         let options = WindowOptions {
             titlebar: Some(gpui_kit::TitlebarOptions {

@@ -13,10 +13,14 @@ use std::time::{Duration, Instant};
 
 pub mod jobs;
 pub mod scans;
+pub mod thumbs;
 
 use jobs::{Cancel, Jobs};
 use scans::ScanPool;
 
+use std::sync::Arc;
+
+use tn_core::clipboard::{unc_text, NullClipboard, SystemClipboard};
 use tn_core::command::Command;
 use tn_core::entry::EntryKind;
 use tn_core::dialog::{Choice, ConfirmAction, Dialog, DialogKind, MaskAction, NameAction};
@@ -26,6 +30,9 @@ use tn_core::menu;
 use tn_core::pane::Pane;
 use tn_core::sort::{SortKey, SortSpec};
 use tn_fs::ops;
+use tn_fs::search::{SearchQuery, SearchReport};
+use tn_fs::thumb::Thumb;
+use thumbs::{Stamp, ThumbCache};
 use tn_fs::{CancelToken, DirStamp, FsError, OpReport};
 
 // Рендеры не зависят от `tn-fs` напрямую: политики и режимы приходят через оболочку.
@@ -301,6 +308,10 @@ pub struct MenuState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RowSnapshot {
     pub name: String,
+    /// Полный путь: окно рисует по нему картинку в режиме эскизов.
+    pub path: String,
+    /// Подпись готовой миниатюры (`PNG 640×480 → 96×72`), если она посчитана.
+    pub thumb: Option<String>,
     pub size: String,
     pub date: String,
     pub kind: EntryKind,
@@ -320,6 +331,8 @@ pub struct PaneSnapshot {
     pub rows: Vec<RowSnapshot>,
     /// Режим вида: в кратком окно рисует только имена (`Ctrl+F1`/`Ctrl+F2`).
     pub view: tn_core::pane::ViewMode,
+    /// Сколько ячеек в строке, если вид — сетка эскизов (`0` — список).
+    pub grid_columns: usize,
     /// «Только выделенные»: строки уже отфильтрованы моделью, флаг — для вида.
     pub marked_only: bool,
 }
@@ -329,6 +342,27 @@ pub struct PaneSnapshot {
 enum PickAction {
     /// Перейти в каталог, выбранный в истории / избранном / цепочке / диске.
     GoTo,
+    /// То же, но панель названа заранее: `Alt+F1`/`Alt+F2` выбирают диск для
+    /// своей панели, а не для активной (в TC ровно так).
+    GoToSide(Side),
+    /// Перейти к найденному файлу: каталог файла + курсор на нём (`Alt+F7`).
+    SearchHit,
+}
+
+/// Состояние поиска файлов (`Alt+F7`): запрос, номер задачи и последний отчёт.
+///
+/// Отчёт живёт дольше задачи: по нему открывается список попаданий, и в него
+/// смотрит `state` протокола.
+#[derive(Clone, Debug, Default)]
+pub struct SearchState {
+    pub root: PathBuf,
+    pub mask: String,
+    pub content: String,
+    pub subdirs: bool,
+    /// Номер задачи в очереди, пока обход идёт.
+    pub job: Option<u64>,
+    /// Последний отчёт (переживает закрытие списка).
+    pub report: Option<SearchReport>,
 }
 
 /// Раскладка панелей — состояние, а не настройка окна.
@@ -347,6 +381,9 @@ const EXCLUDE_MASKS: &[&str] = &["*~", "*.tmp", "*.bak", "*.swp", ".DS_Store", "
 
 /// Имя файла выделения рядом с каталогом панели (как «Сохранить выделение» в TC).
 pub const SELECTION_FILE: &str = "tn-selection.txt";
+/// Файл «все колонки» в Юникоде и его ANSI-вариант (`\r\n`, только ASCII).
+pub const COLUMNS_FILE: &str = "tn-columns.txt";
+pub const COLUMNS_FILE_ANSI: &str = "tn-columns-ansi.txt";
 
 /// Сколько последних строк командной строки помним.
 const COMMAND_HISTORY_LIMIT: usize = 20;
@@ -366,6 +403,27 @@ pub struct PaletteState {
 pub struct Clipboard {
     pub paths: Vec<PathBuf>,
     pub cut: bool,
+}
+
+/// Состояние быстрого просмотра (`Ctrl+Q`).
+///
+/// `requested` — файл, который уже заказан в очередь: без него окно заказывало
+/// бы одно и то же на каждом кадре, пока курсор стоит на месте.
+#[derive(Clone, Debug, Default)]
+pub struct QuickState {
+    pub on: bool,
+    pub requested: Option<PathBuf>,
+    pub view: Option<tn_fs::quick::QuickView>,
+    /// Почему не показали: файл не прочитался.
+    pub error: Option<String>,
+}
+
+/// Как писать путь в тексте для буфера: имя, полный путь или UNC-путь.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextKind {
+    Names,
+    Paths,
+    Unc,
 }
 
 /// Материал формы массового переименования: что переименовываем и что занято.
@@ -430,11 +488,27 @@ impl Viewer {
     }
 
     pub fn line_count(&self) -> usize {
+        // Картинка — не текст и не hex: её строки — карточка формата. Считать
+        // ей hex-строки по размеру файла значило бы показывать «1 из 65» там,
+        // где строк нет вовсе.
+        if self.image.is_some() {
+            return self.lines.len().max(1);
+        }
         if self.binary {
             tn_core::preview::hex_line_count(self.bytes)
         } else {
             self.lines.len()
         }
+    }
+
+    /// В просмотре картинка: окно рисует файл, протокол — карточку формата.
+    pub fn is_image(&self) -> bool {
+        self.image.is_some()
+    }
+
+    /// Формат и размеры картинки — то же, что видно в заголовке (`PNG 200×100`).
+    pub fn image_info(&self) -> Option<&tn_fs::ImageInfo> {
+        self.image.as_ref()
     }
 
     pub fn scroll(&self) -> usize {
@@ -503,6 +577,18 @@ impl Viewer {
     /// Видимые строки. Окно задаёт модель (`window_rows`), а не вьюха.
     pub fn rows(&self, visible: usize) -> Vec<ViewerRow> {
         let visible = visible.max(1);
+        if self.image.is_some() {
+            // Карточка: формат, размеры, размер файла и честная строка о том,
+            // что содержимое показывается картинкой, а не дампом.
+            let end = (self.scroll + visible).min(self.lines.len());
+            return (self.scroll..end)
+                .map(|index| ViewerRow {
+                    number: String::new(),
+                    text: self.lines[index].clone(),
+                    class: tn_core::highlight::LineClass::Plain,
+                })
+                .collect();
+        }
         if self.binary {
             return self.hex_rows(visible);
         }
@@ -785,6 +871,21 @@ pub struct Shell {
     /// Итог последней операции: агент читает его в `state`, человек — в статусе.
     last_op: Option<LastOp>,
     clipboard: Option<Clipboard>,
+    /// Системный буфер обмена: шов `SystemClipboard`. По умолчанию — отказ
+    /// (`NullClipboard`), окно подставляет настоящий, тест — `MemoryClipboard`.
+    system_clipboard: Box<dyn SystemClipboard>,
+    /// Последний текст, ушедший в системный буфер: для `state` и для тестов.
+    last_clipboard: Option<String>,
+    /// Каким терминалом открыли окно (имя программы) — для `state`.
+    terminal_program: Option<String>,
+    /// Быстрый просмотр (`Ctrl+Q`): включён, для какого файла и что показать.
+    quick: QuickState,
+    /// Кэш эскизов: миниатюры, посчитанные потоком задач.
+    thumbs: ThumbCache,
+    /// Что уже заказано (ждём ответа) и что не получилось — чтобы не заказывать
+    /// один и тот же файл на каждом кадре.
+    thumbs_pending: std::collections::HashSet<PathBuf>,
+    thumbs_failed: HashMap<PathBuf, String>,
     menu: Option<MenuState>,
     palette: Option<PaletteState>,
     dialog: Option<Dialog>,
@@ -873,6 +974,8 @@ pub struct Shell {
     favorites: Vec<PathBuf>,
     /// Что сделать с выбранной строкой списка, когда человек нажмёт `Ок`.
     pending_pick: Option<PickAction>,
+    /// Поиск файлов: запрос, номер задачи и последний отчёт.
+    search: SearchState,
     /// «Использовать список исключений файловых имён».
     exclude_list: bool,
     /// Ветка только по выделенным каталогам (`Ctrl+Shift+B`).
@@ -919,6 +1022,7 @@ impl Shell {
             watch_stamps: [None, None],
             favorites: Vec::new(),
             pending_pick: None,
+            search: SearchState::default(),
             exclude_list: false,
             branch_selected: false,
             command_line: String::new(),
@@ -933,6 +1037,13 @@ impl Shell {
             quit: false,
             last_op: None,
             clipboard: None,
+            system_clipboard: Box::new(NullClipboard),
+            last_clipboard: None,
+            terminal_program: None,
+            quick: QuickState::default(),
+            thumbs: ThumbCache::new(thumbs::CACHE_CAPACITY),
+            thumbs_pending: std::collections::HashSet::new(),
+            thumbs_failed: HashMap::new(),
             menu: None,
             palette: None,
             dialog: None,
@@ -1118,6 +1229,10 @@ impl Shell {
     /// `status` показывают то же, что показали бы при синхронном чтении, но
     /// файловые вызовы делает поток чтения.
     pub fn settle_scans(&mut self) {
+        // Режим эскизов: пока панель ждёт каталог, заказываем миниатюры того,
+        // что видно. Это очередь задач, а не работа в этом потоке (I24).
+        self.sync_thumbs();
+        self.sync_quick();
         let start = Instant::now();
         loop {
             self.apply_scans();
@@ -1209,6 +1324,20 @@ impl Shell {
         }
     }
 
+    /// Выход на уровень выше (`Backspace` / `Enter` на `..`): курсор остаётся на
+    /// каталоге, из которого вышли, а не прыгает на первую строку `..`.
+    fn leave_dir(&mut self, side: Side) -> Outcome {
+        let leaving = self.pane(side).location().to_path_buf();
+        let Some(parent) = parent_of(&leaving) else {
+            return Outcome::Done;
+        };
+        let outcome = self.navigate(side, &parent);
+        if matches!(outcome, Outcome::Done) {
+            self.pane_mut(side).set_cursor_to_path(&leaving);
+        }
+        outcome
+    }
+
     /// Нажатие клавиши по строке привязки: `f5`, `ctrl-f3`, `num+`.
     ///
     /// Открытые меню и палитра забирают клавиши первыми (`INVARIANTS.md` I20):
@@ -1263,6 +1392,9 @@ impl Shell {
             // Список выбора: стрелки ходят по строкам, а не по кнопкам.
             "up" if is_pick => Some(self.dialog_pick_step(-1)),
             "down" if is_pick => Some(self.dialog_pick_step(1)),
+            // Цифра в списке (история `Alt+↓`, избранное, цепочки) — сразу
+            // переход на эту строку, как в TC. Номер видно и в протоколе, и в окне.
+            _ if is_pick && is_digit_key(text) => Some(self.dialog_pick_number(text)),
             "escape" => Some(self.dialog_cancel()),
             "enter" => Some(self.dialog_accept()),
             // У формы `Tab` идёт по полям правила, а не по кнопкам: кнопок две,
@@ -1391,10 +1523,7 @@ impl Shell {
         // законченную работу, а не ту, что была закончена до неё.
         let _ = self.drain_jobs();
         let outcome = self.dispatch_command(command);
-        let rows = self.window_rows;
-        for side in [Side::Left, Side::Right] {
-            self.pane_mut(side).ensure_visible(rows);
-        }
+        self.ensure_visible_all();
         outcome
     }
 
@@ -1431,24 +1560,12 @@ impl Shell {
             }
         }
         match command {
-            Command::CursorUp => {
-                self.pane_mut(side).move_cursor(-1);
-                Outcome::Done
-            }
-            Command::CursorDown => {
-                self.pane_mut(side).move_cursor(1);
-                Outcome::Done
-            }
-            Command::PageUp => {
-                let page = self.window_rows as isize;
-                self.pane_mut(side).move_cursor(-page);
-                Outcome::Done
-            }
-            Command::PageDown => {
-                let page = self.window_rows as isize;
-                self.pane_mut(side).move_cursor(page);
-                Outcome::Done
-            }
+            // Сетка эскизов: стрелки идут по ячейкам, а не по строкам списка
+            // (`tn_core::grid::step` — одна дверь для окна и протокола).
+            Command::CursorUp => self.cursor_step(side, 0, -1),
+            Command::CursorDown => self.cursor_step(side, 0, 1),
+            Command::PageUp => self.cursor_page(side, -1),
+            Command::PageDown => self.cursor_page(side, 1),
             Command::CursorFirst => {
                 self.pane_mut(side).set_cursor(0);
                 Outcome::Done
@@ -1458,17 +1575,16 @@ impl Shell {
                 self.pane_mut(side).set_cursor(last);
                 Outcome::Done
             }
-            // В режиме списка горизонтальные стрелки курсор не двигают.
-            Command::CursorLeft | Command::CursorRight => Outcome::Done,
+            // В режиме списка горизонтальные стрелки курсор не двигают, в сетке —
+            // двигают на ячейку: иначе в сетке нельзя было бы пройти вправо.
+            Command::CursorLeft => self.cursor_step(side, -1, 0),
+            Command::CursorRight => self.cursor_step(side, 1, 0),
             Command::Activate => {
                 let Some(entry) = self.pane(side).cursor_entry().cloned() else {
                     return Outcome::Done;
                 };
                 match entry.kind() {
-                    EntryKind::Parent => match parent_of(self.pane(side).location()) {
-                        Some(parent) => self.navigate(side, &parent),
-                        None => Outcome::Done,
-                    },
+                    EntryKind::Parent => self.leave_dir(side),
                     EntryKind::Dir => self.navigate(side, entry.path()),
                     // `Enter` на файле — это `F3`, как в TC: просмотр, а не тишина.
                     EntryKind::File => self.open_view(),
@@ -1488,10 +1604,7 @@ impl Shell {
                 self.request_scan(side, &path, false, true);
                 Outcome::Done
             }
-            Command::Leave => match parent_of(self.pane(side).location()) {
-                Some(parent) => self.navigate(side, &parent),
-                None => Outcome::Done,
-            },
+            Command::Leave => self.leave_dir(side),
             Command::HistoryBack | Command::HistoryForward => {
                 self.remember_view(side);
                 let target = if command == Command::HistoryBack {
@@ -1707,6 +1820,8 @@ impl Shell {
             Command::HistoryList => self.open_history(false),
             Command::HistoryListAll => self.open_history(true),
             Command::Favorites => self.open_favorites(),
+            Command::DrivesLeft => self.open_drives(Side::Left),
+            Command::DrivesRight => self.open_drives(Side::Right),
             Command::NextDrive => self.switch_drive(true),
             Command::PrevDrive => self.switch_drive(false),
             Command::EditPath => {
@@ -1765,6 +1880,22 @@ impl Shell {
             Command::CompareDirsHideSame => self.compare_directories(false, true),
             Command::SaveSelectionFile => self.save_selection_file(false),
             Command::SaveSelectionFileAnsi => self.save_selection_file(true),
+            // Системный буфер (`Инструменты`, десять пунктов TC). Внутренний
+            // буфер файловых операций не трогается — это разные вещи.
+            Command::ClipboardNames => self.clipboard_text(TextKind::Names),
+            Command::ClipboardNamesPaths => self.clipboard_text(TextKind::Paths),
+            Command::ClipboardNamesUnc => self.clipboard_text(TextKind::Unc),
+            Command::ClipboardSourcePath => self.clipboard_dir(true),
+            Command::ClipboardTargetPath => self.clipboard_dir(false),
+            Command::ColumnsSave => self.columns_save(false),
+            Command::ColumnsSaveAnsi => self.columns_save(true),
+            Command::ColumnsCopy => self.clipboard_columns(TextKind::Names),
+            Command::ColumnsCopyPaths => self.clipboard_columns(TextKind::Paths),
+            Command::ColumnsCopyUnc => self.clipboard_columns(TextKind::Unc),
+            Command::OpenTerminalHere => self.open_terminal_here(),
+            Command::ViewThumbnails => self.view_thumbnails(),
+            Command::ThumbsRefresh => self.thumbs_refresh(),
+            Command::QuickView => self.quick_toggle(),
             Command::LoadSelectionFile => self.load_selection_file(),
             Command::LoadSelectionClipboard => self.load_selection_from_clipboard(),
             Command::CommandLinePath => self.command_line_take_path(),
@@ -1818,6 +1949,17 @@ impl Shell {
             Command::Attributes => self.ask_attributes(),
             Command::Shortcut => self.create_shortcut_here(),
             Command::MenuOpen => self.menu_open(),
+            // Alt-мнемоники: раздел ищется по имени (`menu::SECTIONS`), поэтому
+            // перестановка разделов не ломает клавиши.
+            Command::MenuFiles => self.menu_open_section("files"),
+            Command::MenuMark => self.menu_open_section("mark"),
+            Command::MenuGo => self.menu_open_section("go"),
+            Command::MenuShow => self.menu_open_section("show"),
+            Command::MenuTabs => self.menu_open_section("tabs"),
+            Command::MenuConfig => self.menu_open_section("tools"),
+            Command::MenuTools => self.menu_open_section("tools_menu"),
+            Command::MenuOwn => self.menu_open_section("own"),
+            Command::MenuHelp => self.menu_open_section("help"),
             Command::ContextMenu => self.menu_open_context(),
             Command::KeySettings => self.keys_open(),
             Command::CleanParts => self.clean_parts(),
@@ -1868,6 +2010,7 @@ impl Shell {
             Command::IgnoreExternalChange => self.editor_ignore_external_change(),
             Command::Undo => self.undo(),
             Command::DirSize => self.dir_size(),
+            Command::SearchFiles => self.search_open(),
             Command::MarkUpExtend => self.mark_extend(-1),
             Command::MarkDownExtend => self.mark_extend(1),
             Command::Properties => self.show_properties(),
@@ -1877,7 +2020,14 @@ impl Shell {
             Command::Copy => self.copy_selection(ConflictPolicy::Ask),
             Command::Move => self.move_selection(ConflictPolicy::Ask),
             Command::ClearFilter => {
+                let had_filter = !self.pane(side).filter().is_empty();
                 self.pane_mut(side).set_filter(String::new());
+                // `Esc`, которому больше нечего снимать, останавливает поиск —
+                // так же прерывает обход Total Commander. Если фильтр был, первый
+                // `Esc` занят им: порядок «сначала ближнее» (I20).
+                if !had_filter && self.search.job.is_some() {
+                    let _ = self.search_cancel();
+                }
                 Outcome::Done
             }
             // Быстрый фильтр — диалог, а не отдельный режим ввода: тогда приоритет
@@ -1894,8 +2044,11 @@ impl Shell {
     }
 
     /// После `Insert` курсор уходит на строку ниже, как в TC: иначе отметку не видно.
+    ///
+    /// Движение **не сбрасывает** якорь диапазона: связка `Insert` → `Shift+↓`
+    /// должна отмечать от только что отмеченной строки, а не с нуля.
     fn advance_after_mark(&mut self, side: Side) {
-        self.pane_mut(side).move_cursor(1);
+        self.pane_mut(side).move_cursor_keep_anchor(1);
     }
 
     /// `Shift+↑/↓`: отметить диапазон от прошлой отметки до новой строки.
@@ -1951,6 +2104,81 @@ impl Shell {
     /// Сколько строк модель считает видимыми — для строки состояния и тестов.
     pub fn window_rows(&self) -> usize {
         self.window_rows
+    }
+
+    /// Сетка ли панель: режим эскизов и посчитанное число колонок.
+    pub fn grid_is_active(&self, side: Side) -> bool {
+        self.pane(side).view() == tn_core::pane::ViewMode::Thumbnails
+            && self.pane(side).grid_columns() > 1
+    }
+
+    /// Сколько ячеек в строке сетки — для вьюхи и `state`.
+    pub fn set_grid_columns(&mut self, columns: usize) -> Outcome {
+        // Ноль — это список (сетки нет), верхний предел — чтобы «1000 колонок»
+        // не стали новой ошибкой раскладки: окно всё равно покажет меньше.
+        let columns = columns.min(32);
+        for side in [Side::Left, Side::Right] {
+            self.pane_mut(side).set_grid_columns(columns);
+        }
+        self.ensure_visible_all();
+        Outcome::Done
+    }
+
+    /// Привести прокрутку обеих панелей в порядок: в сетке видно `строки × колонки`.
+    fn ensure_visible_all(&mut self) {
+        let rows = self.window_rows;
+        for side in [Side::Left, Side::Right] {
+            let columns = self.pane(side).grid_columns().max(1);
+            self.pane_mut(side).ensure_visible(rows * columns);
+        }
+    }
+
+    /// Один шаг курсора: в сетке — по ячейкам, в списке — по строкам.
+    fn cursor_step(&mut self, side: Side, dx: isize, dy: isize) -> Outcome {
+        if self.grid_is_active(side) {
+            self.pane_mut(side).move_cursor_grid(dx, dy);
+        } else if dy != 0 {
+            // В списке `dy` — это и есть шаг, а `dx` ничего не значит:
+            // горизонтальные стрелки в списке курсор не двигают (правило TC).
+            self.pane_mut(side).move_cursor(dy);
+        }
+        Outcome::Done
+    }
+
+    /// Страница в сетке — это видимые ряды, а не строки списка.
+    fn cursor_page(&mut self, side: Side, direction: isize) -> Outcome {
+        if self.grid_is_active(side) {
+            let page = self.window_rows as isize * direction;
+            self.pane_mut(side).move_cursor_grid(0, page);
+        } else {
+            let page = self.window_rows as isize * direction;
+            self.pane_mut(side).move_cursor(page);
+        }
+        Outcome::Done
+    }
+
+    /// Сетка как строки текста: ячейки в ряд, курсор помечен `>`.
+    ///
+    /// Это то же, что видит окно, только знаками: агент проверяет раскладку и
+    /// порядок, не поднимая графику.
+    pub fn grid_text(&self, side: Side) -> Vec<String> {
+        let pane = self.pane(side);
+        let columns = pane.grid_columns().max(1);
+        let cursor = pane.cursor();
+        let mut out = Vec::new();
+        let mut line = String::new();
+        for (index, entry) in pane.rows().iter().enumerate() {
+            let mark = if index == cursor { ">" } else { " " };
+            let cell = format!("{mark}[{}]", entry.display());
+            line.push_str(&cell);
+            if (index + 1) % columns == 0 {
+                out.push(std::mem::take(&mut line));
+            }
+        }
+        if !line.is_empty() {
+            out.push(line);
+        }
+        out
     }
 
     /// Сколько весит каталог, если это уже посчитано.
@@ -2062,6 +2290,30 @@ impl Shell {
         self.set_cursor_row(row)
     }
 
+    /// `Ctrl+клик` по строке панели: переключить отметку без сдвига курсора вниз.
+    pub fn click_mark(&mut self, side: Side, row: usize) -> Outcome {
+        if row == 0 {
+            return Outcome::Error("bad-row".to_string());
+        }
+        if self.active != side {
+            self.dispatch_switch(side);
+        }
+        self.pane_mut(side).toggle_mark_at_row(row - 1);
+        Outcome::Done
+    }
+
+    /// `Shift+клик` по строке панели: отметить диапазон от якоря/курсора до строки.
+    pub fn click_range(&mut self, side: Side, row: usize) -> Outcome {
+        if row == 0 {
+            return Outcome::Error("bad-row".to_string());
+        }
+        if self.active != side {
+            self.dispatch_switch(side);
+        }
+        self.pane_mut(side).extend_marks_to(row - 1);
+        Outcome::Done
+    }
+
     /// Клик по кнопке диалога: то же, что `answer <id>`, но с проверкой id.
     pub fn click_choice(&mut self, id: &str) -> Outcome {
         if self.dialog.is_none() {
@@ -2084,6 +2336,13 @@ impl Shell {
         }
     }
 
+    /// Сколько ячеек в строке, если панель показывает сетку, иначе `None`.
+    fn grid_columns_of(&self, side: Side) -> Option<usize> {
+        let pane = self.pane(side);
+        let columns = pane.grid_columns();
+        (pane.view() == tn_core::pane::ViewMode::Thumbnails && columns > 1).then_some(columns)
+    }
+
     /// Колесо: прокрутить активную панель на `delta` строк (`wheel down 3`).
     /// Курсор подтягивается только если иначе уехал бы с экрана — правило TC.
     pub fn scroll(&mut self, delta: isize) -> Outcome {
@@ -2097,6 +2356,14 @@ impl Shell {
         }
         let side = self.active;
         let rows = self.window_rows;
+        // В сетке колесо едет рядами: одно «колесо вниз» — ряд ячеек, а не
+        // одна ячейка, и видно в окне `ряды × колонки` файлов.
+        let mut delta = delta;
+        let mut rows = rows;
+        if let Some(columns) = self.grid_columns_of(side) {
+            delta = delta.saturating_mul(columns as isize);
+            rows = rows.saturating_mul(columns);
+        }
         self.pane_mut(side).scroll_by(delta, rows);
         Outcome::Done
     }
@@ -2355,6 +2622,17 @@ impl Shell {
             context: false,
         });
         Outcome::Done
+    }
+
+    /// Открыть меню на разделе **по имени** (`files`, `mark`, …) — для Alt-мнемоник.
+    ///
+    /// Имя, а не номер: разделы переставлялись (round 53–56), а клавиши должны
+    /// продолжать открывать то, что человек ждёт.
+    pub fn menu_open_section(&mut self, id: &str) -> Outcome {
+        match menu::SECTIONS.iter().position(|section| section.id == id) {
+            Some(index) => self.menu_open_at(index),
+            None => Outcome::Error(format!("no-section: {id}")),
+        }
     }
 
     /// Открыть меню на конкретном разделе: так делает клик по меню-бару.
@@ -2716,20 +2994,36 @@ impl Shell {
     /// повторами: наша история и так не схлопывает одинаковые пути, поэтому
     /// отличие только в подписи — и это записано в `docs/KEYS.md`.
     pub fn open_history(&mut self, all: bool) -> Outcome {
-        let paths = self.pane(self.active).history().to_vec();
-        if paths.is_empty() {
+        let items = self.history_items(all);
+        if items.is_empty() {
             return Outcome::Error("history-empty".to_string());
         }
-        let mut items: Vec<String> = paths
-            .iter()
-            .rev()
-            .map(|path| path.display().to_string())
-            .collect();
-        if all {
-            items.shrink_to_fit();
-        }
+        let title = if all {
+            "История каталогов (вся)"
+        } else {
+            "История каталогов"
+        };
         self.pending_pick = Some(PickAction::GoTo);
-        self.dialog_open(Dialog::pick("История каталогов", items, None))
+        self.dialog_open(Dialog::pick(title, items, None))
+    }
+
+    /// Строки меню истории: путь от свежего к старому. Текущий каталог помечен
+    /// `*` — иначе непонятно, где человек стоит, а `Enter` на этой строке
+    /// выглядит как «ничего не произошло».
+    pub fn history_items(&self, all: bool) -> Vec<String> {
+        let current = self.pane(self.active).location().to_path_buf();
+        self.pane(self.active)
+            .history_list(all)
+            .into_iter()
+            .map(|path| {
+                let text = path.display().to_string();
+                if path == current {
+                    format!("* {text}")
+                } else {
+                    text
+                }
+            })
+            .collect()
     }
 
     /// «Цепочки навигации»: предки текущего каталога от корня к нему.
@@ -2742,6 +3036,49 @@ impl Shell {
         items.reverse();
         self.pending_pick = Some(PickAction::GoTo);
         self.dialog_open(Dialog::pick("Цепочки навигации", items, None))
+    }
+
+    /// Подписи дисков в том же порядке, что у меню `Alt+F1`.
+    pub fn drive_labels(&self) -> Vec<String> {
+        Self::drives()
+            .iter()
+            .map(|drive| tn_fs::drive_label(drive))
+            .collect()
+    }
+
+    /// «Выбрать диск» (`Alt+F1`/`Alt+F2`): список дисков для названной панели.
+    ///
+    /// Диск текущей панели помечен `* ` — иначе список выглядит одинаково для
+    /// обеих панелей, и непонятно, откуда человек уходит.
+    pub fn open_drives(&mut self, side: Side) -> Outcome {
+        let drives = Self::drives();
+        let current = self.pane(side).location().to_path_buf();
+        let here = tn_fs::root_of(&current, &drives);
+        let items: Vec<String> = drives
+            .iter()
+            .enumerate()
+            .map(|(index, drive)| {
+                let label = tn_fs::drive_label(drive);
+                if Some(index) == here {
+                    format!("* {label}")
+                } else {
+                    label
+                }
+            })
+            .collect();
+        self.open_pick_for(side, "Выбор диска", items)
+    }
+
+    /// Список выбора, который уводит **названную** панель (`GoToSide`).
+    ///
+    /// Отдельный вход нужен и протоколу, и тестам: подставить свои строки
+    /// дешевле, чем изображать настоящие диски.
+    pub fn open_pick_for(&mut self, side: Side, title: &str, items: Vec<String>) -> Outcome {
+        if items.is_empty() {
+            return Outcome::Error("pick-empty".to_string());
+        }
+        self.pending_pick = Some(PickAction::GoToSide(side));
+        self.dialog_open(Dialog::pick(title, items, None))
     }
 
     /// «Избранные каталоги»: первая строка — добавить текущий каталог.
@@ -2773,8 +3110,131 @@ impl Shell {
                     }
                     return Outcome::Done;
                 }
+                // Пометка `* ` — для глаз: в путь она не входит.
+                let chosen = chosen.strip_prefix("* ").unwrap_or(chosen.as_str());
                 self.navigate(self.active, &PathBuf::from(chosen))
             }
+            PickAction::GoToSide(side) => {
+                let chosen = chosen.strip_prefix("* ").unwrap_or(chosen.as_str());
+                let path = PathBuf::from(chosen);
+                // Диск — это каталог: если его нет, честно говорим, а не уходим
+                // в пустоту (диск мог отключиться между списком и выбором).
+                if !path.is_dir() {
+                    return Outcome::Error(format!("no-drive: {}", path.display()));
+                }
+                self.navigate(side, &path)
+            }
+            PickAction::SearchHit => {
+                // Строка списка — `путь` или `путь:12: текст`. Ищем попадание по
+                // самой строке: путь может содержать `:`, поэтому не режем по нему.
+                let path = self
+                    .search_items()
+                    .into_iter()
+                    .find(|(item, _)| *item == chosen)
+                    .map(|(_, path)| path);
+                let Some(path) = path else {
+                    return Outcome::Error("search-hit-unknown".to_string());
+                };
+                let dir = path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| self.search.root.clone());
+                let outcome = self.navigate(self.active, &dir);
+                self.pane_mut(self.active).set_cursor_to_path(&path);
+                outcome
+            }
+        }
+    }
+
+    /// Состояние поиска строкой: `найдено N · просмотрено M · …`.
+    pub fn search_summary(&self) -> String {
+        self.search
+            .report
+            .as_ref()
+            .map(SearchReport::summary)
+            .unwrap_or_default()
+    }
+
+    /// `Alt+F7`: форма поиска. Маска помнится с прошлого раза — как в TC.
+    pub fn search_open(&mut self) -> Outcome {
+        let root = self.pane(self.active).location().display().to_string();
+        let mask = self.search.mask.clone();
+        self.dialog_open(Dialog::search(&root, &mask))
+    }
+
+    /// Начать поиск: обход дерева уходит в очередь задач.
+    ///
+    /// Пустая маска означает «все файлы» (`*`): искать по содержимому, не зная
+    /// имени, — обычное дело.
+    pub fn search_start(&mut self, mask: &str, content: &str, subdirs: bool) -> Outcome {
+        // Новый поиск заменяет прошлый список: висящий диалог закрывается, иначе
+        // `wait` считал бы, что ответ уже пришёл, и отчёт не дошёл бы до `state`.
+        self.dialog = None;
+        self.pending_pick = None;
+        let root = self.pane(self.active).location().to_path_buf();
+        let mask = match mask.trim() {
+            "" => "*".to_string(),
+            other => other.to_string(),
+        };
+        let content = content.trim().to_string();
+        let mut query = SearchQuery::new(root.clone(), &mask);
+        if !subdirs {
+            query = query.shallow();
+        }
+        if !content.is_empty() {
+            query = query.with_content(&content);
+        }
+        let id = self.jobs.enqueue_search(query);
+        self.search = SearchState {
+            root,
+            mask,
+            content,
+            subdirs,
+            job: Some(id),
+            report: None,
+        };
+        self.last_job = None;
+        Outcome::Done
+    }
+
+    /// `Esc` во время поиска: остановить обход, панель не трогать.
+    pub fn search_cancel(&mut self) -> Outcome {
+        match self.search.job.take() {
+            Some(id) => self.cancel_job(id),
+            None => Outcome::Error("search-idle".to_string()),
+        }
+    }
+
+    /// Закрыть список попаданий (`Esc` в списке). Сам поиск уже закончен.
+    pub fn search_close(&mut self) -> Outcome {
+        let results_open = self.pending_pick == Some(PickAction::SearchHit)
+            && self
+                .dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.kind == tn_core::dialog::DialogKind::Pick);
+        if results_open {
+            self.pending_pick = None;
+            self.dialog = None;
+            Outcome::Done
+        } else {
+            Outcome::Error("no-search-results".to_string())
+        }
+    }
+
+    /// Состояние поиска — для протокола и `state`.
+    pub fn search_state(&self) -> &SearchState {
+        &self.search
+    }
+
+    /// Список попаданий: строки отчёта и путь за каждой строкой.
+    fn search_items(&self) -> Vec<(String, PathBuf)> {
+        match &self.search.report {
+            Some(report) => report
+                .hits
+                .iter()
+                .map(|hit| (hit.line_text(), hit.path.clone()))
+                .collect(),
+            None => Vec::new(),
         }
     }
 
@@ -2787,25 +3247,9 @@ impl Shell {
 
     /// Корни, по которым ходят «следующий/предыдущий диск»: точки монтирования.
     pub fn drives() -> Vec<PathBuf> {
-        let mut drives: Vec<PathBuf> = Vec::new();
-        if let Ok(text) = std::fs::read_to_string("/proc/mounts") {
-            for line in text.lines() {
-                let Some(field) = line.split_whitespace().nth(1) else {
-                    continue;
-                };
-                if !field.starts_with('/') {
-                    continue;
-                }
-                let path = PathBuf::from(field);
-                if !drives.contains(&path) {
-                    drives.push(path);
-                }
-            }
-        }
-        if drives.is_empty() {
-            drives.push(PathBuf::from("/"));
-        }
-        drives
+        // Список и правило «какой диск у пути» живут в `tn-fs`: одни и те же
+        // для меню, колеса дисков и подписи в протоколе.
+        tn_fs::drives()
     }
 
     /// Перейти на следующий (`forward`) или предыдущий диск.
@@ -2813,12 +3257,7 @@ impl Shell {
         let drives = Self::drives();
         let current = self.pane(self.active).location().to_path_buf();
         // Текущий диск — самый длинный корень, который является предком пути.
-        let index = drives
-            .iter()
-            .enumerate()
-            .filter(|(_, drive)| current.starts_with(drive))
-            .max_by_key(|(_, drive)| drive.as_os_str().len())
-            .map(|(index, _)| index);
+        let index = tn_fs::root_of(&current, &drives);
         let target = match index {
             Some(index) => {
                 let count = drives.len();
@@ -2950,6 +3389,384 @@ impl Shell {
     /// `ansi` — концы строк `\r\n` и только ASCII: так файл читают старые
     /// редакторы Windows. Настоящей CP1251 у нас нет, поэтому не-ASCII буквы
     /// заменяются на `?` — это честнее, чем молча писать UTF-8 под именем ANSI.
+    /// Миниатюра из кэша — только если отпечаток файла тот же.
+    pub fn thumb_of(&self, path: &Path, stamp: Stamp) -> Option<Arc<Thumb>> {
+        self.thumbs.get(path, stamp)
+    }
+
+    /// `Ctrl+Shift+F1`: «Просмотр эскизов» — режим вида панели.
+    ///
+    /// Повторное нажатие возвращает подробный вид: два состояния, как у
+    /// `Ctrl+F1`/`Ctrl+F2`, а не третья дверь в никуда.
+    pub fn view_thumbnails(&mut self) -> Outcome {
+        let side = self.active;
+        let view = if self.pane(side).view() == tn_core::pane::ViewMode::Thumbnails {
+            tn_core::pane::ViewMode::Detailed
+        } else {
+            tn_core::pane::ViewMode::Thumbnails
+        };
+        self.pane_mut(side).set_view(view);
+        if view == tn_core::pane::ViewMode::Thumbnails {
+            if self.pane(side).grid_columns() == 0 {
+                self.pane_mut(side).set_grid_columns(3);
+            }
+            self.sync_thumbs();
+        } else {
+            self.pane_mut(side).set_grid_columns(0);
+        }
+        Outcome::Done
+    }
+
+    /// «Обновить выбранные эскизы»: забыть кэш отмеченных (или строки под
+    /// курсором) и заказать миниатюры заново.
+    pub fn thumbs_refresh(&mut self) -> Outcome {
+        let entries = self.copy_entries();
+        if entries.is_empty() {
+            return Outcome::Error("nothing-selected".to_string());
+        }
+        for entry in &entries {
+            self.thumbs.forget(entry.path());
+            self.thumbs_failed.remove(entry.path());
+            self.thumbs_pending.remove(entry.path());
+        }
+        self.sync_thumbs();
+        Outcome::Done
+    }
+
+    /// `Ctrl+Q`: включить или выключить быстрый просмотр.
+    ///
+    /// Включение сразу заказывает содержимое строки под курсором; выключение
+    /// отпускает всё, чтобы память не держала прочитанное «на всякий случай».
+    pub fn quick_toggle(&mut self) -> Outcome {
+        if self.quick.on {
+            self.quick = QuickState::default();
+            return Outcome::Done;
+        }
+        self.quick = QuickState {
+            on: true,
+            ..QuickState::default()
+        };
+        self.sync_quick();
+        Outcome::Done
+    }
+
+    /// Включить / выключить явно — для протокола (`quick on|off`).
+    pub fn quick_set(&mut self, on: bool) -> Outcome {
+        if on == self.quick.on {
+            return Outcome::Done;
+        }
+        self.quick_toggle()
+    }
+
+    /// Держать быстрый просмотр в согласии с курсором.
+    ///
+    /// Курсор сдвинулся — заказываем новый файл; панель ушла из каталога —
+    /// старое содержимое больше не про что, и оно уходит.
+    pub fn sync_quick(&mut self) {
+        if !self.quick.on {
+            return;
+        }
+        let pane = self.pane(self.active);
+        // Строка `..` — не файл: показывать её содержимое незачем.
+        let on_parent = pane
+            .rows()
+            .get(pane.cursor())
+            .is_none_or(|entry| entry.is_parent());
+        if on_parent {
+            self.quick.view = None;
+            self.quick.requested = None;
+            return;
+        }
+        let Some(path) = pane.cursor_path().map(Path::to_path_buf) else {
+            self.quick.view = None;
+            self.quick.requested = None;
+            return;
+        };
+        if self.quick.requested.as_deref() == Some(path.as_path()) {
+            return;
+        }
+        self.quick.requested = Some(path.clone());
+        self.quick.error = None;
+        self.jobs.enqueue_quick(path);
+    }
+
+    /// Что показывает быстрый просмотр — для протокола и вьюхи.
+    pub fn quick_view(&self) -> Option<&tn_fs::quick::QuickView> {
+        self.quick.view.as_ref()
+    }
+
+    pub fn quick_is_on(&self) -> bool {
+        self.quick.on
+    }
+
+    /// Заказать миниатюры для того, что видно в режиме эскизов.
+    ///
+    /// Окно строк — `window_rows` от `scroll`: считать эскизы для тысячи файлов
+    /// незачем, а видимые должны появиться сразу. Отпечаток берётся из строки
+    /// панели, поэтому здесь нет ни одного файлового вызова (I24).
+    pub fn sync_thumbs(&mut self) {
+        /// Сколько миниатюр заказывать за раз: пачка маленькая, чтобы очередь
+        /// не забивалась эскизами перед настоящими операциями.
+        const BATCH: usize = 24;
+        let window = self.window_rows.max(1);
+        let mut wanted: Vec<jobs::ThumbRequest> = Vec::new();
+        for side in [Side::Left, Side::Right] {
+            if self.pane(side).view() != tn_core::pane::ViewMode::Thumbnails {
+                continue;
+            }
+            let pane = self.pane(side);
+            let start = pane.scroll().min(pane.rows().len());
+            let end = (start + window).min(pane.rows().len());
+            for entry in &pane.rows()[start..end] {
+                if entry.is_dir() || entry.is_parent() {
+                    continue;
+                }
+                if wanted.len() >= BATCH {
+                    break;
+                }
+                let path = entry.path().to_path_buf();
+                let stamp = Stamp::new(entry.size(), entry.modified());
+                if self.thumbs.get(&path, stamp).is_some()
+                    || self.thumbs_pending.contains(&path)
+                    || self.thumbs_failed.contains_key(&path)
+                {
+                    continue;
+                }
+                wanted.push((path, entry.size(), entry.modified()));
+            }
+        }
+        if wanted.is_empty() {
+            return;
+        }
+        for (path, _, _) in &wanted {
+            self.thumbs_pending.insert(path.clone());
+        }
+        self.jobs.enqueue_thumbs(wanted);
+    }
+
+    /// Сколько эскизов посчитано и сколько в работе — для `state`.
+    pub fn thumbs_len(&self) -> usize {
+        self.thumbs.len()
+    }
+
+    /// Подписи готовых миниатюр: путь и `PNG 640×480 → 96×72`.
+    pub fn thumbs_labels(&self) -> Vec<(String, String)> {
+        let side = self.active;
+        let pane = self.pane(side);
+        let mut out = Vec::new();
+        for entry in pane.rows() {
+            let stamp = Stamp::new(entry.size(), entry.modified());
+            if let Some(thumb) = self.thumb_of(entry.path(), stamp) {
+                out.push((entry.path().display().to_string(), thumb.label()));
+            }
+        }
+        out
+    }
+
+    /// Почему эскиза нет: отказ виден в `state`, а не молчит.
+    pub fn thumbs_failures(&self) -> Vec<(String, String)> {
+        self.thumbs_failed
+            .iter()
+            .map(|(path, why)| (path.display().to_string(), why.clone()))
+            .collect()
+    }
+
+    /// Строки для «копировать»: отмеченные, а если отметок нет — строка под
+    /// курсором. Строка `..` не копируется никогда: это не файл.
+    fn copy_entries(&self) -> Vec<tn_core::entry::FileEntry> {
+        let pane = self.pane(self.active);
+        let marked: Vec<tn_core::entry::FileEntry> = pane
+            .rows()
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| pane.is_marked_row(*index))
+            .map(|(_, entry)| entry.clone())
+            .collect();
+        if !marked.is_empty() {
+            return marked;
+        }
+        pane.rows()
+            .get(pane.cursor())
+            .filter(|entry| !entry.is_parent())
+            .cloned()
+            .into_iter()
+            .collect()
+    }
+
+    /// Одно поле строки в том виде, который просили.
+    fn entry_field(entry: &tn_core::entry::FileEntry, kind: TextKind) -> String {
+        match kind {
+            TextKind::Names => entry.display().to_string(),
+            TextKind::Paths => entry.path().display().to_string(),
+            TextKind::Unc => unc_text(entry.path()),
+        }
+    }
+
+    /// Записать текст в системный буфер. `no-clipboard` — честный отказ без
+    /// реализации (протокол, машина без графической сессии).
+    fn system_write(&mut self, kind: &'static str, files: usize, text: String) -> Outcome {
+        if text.is_empty() {
+            return Outcome::Error("nothing-selected".to_string());
+        }
+        match self.system_clipboard.set_text(&text) {
+            Ok(()) => {
+                self.last_clipboard = Some(text);
+                self.last_op = Some(LastOp {
+                    kind,
+                    report: OpReport {
+                        files,
+                        ..OpReport::default()
+                    },
+                });
+                Outcome::Done
+            }
+            Err(error) => Outcome::Error(error),
+        }
+    }
+
+    /// «Копировать имена файлов…»: строки через перевод строки, без хвостового.
+    pub fn clipboard_text(&mut self, kind: TextKind) -> Outcome {
+        let entries = self.copy_entries();
+        let text = entries
+            .iter()
+            .map(|entry| Self::entry_field(entry, kind))
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.system_write("clipboard-names", entries.len(), text)
+    }
+
+    /// «Копировать в буфер путь источника / получателя».
+    ///
+    /// Получатель — каталог **второй** панели: именно туда пойдёт копирование.
+    pub fn clipboard_dir(&mut self, source: bool) -> Outcome {
+        let side = match source {
+            true => self.active,
+            false => self.active.other(),
+        };
+        let path = self.pane(side).location().to_path_buf();
+        let text = path.display().to_string();
+        self.system_write(
+            if source {
+                "clipboard-source-path"
+            } else {
+                "clipboard-target-path"
+            },
+            1,
+            text,
+        )
+    }
+
+    /// Строки «все колонки»: имя (или путь), размер, дата — через табуляцию.
+    ///
+    /// Колонки те же, что видит подробный вид панели: имя, размер, дата.
+    fn columns_text(&self, entries: &[tn_core::entry::FileEntry], kind: TextKind) -> String {
+        entries
+            .iter()
+            .map(|entry| {
+                let name = Self::entry_field(entry, kind);
+                let size = if entry.is_dir() {
+                    "<dir>".to_string()
+                } else {
+                    human_size(entry.size())
+                };
+                let date = entry
+                    .modified()
+                    .map(format_time)
+                    .unwrap_or_else(|| "-".to_string());
+                format!("{name}\t{size}\t{date}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// «Копировать содержимое всех колонок…» — в системный буфер.
+    pub fn clipboard_columns(&mut self, kind: TextKind) -> Outcome {
+        let entries = self.copy_entries();
+        let text = self.columns_text(&entries, kind);
+        self.system_write("columns-copy", entries.len(), text)
+    }
+
+    /// «Сохранить содержимое всех колонок в файл». ANSI-вариант — `\r\n` и
+    /// только ASCII: не-ASCII заменяется `?`, как в файле выделения.
+    pub fn columns_save(&mut self, ansi: bool) -> Outcome {
+        let entries = self.copy_entries();
+        if entries.is_empty() {
+            return Outcome::Error("nothing-selected".to_string());
+        }
+        let side = self.active;
+        let location = self.pane(side).location().to_path_buf();
+        let target = location.join(if ansi { COLUMNS_FILE_ANSI } else { COLUMNS_FILE });
+        let mut text = String::new();
+        for line in self.columns_text(&entries, TextKind::Names).split('\n') {
+            let line = if ansi {
+                line.chars()
+                    .map(|ch| if ch.is_ascii() { ch } else { '?' })
+                    .collect::<String>()
+            } else {
+                line.to_string()
+            };
+            text.push_str(&line);
+            text.push_str(if ansi { "\r\n" } else { "\n" });
+        }
+        // Файл не затирается: контракт тот же, что у файла выделения.
+        let saved = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+            .and_then(|mut file| {
+                use std::io::Write;
+                file.write_all(text.as_bytes())?;
+                file.sync_all()
+            });
+        match saved {
+            Ok(()) => {
+                self.last_op = Some(LastOp {
+                    kind: if ansi { "columns-save-ansi" } else { "columns-save" },
+                    report: OpReport {
+                        files: entries.len(),
+                        ..OpReport::default()
+                    },
+                });
+                Outcome::Done
+            }
+            Err(error) => Outcome::Error(format!(
+                "{}: {error}",
+                tn_fs::FsError::from_io(&error, &target).code()
+            )),
+        }
+    }
+
+    /// «Открыть терминал здесь»: pty не делаем — просим систему открыть её
+    /// терминал в каталоге активной панели.
+    pub fn open_terminal_here(&mut self) -> Outcome {
+        let dir = self.pane(self.active).location().to_path_buf();
+        match tn_platform::terminal::open_terminal(&dir) {
+            Ok(program) => {
+                self.last_op = Some(LastOp {
+                    kind: "open-terminal",
+                    report: OpReport {
+                        files: 1,
+                        ..OpReport::default()
+                    },
+                });
+                self.terminal_program = Some(program);
+                Outcome::Done
+            }
+            Err(error) => Outcome::Error(error),
+        }
+    }
+
+    /// Поставить системный буфер (окно — настоящий, тест — `MemoryClipboard`).
+    pub fn with_clipboard(mut self, clipboard: Box<dyn SystemClipboard>) -> Self {
+        self.system_clipboard = clipboard;
+        self
+    }
+
+    /// Что ушло в системный буфер последним — для `state` и для тестов.
+    pub fn last_clipboard(&self) -> Option<&str> {
+        self.last_clipboard.as_deref()
+    }
+
     pub fn save_selection_file(&mut self, ansi: bool) -> Outcome {
         let side = self.active;
         let paths = self.pane(side).mark_paths();
@@ -3398,24 +4215,22 @@ impl Shell {
         let Some(entry) = self.pane(self.active).cursor_entry().cloned() else {
             return Outcome::Error("empty-pane".to_string());
         };
-        let current = match tn_fs::permissions(entry.path()) {
-            Some(perms) => perms.label(),
-            // Windows: прав как понятия нет — диалог всё равно открывается, но
-            // менять нечего.
-            None => return Outcome::Error("no-permissions".to_string()),
+        // На Unix диалог показывает права (`rwxr-xr-x`), на Windows — четыре атрибута
+        // TC (`r--a`). Различие живёт в `tn_fs::attributes`, а не во вьюхе.
+        let current = match tn_fs::attributes::current_text(entry.path()) {
+            Ok(text) => text,
+            Err(error) => return Outcome::Error(format!("{}: {error}", error.code())),
         };
         self.dialog_open(Dialog::attributes(&entry.path().display().to_string(), &current))
     }
 
-    /// Применить права из строки (`rwxr-xr-x` или `755`) к элементу под курсором.
+    /// Применить строку диалога к элементу под курсором: права (`rwxr-xr-x` / `755`)
+    /// на Unix, атрибуты (`r-sa`) на Windows.
     pub fn apply_attributes(&mut self, text: &str) -> Outcome {
         let Some(entry) = self.pane(self.active).cursor_entry().cloned() else {
             return Outcome::Error("empty-pane".to_string());
         };
-        let Some(perms) = tn_fs::Perms::parse(text) else {
-            return Outcome::Error("bad-permissions".to_string());
-        };
-        match tn_fs::set_permissions(entry.path(), perms) {
+        match tn_fs::attributes::apply_text(entry.path(), text) {
             Ok(()) => {
                 self.refresh_both();
                 self.last_op = Some(LastOp {
@@ -3507,8 +4322,9 @@ impl Shell {
             let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
             let mut lines = vec![format!("{} — {}", image.label(), path.display())];
             lines.push(String::new());
-            lines.push("Рисунок по сигнатуре: содержимое не декодируется,".to_string());
-            lines.push("поэтому показывается формат, размеры и размер файла.".to_string());
+            lines.push("Картинка: окно рисует файл целиком, вписанным в окно.".to_string());
+            lines.push("Здесь — формат, размеры и размер файла; в текстовом".to_string());
+            lines.push("протоколе самой картинки нет.".to_string());
             lines.push(format!("файл: {size} Б"));
             let classes = vec![tn_core::highlight::LineClass::default(); lines.len()];
             self.viewer = Some(Viewer {
@@ -3670,6 +4486,14 @@ impl Shell {
             ));
         }
         Some(title)
+    }
+
+    /// Картинка в просмотре: путь и формат с размерами — окно рисует её саму,
+    /// а не hex-дамп. `None` — обычный файл (текст или двоичный).
+    pub fn viewer_image(&self) -> Option<(&std::path::Path, &tn_fs::ImageInfo)> {
+        let viewer = self.viewer.as_ref()?;
+        let info = viewer.image.as_ref()?;
+        Some((viewer.path(), info))
     }
 
     pub fn viewer_rows(&self) -> Vec<ViewerRow> {
@@ -4731,6 +5555,32 @@ impl Shell {
         Outcome::Done
     }
 
+    /// Поставить курсор списка выбора на строку (клик мышью в окне).
+    pub fn dialog_pick_to(&mut self, index: usize) -> Outcome {
+        if let Some(dialog) = self.dialog.as_mut() {
+            dialog.pick_to(index);
+        }
+        Outcome::Done
+    }
+
+    /// Цифра в списке выбора: строка `1`…`9` и сразу `Enter`, как в истории TC.
+    /// Номер за пределом списка ничего не делает — окно остаётся открытым.
+    pub fn dialog_pick_number(&mut self, text: &str) -> Outcome {
+        let Some(digit) = digit_of(text) else {
+            return Outcome::Done;
+        };
+        let index = digit.saturating_sub(1);
+        let moved = self
+            .dialog
+            .as_mut()
+            .map(|dialog| dialog.pick_to(index))
+            .unwrap_or(false);
+        if moved {
+            return self.dialog_accept();
+        }
+        Outcome::Done
+    }
+
     /// Стрелка в списке выбора (`DialogKind::Pick`).
     pub fn dialog_pick_step(&mut self, delta: isize) -> Outcome {
         if let Some(dialog) = self.dialog.as_mut() {
@@ -4818,6 +5668,21 @@ impl Shell {
                 self.apply_split(&dialog.text)
             }
             DialogKind::Attributes => self.apply_attributes(&dialog.text),
+            // Поиск: три поля формы. Поля читаются до начала обхода — форма
+            // закрывается сразу, дальше идёт задача в очереди.
+            DialogKind::Search => match choice {
+                Choice::Ok => {
+                    let fields = dialog.fields();
+                    let mask = fields.first().cloned().unwrap_or_default();
+                    let content = fields.get(1).cloned().unwrap_or_default();
+                    let subdirs = !matches!(
+                        fields.get(2).map(|value| value.trim().to_lowercase()),
+                        Some(value) if value == "нет" || value == "no" || value == "n" || value == "0"
+                    );
+                    self.search_start(&mask, &content, subdirs)
+                }
+                _ => Outcome::Done,
+            },
             DialogKind::Pick => self.apply_pick(&dialog),
             DialogKind::Path => {
                 let path = PathBuf::from(dialog.text.trim());
@@ -4926,6 +5791,8 @@ impl Shell {
                 break;
             }
         }
+        self.sync_thumbs();
+        self.sync_quick();
         self.poll_watch();
         self.poll_editor_watch();
         self.poll_viewer_watch();
@@ -5015,6 +5882,64 @@ impl Shell {
             }
         }
         {
+            // Быстрый просмотр: содержимое того файла, что заказали. Если курсор
+            // уже ушёл дальше — ответ устарел, и показывать его нельзя.
+            if let Some(view) = finished.quick.clone() {
+                if self.quick.on
+                    && self.quick.requested.as_deref()
+                        == finished.sources.first().map(PathBuf::as_path)
+                {
+                    match view {
+                        Ok(view) => {
+                            self.quick.view = Some(view);
+                            self.quick.error = None;
+                        }
+                        Err(error) => {
+                            self.quick.view = None;
+                            self.quick.error = Some(error.code().to_string());
+                        }
+                    }
+                }
+                return Some(Outcome::Done);
+            }
+            // Эскизы: данные не менялись, отчёт не нужен — только кэш и `state`.
+            // Отказ по одному файлу не валит пачку: он ложится в `thumbs.failed`.
+            if !finished.thumbs.is_empty() {
+                for (path, size, modified, result) in finished.thumbs.clone() {
+                    self.thumbs_pending.remove(&path);
+                    match result {
+                        Ok(thumb) => {
+                            self.thumbs_failed.remove(&path);
+                            self.thumbs.insert(path, Stamp::new(size, modified), thumb);
+                        }
+                        Err(error) => {
+                            self.thumbs_failed.insert(path, error.code().to_string());
+                        }
+                    }
+                }
+                // Следующая пачка: окно могло прокрутиться, пока считали.
+                self.sync_thumbs();
+                return Some(Outcome::Done);
+            }
+            // Поиск: данные не менялись, поэтому ни журнала отмены, ни `last_op`.
+            // Итог — список попаданий; `cancelled` и `truncated` видны в `state`.
+            if let Some(report) = finished.search.clone() {
+                self.search.job = None;
+                let items: Vec<String> = report.hits.iter().map(|hit| hit.line_text()).collect();
+                let summary = report.summary();
+                self.search.report = Some(report);
+                if items.is_empty() {
+                    let _ = self.dialog_open(Dialog::report("Поиск файлов", summary, None));
+                    return Some(Outcome::Done);
+                }
+                self.pending_pick = Some(PickAction::SearchHit);
+                let dialog = Dialog::pick(
+                    "Результаты поиска",
+                    items,
+                    Some(summary),
+                );
+                return Some(self.dialog_open(dialog));
+            }
             // Счёт размера: ничего не менялось, поэтому нет ни журнала отмены,
             // ни `last_op` — только число, которое теперь видно в строке.
             if let Some(size) = finished.measure.clone() {
@@ -5388,11 +6313,15 @@ impl Shell {
             }
             out.push('\n');
         }
-        out.push_str(&format!(
-            "-- строка {} из {} · Esc закрыть",
-            viewer.scroll() + 1,
-            viewer.line_count().max(1)
-        ));
+        if viewer.is_image() {
+            out.push_str("-- картинка: показана в окне · Esc закрыть");
+        } else {
+            out.push_str(&format!(
+                "-- строка {} из {} · Esc закрыть",
+                viewer.scroll() + 1,
+                viewer.line_count().max(1)
+            ));
+        }
         out.push('\n');
         out
     }
@@ -5564,6 +6493,7 @@ impl Shell {
             filter: pane.filter().to_string(),
             scroll: pane.scroll(),
             view: pane.view(),
+            grid_columns: pane.grid_columns(),
             marked_only: pane.marked_only(),
             rows: pane
                 .rows()
@@ -5571,6 +6501,10 @@ impl Shell {
                 .enumerate()
                 .map(|(index, entry)| RowSnapshot {
                     name: display_name(entry),
+                    path: entry.path().display().to_string(),
+                    thumb: self
+                        .thumb_of(entry.path(), Stamp::new(entry.size(), entry.modified()))
+                        .map(|thumb| thumb.label()),
                     size: if entry.is_dir() {
                         match self.measured.get(entry.path()) {
                             Some(bytes) => human_size(*bytes),
@@ -5695,6 +6629,82 @@ impl Shell {
             ),
             None => "null".to_string(),
         };
+        let quick = match (&self.quick.view, &self.quick.error) {
+            (Some(view), _) => format!(
+                "{{\"on\":true,\"path\":\"{}\",\"kind\":\"{}\",\"note\":\"{}\",\"lines\":[{}]}}",
+                escape(&view.path.display().to_string()),
+                view.kind,
+                escape(&view.note),
+                view.lines
+                    .iter()
+                    .map(|line| format!("\"{}\"", escape(line)))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            (None, Some(error)) => format!(
+                "{{\"on\":{},\"path\":{},\"kind\":\"error\",\"note\":\"{}\",\"lines\":[]}}",
+                self.quick.on,
+                match &self.quick.requested {
+                    Some(path) => format!("\"{}\"", escape(&path.display().to_string())),
+                    None => "null".to_string(),
+                },
+                escape(error)
+            ),
+            (None, None) => format!(
+                "{{\"on\":{},\"path\":{},\"kind\":null,\"note\":\"\",\"lines\":[]}}",
+                self.quick.on,
+                match &self.quick.requested {
+                    Some(path) => format!("\"{}\"", escape(&path.display().to_string())),
+                    None => "null".to_string(),
+                }
+            ),
+        };
+        let thumbs = format!(
+            "{{\"mode\":\"{}\",\"left\":\"{}\",\"right\":\"{}\",\"cached\":{},\"pending\":{},\"failed\":{},\"grid\":{{\"columns\":{},\"scroll\":{},\"cursor_col\":{},\"cursor_row\":{}}},\"labels\":[{}],\"errors\":[{}]}}",
+            self.pane(self.active).view().id(),
+            self.pane(Side::Left).view().id(),
+            self.pane(Side::Right).view().id(),
+            self.thumbs.len(),
+            self.thumbs_pending.len(),
+            self.thumbs_failed.len(),
+            self.pane(self.active).grid_columns(),
+            self.pane(self.active).scroll(),
+            tn_core::grid::column_of(self.pane(self.active).cursor(), self.pane(self.active).grid_columns().max(1)),
+            tn_core::grid::row_of(self.pane(self.active).cursor(), self.pane(self.active).grid_columns().max(1)),
+            self.thumbs_labels()
+                .iter()
+                .take(8)
+                .map(|(path, label)| format!(
+                    "{{\"path\":\"{}\",\"label\":\"{}\"}}",
+                    escape(path),
+                    escape(label)
+                ))
+                .collect::<Vec<_>>()
+                .join(","),
+            self.thumbs_failures()
+                .iter()
+                .take(8)
+                .map(|(path, why)| format!(
+                    "{{\"path\":\"{}\",\"error\":\"{}\"}}",
+                    escape(path),
+                    escape(why)
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        // Системный буфер отдельным блоком: `clipboard` — это файловые операции,
+        // и смешивать их в одном JSON значило бы обещать не то.
+        let system = format!(
+            "{{\"clipboard\":{},\"terminal\":{}}}",
+            match &self.last_clipboard {
+                Some(text) => format!("\"{}\"", escape(text)),
+                None => "null".to_string(),
+            },
+            match &self.terminal_program {
+                Some(program) => format!("\"{}\"", escape(program)),
+                None => "null".to_string(),
+            }
+        );
         let clipboard = match &self.clipboard {
             Some(clip) => format!(
                 "{{\"mode\":\"{}\",\"count\":{}}}",
@@ -5748,7 +6758,7 @@ impl Shell {
         );
         let viewer_state = match &self.viewer {
             Some(viewer) => format!(
-                "{{\"path\":\"{}\",\"lines\":{},\"scroll\":{},\"bytes\":{},\"binary\":{},\"truncated\":{},\"encoding\":\"{}\",\"line_ending\":\"{}\",\"query\":\"{}\",\"matches\":{},\"current\":{},\"hit\":{},\"ansi\":{},\"has_ansi\":{},\"external_change\":{}}}",
+                "{{\"path\":\"{}\",\"lines\":{},\"scroll\":{},\"bytes\":{},\"binary\":{},\"truncated\":{},\"encoding\":\"{}\",\"line_ending\":\"{}\",\"query\":\"{}\",\"matches\":{},\"current\":{},\"hit\":{},\"ansi\":{},\"has_ansi\":{},\"external_change\":{},\"image\":{}}}",
                 escape(&viewer.path().display().to_string()),
                 viewer.line_count(),
                 viewer.scroll(),
@@ -5769,7 +6779,11 @@ impl Shell {
                 },
                 viewer.ansi(),
                 viewer.has_ansi(),
-                viewer.external_change
+                viewer.external_change,
+                match viewer.image_info() {
+                    Some(info) => format!("\"{}\"", info.label()),
+                    None => "null".to_string(),
+                }
             ),
             None => "null".to_string(),
         };
@@ -5819,6 +6833,29 @@ impl Shell {
             }
             None => "null".to_string(),
         };
+        let search_state = match &self.search.report {
+            Some(report) => format!(
+                "{{\"running\":{},\"root\":\"{}\",\"mask\":\"{}\",\"content\":\"{}\",\"subdirs\":{},\"hits\":{},\"scanned\":{},\"truncated\":{},\"cancelled\":{},\"failed\":{}}}",
+                self.search.job.is_some(),
+                escape(&self.search.root.display().to_string()),
+                escape(&self.search.mask),
+                escape(&self.search.content),
+                self.search.subdirs,
+                report.hits.len(),
+                report.scanned,
+                report.truncated,
+                report.cancelled,
+                report.failed.len()
+            ),
+            None => format!(
+                "{{\"running\":{},\"root\":\"{}\",\"mask\":\"{}\",\"content\":\"{}\",\"subdirs\":{},\"hits\":0,\"scanned\":0,\"truncated\":false,\"cancelled\":false,\"failed\":0}}",
+                self.search.job.is_some(),
+                escape(&self.search.root.display().to_string()),
+                escape(&self.search.mask),
+                escape(&self.search.content),
+                self.search.subdirs
+            ),
+        };
         let open_ids: Vec<String> = self.jobs.open_ids().iter().map(u64::to_string).collect();
         let jobs = format!(
             "{{\"open\":{},\"queued\":{},\"done\":{},\"paused\":{},\"open_ids\":[{}],\"current\":{}}}",
@@ -5830,7 +6867,7 @@ impl Shell {
             current
         );
         format!(
-            "{{\"active\":\"{}\",\"left\":{},\"right\":{},\"dialog\":{},\"menu\":{},\"palette\":{},\"keys\":{},\"clipboard\":{},\"last_op\":{},\"undo\":{},\"jobs\":{},\"viewer\":{},\"editor\":{},\"keys_config\":\"{}\",\"keys_note\":{},\"layout\":{{\"stacked\":{},\"hide_inactive\":{},\"equal\":{}}},\"sync\":{},\"watching\":{},\"excludes\":{},\"branch_selected\":{},\"favorites\":{},\"command_line\":{{\"text\":\"{}\",\"history\":{},\"output\":{}}},\"stats\":{{\"scans\":{},\"navigations\":{},\"entries\":{},\"errors\":{},\"stale\":{}}}}}",
+            "{{\"active\":\"{}\",\"left\":{},\"right\":{},\"dialog\":{},\"menu\":{},\"palette\":{},\"keys\":{},\"clipboard\":{},\"system\":{},\"thumbs\":{},\"quick\":{},\"last_op\":{},\"undo\":{},\"jobs\":{},\"viewer\":{},\"editor\":{},\"search\":{},\"keys_config\":\"{}\",\"keys_note\":{},\"layout\":{{\"stacked\":{},\"hide_inactive\":{},\"equal\":{}}},\"sync\":{},\"watching\":{},\"excludes\":{},\"branch_selected\":{},\"favorites\":{},\"command_line\":{{\"text\":\"{}\",\"history\":{},\"output\":{}}},\"stats\":{{\"scans\":{},\"navigations\":{},\"entries\":{},\"errors\":{},\"stale\":{}}}}}",
             self.active.id(),
             pane_json(self.left.active(), &self.left, self.active == Side::Left, self.branch[0]),
             pane_json(self.right.active(), &self.right, self.active == Side::Right, self.branch[1]),
@@ -5839,11 +6876,15 @@ impl Shell {
             palette_state,
             keys_state,
             clipboard,
+            system,
+            thumbs,
+            quick,
             last_op,
             undo,
             jobs,
             viewer_state,
             editor_state,
+            search_state,
             escape(&self.keys_path.display().to_string()),
             match &self.keys_note {
                 Some(note) => format!("\"{}\"", escape(note)),
@@ -6086,6 +7127,7 @@ fn dialog_kind_id(kind: DialogKind) -> &'static str {
         DialogKind::Pick => "pick",
         DialogKind::Path => "path",
         DialogKind::Attributes => "attributes",
+        DialogKind::Search => "search",
         DialogKind::MassRename => "mass-rename",
     }
 }
@@ -6104,6 +7146,26 @@ fn menu_items(section: usize) -> Vec<MenuItem> {
             _ => None,
         })
         .collect()
+}
+
+/// Клавиша-цифра `1`…`9` (не `0`: нулевой строки нет).
+fn is_digit_key(text: &str) -> bool {
+    digit_of(text).is_some()
+}
+
+fn digit_of(text: &str) -> Option<usize> {
+    match text {
+        "1" => Some(1),
+        "2" => Some(2),
+        "3" => Some(3),
+        "4" => Some(4),
+        "5" => Some(5),
+        "6" => Some(6),
+        "7" => Some(7),
+        "8" => Some(8),
+        "9" => Some(9),
+        _ => None,
+    }
 }
 
 fn wrap(value: isize, count: isize) -> usize {
@@ -7847,6 +8909,46 @@ mod tests {
     }
 
     #[test]
+    fn alt_mnemonics_open_the_named_section_not_the_numbered_one() {
+        // Мнемоника — про имя раздела: разделы переставлялись (round 53–56), и
+        // клавиша не должна открывать «то, что теперь на этом месте».
+        let dir = work_dir("mnemonics");
+        std::fs::write(dir.join("a.txt"), b"x").expect("файл");
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+
+        let expected = [
+            (Command::MenuFiles, "files"),
+            (Command::MenuMark, "mark"),
+            (Command::MenuGo, "go"),
+            (Command::MenuShow, "show"),
+            (Command::MenuTabs, "tabs"),
+            (Command::MenuConfig, "tools"),
+            (Command::MenuTools, "tools_menu"),
+            (Command::MenuOwn, "own"),
+            (Command::MenuHelp, "help"),
+        ];
+        for (command, id) in expected {
+            assert!(matches!(shell.dispatch(command), Outcome::Done), "{command:?}");
+            let state = shell.menu().expect("меню открыто");
+            assert_eq!(
+                menu::SECTIONS[state.section].id,
+                id,
+                "{command:?} открыл не тот раздел"
+            );
+            // Мнемоника открывает меню с первого пункта — как `F9`.
+            assert_eq!(state.item, 0, "{command:?}");
+            shell.menu_close();
+        }
+
+        // Неизвестное имя — ошибка, а не «открыл первое, что нашлось».
+        assert!(matches!(
+            shell.menu_open_section("nosuch"),
+            Outcome::Error(ref code) if code.starts_with("no-section")
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_shortcut_lands_in_the_other_pane() {
         // «Создать ярлык…»: файл под курсором левой панели, ярлык — в каталоге
         // правой (в TC ярлык появляется у цели, когда панели смотрят в одно место).
@@ -8247,4 +9349,617 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // ---- Поиск файлов `Alt+F7` ------------------------------------------
+
+    fn search_shell(name: &str) -> (Shell, PathBuf) {
+        let dir = work_dir(name);
+        std::fs::create_dir_all(dir.join("sub/deep")).expect("каталог");
+        std::fs::write(dir.join("a.rs"), "fn main() {}\n").expect("файл");
+        std::fs::write(dir.join("c.txt"), "one\n// needle here\n").expect("файл");
+        std::fs::write(dir.join("sub/b.rs"), "").expect("файл");
+        std::fs::write(dir.join("sub/deep/y.txt"), "needle\n").expect("файл");
+        let mut shell = Shell::new(&dir).expect("оболочка");
+        shell.settle_scans();
+        (shell, dir)
+    }
+
+    #[test]
+    fn search_by_mask_finds_subdirs_and_enter_jumps_to_file() {
+        let (mut shell, dir) = search_shell("search-mask");
+        assert!(matches!(
+            shell.search_start("*.rs;*.toml", "", true),
+            Outcome::Done
+        ));
+        shell.wait_jobs(std::time::Duration::from_secs(30));
+        assert_eq!(
+            shell.search_state().report.as_ref().map(|r| r.count()),
+            Some(2),
+            "маска видит и подкаталог: a.rs и sub/b.rs"
+        );
+        // Список попаданий — диалог `Pick`; Enter уводит к файлу в его каталог.
+        let items = shell
+            .dialog()
+            .map(|dialog| dialog.pick_items().to_vec())
+            .unwrap_or_default();
+        let index = items
+            .iter()
+            .position(|item| item.ends_with("sub/b.rs"))
+            .expect("попадание в подкаталоге есть в списке");
+        for _ in 0..index {
+            shell.dialog_pick_step(1);
+        }
+        assert!(matches!(shell.dialog_choose(Choice::Ok), Outcome::Done));
+        assert_eq!(shell.pane(Side::Left).location(), dir.join("sub"));
+        assert_eq!(
+            shell.pane(Side::Left).rows()[shell.pane(Side::Left).cursor()]
+                .path(),
+            dir.join("sub/b.rs"),
+            "курсор встал на найденный файл"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_shallow_stays_in_current_folder() {
+        let (mut shell, dir) = search_shell("search-shallow");
+        assert!(matches!(
+            shell.search_start("*.rs", "", false),
+            Outcome::Done
+        ));
+        shell.wait_jobs(std::time::Duration::from_secs(30));
+        assert_eq!(
+            shell.search_state().report.as_ref().map(|r| r.count()),
+            Some(1),
+            "без подкаталогов только a.rs"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_content_reports_line_and_text() {
+        let (mut shell, dir) = search_shell("search-content");
+        assert!(matches!(shell.search_start("", "needle", true), Outcome::Done));
+        shell.wait_jobs(std::time::Duration::from_secs(30));
+        let report = shell.search_state().report.clone().expect("отчёт");
+        assert_eq!(report.count(), 2, "c.txt и sub/deep/y.txt");
+        let hit = report
+            .hits
+            .iter()
+            .find(|hit| hit.path.ends_with("c.txt"))
+            .expect("c.txt");
+        assert_eq!(hit.line, Some(2), "номер строки считается с единицы");
+        assert!(hit.line_text().contains(":2: // needle here"), "{}", hit.line_text());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_cancel_reports_cancelled_and_keeps_pane() {
+        let (mut shell, dir) = search_shell("search-cancel");
+        let before = shell.pane(Side::Left).cursor();
+        // Пауза очереди делает тест детерминированным: задача ждёт, а не бежит.
+        shell.pause_jobs();
+        assert!(matches!(shell.search_start("*.rs", "", true), Outcome::Done));
+        let _ = shell.search_cancel();
+        shell.resume_jobs();
+        shell.wait_jobs(std::time::Duration::from_secs(30));
+        let report = shell.search_state().report.clone().expect("отчёт");
+        assert!(report.cancelled, "отмена видна в отчёте");
+        assert_eq!(
+            shell.pane(Side::Left).cursor(),
+            before,
+            "панель до Enter не меняется"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_form_opens_with_three_fields() {
+        let (mut shell, dir) = search_shell("search-form");
+        assert!(matches!(shell.search_open(), Outcome::Question(_)));
+        let dialog = shell.dialog().expect("форма");
+        assert_eq!(dialog.kind, tn_core::dialog::DialogKind::Search);
+        assert_eq!(
+            dialog.field_labels(),
+            tn_core::dialog::SEARCH_FIELD_LABELS,
+            "маска, содержимое, подкаталоги"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- Системный буфер обмена (`Инструменты`, десять пунктов TC) --------
+
+    fn clipboard_shell(name: &str) -> (Shell, PathBuf) {
+        let dir = work_dir(name);
+        std::fs::create_dir_all(dir.join("other")).expect("каталог второй панели");
+        std::fs::write(dir.join("a.txt"), "a\n").expect("файл");
+        std::fs::write(dir.join("b.txt"), "b\n").expect("файл");
+        let shell = Shell::new_at(&dir, &dir.join("other"))
+            .expect("оболочка")
+            .with_clipboard(Box::new(tn_core::clipboard::MemoryClipboard::new()));
+        let mut shell = shell;
+        shell.settle_scans();
+        (shell, dir)
+    }
+
+    #[test]
+    fn clipboard_without_implementation_refuses_instead_of_staying_silent() {
+        // Приёмка карточки: без системного буфера — `no-clipboard`, а не тишина.
+        let dir = work_dir("clipboard-null");
+        std::fs::write(dir.join("a.txt"), "a").expect("файл");
+        let mut shell = Shell::new(&dir).expect("оболочка");
+        shell.settle_scans();
+        shell.pane_mut(Side::Left).set_cursor_to_path(&dir.join("a.txt"));
+        assert_eq!(
+            shell.dispatch(Command::ClipboardNames),
+            Outcome::Error("no-clipboard".to_string())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clipboard_names_paths_and_unc_copy_selected_rows() {
+        let (mut shell, dir) = clipboard_shell("clipboard-names");
+        shell.pane_mut(Side::Left).set_cursor_to_path(&dir.join("a.txt"));
+        assert!(matches!(
+            shell.dispatch(Command::ClipboardNames),
+            Outcome::Done
+        ));
+        assert_eq!(shell.last_clipboard(), Some("a.txt"));
+
+        // Отметки главнее курсора: две строки — две строки текста.
+        shell.pane_mut(Side::Left).toggle_mark_path(&dir.join("a.txt"));
+        shell.pane_mut(Side::Left).toggle_mark_path(&dir.join("b.txt"));
+        assert!(matches!(
+            shell.dispatch(Command::ClipboardNamesPaths),
+            Outcome::Done
+        ));
+        let text = shell.last_clipboard().unwrap_or_default().to_string();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(lines[0].ends_with("a.txt") && lines[0].starts_with(&dir.display().to_string()));
+
+        // UNC — тот же путь; на Windows с префиксом `\\?\`.
+        assert!(matches!(
+            shell.dispatch(Command::ClipboardNamesUnc),
+            Outcome::Done
+        ));
+        let unc = shell.last_clipboard().unwrap_or_default().to_string();
+        assert!(unc.contains("a.txt"), "{unc}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clipboard_target_path_is_the_second_pane() {
+        // Приёмка карточки: «путь получателя» — каталог **второй** панели.
+        let (mut shell, dir) = clipboard_shell("clipboard-target");
+        assert!(matches!(
+            shell.dispatch(Command::ClipboardTargetPath),
+            Outcome::Done
+        ));
+        assert_eq!(
+            shell.last_clipboard(),
+            Some(dir.join("other").display().to_string().as_str()),
+            "получатель — вторая панель, не активная"
+        );
+        assert!(matches!(
+            shell.dispatch(Command::ClipboardSourcePath),
+            Outcome::Done
+        ));
+        assert_eq!(
+            shell.last_clipboard(),
+            Some(dir.display().to_string().as_str())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn columns_copy_has_name_size_and_date_separated_by_tabs() {
+        let (mut shell, dir) = clipboard_shell("columns-copy");
+        shell.pane_mut(Side::Left).set_cursor_to_path(&dir.join("a.txt"));
+        assert!(matches!(
+            shell.dispatch(Command::ColumnsCopy),
+            Outcome::Done
+        ));
+        let text = shell.last_clipboard().unwrap_or_default().to_string();
+        assert_eq!(text.split('\t').count(), 3, "три колонки: {text}");
+        assert!(text.starts_with("a.txt\t"), "{text}");
+
+        // Полные пути: первая колонка — путь, а не имя.
+        assert!(matches!(
+            shell.dispatch(Command::ColumnsCopyPaths),
+            Outcome::Done
+        ));
+        let text = shell.last_clipboard().unwrap_or_default().to_string();
+        assert!(text.starts_with(&dir.display().to_string()), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn columns_save_ansi_writes_crlf_and_ascii_only() {
+        // Приёмка карточки: ANSI-файл — `\r\n` и байтов >127 нет.
+        let (mut shell, dir) = clipboard_shell("columns-ansi");
+        std::fs::write(dir.join("файл.txt"), "x").expect("файл с не-ASCII именем");
+        // Перечитать панель: новый файл появился уже после первого чтения.
+        shell.refresh_both();
+        shell.settle_scans();
+        shell
+            .pane_mut(Side::Left)
+            .set_cursor_to_path(&dir.join("файл.txt"));
+        assert!(matches!(
+            shell.dispatch(Command::ColumnsSaveAnsi),
+            Outcome::Done
+        ));
+        let bytes = std::fs::read(dir.join(COLUMNS_FILE_ANSI)).expect("файл колонок");
+        assert!(bytes.iter().all(|byte| *byte <= 127), "только ASCII");
+        assert_eq!(bytes.iter().filter(|byte| **byte == b'\r').count(), 1);
+        let text = String::from_utf8(bytes).expect("ascii — валидный UTF-8");
+        assert!(text.contains("????.txt"), "не-ASCII заменён: {text}");
+        assert!(text.ends_with("\r\n"), "перевод строки `\\r\\n`: {text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- Эскизы и быстрый просмотр `Ctrl+Q` -----------------------------
+
+    fn picture(path: &Path) {
+        let mut image = image::RgbImage::new(40, 20);
+        for (x, _y, pixel) in image.enumerate_pixels_mut() {
+            *pixel = image::Rgb([(x % 256) as u8, 90, 200]);
+        }
+        image.save_with_format(path, image::ImageFormat::Png).expect("png");
+    }
+
+    fn media_shell(name: &str) -> (Shell, PathBuf) {
+        let dir = work_dir(name);
+        picture(&dir.join("wide.png"));
+        picture(&dir.join("tall.png"));
+        std::fs::write(dir.join("note.txt"), "первая строка\nвторая строка\n").expect("файл");
+        let mut shell = Shell::new(&dir).expect("оболочка");
+        shell.settle_scans();
+        (shell, dir)
+    }
+
+    #[test]
+    fn thumbnails_view_loads_real_miniatures_and_names_refusals() {
+        // `Ctrl+Shift+F1`: миниатюры считает поток задач, отказ виден в `state`.
+        let (mut shell, dir) = media_shell("thumbs-view");
+        assert!(matches!(
+            shell.dispatch(Command::ViewThumbnails),
+            Outcome::Done
+        ));
+        assert_eq!(
+            shell.pane(Side::Left).view().id(),
+            "thumbnails",
+            "режим вида панели"
+        );
+        shell.wait_jobs(std::time::Duration::from_secs(30));
+        let labels = shell.thumbs_labels();
+        let names: Vec<&str> = labels.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(labels.len(), 2, "две картинки: {labels:?}");
+        assert!(names.iter().any(|path| path.ends_with("wide.png")));
+        assert!(labels[0].1.starts_with("PNG 40×20"), "{}", labels[0].1);
+        let failed = shell.thumbs_failures();
+        assert_eq!(failed.len(), 1, "текст — не картинка: {failed:?}");
+        assert!(
+            failed[0].0.ends_with("note.txt") && failed[0].1 == "unsupported",
+            "{failed:?}"
+        );
+        // Повторное нажатие возвращает подробный вид.
+        assert!(matches!(
+            shell.dispatch(Command::ViewThumbnails),
+            Outcome::Done
+        ));
+        assert_eq!(shell.pane(Side::Left).view().id(), "detailed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thumbnails_refresh_re_reads_selected_rows() {
+        let (mut shell, dir) = media_shell("thumbs-refresh");
+        shell.dispatch(Command::ViewThumbnails);
+        shell.wait_jobs(std::time::Duration::from_secs(30));
+        assert_eq!(shell.thumbs_labels().len(), 2);
+        // «Обновить выбранные эскизы»: кэш отмеченных забыт и заказан заново.
+        shell.pane_mut(Side::Left).toggle_mark_path(&dir.join("wide.png"));
+        assert!(matches!(
+            shell.dispatch(Command::ThumbsRefresh),
+            Outcome::Done
+        ));
+        shell.wait_jobs(std::time::Duration::from_secs(30));
+        assert_eq!(shell.thumbs_labels().len(), 2, "миниатюра вернулась в кэш");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quick_view_shows_text_and_follows_the_cursor() {
+        let (mut shell, dir) = media_shell("quick-text");
+        shell
+            .pane_mut(Side::Left)
+            .set_cursor_to_path(&dir.join("note.txt"));
+        assert!(matches!(shell.dispatch(Command::QuickView), Outcome::Done));
+        assert!(shell.quick_is_on());
+        shell.wait_jobs(std::time::Duration::from_secs(30));
+        let view = shell.quick_view().expect("содержимое").clone();
+        assert_eq!(view.kind, "text");
+        assert_eq!(view.lines[0], "первая строка");
+
+        // Курсор сдвинулся — просмотр идёт за ним.
+        shell
+            .pane_mut(Side::Left)
+            .set_cursor_to_path(&dir.join("wide.png"));
+        shell.settle_scans();
+        shell.wait_jobs(std::time::Duration::from_secs(30));
+        let view = shell.quick_view().expect("содержимое").clone();
+        assert_eq!(view.kind, "image", "картинка — карточкой");
+        assert!(view.note.starts_with("PNG 40×20"), "{}", view.note);
+
+        // `Ctrl+Q` второй раз — просмотр закрыт и ничего не держит.
+        assert!(matches!(shell.dispatch(Command::QuickView), Outcome::Done));
+        assert!(!shell.quick_is_on());
+        assert!(shell.quick_view().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quick_view_of_a_binary_file_is_hex_not_a_refusal() {
+        let dir = work_dir("quick-hex");
+        let path = dir.join("data.bin");
+        std::fs::write(&path, [0u8, 1, 2, b'A']).expect("файл");
+        let mut shell = Shell::new(&dir).expect("оболочка");
+        shell.settle_scans();
+        shell.pane_mut(Side::Left).set_cursor_to_path(&path);
+        shell.quick_set(true);
+        shell.wait_jobs(std::time::Duration::from_secs(30));
+        let view = shell.quick_view().expect("содержимое").clone();
+        assert_eq!(view.kind, "hex");
+        assert!(view.lines[0].contains("00 01 02 41"), "{}", view.lines[0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn grid_columns_make_rows_and_move_the_cursor_by_rows() {
+        // Сетка: `↓` идёт на ряд, а не на файл; `→` — на соседнюю ячейку.
+        let dir = work_dir("grid-rows");
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"] {
+            std::fs::write(dir.join(name), name).expect("файл");
+        }
+        let mut shell = Shell::new(&dir).expect("оболочка");
+        shell.settle_scans();
+        shell.dispatch(Command::ViewThumbnails);
+        assert!(matches!(shell.set_grid_columns(3), Outcome::Done));
+        assert_eq!(shell.pane(Side::Left).grid_columns(), 3);
+        // Имя столбца и строки в `state` — то же, что видит человек.
+        let state = shell.state_json();
+        assert!(state.contains("\"grid\":{\"columns\":3"), "{state}");
+
+        shell.pane_mut(Side::Left).set_cursor(0);
+        assert!(matches!(shell.dispatch(Command::CursorDown), Outcome::Done));
+        assert_eq!(shell.pane(Side::Left).cursor(), 3, "через ряд: тот же столбец");
+        assert!(matches!(shell.dispatch(Command::CursorRight), Outcome::Done));
+        assert_eq!(shell.pane(Side::Left).cursor(), 4, "соседняя ячейка");
+
+        // Сетка знаками: по три клетки в строке, курсор — `>`.
+        let lines = shell.grid_text(Side::Left);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains("[..] [a.txt] [b.txt]"), "{:?}", lines[0]);
+        assert!(lines[1].contains(">[d.txt]"), "{:?}", lines[1]);
+
+        // Одна колонка снова список: `↓` — на файл вниз.
+        shell.set_grid_columns(1);
+        assert_eq!(shell.pane(Side::Left).cursor(), 4);
+        shell.dispatch(Command::CursorDown);
+        assert_eq!(shell.pane(Side::Left).cursor(), 5, "список: шаг 1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grid_wheel_scrolls_whole_rows_and_the_cursor_follows() {
+        let dir = work_dir("grid-wheel");
+        for index in 0..12 {
+            std::fs::write(dir.join(format!("f{index:02}.txt")), "x").expect("файл");
+        }
+        let mut shell = Shell::new(&dir).expect("оболочка");
+        shell.settle_scans();
+        shell.dispatch(Command::ViewThumbnails);
+        shell.set_grid_columns(4);
+        shell.set_window_rows(2);
+        shell.ensure_visible_all();
+        // Одно «колесо вниз» в сетке — ряд: прокрутка кратна колонкам.
+        assert!(matches!(shell.scroll(1), Outcome::Done));
+        let scroll = shell.pane(Side::Left).scroll();
+        assert_eq!(scroll, 4, "ряд из четырёх ячеек");
+        assert_eq!(shell.pane(Side::Left).cursor(), 4, "курсор подтянулся");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn history_menu_thins_the_list_and_keeps_the_journal_whole() {
+        // `Alt+↓` — список мест, `Alt+Shift+↓` — журнал без прореживания.
+        let dir = work_dir("history-menu");
+        let inner = dir.join("inner");
+        std::fs::create_dir_all(inner.join("deep")).expect("каталоги");
+        let sibling = dir.join("sibling");
+        std::fs::create_dir_all(&sibling).expect("сосед");
+        let mut shell = Shell::new(&dir).expect("оболочка");
+        shell.settle_scans();
+        shell.navigate(Side::Left, &inner);
+        shell.settle_scans();
+        shell.navigate(Side::Left, &inner.join("deep"));
+        shell.settle_scans();
+        // Соседний каталог: предок внутри него не лежит, поэтому в коротком
+        // списке он остаётся — иначе список схлопнулся бы до одной строки.
+        shell.navigate(Side::Left, &sibling);
+        shell.settle_scans();
+
+        let short = shell.history_items(false);
+        assert_eq!(short[0], format!("* {}", sibling.display()), "{short:?}");
+        assert_eq!(short.len(), 2, "сосед и глубокий каталог: {short:?}");
+        // Родитель в коротком списке не нужен: мы уже внутри него.
+        assert!(
+            !short.iter().any(|item| item.ends_with(&format!("{}", inner.display()))),
+            "предок выброшен из короткого списка: {short:?}"
+        );
+
+        let full = shell.history_items(true);
+        assert!(full.len() > short.len(), "журнал целиком длиннее: {full:?}");
+        assert!(
+            full.iter().any(|item| item.ends_with(&format!("{}", inner.display()))),
+            "в журнале предок остался: {full:?}"
+        );
+
+        // Цифра в списке — сразу переход на эту строку, как в TC.
+        assert!(matches!(
+            shell.dispatch(Command::HistoryList),
+            Outcome::Question(_)
+        ));
+        let items = shell.dialog().expect("список").pick_items().to_vec();
+        assert!(items.len() >= 2, "{items:?}");
+        let target = items[1].clone();
+        let target = target.strip_prefix("* ").unwrap_or(target.as_str()).to_string();
+        assert!(matches!(shell.dialog_pick_number("2"), Outcome::Done));
+        assert!(shell.dialog().is_none(), "выбор цифрой закрывает список");
+        assert_eq!(
+            shell.pane(Side::Left).location().display().to_string(),
+            target,
+            "ушли на строку 2"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_list_is_empty_off_the_record() {
+        // Свежая панель: в истории только она сама, меню показывает одну строку.
+        let dir = work_dir("history-one");
+        let mut shell = Shell::new(&dir).expect("оболочка");
+        shell.settle_scans();
+        let items = shell.history_items(false);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert!(items[0].starts_with("* "), "текущий каталог помечен: {items:?}");
+    }
+
+    #[test]
+    fn a_picture_in_the_viewer_is_a_card_not_a_hex_dump() {
+        // `F3` на картинке: заголовок с форматом, карточка, и никакого hex.
+        let dir = work_dir("viewer-image");
+        let path = dir.join("pic.png");
+        picture(&path);
+        let mut shell = Shell::new(&dir).expect("оболочка");
+        shell.settle_scans();
+        assert!(matches!(shell.open_view_path(&path), Outcome::Done));
+        let viewer = shell.viewer().expect("просмотр");
+        assert!(viewer.is_image());
+        assert_eq!(viewer.line_count(), 6, "строки карточки, а не hex по размеру");
+        let rows = shell.viewer_rows();
+        assert_eq!(rows.len(), 6, "{rows:?}");
+        assert!(rows[0].text.contains("PNG"), "{}", rows[0].text);
+        assert!(
+            rows.iter().any(|row| row.text.contains("окно рисует файл")),
+            "{rows:?}"
+        );
+        let screen = shell.render_viewer();
+        assert!(screen.contains("-- картинка: показана в окне"), "{screen}");
+        let state = shell.state_json();
+        assert!(state.contains("\"image\":\"PNG 40×20\""), "{state}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_busy_file_is_checked_before_the_operation_starts() {
+        // На Unix занятости не видно — проверка молчит и не мешает операции;
+        // на Windows она отказывает до первого изменения (`FS-SAFETY.md` §6).
+        let dir = work_dir("busy");
+        let source = dir.join("note.txt");
+        std::fs::write(&source, "x").expect("файл");
+        let target = dir.join("dest");
+        std::fs::create_dir_all(&target).expect("каталог");
+        assert_eq!(tn_fs::busy_note(&source), None);
+        assert!(tn_fs::ops::refuse_busy(std::slice::from_ref(&source)).is_ok());
+        let report = tn_fs::ops::copy(
+            std::slice::from_ref(&source),
+            &target,
+            tn_fs::ConflictPolicy::Ask,
+            &tn_fs::CancelToken::new(),
+        )
+        .expect("копия");
+        assert_eq!(report.files, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn alt_f2_moves_the_right_pane_and_leaves_the_left_alone() {
+        // `Alt+F1`/`Alt+F2` выбирают диск для своей панели, а не для активной.
+        let dir = work_dir("drives-side");
+        let left = dir.join("left");
+        let right = dir.join("right");
+        let other = dir.join("other");
+        for path in [&left, &right, &other] {
+            std::fs::create_dir_all(path).expect("каталог");
+        }
+        let mut shell = Shell::new(&left).expect("оболочка");
+        shell.settle_scans();
+        shell.navigate(Side::Right, &right);
+        shell.settle_scans();
+        assert_eq!(shell.active(), Side::Left, "активна левая панель");
+
+        let items = vec![other.display().to_string()];
+        assert!(matches!(
+            shell.open_pick_for(Side::Right, "Выбор диска", items),
+            Outcome::Question(_)
+        ));
+        assert!(matches!(shell.dialog_accept(), Outcome::Done));
+        assert_eq!(
+            shell.pane(Side::Right).location(),
+            other.as_path(),
+            "правая панель ушла на выбранный путь"
+        );
+        assert_eq!(
+            shell.pane(Side::Left).location(),
+            left.as_path(),
+            "левая панель не двинулась"
+        );
+        assert_eq!(shell.active(), Side::Left, "активная панель не сменилась");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_drive_list_marks_the_current_drive() {
+        // Текущий диск помечен `* `: иначе список одинаков для обеих панелей.
+        let dir = work_dir("drives-mark");
+        let mut shell = Shell::new(&dir).expect("оболочка");
+        shell.settle_scans();
+        let drives = Shell::drives();
+        assert!(!drives.is_empty());
+        let outcome = shell.open_drives(Side::Left);
+        assert!(matches!(outcome, Outcome::Question(_)), "{outcome:?}");
+        let items = shell.dialog().expect("список").pick_items().to_vec();
+        assert_eq!(items.len(), drives.len(), "{items:?}");
+        let marked: Vec<&String> = items.iter().filter(|item| item.starts_with("* ")).collect();
+        assert_eq!(marked.len(), 1, "помечен ровно один диск: {items:?}");
+        // Подпись диска, в котором стоит панель, — та самая, что в списке.
+        let current = tn_fs::root_of(shell.pane(Side::Left).location(), &drives)
+            .map(|index| tn_fs::drive_label(&drives[index]));
+        assert_eq!(Some(marked[0].trim_start_matches("* ").to_string()), current);
+        shell.dialog_cancel();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_drive_that_disappeared_is_an_error_not_a_blank_pane() {
+        // Диск отключился между списком и выбором — честная ошибка.
+        let dir = work_dir("drives-gone");
+        let mut shell = Shell::new(&dir).expect("оболочка");
+        shell.settle_scans();
+        let ghost = dir.join("ghost");
+        let items = vec![ghost.display().to_string()];
+        assert!(matches!(
+            shell.open_pick_for(Side::Left, "Выбор диска", items),
+            Outcome::Question(_)
+        ));
+        match shell.dialog_accept() {
+            Outcome::Error(message) => assert!(message.starts_with("no-drive:"), "{message}"),
+            other => panic!("ожидалась ошибка, пришло {other:?}"),
+        }
+        assert_eq!(shell.pane(Side::Left).location(), dir.as_path());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
+
+
+

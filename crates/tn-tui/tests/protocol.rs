@@ -1629,3 +1629,33 @@ fn the_command_line_is_reachable_from_the_protocol() {
     // Строка остаётся набранной: её видно протоколом, а не только глазами.
     assert_eq!(answers[3], "ls a9.txt", "{}", answers[3]);
 }
+
+#[test]
+fn alt_mnemonics_and_the_menu_by_name_open_the_expected_section() {
+    // Alt+мнемоники меню-бара: клавиша — из карты (`keys.rs`), раздел — по имени.
+    // Проверяем оба входа: клавишу (как в окне) и `menu <id>` (как из скрипта).
+    let dir = fixture();
+    let answers = run(&["key alt-f", "state", "menu close", "key alt-h", "state", "quit"], &dir);
+    assert!(
+        answers[1].contains("\"section_id\":\"files\""),
+        "Alt+F открывает «Файлы»: {}",
+        answers[1]
+    );
+    assert!(
+        answers[4].contains("\"section_id\":\"help\""),
+        "Alt+H открывает «Справку»: {}",
+        answers[4]
+    );
+
+    let answers = run(&["menu tools_menu", "state", "quit"], &dir);
+    assert!(
+        answers[1].contains("\"section_id\":\"tools_menu\""),
+        "menu <id> открывает раздел по имени: {}",
+        answers[1]
+    );
+
+    // Неизвестное имя — честная ошибка, а не «открыл первое».
+    let answers = run(&["menu nosuch", "quit"], &dir);
+    assert!(answers[0].starts_with("error: no-section"), "{}", answers[0]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

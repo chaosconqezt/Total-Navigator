@@ -135,7 +135,8 @@ mod tests {
         let rows = screen.rows(&map);
         // Round 59: «f2» носит и `Shift+F2` («Сравнить каталоги»), поэтому строк
         // три — по-прежнему первым стоит точное совпадение клавиши.
-        assert_eq!(rows.len(), 3, "{rows:?}");
+        // Round 67: «f2» носит и `Alt+F2` («Выбрать диск правой панели») — строк четыре.
+        assert_eq!(rows.len(), 4, "{rows:?}");
         let rename = rows
             .iter()
             .find(|row| row.command == Command::Rename)
@@ -145,6 +146,9 @@ mod tests {
             rows.iter().any(|row| row.command == Command::ViewDetailed),
             "Ctrl+F2 «Подробный» тоже носит подстроку: {rows:?}"
         );
+        if !rows.iter().any(|row| row.command == Command::DrivesRight) {
+            panic!("Alt+F2 «Выбрать диск правой панели» тоже носит подстроку: {rows:?}");
+        }
 
         // Вторая клавиша (`Shift+F6`) в фильтр не входит — искать по ней нельзя,
         // и это не притворство: экран показывает основную, её же и ищет.

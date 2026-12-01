@@ -1,0 +1,239 @@
+//! Быстрый просмотр (`Ctrl+Q`): содержимое строки под курсором без `F3`.
+//!
+//! Зачем отдельно от просмотрщика: `F3` — окно, его открывают и закрывают, а
+//! быстрый просмотр живёт рядом с панелью и меняется вместе с курсором. Поэтому
+//! здесь только «первые строки» и карточка, без прокрутки, поиска и кодировок
+//! на запись: читаем, показываем, забываем.
+//!
+//! Всё, что читает файл, живёт в рабочем потоке (`tn_shell::jobs`): окно не
+//! должно замирать на сетевом диске, пока человек ведёт курсор.
+
+use std::path::{Path, PathBuf};
+
+use crate::FsError;
+
+/// Сколько строк показывает быстрый просмотр. Меньше окна панели — иначе
+/// это уже не «взгляд», а чтение.
+pub const QUICK_LINES: usize = 16;
+
+/// Сколько байт текста читаем: 64 КБ хватает на `QUICK_LINES` строк любого
+/// разумного файла и не тянет мегабайты ради шестнадцати строк.
+pub const QUICK_BYTES: u64 = 64 * 1024;
+
+/// Что показать о строке под курсором.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuickView {
+    pub path: PathBuf,
+    /// `dir`, `image`, `text`, `hex` — вид содержимого.
+    pub kind: &'static str,
+    /// Строка под заголовком: `PNG 640×480 · 12 Кб`, `UTF-8 · 320 строк`, …
+    pub note: String,
+    /// Строки для показа. У картинки и каталога — свои, без содержимого файла.
+    pub lines: Vec<String>,
+}
+
+impl QuickView {
+    /// Заголовок панели быстрого просмотра: имя файла.
+    pub fn title(&self) -> String {
+        self.path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| self.path.display().to_string())
+    }
+}
+
+/// Собрать быстрый просмотр для пути.
+///
+/// Каталог — список первых имён; картинка — карточка формата и размеров; текст —
+/// первые строки; всё остальное — hex-дамп, как в `F3` для двоичных файлов.
+pub fn quick_view(path: impl AsRef<Path>) -> Result<QuickView, FsError> {
+    let path = path.as_ref();
+    let metadata = std::fs::metadata(path).map_err(|error| FsError::from_io(&error, path))?;
+    if metadata.is_dir() {
+        return Ok(directory_view(path));
+    }
+    if let Some(info) = crate::image::image_info(path) {
+        return Ok(QuickView {
+            path: path.to_path_buf(),
+            kind: "image",
+            note: format!("{} · {}", info.label(), size_text(metadata.len())),
+            // Подсказка вместо пикселей: `Ctrl+Shift+F1` — режим эскизов.
+            lines: vec!["картинка: миниатюра — режим эскизов (Ctrl+Shift+F1)".to_string()],
+        });
+    }
+    match crate::textfile::read_text_file(path, QUICK_BYTES) {
+        Ok(file) => Ok(text_view(path, file)),
+        // Двоичный файл текстом не читается — показываем hex, а не отказ.
+        Err(FsError::NotText { .. }) => Ok(hex_view(path)),
+        Err(error) => Err(error),
+    }
+}
+
+fn directory_view(path: &Path) -> QuickView {
+    let mut names: Vec<String> = Vec::new();
+    let mut total = 0usize;
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for entry in entries.flatten() {
+            total += 1;
+            let name = entry.file_name().to_string_lossy().to_string();
+            let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+            names.push(if is_dir { format!("{name}/") } else { name });
+        }
+    }
+    names.sort();
+    names.truncate(QUICK_LINES);
+    QuickView {
+        path: path.to_path_buf(),
+        kind: "dir",
+        note: format!("каталог · записей: {total}"),
+        lines: names,
+    }
+}
+
+fn text_view(path: &Path, file: crate::textfile::TextFile) -> QuickView {
+    let lines: Vec<String> = file
+        .text
+        .lines()
+        .take(QUICK_LINES)
+        .map(str::to_string)
+        .collect();
+    let total = file.text.lines().count();
+    let more = if file.truncated || total > lines.len() {
+        format!(" · показаны первые {}", lines.len())
+    } else {
+        String::new()
+    };
+    QuickView {
+        path: path.to_path_buf(),
+        kind: "text",
+        note: format!("{} · строк {total}{more}", file.encoding.label()),
+        lines,
+    }
+}
+
+fn hex_view(path: &Path) -> QuickView {
+    let bytes = std::fs::read(path).unwrap_or_default();
+    let shown: &[u8] = &bytes[..bytes.len().min(QUICK_LINES * 16)];
+    let lines: Vec<String> = shown
+        .chunks(16)
+        .enumerate()
+        .map(|(index, chunk)| {
+            let hex: Vec<String> = chunk.iter().map(|byte| format!("{byte:02x}")).collect();
+            let text: String = chunk
+                .iter()
+                .map(|byte| {
+                    if byte.is_ascii_graphic() || *byte == b' ' {
+                        char::from(*byte)
+                    } else {
+                        '.'
+                    }
+                })
+                .collect();
+            format!("{:08x}  {:<47}  |{}|", index * 16, hex.join(" "), text)
+        })
+        .collect();
+    QuickView {
+        path: path.to_path_buf(),
+        kind: "hex",
+        note: format!("двоичный · {} байт", bytes.len()),
+        lines,
+    }
+}
+
+/// Размер для подписи: `512 Б`, `12 Кб`, `3,4 Мб` — коротко, как в панели.
+fn size_text(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    let value = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} Б")
+    } else if value < KIB * KIB {
+        format!("{} Кб", (value / KIB).round() as u64)
+    } else {
+        format!("{:.1} Мб", value / (KIB * KIB))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn work_dir(name: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("tn-quick-{}-{name}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("каталог теста");
+        dir
+    }
+
+    #[test]
+    fn text_file_shows_first_lines_and_its_encoding() {
+        let dir = work_dir("text");
+        let path = dir.join("note.txt");
+        let mut text = String::new();
+        for index in 1..=40 {
+            text.push_str(&format!("строка {index}\n"));
+        }
+        std::fs::write(&path, text).expect("файл");
+        let view = quick_view(&path).expect("просмотр");
+        assert_eq!(view.kind, "text");
+        assert_eq!(view.lines.len(), QUICK_LINES, "ровно окно просмотра");
+        assert_eq!(view.lines[0], "строка 1");
+        assert!(view.note.contains("строк 40"), "{}", view.note);
+        assert!(view.note.contains("показаны первые"), "{}", view.note);
+        assert_eq!(view.title(), "note.txt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn binary_file_is_shown_as_hex_instead_of_refused() {
+        let dir = work_dir("binary");
+        let path = dir.join("data.bin");
+        std::fs::write(&path, [0u8, 1, 2, 3, b'A', b'B', 255, 0, 9]).expect("файл");
+        let view = quick_view(&path).expect("просмотр");
+        assert_eq!(view.kind, "hex");
+        assert!(view.lines[0].starts_with("00000000  00 01 02 03"), "{}", view.lines[0]);
+        assert!(view.lines[0].contains("|....AB...|"), "{}", view.lines[0]);
+        assert!(view.note.contains("9 байт"), "{}", view.note);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn directory_lists_names_and_says_how_many() {
+        let dir = work_dir("dir");
+        std::fs::create_dir_all(dir.join("sub")).expect("каталог");
+        std::fs::write(dir.join("a.txt"), "a").expect("файл");
+        let view = quick_view(&dir).expect("просмотр");
+        assert_eq!(view.kind, "dir");
+        assert_eq!(view.lines, vec!["a.txt".to_string(), "sub/".to_string()]);
+        assert!(view.note.contains("записей: 2"), "{}", view.note);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_is_a_card_with_format_and_size() {
+        let dir = work_dir("image");
+        let path = dir.join("wide.png");
+        // Минимальный PNG: сигнатуры достаточно, декодер здесь не нужен.
+        let mut header = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec();
+        header.extend_from_slice(&200u32.to_be_bytes());
+        header.extend_from_slice(&100u32.to_be_bytes());
+        header.extend_from_slice(&[8, 2, 0, 0, 0]);
+        std::fs::write(&path, &header).expect("файл");
+        let view = quick_view(&path).expect("просмотр");
+        assert_eq!(view.kind, "image");
+        assert!(view.note.starts_with("PNG 200×100"), "{}", view.note);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_file_is_an_error_with_a_code() {
+        let dir = work_dir("missing");
+        match quick_view(dir.join("нет.txt")) {
+            Err(error) => assert_eq!(error.code(), "not-found"),
+            Ok(view) => panic!("файла нет, а просмотр есть: {view:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

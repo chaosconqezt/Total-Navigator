@@ -7,6 +7,13 @@
 /// Поля формы массового переименования: подписи в порядке ввода.
 pub const RENAME_FIELD_LABELS: [&str; 5] = ["Префикс", "Суффикс", "Найти", "Заменить", "Счётчик"];
 
+/// Поля формы поиска файлов (`Alt+F7`): маска, текст в содержимом, подкаталоги.
+pub const SEARCH_FIELD_LABELS: [&str; 3] = [
+    "Маска (*.rs;*.toml)",
+    "Текст в содержимом (пусто — только по маске)",
+    "С подкаталогами (да/нет)",
+];
+
 /// Что делает диалог имени.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NameAction {
@@ -56,6 +63,9 @@ pub enum DialogKind {
     Split,
     /// Права доступа: одно поле — `rwxr-xr-x` или `755`.
     Attributes,
+    /// Поиск файлов (`Alt+F7`): форма из трёх полей — маска, текст в содержимом,
+    /// «с подкаталогами». Итог приходит отдельным списком (`Pick`).
+    Search,
     /// Список с выбором: история, избранное, диски, цепочки навигации.
     ///
     /// Пункты лежат в `fields` (строки), курсор — в `pick`. Поле ввода при этом
@@ -167,6 +177,8 @@ pub struct Dialog {
     pick: usize,
     /// Какое поле формы активно (у него же и каретка).
     active: usize,
+    /// Подписи полей этой формы. Пусто — форма массового переименования.
+    labels: &'static [&'static str],
 }
 
 impl Dialog {
@@ -192,6 +204,7 @@ impl Dialog {
             fields: Vec::new(),
             pick: 0,
             active: 0,
+            labels: &[],
         };
         dialog.caret = dialog.text.len();
         // Поле с готовым текстом открывается с выделением: иначе набор дописал бы
@@ -206,6 +219,7 @@ impl Dialog {
                 | DialogKind::Attributes
                 | DialogKind::Split
                 | DialogKind::Path => dialog.select_all(),
+                DialogKind::Search => {}
                 DialogKind::Confirm(_)
                 | DialogKind::Conflict
                 | DialogKind::Properties
@@ -313,9 +327,33 @@ impl Dialog {
         dialog
     }
 
+    /// Форма поиска файлов: маска, текст в содержимом, «с подкаталогами».
+    ///
+    /// Наследство Total Commander: `Alt+F7` открывает форму, а не сразу обход —
+    /// иначе маску не задать, а поиск по всему диску без маски бесполезен.
+    pub fn search(root: &str, mask: &str) -> Self {
+        let mut dialog = Self::build(
+            DialogKind::Search,
+            "Поиск файлов",
+            format!("Где искать: {root}"),
+            mask.to_string(),
+            vec![Choice::Ok, Choice::Cancel],
+            Some(root.to_string()),
+        );
+        dialog.labels = &SEARCH_FIELD_LABELS;
+        dialog.fields = vec![mask.to_string(), String::new(), "да".to_string()];
+        dialog
+    }
+
     /// Подписи полей формы — в порядке ввода (`Tab` идёт по ним).
+    ///
+    /// Пустой список подписей означает форму по умолчанию — переименование.
     pub fn field_labels(&self) -> &'static [&'static str] {
-        &RENAME_FIELD_LABELS
+        if self.labels.is_empty() {
+            &RENAME_FIELD_LABELS
+        } else {
+            self.labels
+        }
     }
 
     /// Текущие значения полей формы.
@@ -383,10 +421,21 @@ impl Dialog {
 
     /// Права доступа: одно поле с текущими правами.
     pub fn attributes(name: &str, current: &str) -> Self {
+        // Один диалог — два алфавита: на Unix это права (`rwxr-xr-x` / `755`), на
+        // Windows — четыре атрибута TC (`r`, `h`, `s`, `a`). Подсказка обязана
+        // говорить про то, что человек видит в поле, иначе он впишет не то.
+        let prompt = if cfg!(windows) {
+            format!(
+                "Атрибуты ({current}) — впишите r (только чтение), h (скрытый), \
+                 s (системный), a (архивный), например r--a:"
+            )
+        } else {
+            format!("Права ({current}) — впишите rwxr-xr-x или 755:")
+        };
         Self::build(
             DialogKind::Attributes,
             &format!("Атрибуты: {name}"),
-            format!("Права ({current}) — впишите rwxr-xr-x или 755:"),
+            prompt,
             current.to_string(),
             vec![Choice::Ok, Choice::Cancel],
             Some(name.to_string()),
@@ -457,6 +506,19 @@ impl Dialog {
     /// Курсор списка — для вида и протокола.
     pub fn pick_index(&self) -> usize {
         self.pick
+    }
+
+    /// Поставить курсор списка на строку по номеру с нуля (цифра `1`…`9`).
+    ///
+    /// `true` — строка есть. Номер за пределом списка не двигает ничего: цифра
+    /// в коротком списке не должна выбирать «что-нибудь».
+    pub fn pick_to(&mut self, index: usize) -> bool {
+        if index < self.fields.len() {
+            self.pick = index;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn properties(name: &str, body: String, context: Option<String>) -> Self {
@@ -617,6 +679,7 @@ impl Dialog {
                 | DialogKind::Path
                 | DialogKind::Split
                 | DialogKind::Attributes
+                | DialogKind::Search
         )
     }
 

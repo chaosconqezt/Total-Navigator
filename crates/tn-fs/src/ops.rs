@@ -272,6 +272,9 @@ fn run_copy(
         });
     }
 
+    // Занятый файл — стоп до первого изменения: операция не выполняется
+    // вовсе, а не «сколько успели» (`FS-SAFETY.md` §6).
+    refuse_busy(sources)?;
     let mut report = OpReport::default();
     for source in sources {
         if control.is_cancelled() {
@@ -289,6 +292,23 @@ fn run_copy(
         }
     }
     Ok(report)
+}
+
+/// Отказ, если хоть один элемент держит другая программа.
+///
+/// Проверка идёт **до** операции: FS-SAFETY §6 требует «не выполняется», а не
+/// «сделали половину и остановились». На Unix проверка всегда молчит — там
+/// занятость не видна (см. `tn_fs::busy`).
+pub fn refuse_busy(paths: &[PathBuf]) -> Result<(), FsError> {
+    for path in paths {
+        if let Some(note) = crate::busy::busy_note(path) {
+            return Err(FsError::Io {
+                path: Some(path.clone()),
+                message: note,
+            });
+        }
+    }
+    Ok(())
 }
 
 fn one_entry(
@@ -763,6 +783,7 @@ pub fn remove(
     mode: DeleteMode,
     control: &dyn Control,
 ) -> Result<OpReport, FsError> {
+    refuse_busy(paths)?;
     let mut report = OpReport::default();
     for path in paths {
         if control.is_cancelled() {
@@ -865,6 +886,12 @@ pub fn rename_in_place(path: &Path, new_name: &str) -> Result<PathBuf, FsError> 
     let target = dir.join(new_name);
     if path == target {
         return Ok(target);
+    }
+    if let Some(note) = crate::busy::busy_note(path) {
+        return Err(FsError::Io {
+            path: Some(path.to_path_buf()),
+            message: note,
+        });
     }
     let shot = snapshot(path)?;
     if std::fs::symlink_metadata(&target).is_ok() && !same_entry(&shot, &target) {

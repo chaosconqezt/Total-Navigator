@@ -1,0 +1,432 @@
+//! Поиск файлов по маске и по содержимому — задача очереди, а не кадра.
+//!
+//! Как в Total Commander `Alt+F7`: маска (`*.rs;*.toml`), необязательный текст в
+//! содержимом, «с подкаталогами». Обход — свой стек, а не `scan_branch`: там ветка
+//! строится для показа списка, здесь нужен ранний выход по лимиту и по отмене.
+//!
+//! Правила, которые здесь важны:
+//!
+//! - **симлинки не разворачиваются** (`symlink_metadata`): каталог-ссылка не уводит
+//!   обход в чужое дерево и не делает цикл;
+//! - **отмена проверяется каждые [`CANCEL_EVERY`] записей** — не в каждой, иначе
+//!   атомик на маленьких файлах дороже самого поиска;
+//! - **лимит попаданий** останавливает обход и выставляет `truncated`: молча
+//!   показать «первые десять тысяч» вместо «всех» было бы враньём;
+//! - **содержимое читается только по запросу** и не больше [`CONTENT_LIMIT`] на файл:
+//!   искать в гигабайтном логе целиком — не та работа, которой ждёт человек.
+
+use std::path::{Path, PathBuf};
+
+use crate::error::FsError;
+use crate::ops::Control;
+
+/// Сколько попаданий считается пределом одного поиска.
+pub const LIMIT: usize = 10_000;
+/// Сколько байт файла просматривается при поиске по содержимому.
+pub const CONTENT_LIMIT: u64 = 1 << 20;
+/// Через сколько записей спрашивать «не отменено ли».
+pub const CANCEL_EVERY: usize = 128;
+
+/// Что искать.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchQuery {
+    /// Каталог, с которого начинается обход.
+    pub root: PathBuf,
+    /// Маска имени: `*.rs`, `*.rs;*.toml`, `?e*`. Пустая — любые файлы.
+    pub mask: String,
+    /// Заходить ли в подкаталоги.
+    pub subdirs: bool,
+    /// Текст, который должен встретиться в строке файла.
+    pub content: Option<String>,
+    /// Предел попаданий.
+    pub limit: usize,
+    /// Пропускать ли скрытые (имя с точки).
+    pub skip_hidden: bool,
+}
+
+impl SearchQuery {
+    /// Поиск по маске в каталоге, с подкаталогами, без скрытых файлов.
+    pub fn new(root: impl Into<PathBuf>, mask: &str) -> Self {
+        Self {
+            root: root.into(),
+            mask: mask.to_string(),
+            subdirs: true,
+            content: None,
+            limit: LIMIT,
+            skip_hidden: true,
+        }
+    }
+
+    /// То же, но с поиском по содержимому.
+    pub fn with_content(mut self, text: &str) -> Self {
+        let text = text.trim().to_string();
+        self.content = (!text.is_empty()).then_some(text);
+        self
+    }
+
+    /// Только этот каталог, без подкаталогов.
+    pub fn shallow(mut self) -> Self {
+        self.subdirs = false;
+        self
+    }
+}
+
+/// Одно попадание: путь и, если искали по содержимому, номер строки и сама строка.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchHit {
+    pub path: PathBuf,
+    pub size: u64,
+    /// Номер строки с единицы — только при поиске по содержимому.
+    pub line: Option<usize>,
+    /// Строка файла — только при поиске по содержимому.
+    pub text: Option<String>,
+}
+
+impl SearchHit {
+    /// Строка отчёта: путь, а при поиске по содержимому — `путь:12: текст`.
+    pub fn line_text(&self) -> String {
+        match (self.line, self.text.as_ref()) {
+            (Some(line), Some(text)) => format!("{}:{line}: {text}", self.path.display()),
+            _ => self.path.display().to_string(),
+        }
+    }
+}
+
+/// Итог поиска: попадания и то, что случилось по дороге.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchReport {
+    pub hits: Vec<SearchHit>,
+    /// Сколько записей каталогов просмотрено (включая каталоги и неподходящие файлы).
+    pub scanned: usize,
+    /// Обход остановлен лимитом: в списке не всё, что есть.
+    pub truncated: bool,
+    /// Обход остановлен человеком (`Esc`).
+    pub cancelled: bool,
+    /// Каталоги, которые не открылись: их не видно, и об этом надо сказать.
+    pub failed: Vec<(PathBuf, String)>,
+}
+
+impl SearchReport {
+    pub fn count(&self) -> usize {
+        self.hits.len()
+    }
+
+    /// Итоговая строка — для диалога и `status`.
+    pub fn summary(&self) -> String {
+        let mut text = format!("найдено: {}", self.hits.len());
+        if self.truncated {
+            text.push_str(&format!(" (предел {LIMIT}, показано начало)"));
+        }
+        if self.cancelled {
+            text.push_str(" · поиск прерван");
+        }
+        if !self.failed.is_empty() {
+            text.push_str(&format!(" · каталогов не открыто: {}", self.failed.len()));
+        }
+        text.push_str(&format!(" · просмотрено записей: {}", self.scanned));
+        text
+    }
+
+    /// Строки отчёта: попадания, затем итог.
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines: Vec<String> = self.hits.iter().map(SearchHit::line_text).collect();
+        for (path, message) in &self.failed {
+            lines.push(format!("{}: {message}", path.display()));
+        }
+        if lines.is_empty() {
+            lines.push("ничего не найдено".to_string());
+        }
+        lines.push(self.summary());
+        lines
+    }
+}
+
+/// Найти файлы. Работа идёт до конца или до отмены — вызывается из очереди задач.
+pub fn search(query: &SearchQuery, control: &dyn Control) -> SearchReport {
+    let mut report = SearchReport::default();
+    if query.limit == 0 {
+        report.truncated = true;
+        return report;
+    }
+
+    // Стек каталогов: обход в глубину, имена в каталоге — по порядку сканирования.
+    let mut stack: Vec<PathBuf> = vec![query.root.clone()];
+    let mut since_check = 0usize;
+
+    while let Some(directory) = stack.pop() {
+        let entries = match std::fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) => {
+                let error = FsError::from_io(&error, &directory);
+                report.failed.push((directory, format!("{error}")));
+                continue;
+            }
+        };
+
+        let mut children: Vec<PathBuf> = Vec::new();
+        for entry in entries {
+            let Ok(entry) = entry else { continue };
+            let path = entry.path();
+            report.scanned += 1;
+            since_check += 1;
+            if since_check >= CANCEL_EVERY {
+                since_check = 0;
+                if control.is_cancelled() {
+                    report.cancelled = true;
+                    return report;
+                }
+            }
+
+            // Симлинк — не каталог и не файл для обхода: `metadata` развернула бы
+            // ссылку, а разворачивать её здесь нельзя.
+            let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+            let hidden = path
+                .file_name()
+                .map(|name| name.to_string_lossy().starts_with('.'))
+                .unwrap_or(false);
+            if hidden && query.skip_hidden {
+                continue;
+            }
+
+            if is_dir {
+                if query.subdirs {
+                    children.push(path);
+                }
+                continue;
+            }
+
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if !tn_core::filter::matches(&name, &query.mask) {
+                continue;
+            }
+
+            let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+            match query.content.as_deref() {
+                None => report.hits.push(SearchHit {
+                    path,
+                    size,
+                    line: None,
+                    text: None,
+                }),
+                Some(text) => {
+                    if let Some((line, source)) = first_line_with(&path, text) {
+                        report.hits.push(SearchHit {
+                            path,
+                            size,
+                            line: Some(line),
+                            text: Some(source),
+                        });
+                    } else {
+                        continue;
+                    }
+                }
+            }
+
+            if report.hits.len() >= query.limit {
+                report.truncated = true;
+                return report;
+            }
+        }
+
+        // Дочерние каталоги — на стек в обратном порядке: тогда обход идёт по
+        // именам сверху вниз, как список на экране, а не задом наперёд.
+        children.sort();
+        for child in children.into_iter().rev() {
+            stack.push(child);
+        }
+    }
+
+    report
+}
+
+/// Первая строка файла с искомым текстом (без учёта регистра).
+///
+/// Читается не больше [`CONTENT_LIMIT`] байт: искать в гигабайтном логе целиком —
+/// это уже другая задача, и обещать её нельзя.
+fn first_line_with(path: &Path, needle: &str) -> Option<(usize, String)> {
+    use std::io::Read as _;
+
+    let file = std::fs::File::open(path).ok()?;
+    let mut probe = Vec::new();
+    file.take(CONTENT_LIMIT).read_to_end(&mut probe).ok()?;
+    // Обрезанный на середине UTF-8 символ не должен ломать сравнение.
+    let text = String::from_utf8_lossy(&probe);
+    let needle = needle.to_lowercase();
+    for (index, line) in text.lines().enumerate() {
+        if line.to_lowercase().contains(&needle) {
+            return Some((index + 1, line.trim_end().to_string()));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::Control;
+
+    struct NeverCancel;
+    impl Control for NeverCancel {
+        fn is_cancelled(&self) -> bool {
+            false
+        }
+    }
+
+    struct CancelAfter(std::sync::atomic::AtomicUsize);
+    impl Control for CancelAfter {
+        fn is_cancelled(&self) -> bool {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 0
+        }
+    }
+
+    fn work_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tn-search-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("каталог");
+        dir
+    }
+
+    fn write(path: &Path, text: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("каталог");
+        }
+        std::fs::write(path, text).expect("файл");
+    }
+
+    #[test]
+    fn the_mask_finds_files_in_subdirectories() {
+        let dir = work_dir("mask");
+        write(&dir.join("main.rs"), "fn main() {}\n");
+        write(&dir.join("notes.md"), "# заметки\n");
+        write(&dir.join("sub").join("build.rs"), "fn main() {}\n");
+        write(&dir.join("sub").join("deep").join("Cargo.toml"), "[package]\n");
+
+        let report = search(&SearchQuery::new(&dir, "*.rs;*.toml"), &NeverCancel);
+        let mut names: Vec<String> = report
+            .hits
+            .iter()
+            .map(|hit| {
+                hit.path
+                    .strip_prefix(&dir)
+                    .expect("внутри каталога")
+                    .display()
+                    .to_string()
+            })
+            .collect();
+        names.sort();
+        let expect = [
+            "main.rs".to_string(),
+            format!("sub{sep}build.rs", sep = std::path::MAIN_SEPARATOR),
+            format!("sub{sep}deep{sep}Cargo.toml", sep = std::path::MAIN_SEPARATOR),
+        ];
+        let mut expect: Vec<String> = expect.to_vec();
+        expect.sort();
+        assert_eq!(names, expect, "обе маски и оба уровня");
+        assert!(!report.truncated && !report.cancelled);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn without_subdirectories_only_the_root_is_searched() {
+        let dir = work_dir("shallow");
+        write(&dir.join("top.rs"), "fn main() {}\n");
+        write(&dir.join("sub").join("inner.rs"), "fn main() {}\n");
+
+        let report = search(&SearchQuery::new(&dir, "*.rs").shallow(), &NeverCancel);
+        assert_eq!(report.count(), 1, "{:?}", report.hits);
+        assert!(
+            report.hits[0].path.ends_with("top.rs"),
+            "{:?}",
+            report.hits
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn content_search_reports_the_line_and_its_text() {
+        let dir = work_dir("content");
+        write(&dir.join("a.log"), "строка раз\nОШИБКА: сломалось\nстрока три\n");
+        write(&dir.join("b.log"), "всё хорошо\n");
+
+        let query = SearchQuery::new(&dir, "*.log").with_content("ошибка");
+        let report = search(&query, &NeverCancel);
+        assert_eq!(report.count(), 1, "{:?}", report.hits);
+        let hit = &report.hits[0];
+        assert_eq!(hit.line, Some(2), "номер строки с единицы");
+        assert_eq!(hit.text.as_deref(), Some("ОШИБКА: сломалось"));
+        assert!(hit.line_text().contains(":2: "), "{}", hit.line_text());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_limit_stops_the_walk_and_says_so() {
+        let dir = work_dir("limit");
+        for index in 0..20 {
+            write(&dir.join(format!("file{index}.txt")), "x");
+        }
+        let mut query = SearchQuery::new(&dir, "*.txt");
+        query.limit = 5;
+        let report = search(&query, &NeverCancel);
+        assert_eq!(report.count(), 5);
+        assert!(report.truncated, "предел виден в отчёте");
+        assert!(report.summary().contains("предел"), "{}", report.summary());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cancelled_walk_returns_what_it_managed_to_see() {
+        let dir = work_dir("cancel");
+        for index in 0..300 {
+            write(&dir.join(format!("f{index}.txt")), "x");
+        }
+        // Отмена после первой проверки: часть обхода уже случилась.
+        let control = CancelAfter(std::sync::atomic::AtomicUsize::new(0));
+        let report = search(&SearchQuery::new(&dir, "*.txt"), &control);
+        assert!(report.cancelled, "отмена видна в отчёте");
+        assert!(report.count() < 300, "обход не дошёл до конца");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hidden_entries_are_skipped_unless_asked() {
+        let dir = work_dir("hidden");
+        write(&dir.join(".secret.txt"), "x");
+        write(&dir.join("open.txt"), "x");
+        write(&dir.join(".git").join("config.txt"), "x");
+
+        let report = search(&SearchQuery::new(&dir, "*.txt"), &NeverCancel);
+        assert_eq!(report.count(), 1, "{:?}", report.hits);
+
+        let mut query = SearchQuery::new(&dir, "*.txt");
+        query.skip_hidden = false;
+        let report = search(&query, &NeverCancel);
+        assert_eq!(report.count(), 3, "{:?}", report.hits);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_directory_is_not_followed() {
+        let dir = work_dir("symlink");
+        write(&dir.join("real").join("inside.txt"), "x");
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).expect("симлинк");
+
+        // Ссылка не уводит обход: файл находится один раз — через настоящий каталог.
+        let report = search(&SearchQuery::new(&dir, "*.txt"), &NeverCancel);
+        assert_eq!(report.count(), 1, "{:?}", report.hits);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_directory_that_cannot_be_read_is_reported_not_hidden() {
+        let dir = work_dir("missing-root");
+        let report = search(&SearchQuery::new(dir.join("nope"), "*.txt"), &NeverCancel);
+        assert_eq!(report.count(), 0);
+        assert_eq!(report.failed.len(), 1, "отказ каталога виден: {report:?}");
+        assert!(report.lines().iter().any(|line| line.contains("не найдено") || line.contains("нет доступа")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

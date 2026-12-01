@@ -493,6 +493,9 @@ pub fn default_bindings() -> Vec<(Chord, Command)> {
     bind("tab", Command::SwitchPane);
     bind("ctrl-u", Command::SwapPanes);
     bind("ctrl-shift-u", Command::SwapPanesAll);
+    // Выбор диска — та же пара клавиш, что в TC: `Alt+F1` слева, `Alt+F2` справа.
+    bind("alt-f1", Command::DrivesLeft);
+    bind("alt-f2", Command::DrivesRight);
     bind("alt-down", Command::HistoryList);
     bind("alt-shift-down", Command::HistoryListAll);
     bind("ctrl-d", Command::Favorites);
@@ -548,6 +551,11 @@ pub fn default_bindings() -> Vec<(Chord, Command)> {
 
     bind("insert", Command::ToggleMark);
     // Клавиша меню TC — `Ctrl+L`; `Space` остаётся второй, как в TC же.
+    // «Просмотр эскизов» — та же клавиша, что в TC.
+    bind("ctrl-shift-f1", Command::ViewThumbnails);
+    // «Быстрый просмотр» — `Ctrl+Q`, как в TC.
+    bind("ctrl-q", Command::QuickView);
+    bind("alt-f7", Command::SearchFiles);
     bind("ctrl-l", Command::DirSize);
     bind("space", Command::DirSize);
     bind("shift-up", Command::MarkUpExtend);
@@ -583,6 +591,17 @@ pub fn default_bindings() -> Vec<(Chord, Command)> {
     bind("ctrl-k", Command::CommandPalette);
     bind("ctrl-shift-k", Command::KeySettings);
     bind("f9", Command::MenuOpen);
+    // Alt-мнемоники меню-бара (как в Total Commander): буква — латинская, потому
+    // что привязка живёт в карте, а карта не зависит от раскладки клавиатуры.
+    bind("alt-f", Command::MenuFiles);
+    bind("alt-s", Command::MenuMark);
+    bind("alt-n", Command::MenuGo);
+    bind("alt-v", Command::MenuShow);
+    bind("alt-t", Command::MenuTabs);
+    bind("alt-c", Command::MenuConfig);
+    bind("alt-i", Command::MenuTools);
+    bind("alt-u", Command::MenuOwn);
+    bind("alt-h", Command::MenuHelp);
     bind("shift-f10", Command::ContextMenu);
     bind("f10", Command::MenuClose);
 

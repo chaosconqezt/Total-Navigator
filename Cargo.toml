@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/tn-core",
     "crates/tn-fs",
+    "crates/tn-platform",
     "crates/tn-shell",
     "crates/tn-tui",
     "crates/tn-ui",
@@ -17,6 +18,7 @@ members = [
 default-members = [
     "crates/tn-core",
     "crates/tn-fs",
+    "crates/tn-platform",
     "crates/tn-shell",
     "crates/tn-tui",
     "crates/tn-ui",
@@ -52,9 +54,20 @@ toml = "0.8"
 crc32fast = "1.5"
 md-5 = "0.10"
 sha2 = "0.10"
+# Эскизы: декодер картинок. Форматы — те же, что узнаёт `tn-fs::image`
+# по сигнатуре; SVG/TIFF/HEIC в сборку не входят (нет спроса, есть вес).
+image = { version = "0.25", default-features = false, features = [
+    "png",
+    "jpeg",
+    "gif",
+    "bmp",
+    "webp",
+] }
 tn-core = { path = "crates/tn-core" }
 tn-fs = { path = "crates/tn-fs" }
 tn-shell = { path = "crates/tn-shell" }
+# Платформенные мелочи: терминал и (под фичей `system`) системный буфер.
+tn-platform = { path = "crates/tn-platform" }
 
 # Профили наследуются от старого Total Navigator: зависимости собираются
 # оптимизированными даже в dev, релиз — маленький и без паники.

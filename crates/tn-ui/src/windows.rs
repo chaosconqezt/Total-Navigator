@@ -14,8 +14,8 @@
 use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyWindowHandle, Bounds, FocusHandle, KeyDownEvent, SharedString, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, div, px, size,
+    AnyWindowHandle, Bounds, FocusHandle, KeyDownEvent, ObjectFit, SharedString, TitlebarOptions,
+    Window, WindowBounds, WindowOptions, div, img, px, size,
 };
 
 use crate::gui::{NavigatorRoot, Palette, ansi_color, class_color, fade, hex_color, wheel_rows};
@@ -235,7 +235,17 @@ impl Render for ViewerWindow {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "просмотр".to_string());
         window.set_window_title(&format!("{file_name} — Total Navigator — просмотр"));
-        let rows = shell.viewer_rows();
+        // Картинка: та же модель сообщает формат и размеры, а окно рисует файл
+        // элементами `img` — так `F3` показывает изображение, а не hex-дамп.
+        // Строки при этом пустые: содержимое уже показано картинкой.
+        let image = shell
+            .viewer_image()
+            .map(|(path, info)| (path.to_path_buf(), info.clone()));
+        let rows = if image.is_some() {
+            Vec::new()
+        } else {
+            shell.viewer_rows()
+        };
         let (position, mode, line_count) = match shell.viewer() {
             Some(viewer) => (
                 (viewer.scroll() + 1).min(viewer.line_count().max(1)),
@@ -450,6 +460,34 @@ impl Render for ViewerWindow {
                         )
                     })),
             )
+            // Картинка: файл целиком, вписанный в окно; подпись — формат и размеры
+            // (то же, что в заголовке окна, но перед глазами).
+            .children(image.map(|(path, info)| {
+                let caption = info.label();
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .w_full()
+                    .items_center()
+                    .justify_center()
+                    .gap_1()
+                    .child(
+                        img(path.as_path())
+                            .id(SharedString::from(format!("viewer-image-{caption}")))
+                            .w_full()
+                            .h_full()
+                            .object_fit(ObjectFit::ScaleDown)
+                            .with_fallback(move || {
+                                div()
+                                    .text_color(palette.text_muted)
+                                    .child("картинку не удалось показать")
+                                    .into_any_element()
+                            }),
+                    )
+                    .child(div().flex_none().text_color(palette.text_muted).child(caption))
+            }))
             // Нижняя строка: где мы в файле.
             .child(
                 div()

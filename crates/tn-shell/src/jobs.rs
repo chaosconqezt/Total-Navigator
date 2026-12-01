@@ -22,6 +22,10 @@ use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 
 use tn_fs::ops::{self, CancelToken, ConflictPolicy, Control, OpReport, UndoPlan, UndoReport};
+use tn_fs::quick::QuickView;
+use tn_fs::thumb::Thumb;
+use tn_fs::search::{SearchQuery, SearchReport};
+use tn_fs::thumb::THUMB_MAX;
 use tn_fs::FsError;
 
 /// Сколько законченных задач помнить для `state`. Агенту нужен итог, а не архив.
@@ -29,6 +33,17 @@ const KEEP_FINISHED: usize = 16;
 
 /// Что именно должна сделать задача. Поля копируются в задачу целиком, чтобы
 /// поток не держал ссылок на `Shell` и ничего не мог испортить под ним.
+/// Запрос эскиза: путь и отпечаток файла из строки панели (размер и время).
+pub type ThumbRequest = (PathBuf, u64, Option<std::time::SystemTime>);
+
+/// Ответ по эскизу: тот же отпечаток и миниатюра либо причина отказа.
+pub type ThumbAnswer = (
+    PathBuf,
+    u64,
+    Option<std::time::SystemTime>,
+    Result<Thumb, FsError>,
+);
+
 #[derive(Clone, Debug)]
 pub struct Work {
     pub id: u64,
@@ -46,6 +61,13 @@ pub struct Work {
     /// Контрольные суммы: файлы, которые надо посчитать. Работа идёт в том же
     /// потоке, поэтому гигабайт не останавливает окно.
     pub digest: Option<Vec<PathBuf>>,
+    /// Поиск по маске и содержимому: обход дерева — тоже файловая работа.
+    pub search: Option<SearchQuery>,
+    /// Быстрый просмотр: файл, о котором надо рассказать.
+    pub quick: Option<PathBuf>,
+    /// Эскизы: файлы, для которых надо сделать миниатюры, и их отпечатки
+    /// (размер и время правки из строки панели — без файловых вызовов).
+    pub thumbs: Option<Vec<ThumbRequest>>,
     pub progress: Arc<Progress>,
 }
 
@@ -112,6 +134,12 @@ pub struct Finished {
     pub measure: Option<SizeReport>,
     /// Суммы файлов: `None`, если это была не задача контрольных сумм.
     pub digest: Option<DigestReport>,
+    /// Итог поиска: `None`, если это была не задача поиска.
+    pub search: Option<SearchReport>,
+    /// Итог быстрого просмотра: `None`, если это была не эта задача.
+    pub quick: Option<Result<QuickView, FsError>>,
+    /// Готовые эскизы: путь, отпечаток и миниатюра (или причина отказа).
+    pub thumbs: Vec<ThumbAnswer>,
 }
 
 /// Суммы одного файла в отчёте.
@@ -274,6 +302,114 @@ impl Jobs {
                     }
                     // Суммы — отдельная работа: файлы уже известны, и передавать
                     // их движку незачем.
+                    // Быстрый просмотр: первое чтение маленького куска файла.
+                    if let Some(path) = work.quick.as_ref() {
+                        let view = tn_fs::quick::quick_view(path);
+                        let failed = view.is_err();
+                        let finished = Finished {
+                            id: work.id,
+                            kind: work.kind,
+                            moving: false,
+                            sources: vec![path.clone()],
+                            destination: PathBuf::new(),
+                            trash: false,
+                            result: if failed {
+                                Err(match &view {
+                                    Err(error) => error.clone(),
+                                    Ok(_) => FsError::Canceled,
+                                })
+                            } else {
+                                Ok(OpReport {
+                                    files: 1,
+                                    ..OpReport::default()
+                                })
+                            },
+                            undo: None,
+                            measure: None,
+                            digest: None,
+                            search: None,
+                            quick: Some(view),
+                            thumbs: Vec::new(),
+                        };
+                        if results.send(Event::Done(Box::new(finished))).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    // Эскизы: декодирование картинок — самая тяжёлая работа из
+                    // «небольших», поэтому только здесь, в рабочем потоке.
+                    if let Some(paths) = work.thumbs.as_ref() {
+                        let mut made = Vec::with_capacity(paths.len());
+                        let mut cancelled = false;
+                        for (path, size, modified) in paths {
+                            if work.progress.is_cancelled() {
+                                cancelled = true;
+                                break;
+                            }
+                            let thumb = tn_fs::thumb::thumbnail(path, THUMB_MAX);
+                            made.push((path.clone(), *size, *modified, thumb));
+                        }
+                        let finished = Finished {
+                            id: work.id,
+                            kind: work.kind,
+                            moving: false,
+                            sources: paths.iter().map(|(path, _, _)| path.clone()).collect(),
+                            destination: PathBuf::new(),
+                            trash: false,
+                            result: if cancelled {
+                                Err(FsError::Canceled)
+                            } else {
+                                Ok(OpReport {
+                                    files: made.len(),
+                                    ..OpReport::default()
+                                })
+                            },
+                            undo: None,
+                            measure: None,
+                            digest: None,
+                            search: None,
+                            quick: None,
+                            thumbs: made,
+                        };
+                        if results.send(Event::Done(Box::new(finished))).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    // Поиск: обход дерева целиком в рабочем потоке. Отмена — тот же
+                    // `Progress`, что у операций: «стоп» в очереди останавливает и его.
+                    if let Some(query) = work.search.as_ref() {
+                        let control: &dyn Control = work.progress.as_ref();
+                        let report = tn_fs::search::search(query, control);
+                        let canceled = report.cancelled;
+                        let result = if canceled {
+                            Err(FsError::Canceled)
+                        } else {
+                            Ok(OpReport {
+                                files: report.hits.len(),
+                                ..OpReport::default()
+                            })
+                        };
+                        let finished = Finished {
+                            id: work.id,
+                            kind: work.kind,
+                            moving: false,
+                            sources: work.sources,
+                            destination: PathBuf::new(),
+                            trash: false,
+                            result,
+                            undo: None,
+                            measure: None,
+                            digest: None,
+                            search: Some(report),
+                            quick: None,
+                            thumbs: Vec::new(),
+                        };
+                        if results.send(Event::Done(Box::new(finished))).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
                     let (result, undo, digest) = match work.digest.as_ref() {
                         Some(files) => {
                             let control: &dyn Control = work.progress.as_ref();
@@ -335,6 +471,9 @@ impl Jobs {
                         undo,
                         measure,
                         digest,
+                        search: None,
+                        quick: None,
+                        thumbs: Vec::new(),
                     };
                     if results.send(Event::Done(Box::new(finished))).is_err() {
                         break;
@@ -368,6 +507,9 @@ impl Jobs {
             None,
             None,
             None,
+            None,
+            None,
+            None,
         )
     }
 
@@ -381,7 +523,20 @@ impl Jobs {
         destination: PathBuf,
         policy: ConflictPolicy,
     ) -> u64 {
-        self.enqueue_work(kind, moving, sources, destination, policy, false, None, None, None)
+        self.enqueue_work(
+            kind,
+            moving,
+            sources,
+            destination,
+            policy,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
     }
 
     /// Задача «сколько весит каталог»: тот же поток и та же очередь, работа — обход.
@@ -395,6 +550,9 @@ impl Jobs {
             false,
             None,
             Some(path),
+            None,
+            None,
+            None,
             None,
         )
     }
@@ -411,6 +569,63 @@ impl Jobs {
             None,
             None,
             Some(files),
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// Задача «быстрый просмотр»: прочитать первые строки файла в потоке.
+    pub fn enqueue_quick(&mut self, path: PathBuf) -> u64 {
+        self.enqueue_work(
+            "quick",
+            false,
+            vec![path.clone()],
+            PathBuf::new(),
+            ConflictPolicy::Ask,
+            false,
+            None,
+            None,
+            None,
+            None,
+            Some(path),
+            None,
+        )
+    }
+
+    /// Задача «эскизы»: декодировать миниатюры для пачки файлов.
+    pub fn enqueue_thumbs(&mut self, paths: Vec<ThumbRequest>) -> u64 {
+        self.enqueue_work(
+            "thumbs",
+            false,
+            Vec::new(),
+            PathBuf::new(),
+            ConflictPolicy::Ask,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(paths),
+        )
+    }
+
+    /// Задача «поиск файлов»: обход дерева в рабочем потоке, отмена — общий `Progress`.
+    pub fn enqueue_search(&mut self, query: SearchQuery) -> u64 {
+        self.enqueue_work(
+            "search",
+            false,
+            vec![query.root.clone()],
+            PathBuf::new(),
+            ConflictPolicy::Ask,
+            false,
+            None,
+            None,
+            None,
+            Some(query),
+            None,
+            None,
         )
     }
 
@@ -425,6 +640,9 @@ impl Jobs {
             ConflictPolicy::Ask,
             false,
             Some(plan),
+            None,
+            None,
+            None,
             None,
             None,
         )
@@ -442,6 +660,9 @@ impl Jobs {
         undo: Option<UndoPlan>,
         measure: Option<PathBuf>,
         digest: Option<Vec<PathBuf>>,
+        search: Option<SearchQuery>,
+        quick: Option<PathBuf>,
+        thumbs: Option<Vec<(PathBuf, u64, Option<std::time::SystemTime>)>>,
     ) -> u64 {
         self.next_id += 1;
         let files_total = sources.len();
@@ -459,6 +680,9 @@ impl Jobs {
             undo: undo.map(Box::new),
             measure,
             digest,
+            search,
+            quick,
+            thumbs,
             progress: Arc::new(Progress::new()),
         };
         let id = work.id;
@@ -494,6 +718,9 @@ impl Jobs {
                 undo: None,
                 measure: None,
                 digest: None,
+                search: None,
+                quick: None,
+                thumbs: Vec::new(),
             });
             return;
         }
@@ -585,6 +812,13 @@ impl Jobs {
                 undo: None,
                 measure: None,
                 digest: None,
+                // Поиск, снятый до старта, отвечает честно: обход не начинался.
+                search: work.search.as_ref().map(|_| SearchReport {
+                    cancelled: true,
+                    ..SearchReport::default()
+                }),
+                quick: None,
+                thumbs: Vec::new(),
             };
             self.finish(finished.clone());
             return Cancel::NeverStarted(Box::new(finished));

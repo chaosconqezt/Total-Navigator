@@ -18,6 +18,10 @@ pub enum FsError {
         name: String,
         problem: crate::names::NameProblem,
     },
+    /// Возможность есть в Total Commander, но не на этой платформе (атрибуты Windows).
+    Unsupported { what: &'static str },
+    /// Строка диалога не разобралась: лучше отказ, чем «применил как понял».
+    BadAttributes { text: String },
     Canceled,
     Io { path: Option<PathBuf>, message: String },
 }
@@ -47,6 +51,8 @@ impl FsError {
             FsError::IsADirectory { .. } => "is-a-directory",
             FsError::NotText { .. } => "not-text",
             FsError::BadName { .. } => "bad-name",
+            FsError::Unsupported { .. } => "unsupported",
+            FsError::BadAttributes { .. } => "bad-attributes",
             FsError::Canceled => "canceled",
             FsError::Io { .. } => "io",
         }
@@ -61,7 +67,10 @@ impl FsError {
             | FsError::IsADirectory { path }
             | FsError::NotText { path } => Some(path),
             FsError::Io { path, .. } => path.as_deref(),
-            FsError::BadName { .. } | FsError::Canceled => None,
+            FsError::BadName { .. }
+            | FsError::Unsupported { .. }
+            | FsError::BadAttributes { .. }
+            | FsError::Canceled => None,
         }
     }
 }
@@ -77,6 +86,12 @@ impl fmt::Display for FsError {
             FsError::NotText { path } => write!(f, "двоичный файл: {}", path.display()),
             FsError::BadName { name, problem } => {
                 write!(f, "имя «{name}» неприемлемо: {problem:?}")
+            }
+            FsError::Unsupported { what } => {
+                write!(f, "на этой платформе нет: {what}")
+            }
+            FsError::BadAttributes { text } => {
+                write!(f, "атрибуты «{text}» не разобрались")
             }
             FsError::Canceled => write!(f, "отменено"),
             FsError::Io { path, message } => match path {

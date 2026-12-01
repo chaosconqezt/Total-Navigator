@@ -50,6 +50,9 @@ pub enum Command {
     /// «Перейти к следующему / предыдущему диску».
     NextDrive,
     PrevDrive,
+    /// «Выбрать диск» слева / справа (`Alt+F1`/`Alt+F2`): список дисков для панели.
+    DrivesLeft,
+    DrivesRight,
     /// «Редактировать путь в заголовке панели».
     EditPath,
     /// «Активизировать цепочки навигации»: список предков текущего каталога.
@@ -84,6 +87,28 @@ pub enum Command {
     LoadSelectionFile,
     /// «Загрузить выделение из буфера» — из нашего буфера путей.
     LoadSelectionClipboard,
+    /// «Копировать имена файлов в буфер» — по имени в строке.
+    ClipboardNames,
+    /// «Копировать имена файлов с путями» — полный путь в каждой строке.
+    ClipboardNamesPaths,
+    /// «Копировать имена файлов с UNC-путями» — то же с префиксом `\\?\` на Windows.
+    ClipboardNamesUnc,
+    /// «Копировать в буфер путь источника» — каталог активной панели.
+    ClipboardSourcePath,
+    /// «Копировать в буфер путь получателя» — каталог второй панели.
+    ClipboardTargetPath,
+    /// «Сохранить содержимое всех колонок в файл (Юникод)».
+    ColumnsSave,
+    /// То же в ANSI: `\r\n` и только ASCII.
+    ColumnsSaveAnsi,
+    /// «Копировать содержимое всех колонок» — в системный буфер.
+    ColumnsCopy,
+    /// «Копировать все колонки (полные пути)».
+    ColumnsCopyPaths,
+    /// «Копировать все колонки (UNC-пути)».
+    ColumnsCopyUnc,
+    /// «Открыть терминал здесь»: системный терминал в каталоге панели.
+    OpenTerminalHere,
     /// Командная строка: путь под курсором кладётся в неё (`Ctrl+P`).
     CommandLinePath,
     /// Предыдущая / следующая строка из истории ввода (`Ctrl+E`).
@@ -130,6 +155,12 @@ pub enum Command {
     /// «Краткий» / «Подробный» — режим вида панели.
     ViewBrief,
     ViewDetailed,
+    /// «Просмотр эскизов»: картинки миниатюрами (`Ctrl+Shift+F1`).
+    ViewThumbnails,
+    /// «Обновить выбранные эскизы»: пересчитать кэш для отмеченных.
+    ThumbsRefresh,
+    /// «Быстрый просмотр» (`Ctrl+Q`): содержимое строки под курсором рядом с панелью.
+    QuickView,
     /// «Показать только выделенные объекты».
     FilterMarked,
     /// «Выделить всё (файлы)» / «Снять всё (файлы)» / «Инвертировать (файлы)».
@@ -198,9 +229,22 @@ pub enum Command {
     CleanParts,
     Undo,
     DirSize,
+    /// Поиск файлов по маске и содержимому (`Alt+F7`).
+    SearchFiles,
     MarkUpExtend,
     MarkDownExtend,
     MenuOpen,
+    /// Alt-мнемоники меню-бара: `Alt+Ф`… — клавиши открывают раздел по имени,
+    /// а не по номеру (номер зависит от состава меню, имя — нет).
+    MenuFiles,
+    MenuMark,
+    MenuGo,
+    MenuShow,
+    MenuTabs,
+    MenuConfig,
+    MenuTools,
+    MenuOwn,
+    MenuHelp,
     ContextMenu,
     MenuClose,
     Quit,
@@ -235,8 +279,8 @@ impl Command {
         Command::TargetEqualsSource,
         Command::ReverseSort,
         Command::OpenInLeft,
-        Command::CompareDirs, Command::CompareDirsRecursive, Command::CompareDirsHideSame, Command::SaveSelectionFile, Command::SaveSelectionFileAnsi, Command::LoadSelectionFile, Command::LoadSelectionClipboard, Command::CommandLinePath, Command::CommandLinePrev, Command::CommandLineNext, Command::CommandLineClear, Command::CommandLineRun, Command::CommandLineConsole,
-        Command::ActivateLeft, Command::ActivateRight, Command::PanelsStacked, Command::PanelsEqualSize, Command::HideInactivePane, Command::SyncDirs, Command::WatchDirs, Command::HistoryList, Command::HistoryListAll, Command::Favorites, Command::NextDrive, Command::PrevDrive, Command::EditPath, Command::NavChains, Command::LockTab, Command::PartialLockTab, Command::NewTabBackground, Command::BranchSelected, Command::FilterAll, Command::FilterPrograms, Command::FilterImages, Command::FilterDialog, Command::ExcludeList, Command::DirSizesAll, Command::OpenUnderCursor,
+        Command::CompareDirs, Command::CompareDirsRecursive, Command::CompareDirsHideSame, Command::SaveSelectionFile, Command::SaveSelectionFileAnsi, Command::LoadSelectionFile, Command::LoadSelectionClipboard, Command::ClipboardNames, Command::ClipboardNamesPaths, Command::ClipboardNamesUnc, Command::ClipboardSourcePath, Command::ClipboardTargetPath, Command::ColumnsSave, Command::ColumnsSaveAnsi, Command::ColumnsCopy, Command::ColumnsCopyPaths, Command::ColumnsCopyUnc, Command::OpenTerminalHere, Command::CommandLinePath, Command::CommandLinePrev, Command::CommandLineNext, Command::CommandLineClear, Command::CommandLineRun, Command::CommandLineConsole,
+        Command::ActivateLeft, Command::ActivateRight, Command::PanelsStacked, Command::PanelsEqualSize, Command::HideInactivePane, Command::SyncDirs, Command::WatchDirs, Command::HistoryList, Command::HistoryListAll, Command::Favorites, Command::NextDrive, Command::PrevDrive, Command::DrivesLeft, Command::DrivesRight, Command::EditPath, Command::NavChains, Command::LockTab, Command::PartialLockTab, Command::NewTabBackground, Command::BranchSelected, Command::FilterAll, Command::FilterPrograms, Command::FilterImages, Command::FilterDialog, Command::ExcludeList, Command::DirSizesAll, Command::OpenUnderCursor,
 
         Command::OpenInRight,
         Command::GoToOtherPane,
@@ -255,6 +299,9 @@ impl Command {
         Command::MarkSameNameExt,
         Command::ViewBrief,
         Command::ViewDetailed,
+        Command::ViewThumbnails,
+        Command::ThumbsRefresh,
+        Command::QuickView,
         Command::FilterMarked,
         Command::MarkFiles,
         Command::UnmarkFiles,
@@ -307,9 +354,19 @@ impl Command {
         Command::CleanParts,
         Command::Undo,
         Command::DirSize,
+        Command::SearchFiles,
         Command::MarkUpExtend,
         Command::MarkDownExtend,
         Command::MenuOpen,
+        Command::MenuFiles,
+        Command::MenuMark,
+        Command::MenuGo,
+        Command::MenuShow,
+        Command::MenuTabs,
+        Command::MenuConfig,
+        Command::MenuTools,
+        Command::MenuOwn,
+        Command::MenuHelp,
         Command::ContextMenu,
         Command::MenuClose,
         Command::Quit,
@@ -352,6 +409,17 @@ impl Command {
             Command::SaveSelectionFileAnsi => "save_selection_file_ansi",
             Command::LoadSelectionFile => "load_selection_file",
             Command::LoadSelectionClipboard => "load_selection_clipboard",
+            Command::ClipboardNames => "clipboard_names",
+            Command::ClipboardNamesPaths => "clipboard_names_paths",
+            Command::ClipboardNamesUnc => "clipboard_names_unc",
+            Command::ClipboardSourcePath => "clipboard_source_path",
+            Command::ClipboardTargetPath => "clipboard_target_path",
+            Command::ColumnsSave => "columns_save",
+            Command::ColumnsSaveAnsi => "columns_save_ansi",
+            Command::ColumnsCopy => "columns_copy",
+            Command::ColumnsCopyPaths => "columns_copy_paths",
+            Command::ColumnsCopyUnc => "columns_copy_unc",
+            Command::OpenTerminalHere => "open_terminal_here",
             Command::CommandLinePath => "command_line_path",
             Command::CommandLinePrev => "command_line_prev",
             Command::CommandLineNext => "command_line_next",
@@ -370,6 +438,8 @@ impl Command {
             Command::HistoryListAll => "history_list_all",
             Command::Favorites => "favorites",
             Command::NextDrive => "next_drive",
+            Command::DrivesLeft => "drives_left",
+            Command::DrivesRight => "drives_right",
             Command::PrevDrive => "prev_drive",
             Command::EditPath => "edit_path",
             Command::NavChains => "nav_chains",
@@ -402,6 +472,9 @@ impl Command {
             Command::MarkSameNameExt => "mark_same_name_ext",
             Command::ViewBrief => "view_brief",
             Command::ViewDetailed => "view_detailed",
+            Command::ViewThumbnails => "view_thumbnails",
+            Command::ThumbsRefresh => "thumbs_refresh",
+            Command::QuickView => "quick_view",
             Command::FilterMarked => "filter_marked",
             Command::MarkFiles => "mark_files",
             Command::UnmarkFiles => "unmark_files",
@@ -454,9 +527,19 @@ impl Command {
             Command::CleanParts => "clean_parts",
             Command::Undo => "undo",
             Command::DirSize => "dir_size",
+            Command::SearchFiles => "search_files",
             Command::MarkUpExtend => "mark_up_extend",
             Command::MarkDownExtend => "mark_down_extend",
             Command::MenuOpen => "menu_open",
+            Command::MenuFiles => "menu_files",
+            Command::MenuMark => "menu_mark",
+            Command::MenuGo => "menu_go",
+            Command::MenuShow => "menu_show",
+            Command::MenuTabs => "menu_tabs",
+            Command::MenuConfig => "menu_config",
+            Command::MenuTools => "menu_tools",
+            Command::MenuOwn => "menu_own",
+            Command::MenuHelp => "menu_help",
             Command::ContextMenu => "context_menu",
             Command::MenuClose => "menu_close",
             Command::Quit => "quit",

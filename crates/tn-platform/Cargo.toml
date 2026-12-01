@@ -1,0 +1,25 @@
+[package]
+name = "tn-platform"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+# `tn-core` нужен только буферу (трейт), поэтому тоже под фичей.
+tn-core = { path = "../tn-core", optional = true }
+# Системный буфер — только под фичей: без неё крейт не тянет ни X11, ни Wayland,
+# и обычный прогон (`cargo test` в корне) остаётся без графических зависимостей.
+arboard = { version = "3", optional = true }
+
+[features]
+# `system` включает системный буфер. Окно (`tn-app`) включает его вместе с `gui`.
+system = ["dep:arboard", "dep:tn-core"]
+
+[[test]]
+name = "clipboard"
+path = "tests/clipboard.rs"
+required-features = ["system"]

@@ -2,7 +2,8 @@
 //!
 //! Здесь нет ни логики файловых операций, ни второго источника истины: всё
 //! поведение — `tn-shell` (`press`, `dispatch`, `snapshot`), а вьюха только
-//! раскладывает его состояние в роли и токены (`view`, `roles`, `theme`).
+//! раскладывает его состояние в роли (`view`, `roles`) и берёт цвета из
+//! семейной палитры `gpui-kit-theme`.
 //!
 //! Модуль собирается фичей `gui`: GPU-стек не нужен ни тестам поведения, ни агенту.
 //! Клавиша окна переводится в строку привязки чистым `input::chord_text`, поэтому
@@ -10,7 +11,6 @@
 
 use std::time::Instant;
 
-use gpui_kit::component::theme::{ActiveTheme, Theme};
 use gpui_kit::prelude::*;
 use gpui_kit::{Hsla, IntoElement, Keystroke, Window, div, px};
 
@@ -19,8 +19,7 @@ use tn_core::menu;
 use tn_shell::{Outcome, Shell, Side};
 
 use crate::input::{Press, chord_text};
-use crate::roles::Background;
-use crate::theme::{DIM_OPACITY, Token, background_token, name_token};
+use crate::roles::{Background, DIM_OPACITY, NameColor};
 use crate::view::{Pane, Row, pane_of};
 
 /// Высота строки списка в пикселях: одна на все панели, чтобы клик считал номер
@@ -57,48 +56,11 @@ fn visible_rows(viewport_height: f32) -> usize {
 /// и спотыкалось живое окно, где колесо работало, а клик нет.
 type ListTop = std::rc::Rc<std::cell::Cell<Option<gpui_kit::Pixels>>>;
 
-/// Разрешённые цвета темы: снимок, а не ссылка. Элементы живут дольше кадра,
-/// поэтому цвета копируются (они `Copy`) — иначе заимствование темы не даёт
-/// собрать `impl IntoElement`.
-#[derive(Clone, Copy, Debug)]
-pub struct Palette {
-    pub background: Hsla,
-    pub cursor: Hsla,
-    pub text: Hsla,
-    pub directory: Hsla,
-    pub marked: Hsla,
-    pub parent: Hsla,
-    pub border: Hsla,
-    pub surface: Hsla,
-}
-
-impl Palette {
-    pub fn of(theme: &Theme) -> Self {
-        let c = &theme.colors;
-        Self {
-            background: c.background,
-            cursor: c.list_active,
-            text: c.foreground,
-            directory: c.blue,
-            marked: c.red,
-            parent: c.muted_foreground,
-            border: c.border,
-            surface: c.popover,
-        }
-    }
-
-    /// Разрешение токена в цвет. Ни одного литерала: всё из темы.
-    pub fn color(&self, token: Token) -> Hsla {
-        match token {
-            Token::Background => self.background,
-            Token::CursorBackground => self.cursor,
-            Token::Foreground => self.text,
-            Token::Directory => self.directory,
-            Token::Marked => self.marked,
-            Token::Parent => self.parent,
-        }
-    }
-}
+/// Палитра окна — семейная. Вторая палитра здесь не заводится: имена полей и
+/// их значения приходят из `gpui-kit-theme` (`content`, `panel`, `text`,
+/// `text_muted`, `accent`, `folder`, `mark`, `border`). Реэкспорт нужен, чтобы
+/// окна просмотра брали тот же тип из `crate::gui`.
+pub use gpui_kit_theme::Palette;
 
 /// Диагностика ввода: `TN_DEBUG_INPUT=1` печатает в stderr каждое событие,
 /// которое дошло до окна. Нужна ровно для одного вопроса — «дошло ли»: если
@@ -149,7 +111,12 @@ fn row_element(
     brief: bool,
     id: String,
 ) -> gpui_kit::AnyElement {
-    let name = palette.color(name_token(row.style.name));
+    let name = match row.style.name {
+        NameColor::Normal => palette.text,
+        NameColor::Directory => palette.folder,
+        NameColor::Marked => palette.mark,
+        NameColor::Parent => palette.text_muted,
+    };
     let text = if row.style.dim {
         fade(name, DIM_OPACITY)
     } else {
@@ -166,10 +133,11 @@ fn row_element(
         .px_1()
         .items_center()
         .cursor_pointer();
-    if let Some(fill) = background_token(row.style.background) {
+    if row.style.background == Background::Cursor {
         // Курсор неактивной панели виден, но не спорит с активной: иначе две
         // одинаково яркие полосы, и непонятно, куда придут `F5` и `Enter` (TC).
-        let color = palette.color(fill);
+        // Заливка курсора — акцент семейной темы (`roles::cursor_background`).
+        let color = palette.accent;
         row_div = row_div.bg(if active { color } else { fade(color, DIM_OPACITY) });
     }
     // Отметка — только цвет: заливка строки и полоска слева. Значок `*` убран
@@ -178,14 +146,14 @@ fn row_element(
     // Ховер: мышь показывает, куда попадёт клик. У строки под курсором заливка
     // своя и сильнее, поэтому ховер на неё не накладывается.
     if !row.style.strip && row.style.background != Background::Cursor {
-        let hover = fade(palette.color(Token::CursorBackground), HOVER_FILL);
+        let hover = fade(palette.accent, HOVER_FILL);
         row_div = row_div.hover(move |this| this.bg(hover));
     }
     if row.style.strip {
         row_div = row_div
-            .bg(fade(palette.color(Token::Marked), MARKED_FILL))
+            .bg(fade(palette.mark, MARKED_FILL))
             .border_l_2()
-            .border_color(palette.color(Token::Marked));
+            .border_color(palette.mark);
     }
     row_div = row_div.child(
         div()
@@ -201,13 +169,13 @@ fn row_element(
             .child(
                 div()
                     .w(px(96.))
-                    .text_color(palette.color(Token::Parent))
+                    .text_color(palette.text_muted)
                     .child(row.size.clone()),
             )
             .child(
                 div()
                     .w(px(132.))
-                    .text_color(palette.color(Token::Parent))
+                    .text_color(palette.text_muted)
                     .child(row.date.clone()),
             );
     }
@@ -221,9 +189,9 @@ fn row_element(
 /// не работает. Теперь активная панель видна боковым зрением.
 fn pane_header(pane: &Pane, palette: Palette) -> impl IntoElement {
     let title_color = if pane.active {
-        palette.color(Token::Foreground)
+        palette.text
     } else {
-        palette.color(Token::Parent)
+        palette.text_muted
     };
     div()
         .flex()
@@ -237,12 +205,12 @@ fn pane_header(pane: &Pane, palette: Palette) -> impl IntoElement {
         // на два пикселя — ровно это и было на живой машине.
         .border_b_2()
         .border_color(if pane.active {
-            palette.color(Token::CursorBackground)
+            palette.accent
         } else {
-            fade(palette.color(Token::Background), 0.0)
+            fade(palette.content, 0.0)
         })
         .when(pane.active, |this| {
-            this.bg(palette.color(Token::CursorBackground))
+            this.bg(palette.accent)
         })
         .child(pane.path.clone())
         .child(crate::view::summary(pane))
@@ -260,16 +228,16 @@ fn overlay(palette: Palette) -> gpui_kit::Div {
         .flex()
         .flex_col()
         .gap_1()
-        .bg(palette.surface)
+        .bg(palette.panel)
         .border_1()
         .border_color(palette.border)
 }
 
 fn line(palette: Palette, text: impl Into<String>, strong: bool) -> gpui_kit::Div {
     let color = if strong {
-        palette.color(Token::Foreground)
+        palette.text
     } else {
-        palette.color(Token::Parent)
+        palette.text_muted
     };
     div().text_color(color).child(text.into())
 }
@@ -280,24 +248,24 @@ fn line(palette: Palette, text: impl Into<String>, strong: bool) -> gpui_kit::Di
 
 /// Цвет тона строки: лог-уровни и diff — из ролей темы, не из литералов.
 ///
-/// Модель (`tn_core::highlight`) говорит тон, `gpui-kit` даёт цвета. Просмотр
+/// Модель (`tn_core::highlight`) говорит тон, семейная тема даёт цвета. Просмотр
 /// лога без этого был бы просто стеной текста, а первая версия это уже умела.
 pub(crate) fn class_color(palette: Palette, class: tn_core::highlight::LineClass) -> Option<Hsla> {
     use tn_core::highlight::{DiffKind, LineClass, LogLevel};
     match class {
         LineClass::Plain => None,
-        LineClass::Log(LogLevel::Error) => Some(palette.color(Token::Marked)),
-        LineClass::Log(LogLevel::Warn) => Some(palette.color(Token::Directory)),
-        LineClass::Log(_) => Some(palette.color(Token::Parent)),
-        LineClass::Diff(DiffKind::Add) => Some(palette.color(Token::Directory)),
-        LineClass::Diff(DiffKind::Remove) => Some(palette.color(Token::Marked)),
+        LineClass::Log(LogLevel::Error) => Some(palette.danger),
+        LineClass::Log(LogLevel::Warn) => Some(palette.warning),
+        LineClass::Log(_) => Some(palette.text_muted),
+        LineClass::Diff(DiffKind::Add) => Some(palette.success),
+        LineClass::Diff(DiffKind::Remove) => Some(palette.danger),
         LineClass::Diff(DiffKind::Hunk) | LineClass::Diff(DiffKind::Meta) => {
-            Some(palette.color(Token::Parent))
+            Some(palette.text_muted)
         }
         // Разметка Markdown: заголовок — как имя каталога (это структура),
         // цитата, код и линия — приглушённым.
-        LineClass::Heading(_) => Some(palette.color(Token::Directory)),
-        LineClass::Quote | LineClass::Code | LineClass::Rule => Some(palette.color(Token::Parent)),
+        LineClass::Heading(_) => Some(palette.folder),
+        LineClass::Quote | LineClass::Code | LineClass::Rule => Some(palette.text_muted),
     }
 }
 
@@ -515,7 +483,7 @@ fn menu_panel(
             .py_1()
             .flex()
             .flex_col()
-            .bg(palette.surface)
+            .bg(palette.panel)
             .border_r_1()
             .border_color(palette.border)
             .children(lines.into_iter().map(move |menu_line| {
@@ -532,18 +500,18 @@ fn menu_panel(
                 let text_color = if menu_line.missing {
                     // Пункт без функции: приглушённый, но читаемый — это карта
                     // плана, а не мусор.
-                    fade(palette.color(Token::Foreground), 0.45)
+                    fade(palette.text, 0.45)
                 } else if menu_line.selected {
                     // Цветом фона на плашке текст пропадал (живой скриншот: пункт
                     // почти не виден) — выбранный пункт красим обычным цветом.
-                    palette.color(Token::Foreground)
+                    palette.text
                 } else {
                     // Пункт меню — обычным цветом текста: синим по белому он
                     // читался плохо (живой скриншот пользователя: «никакого
                     // контраста»). Синий остаётся именам каталогов в панелях.
-                    palette.color(Token::Foreground)
+                    palette.text
                 };
-                let key_color = fade(palette.color(Token::Foreground), 0.6);
+                let key_color = fade(palette.text, 0.6);
                 // `id` есть у каждой строки меню: `hover` требует интерактивный
                 // элемент, а менять тип на середине цепочки нельзя.
                 let mut row = div()
@@ -561,7 +529,7 @@ fn menu_panel(
                         div()
                             .w(px(14.))
                             .flex_shrink_0()
-                            .text_color(fade(palette.color(Token::Marked), 0.9))
+                            .text_color(fade(palette.mark, 0.9))
                             .child(if menu_line.missing { "✗" } else { "" }),
                     )
                     .child(
@@ -578,11 +546,11 @@ fn menu_panel(
                             .child(menu_line.key.clone().unwrap_or_default()),
                     );
                 if menu_line.selected {
-                    row = row.bg(palette.color(Token::CursorBackground));
+                    row = row.bg(palette.accent);
                 } else if menu_line.item.is_some() {
                     // Ховер виден, но слабее выбора: иначе не понять, что
                     // подсвечено мышью, а что выбрано клавиатурой.
-                    let hover = fade(palette.color(Token::CursorBackground), HOVER_FILL);
+                    let hover = fade(palette.accent, HOVER_FILL);
                     row = row.hover(move |this| this.bg(hover));
                 }
                 // Мышь ведёт себя как в TC (round 57, с живой машины: «меню не
@@ -732,7 +700,7 @@ fn menu_panel(
                 div()
                     .px_2()
                     .py_1()
-                    .text_color(fade(palette.color(Token::Parent), DIM_OPACITY))
+                    .text_color(fade(palette.text_muted, DIM_OPACITY))
                     .child("каталог пуст")
                     .into_any_element(),
             );
@@ -751,7 +719,7 @@ fn menu_panel(
             .flex_col()
             .flex_1()
             .min_w(px(0.))
-            .when(model.active, |this| this.bg(palette.color(Token::Background)))
+            .when(model.active, |this| this.bg(palette.content))
             .on_mouse_down(
                 gpui_kit::MouseButton::Left,
                 cx.listener(move |this: &mut Self, event: &gpui_kit::MouseDownEvent, _w, cx| {
@@ -880,9 +848,9 @@ fn menu_panel(
                     }),
                 )
                 .text_color(if active {
-                    palette.color(Token::Directory)
+                    palette.folder
                 } else {
-                    palette.color(Token::Foreground)
+                    palette.text
                 })
                 // Открытое меню ходит за мышью по полосе разделов, как в TC:
                 // навёл на «Вид» при открытых «Файлах» — открылся «Вид».
@@ -929,7 +897,7 @@ fn menu_panel(
             .gap_3()
             .px_2()
             .py_1()
-            .bg(palette.background)
+            .bg(palette.content)
             .border_b_1()
             .border_color(palette.border)
             // Границы разделов знает только отрисовка; из них берётся якорь меню.
@@ -956,9 +924,9 @@ fn menu_panel(
                 let id = choice.id();
                 let active = selected.as_deref() == Some(id);
                 let color = if active {
-                    palette.color(Token::Directory)
+                    palette.folder
                 } else {
-                    palette.color(Token::Foreground)
+                    palette.text
                 };
                 let id_owned = id.to_string();
                 div()
@@ -1174,7 +1142,7 @@ impl Render for NavigatorRoot {
         self.sync_windows(cx);
         let rows_visible = visible_rows(f32::from(window.viewport_size().height));
         self.shell.set_window_rows(rows_visible);
-        let palette = Palette::of(cx.theme());
+        let palette = gpui_kit_theme::active_palette(cx);
         let panes = div()
             .flex()
             .flex_row()
@@ -1185,7 +1153,7 @@ impl Render for NavigatorRoot {
                 div()
                     .w(px(1.))
                     .h_full()
-                    .bg(palette.color(Token::Parent)),
+                    .bg(palette.text_muted),
             )
             .child(self.pane_element(Side::Right, rows_visible, palette, cx));
         let menu = self.menu_bar(palette, cx);
@@ -1236,7 +1204,7 @@ impl Render for NavigatorRoot {
             .w_full()
             .px_2()
             .py_1()
-            .text_color(palette.color(Token::Parent))
+            .text_color(palette.text_muted)
             .child(
                 div()
                     .flex()
@@ -1246,7 +1214,7 @@ impl Render for NavigatorRoot {
                     .whitespace_nowrap()
                     .child(summary_text(&self.shell, Side::Left)),
             )
-            .child(div().w(px(1.)).h(px(14.)).bg(palette.color(Token::Parent)))
+            .child(div().w(px(1.)).h(px(14.)).bg(palette.text_muted))
             .child(
                 div()
                     .flex()
@@ -1266,8 +1234,8 @@ impl Render for NavigatorRoot {
             .flex()
             .flex_col()
             .size_full()
-            .bg(palette.color(Token::Background))
-            .text_color(palette.color(Token::Foreground))
+            .bg(palette.content)
+            .text_color(palette.text)
             // Шрифт на пункт меньше базового (14 px против 16): строки панели
             // шли вплотную к разделителям. Размер задан числом, а не `text_sm()`:
             // rem зависит от темы, а нужен предсказуемый шаг.
@@ -1305,7 +1273,7 @@ impl Render for NavigatorRoot {
                     .px_2()
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .text_color(palette.color(Token::Parent))
+                    .text_color(palette.text_muted)
                     .child(status),
             )
             .child(
@@ -1315,10 +1283,10 @@ impl Render for NavigatorRoot {
                     .items_center()
                     .w_full()
                     .py_1()
-                    .bg(palette.background)
+                    .bg(palette.content)
                     .border_t_1()
                     .border_color(palette.border)
-                    .text_color(palette.color(Token::Directory))
+                    .text_color(palette.folder)
                     .children(bottom_cells),
             )
             // Просмотр лежит под меню и диалогами: `Esc` сначала закрывает

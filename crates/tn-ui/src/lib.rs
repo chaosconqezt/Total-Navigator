@@ -14,7 +14,6 @@
 
 pub mod input;
 pub mod roles;
-pub mod theme;
 pub mod view;
 
 /// Слой GPUI: собирается фичей `gui`, чтобы обычные тесты не тянули GPU-стек.

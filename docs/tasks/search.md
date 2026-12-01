@@ -34,7 +34,7 @@
 ```bash
 cargo test -p tn-fs search
 cargo test -p tn-shell search
-scripts/gate.sh
+cargo clippy -q --all-targets
 ```
 
 ## Приёмка

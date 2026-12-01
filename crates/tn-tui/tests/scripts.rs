@@ -93,6 +93,10 @@ fn scripts_are_runnable_and_say_what_they_need() {
 /// всплыл `openat("/usr/share/locale/locale.alias")` — его читает glibc
 /// (`setlocale`), а не наш код, и перенести этот вызов «в поток» нельзя.
 /// Тест держит обе стороны: системные данные пропускаются, данные пользователя нет.
+///
+/// Только Unix: `audit-io.sh` — POSIX-скрипт для `strace`, а на Windows `bash`
+/// из PATH может оказаться заглушкой. Содержимое скрипта проверяется выше и там.
+#[cfg(unix)]
 mod audit_filter {
     use super::*;
     use std::process::Command;

@@ -69,6 +69,10 @@ pub trait Control: Send + Sync {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileId {
     Inode { device: u64, inode: u64 },
+    /// Windows: канонический путь. Время создания и размер у двух каталогов,
+    /// созданных подряд, совпадают, а путь — нет; он же нормализует регистр,
+    /// поэтому смена `README` → `readme` остаётся той же записью.
+    Path(PathBuf),
     Fallback { created: Option<std::time::SystemTime>, size: u64, modified: Option<std::time::SystemTime> },
     Symlink { target: PathBuf },
 }
@@ -97,7 +101,22 @@ fn file_id(metadata: &std::fs::Metadata, path: &Path) -> FileId {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn file_id(metadata: &std::fs::Metadata, path: &Path) -> FileId {
+    if metadata.file_type().is_symlink() {
+        return FileId::Symlink {
+            target: std::fs::read_link(path).unwrap_or_default(),
+        };
+    }
+    // Время создания и размер у двух каталогов, созданных подряд, совпадают,
+    // поэтому на Windows личность — канонический путь, а не метаданные.
+    match std::fs::canonicalize(path) {
+        Ok(canonical) => FileId::Path(canonical),
+        Err(_) => fallback_id(metadata),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn file_id(metadata: &std::fs::Metadata, path: &Path) -> FileId {
     if metadata.file_type().is_symlink() {
         return FileId::Symlink {
@@ -105,6 +124,11 @@ fn file_id(metadata: &std::fs::Metadata, path: &Path) -> FileId {
         };
     }
     let _ = path;
+    fallback_id(metadata)
+}
+
+#[cfg(not(unix))]
+fn fallback_id(metadata: &std::fs::Metadata) -> FileId {
     FileId::Fallback {
         created: metadata.created().ok(),
         size: metadata.len(),
@@ -233,12 +257,13 @@ fn run_copy(
     control: &dyn Control,
     moving: bool,
 ) -> Result<OpReport, FsError> {
-    let destination = std::fs::canonicalize(destination)
-        .map_err(|error| FsError::from_io(&error, destination))?;
-    let meta = std::fs::metadata(&destination).map_err(|error| FsError::from_io(&error, &destination))?;
+    // Назначение остаётся тем, что назвал человек: отчёт и диалог конфликта
+    // показывают его путь. Канонический путь (на Windows с `\\?\`) нужен только
+    // для проверки «внутрь себя» и не должен утекать в `state`.
+    let meta = std::fs::metadata(destination).map_err(|error| FsError::from_io(&error, destination))?;
     if !meta.is_dir() {
         return Err(FsError::NotADirectory {
-            path: destination.clone(),
+            path: destination.to_path_buf(),
         });
     }
 
@@ -248,7 +273,7 @@ fn run_copy(
             report.canceled = true;
             return Ok(report);
         }
-        let part = one_entry(source, &destination, policy, control, moving, &mut report)?;
+        let part = one_entry(source, destination, policy, control, moving, &mut report)?;
         report.merge(part);
         if report.pending.is_some() {
             return Ok(report);
@@ -317,7 +342,12 @@ fn one_entry(
         candidate
     };
 
-    if target.starts_with(source) && source.is_dir() {
+    // `canonicalize` на Windows возвращает `\\?\C:\...`; без него сравнение не
+    // видит, что копия идёт внутрь себя, и обход уходит в рекурсию до
+    // переполнения стека. Цель может ещё не существовать — тогда канонизируем
+    // её родителя (каталог назначения уже проверен).
+    let source_root = std::fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
+    if source.is_dir() && canonical_target(&target).starts_with(&source_root) {
         return Err(FsError::Io {
             path: Some(target),
             message: "каталог нельзя копировать или переносить внутрь себя".to_string(),
@@ -389,6 +419,19 @@ fn one_entry(
         out.created.push(target);
     }
     Ok(out)
+}
+
+/// Канонический вид цели, даже если её ещё нет: родитель есть всегда.
+fn canonical_target(target: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(target) {
+        return canonical;
+    }
+    match (target.parent(), target.file_name()) {
+        (Some(parent), Some(name)) => std::fs::canonicalize(parent)
+            .map(|parent| parent.join(name))
+            .unwrap_or_else(|_| target.to_path_buf()),
+        _ => target.to_path_buf(),
+    }
 }
 
 fn same_entry(shot: &Snapshot, candidate: &Path) -> bool {

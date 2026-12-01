@@ -11,12 +11,13 @@ workspace = true
 [dependencies]
 tn-core = { path = "../tn-core" }
 tn-shell = { path = "../tn-shell" }
-gpui-kit = { version = "0.11", optional = true }
+gpui-kit = { version = "0.12", optional = true }
+gpui-kit-theme = { path = "../../../gpui-kit-theme", optional = true }
 
 [features]
 default = []
-# Сборка слоя GPUI. Тесты ролей и темы идут без неё.
-gui = ["dep:gpui-kit"]
+# Сборка слоя GPUI. Тесты ролей идут без неё; семейная тема — только с окном.
+gui = ["dep:gpui-kit", "dep:gpui-kit-theme"]
 
 [lib]
 doctest = false

@@ -8,7 +8,27 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::io::Write;
+use std::path::Path;
 use std::process::{Command, Stdio};
+
+/// Путь в том виде, в каком он стоит в JSON `state`: на Windows `\` удваивается.
+fn json_string(path: &Path) -> String {
+    let text = path.to_str().expect("путь — utf-8");
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
 
 fn fixture() -> std::path::PathBuf {
     // Каталог уникален для каждого теста: тесты идут параллельно в одном процессе.
@@ -280,14 +300,12 @@ fn panel_switch_and_navigation_change_the_active_pane_only() {
     assert_eq!(answers[2], "ok");
     let state = &answers[4];
     assert!(state.contains("\"active\":\"right\""), "{state}");
-    let nested_path = nested.to_str().unwrap();
-    let base_path = dir.to_str().unwrap();
     assert!(
-        state.contains(&format!("\"right\":{{\"path\":\"{nested_path}\"")),
+        state.contains(&format!("\"right\":{{\"path\":{}", json_string(&nested))),
         "{state}"
     );
     assert!(
-        state.contains(&format!("\"left\":{{\"path\":\"{base_path}\"")),
+        state.contains(&format!("\"left\":{{\"path\":{}", json_string(&dir))),
         "левая панель не должна была переехать: {state}"
     );
 }
@@ -361,14 +379,14 @@ fn history_and_tabs_are_per_pane_and_per_tab() {
     );
     // Alt+Left вернул в исходный каталог, но историю не потерял.
     assert!(
-        answers[3].contains(&format!("\"path\":\"{}\"", dir.to_str().unwrap()))
+        answers[3].contains(&format!("\"path\":{}", json_string(&dir)))
             && answers[3].contains("\"history\":{\"length\":2,\"index\":0}"),
         "{}",
         answers[3]
     );
     // Alt+Right — обратно вперёд по той же ветке.
     assert!(
-        answers[5].contains(&format!("\"path\":\"{}\"", alpha.to_str().unwrap()))
+        answers[5].contains(&format!("\"path\":{}", json_string(&alpha)))
             && answers[5].contains("\"history\":{\"length\":2,\"index\":1}"),
         "{}",
         answers[5]
@@ -388,7 +406,12 @@ fn history_and_tabs_are_per_pane_and_per_tab() {
         answers[9]
     );
     // Ctrl+\ — в корень тома; Ctrl+Shift+W закрывает все вкладки, оставляя активную.
-    assert!(answers[11].contains("\"path\":\"/\""), "{}", answers[11]);
+    let root = dir.ancestors().last().expect("корень тома");
+    assert!(
+        answers[11].contains(&format!("\"path\":{}", json_string(root))),
+        "{}",
+        answers[11]
+    );
     assert!(
         answers[14].contains("\"tabs\":{\"count\":1,\"active\":0,\"locked\":false,\"partial\":false}"),
         "{}",
@@ -645,7 +668,10 @@ fn a_rebound_key_survives_a_restart_because_it_goes_to_the_settings_file() {
     // Второй процесс читает тот же каталог настроек: привязка на месте.
     let second = run_with_config(&["state", "quit"], &dir, &dir, &config);
     assert!(
-        second[0].contains(&format!("\"keys_config\":\"{}\"", config.join("keys.conf").display())),
+        second[0].contains(&format!(
+            "\"keys_config\":{}",
+            json_string(&config.join("keys.conf"))
+        )),
         "{}",
         second[0]
     );
@@ -854,9 +880,18 @@ fn creating_with_a_reserved_windows_name_is_refused() {
     let (left, right) = split_fixture();
     let script = vec!["mkdir CON".to_string(), "quit".to_string()];
     let answers = run_split(&script, &left, &right);
-    // На Linux «CON» законен; проверка идёт по правилам платформы.
-    assert_eq!(answers[0], "ok");
-    assert!(left.join("CON").is_dir());
+    // На Linux «CON» законен, на Windows — зарезервированное имя; проверка идёт
+    // по правилам платформы.
+    #[cfg(windows)]
+    {
+        assert!(answers[0].starts_with("error: bad-name:"), "{}", answers[0]);
+        assert!(!left.join("CON").is_dir());
+    }
+    #[cfg(not(windows))]
+    {
+        assert_eq!(answers[0], "ok");
+        assert!(left.join("CON").is_dir());
+    }
 }
 
 #[test]

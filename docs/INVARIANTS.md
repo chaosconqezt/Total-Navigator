@@ -193,10 +193,11 @@ crlf_survives_a_round_trip, writing_leaves_no_temporary_file_behind}`, `tn-shell
 ## I15. Ни цвета, ни размера вписанного в вьюху
 
 Вьюха просит роль (`cursor`, `marked`, `hover`, `surface`, `text`) и размер (`row_height`, `bar_height`),
-а не цвет и число. Палитра одна — из `gpui-kit`.
+а не цвет и число. Палитра одна — семейная `gpui-kit-theme`; второй палитры и hex-литералов интерфейса
+в `tn-ui` нет (HEX-палитра редактора — данные файла, а не тема).
 
-**Проверка:** два теста по исходникам `crates/tn-ui/src/views/`: нет hex-литералов, нет `px(` вне
-модуля темы.
+**Проверка:** в `crates/tn-ui/src` `Palette` — реэкспорт `gpui_kit_theme::Palette`, а не своя структура;
+нет `Hsla`/hex из литералов, цвета приходят только из `active_palette`.
 
 ## I16. Одно поведение — два рендера, без расхождений
 

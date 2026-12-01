@@ -16,6 +16,11 @@ VERBOSE=0
 [ "${1:-}" = "-v" ] && VERBOSE=1
 
 FX=$(mktemp -d "${TMPDIR:-/tmp}/tn-smoke.XXXXXX") || exit 1
+# Git Bash: бинарь — нативный процесс, поэтому путь к фикстуре тоже нативный,
+# иначе `/tmp/...` в ответах не совпадёт с `C:/...`.
+if command -v cygpath >/dev/null 2>&1; then
+    FX=$(cygpath -m "$FX")
+fi
 cleanup() { rm -rf "$FX"; }
 trap cleanup EXIT INT TERM
 
@@ -83,7 +88,7 @@ if [ -z "$BIN" ]; then
     printf 'сборка tn-tui: '
     # stdout — JSON для нас, stderr — обычные сообщения сборки для человека.
     BIN=$(cargo build -q -p tn-tui --message-format=json-render-diagnostics \
-        | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | grep -E '/tn-tui$' | tail -1)
+        | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | grep -E 'tn-tui(\.exe)?$' | tail -1)
     printf 'ок\n'
 fi
 if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
@@ -526,21 +531,44 @@ cmd attributes
 state
 quit
 ")
-expect 'права: диалог с текущими правами' 'Атрибуты: ' "$out"
+case "$(uname -s 2>/dev/null || echo unknown)" in
+    MINGW*|MSYS*|CYGWIN*)
+        # Windows: прав как понятия нет — честный отказ, а не диалог.
+        expect 'права: Windows отвечает отказом' 'no-permissions' "$out"
+        ;;
+    *)
+        expect 'права: диалог с текущими правами' 'Атрибуты: ' "$out"
+        ;;
+esac
 out=$(tn "filter one.bin
 cursor 2
 cmd shortcut
 quit
 ")
-expect 'ярлык: создан' 'ok' "$out"
-# Ярлык ложится в каталог другой панели — так его видно рядом с целью.
-if [ -L "$RIGHT/one - ярлык.bin" ]; then
-    PASS=$((PASS + 1))
-    printf '  ок    %s\n' 'ярлык: файл-ссылка на месте'
-else
-    FAIL=$((FAIL + 1))
-    printf '  ФЕЙЛ  %s\n' 'ярлык: файл-ссылка на месте'
-fi
+case "$(uname -s 2>/dev/null || echo unknown)" in
+    MINGW*|MSYS*|CYGWIN*)
+        # Windows: .lnk без COM не делаем — отказ с причиной, файла нет.
+        expect 'ярлык: Windows отвечает отказом' 'error:' "$out"
+        if [ ! -e "$RIGHT/one - ярлык.bin" ]; then
+            PASS=$((PASS + 1))
+            printf '  ок    %s\n' 'ярлык: файл-ссылка не создана'
+        else
+            FAIL=$((FAIL + 1))
+            printf '  ФЕЙЛ  %s\n' 'ярлык: файл-ссылка не создана'
+        fi
+        ;;
+    *)
+        expect 'ярлык: создан' 'ok' "$out"
+        # Ярлык ложится в каталог другой панели — так его видно рядом с целью.
+        if [ -L "$RIGHT/one - ярлык.bin" ]; then
+            PASS=$((PASS + 1))
+            printf '  ок    %s\n' 'ярлык: файл-ссылка на месте'
+        else
+            FAIL=$((FAIL + 1))
+            printf '  ФЕЙЛ  %s\n' 'ярлык: файл-ссылка на месте'
+        fi
+        ;;
+esac
 
 # Быстрый заход (round 59): раскладка, списки, переключатели, пресеты.
 fresh quick
@@ -562,17 +590,17 @@ out=$(tn 'key alt-down
 quit
 ')
 expect 'история каталогов: список' 'История каталогов' "$out"
-out=$(tn 'cmd lock_tab
-cd /tmp
+out=$(tn "cmd lock_tab
+cd $FX
 state
 quit
-')
+")
 expect 'блокировка вкладки держит панель' 'locked-tab' "$out"
-out=$(tn 'cmd sync_dirs
-cd /tmp
+out=$(tn "cmd sync_dirs
+cd $FX
 state
 quit
-')
+")
 expect 'синхронная смена каталогов' '"sync":true' "$out"
 out=$(tn 'cmd watch_dirs
 poll

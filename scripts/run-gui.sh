@@ -59,7 +59,7 @@ echo "собираю окно (первый раз это долго)…"
 # `json-render-diagnostics`: ошибки сборки идут человеческими в stderr, путь к
 # бинарю — в stdout. Человека не приходится кормить JSON-ом ради одной строки.
 BIN_PATH="$(CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" \
-    cargo build --release -p tn-app --features gui --message-format=json-render-diagnostics \
+    cargo build -p tn-app --features gui --message-format=json-render-diagnostics \
     | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | grep -E '/tn$' | tail -1)"
 if [ -z "$BIN_PATH" ] || [ ! -x "$BIN_PATH" ]; then
     echo "сборка не дала бинаря — смотрите вывод cargo выше" >&2

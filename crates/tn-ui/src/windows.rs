@@ -20,7 +20,7 @@ use gpui_kit::{
 
 use crate::gui::{NavigatorRoot, Palette, class_color, fade, hex_color, wheel_rows};
 use crate::input::{Press, chord_text};
-use crate::theme::{DIM_OPACITY, Token};
+use crate::roles::DIM_OPACITY;
 
 /// Высота шапки и нижней строки: одна на оба окна, чтобы они не «дышали».
 const BAR_HEIGHT: f32 = 26.0;
@@ -178,7 +178,7 @@ impl Render for ViewerWindow {
         if !self.focus.is_focused(window) {
             window.focus(&self.focus, cx);
         }
-        let palette = Palette::of(cx.theme());
+        let palette = gpui_kit_theme::active_palette(cx);
         // Моноширинный шрифт — требование пользователя: имена строк и текст
         // столбиком, как в первой версии. Размер шапки не наследуется от текста.
         let (mono, base) = mono_font(cx);
@@ -226,8 +226,8 @@ impl Render for ViewerWindow {
             .flex()
             .flex_col()
             .size_full()
-            .bg(palette.color(Token::Background))
-            .text_color(palette.color(Token::Foreground))
+            .bg(palette.content)
+            .text_color(palette.text)
             .text_size(px(CHROME_SIZE))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
@@ -255,7 +255,7 @@ impl Render for ViewerWindow {
                     .gap_2()
                     .h(px(BAR_HEIGHT))
                     .px_2()
-                    .bg(palette.surface)
+                    .bg(palette.panel)
                     .border_b_1()
                     .border_color(palette.border)
                     .child(
@@ -269,22 +269,22 @@ impl Render for ViewerWindow {
                     .child(
                         div()
                             .flex_none()
-                            .text_color(palette.color(Token::Parent))
+                            .text_color(palette.text_muted)
                             .child(mode),
                     )
                     .child(
                         div()
                             .flex_none()
-                            .text_color(palette.color(Token::Parent))
+                            .text_color(palette.text_muted)
                             .child(caption),
                     )
                     .child(
                         div()
                             .flex_none()
                             .text_color(if self.wrap {
-                                palette.color(Token::Directory)
+                                palette.folder
                             } else {
-                                palette.color(Token::Parent)
+                                palette.text_muted
                             })
                             .child("перенос"),
                     )
@@ -320,7 +320,7 @@ impl Render for ViewerWindow {
                     .children(rows.iter().map(move |row| {
                         let matched = hit.is_some_and(|line| row.number.trim() == line.to_string());
                         let color = class_color(palette, row.class)
-                            .unwrap_or_else(|| palette.color(Token::Foreground));
+                            .unwrap_or(palette.text);
                         let mut line = div().flex().flex_row().w_full().px_2();
                         if wrap {
                             // Перенос: высота строки свободная, иначе вторая
@@ -330,13 +330,13 @@ impl Render for ViewerWindow {
                             line = line.h(row_height).items_center();
                         }
                         if matched {
-                            line = line.bg(fade(palette.color(Token::CursorBackground), 0.7));
+                            line = line.bg(fade(palette.accent, 0.7));
                         }
                         line.child(
                             div()
                                 .w(px(64.))
                                 .flex_shrink_0()
-                                .text_color(palette.color(Token::Parent))
+                                .text_color(palette.text_muted)
                                 .child(row.number.clone()),
                         )
                         .child(
@@ -361,7 +361,7 @@ impl Render for ViewerWindow {
                     .px_2()
                     .border_t_1()
                     .border_color(palette.border)
-                    .text_color(fade(palette.color(Token::Parent), DIM_OPACITY))
+                    .text_color(fade(palette.text_muted, DIM_OPACITY))
                     .child(format!("строка {position} из {line_count}"))
                     .child(
                         "Ctrl+= / Ctrl+- — кегль · Alt+Z — перенос · F8 — ошибка · Esc — закрыть",
@@ -470,7 +470,7 @@ impl Render for EditorWindow {
         if !self.focus.is_focused(window) {
             window.focus(&self.focus, cx);
         }
-        let palette = Palette::of(cx.theme());
+        let palette = gpui_kit_theme::active_palette(cx);
         let (mono, base) = mono_font(cx);
         let text_size = px(base * f32::from(self.zoom) / 100.0);
         let row_height = px(line_height(self.zoom));
@@ -513,8 +513,8 @@ impl Render for EditorWindow {
             .flex()
             .flex_col()
             .size_full()
-            .bg(palette.color(Token::Background))
-            .text_color(palette.color(Token::Foreground))
+            .bg(palette.content)
+            .text_color(palette.text)
             .text_size(px(CHROME_SIZE))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
@@ -526,7 +526,7 @@ impl Render for EditorWindow {
                     .gap_2()
                     .h(px(BAR_HEIGHT))
                     .px_2()
-                    .bg(palette.surface)
+                    .bg(palette.panel)
                     .border_b_1()
                     .border_color(palette.border)
                     .child(
@@ -536,9 +536,9 @@ impl Render for EditorWindow {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_color(if dirty {
-                                palette.color(Token::Marked)
+                                palette.mark
                             } else {
-                                palette.color(Token::Foreground)
+                                palette.text
                             })
                             .child(title),
                     )
@@ -546,16 +546,16 @@ impl Render for EditorWindow {
                         div()
                             .flex_none()
                             .text_color(if error_line.is_some() {
-                                palette.color(Token::Marked)
+                                palette.mark
                             } else {
-                                palette.color(Token::Parent)
+                                palette.text_muted
                             })
                             .child(label)
                     }))
                     .child(
                         div()
                             .flex_none()
-                            .text_color(palette.color(Token::Parent))
+                            .text_color(palette.text_muted)
                             .child(format!("{} %", self.zoom)),
                     )
                     .child(
@@ -618,7 +618,7 @@ impl Render for EditorWindow {
                                 });
                                 let text = caret.unwrap_or_else(|| row.text.clone());
                                 let color = class_color(palette, row.class)
-                                    .unwrap_or_else(|| palette.color(Token::Foreground));
+                                    .unwrap_or(palette.text);
                                 // Маркер ошибки в поле номера: строка с ошибкой — с «!».
                                 let number = if error_line == Some(number + 1) {
                                     format!("{}!", row.number.trim_end())
@@ -634,13 +634,13 @@ impl Render for EditorWindow {
                                     .px_2();
                                 if number_of(&row.number) == cursor_row {
                                     line =
-                                        line.bg(fade(palette.color(Token::CursorBackground), 0.55));
+                                        line.bg(fade(palette.accent, 0.55));
                                 }
                                 line.child(
                                     div()
                                         .w(px(64.))
                                         .flex_shrink_0()
-                                        .text_color(palette.color(Token::Parent))
+                                        .text_color(palette.text_muted)
                                         .child(number),
                                 )
                                 .child(
@@ -665,7 +665,7 @@ impl Render for EditorWindow {
                     .px_2()
                     .border_t_1()
                     .border_color(palette.border)
-                    .text_color(fade(palette.color(Token::Parent), DIM_OPACITY))
+                    .text_color(fade(palette.text_muted, DIM_OPACITY))
                     .child(format!(
                         "стр {} кол {} · строк {total}",
                         cursor_row + 1,
@@ -696,7 +696,7 @@ fn color_strip(
         .iter()
         .enumerate()
         .map(|(index, color)| {
-            let swatch = hex_color(&color.hex).unwrap_or_else(|| palette.color(Token::Foreground));
+            let swatch = hex_color(&color.hex).unwrap_or(palette.text);
             let root = root.clone();
             div()
                 .id(format!("editor-color-{index}"))
@@ -707,7 +707,7 @@ fn color_strip(
                 .px_2()
                 .h(px(LINE_HEIGHT))
                 .cursor_pointer()
-                .hover(move |this| this.bg(fade(palette.color(Token::CursorBackground), 0.35)))
+                .hover(move |this| this.bg(fade(palette.accent, 0.35)))
                 .on_mouse_down(
                     gpui_kit::MouseButton::Left,
                     cx.listener(move |_this, _: &gpui_kit::MouseDownEvent, _window, cx| {
@@ -730,7 +730,7 @@ fn color_strip(
                 .child(
                     div()
                         .flex_none()
-                        .text_color(palette.color(Token::Parent))
+                        .text_color(palette.text_muted)
                         .child(format!("×{}", color.count())),
                 )
                 .into_any_element()
@@ -742,7 +742,7 @@ fn color_strip(
             .flex_col()
             .flex_none()
             .w(px(140.))
-            .bg(palette.surface)
+            .bg(palette.panel)
             .border_l_1()
             .border_color(palette.border)
             .children(rows),
@@ -769,6 +769,10 @@ pub fn open_viewer(
 ) -> Option<AnyWindowHandle> {
     let options = open_options(900.0, 620.0, "Total Navigator — просмотр", cx);
     gpui_kit::open_window(options, cx, move |window, cx| {
+        // Окно открывается после главного, тему заново никто не ставит:
+        // нативный заголовок Windows рисует из настроек персонализации, поэтому
+        // прибиваем его к семейной роли руками.
+        gpui_kit_theme::style_title_bar(window, cx);
         cx.new(|cx| ViewerWindow::new(root.clone(), window, cx))
     })
     .ok()
@@ -782,6 +786,8 @@ pub fn open_editor(
 ) -> Option<AnyWindowHandle> {
     let options = open_options(900.0, 620.0, "Total Navigator — правка", cx);
     gpui_kit::open_window(options, cx, move |window, cx| {
+        // То же, что у окна просмотра: нативный заголовок иначе остаётся серым.
+        gpui_kit_theme::style_title_bar(window, cx);
         cx.new(|cx| EditorWindow::new(root.clone(), window, cx))
     })
     .ok()

@@ -5853,12 +5853,12 @@ mod tests {
     #[test]
     fn ctrl_b_shows_the_branch_and_backspace_leaves_it() {
         let dir = work_dir("branch");
-        // Строка ветки собирается тем же разделителем, что и путь платформы:
-        // на Windows это `sub\inner.txt`, и сравнивать её с `sub/inner.txt` нельзя.
-        let inner = format!("sub{}inner.txt", std::path::MAIN_SEPARATOR);
+        // Строка ветки — подпись пути от корня с `/` на любой платформе, а не
+        // путь с разделителем ОС: так её и видит протокол.
+        let inner = "sub/inner.txt".to_string();
         std::fs::create_dir_all(dir.join("sub")).expect("подкаталог");
         std::fs::write(dir.join("top.txt"), b"top").expect("файл");
-        std::fs::write(dir.join(&inner), b"inner").expect("файл");
+        std::fs::write(dir.join("sub").join("inner.txt"), b"inner").expect("файл");
 
         let mut shell = Shell::new(&dir).expect("оболочка");
         shell.settle_scans();

@@ -87,9 +87,10 @@ pub const MAX_BRANCH_DEPTH: usize = 32;
 /// версии, `fm-fs/src/scanner.rs::scan_branch`).
 ///
 /// В имени стоит путь от корня (`sub/dir/file.txt`) — панель показывает его как
-/// имя, поэтому строка сама говорит, откуда файл. Каталоги в список не попадают:
-/// это контейнеры, а не элементы. Ссылки на каталоги не раскрываются — иначе
-/// обход зациклился бы на `a -> ..`.
+/// имя, поэтому строка сама говорит, откуда файл. Разделитель — `/` на любой
+/// платформе: это подпись, а не путь, и она не должна меняться между ОС. Каталоги
+/// в список не попадают: это контейнеры, а не элементы. Ссылки на каталоги не
+/// раскрываются — иначе обход зациклился бы на `a -> ..`.
 pub fn scan_branch(path: &Path) -> Result<Vec<FileEntry>, FsError> {
     if !path.is_dir() {
         return Err(FsError::from_io(
@@ -125,12 +126,23 @@ fn walk_branch(root: &Path, relative: &Path, depth: usize, out: &mut Vec<FileEnt
         }
         out.push(FileEntry::with_display_name(
             item.path(),
-            child.to_string_lossy().into_owned(),
+            branch_name(&child),
             entry.kind(),
             entry.size(),
             entry.modified(),
         ));
     }
+}
+
+/// Подпись строки ветки: компоненты пути через `/`, без разделителя платформы.
+fn branch_name(path: &Path) -> String {
+    path.components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 #[cfg(test)]

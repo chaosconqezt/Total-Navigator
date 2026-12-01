@@ -9,8 +9,11 @@
 ```bash
 cargo test -p tn-tui                                   # без графики: ядро поведения
 scripts/smoke.sh                                       # 38 сценариев снаружи
-scripts/run-gui.sh ~/Downloads                         # окно: пакеты, сборка, запуск
+scripts/run-gui.sh ~/Downloads                         # окно: пакеты, сборка, запуск — человек
 ```
+
+Окно из этого списка запускает человек. GUI-тесты (`cargo test -p tn-gui-tests`) агент запускает и
+читает вывод; скриншоты не снимает.
 
 Чего нужно: `cargo` (stable) и POSIX `sh`. Для окна — системные библиотеки (`README.md`, «Linux: что
 доустановить»): `scripts/run-gui.sh` сам скажет, каких не хватает, и подскажет команду **вашего**
@@ -37,7 +40,7 @@ stdin/stdout/stderr, библиотеки, **системные базы libc** 
 ```bash
 scripts/smoke.sh                                          # сам соберёт tn-tui и прогонит
 scripts/smoke.sh -v                                       # каждый ответ протокола
-TN_BIN=./target/release/tn-tui scripts/smoke.sh           # готовый бинарь, без сборки
+TN_BIN=./target/debug/tn-tui scripts/smoke.sh             # готовый бинарь, без сборки
 ```
 
 Скрипт не угадывает путь к бинарю: он спрашивает его у cargo, поэтому работает и при
@@ -76,7 +79,7 @@ TN_BIN=./target/release/tn-tui scripts/smoke.sh           # готовый би�
 ## 1а. Windows
 
 ```powershell
-cargo test                                    # 268 тестов: три из них — только на Windows
+cargo test                                    # все зелёные; часть тестов — только на Windows
 cargo test -p tn-fs --test sandbox            # программа не выходит из своей папки
 cargo test -p tn-tui --test sandbox           # то же через сам бинарь и протокол
 ```
@@ -121,7 +124,7 @@ cargo test -p tn-tui --test sandbox           # то же через сам би
 
 ```bash
 cargo test && cargo clippy --all-targets          # без графики, секунды
-cargo test -p tn-gui-tests --profile guicheck     # окно целиком; нужен GPU-стек (README)
+cargo test -p tn-gui-tests --profile guicheck     # окно целиком; агент читает вывод, нужен GPU-стек
 scripts/smoke.sh                                  # поведение снаружи, как его видит человек
 scripts/audit-io.sh                               # I24; без strace печатает, что поставить, и выходит с 3
 ```

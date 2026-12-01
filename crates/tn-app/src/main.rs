@@ -69,7 +69,26 @@ fn main() {
             })),
             ..Default::default()
         };
-        let opened = gpui_kit::open_window(options, cx, move |_window, cx| {
+        let opened = gpui_kit::open_window(options, cx, move |window, cx| {
+            // Семейная тема ставится до первого кадра. `install` требует окно,
+            // поэтому это первое действие замыкания, а не строка до
+            // `open_window`; `Overrides::default()` оставляет системный акцент и
+            // поверхности, а `watch` ведёт тему за ОС без перезапуска.
+            let overrides = gpui_kit_theme::Overrides::default();
+            if let Err(error) = gpui_kit_theme::install(window, cx, &overrides) {
+                eprintln!("tn: семейная тема не установлена: {error}");
+            }
+            if let Ok(documents) = gpui_kit_theme::embedded_documents() {
+                // Подписка должна жить столько же, сколько окно: выроненная, она
+                // молча перестаёт следовать за сменой светлой/тёмной темы ОС.
+                std::mem::forget(gpui_kit_theme::watch(
+                    gpui_kit_theme::ThemePreference::System,
+                    documents,
+                    overrides,
+                    window,
+                    cx,
+                ));
+            }
             cx.new(|cx| NavigatorRoot::new(shell, cx))
         });
         if let Ok((_, content)) = &opened

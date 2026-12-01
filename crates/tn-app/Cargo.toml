@@ -12,11 +12,12 @@ workspace = true
 tn-core = { path = "../tn-core" }
 tn-shell = { path = "../tn-shell" }
 tn-ui = { path = "../tn-ui" }
-gpui-kit = { version = "0.11", optional = true }
+gpui-kit = { version = "0.12", optional = true }
+gpui-kit-theme = { path = "../../../gpui-kit-theme", optional = true }
 
 [features]
 # Без фичи окна нет: обычные тесты GPU-стек не собирают.
-gui = ["dep:gpui-kit", "tn-ui/gui"]
+gui = ["dep:gpui-kit", "dep:gpui-kit-theme", "tn-ui/gui"]
 
 [[bin]]
 name = "tn"

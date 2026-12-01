@@ -170,8 +170,20 @@ fn rename_changes_only_case_without_touching_content() {
     let path = temp.file("README", "text");
     let renamed = ops::rename_in_place(&path, "readme").unwrap();
     assert_eq!(renamed, temp.join("readme"));
-    assert!(!temp.join("README").exists());
     assert_eq!(fs::read_to_string(&renamed).unwrap(), "text");
+    // На регистронезависимой ФС `README` по-прежнему «существует» — проверяем
+    // фактическое имя записи, а не отсутствие старого написания.
+    #[cfg(unix)]
+    assert!(!temp.join("README").exists());
+    #[cfg(windows)]
+    {
+        let names: Vec<String> = fs::read_dir(&temp.path)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["readme".to_string()], "регистр имени сменён");
+    }
 }
 
 #[test]
@@ -270,11 +282,20 @@ fn copied_tree_matches_the_source_byte_for_byte() {
     assert_eq!(fs::read_to_string(dest_dir.join("src/top.txt")).unwrap(), "top");
 }
 
-/// Опознание «той же самой записи» после переноса — то же, чем пользуется движок:
-/// на Unix это устройство и inode, на остальных платформах — время рождения, размер
-/// и время изменения (`FileId::Fallback`, `FS-SAFETY.md` §3). Своей платформенной
-/// арифметики тесту не нужно: раньше помощники были только под `cfg(unix)`, и
-/// набор тестов не собирался на Windows вовсе.
+/// Опознание «той же самой записи» после переноса. На Unix — устройство и inode;
+/// на Windows путь после rename уже другой, поэтому берём время рождения файла.
+#[cfg(unix)]
+fn identity(path: &Path) -> tn_fs::ops::FileId {
+    ops::snapshot(path).expect("снимок").id
+}
+
+#[cfg(windows)]
+fn identity(path: &Path) -> u64 {
+    use std::os::windows::fs::MetadataExt as _;
+    fs::metadata(path).expect("метаданные").creation_time()
+}
+
+#[cfg(not(any(unix, windows)))]
 fn identity(path: &Path) -> tn_fs::ops::FileId {
     ops::snapshot(path).expect("снимок").id
 }

@@ -3,8 +3,10 @@
 //! Настоящий `inotify`/`ReadDirectoryChangesW` тянет зависимость и поток событий, а
 //! нам нужно одно: заметить, что каталог изменился, и перечитать его **тем же путём**,
 //! что `F2` (поколение — I3, чтение не в потоке интерфейса — I24). Поэтому наблюдатель
-//! сравнивает отпечаток каталога: время изменения и размер записи. Это один `stat`,
-//! а не второй `read_dir`: дешевле — значит, можно спрашивать часто.
+//! сравнивает отпечаток каталога: время изменения и размер записи, а на Windows ещё
+//! и число имён — там mtime каталога не обновляется при появлении и удалении.
+//! На Unix это один `stat`, а не второй `read_dir`: дешевле — значит, можно
+//! спрашивать часто; на Windows перечисление имён и есть источник истины.
 //!
 //! Чего отпечаток не видит: правку содержимого файла и изменение вложенных каталогов
 //! (у них свой отпечаток). Для списка панели этого достаточно — она показывает имена,
@@ -19,6 +21,10 @@ pub struct DirStamp {
     path: PathBuf,
     modified: Option<SystemTime>,
     length: u64,
+    /// На Windows время изменения каталога не отражает появление и исчезновение
+    /// имён, поэтому в отпечаток входит их число. На Unix хватает одного `stat`.
+    #[cfg(windows)]
+    entries: Option<u64>,
 }
 
 impl DirStamp {
@@ -28,10 +34,16 @@ impl DirStamp {
         let metadata = std::fs::symlink_metadata(path).ok();
         let modified = metadata.as_ref().and_then(|meta| meta.modified().ok());
         let length = metadata.as_ref().map(|meta| meta.len()).unwrap_or(0);
+        #[cfg(windows)]
+        let entries = std::fs::read_dir(path)
+            .ok()
+            .map(|read| read.flatten().count() as u64);
         Self {
             path: path.to_path_buf(),
             modified,
             length,
+            #[cfg(windows)]
+            entries,
         }
     }
 
@@ -42,7 +54,14 @@ impl DirStamp {
     /// Изменился ли каталог после снимка.
     pub fn changed(&self) -> bool {
         let now = Self::take(&self.path);
-        now.modified != self.modified || now.length != self.length
+        #[cfg(windows)]
+        {
+            now.modified != self.modified || now.length != self.length || now.entries != self.entries
+        }
+        #[cfg(not(windows))]
+        {
+            now.modified != self.modified || now.length != self.length
+        }
     }
 
     /// Переснять отпечаток после перечитывания: иначе одно и то же изменение

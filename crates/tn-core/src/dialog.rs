@@ -42,6 +42,8 @@ pub enum ConfirmAction {
     EditorOverwrite,
     /// `F5` при несохранённой правке: «Перечитать с диска и потерять правку?».
     EditorReload,
+    /// На целевом томе свободно меньше байт, чем объём копируемых элементов: «Продолжить?».
+    LowSpace,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +86,10 @@ pub enum DialogKind {
     FindText,
     /// Переход к строке (`Ctrl+G`): одно поле — номер строки с единицы.
     GotoLine,
+    /// «Сохранить как…» в просмотре (`Файл → Сохранить как…`): одно поле — путь нового файла,
+    /// открыто с путём текущего. `Enter` пишет показанный текст (или байты файла: hex, картинка)
+    /// под новым именем; существующий файл не затирается.
+    SaveViewAs,
     /// Замена в правке (`Ctrl+Shift+F`): форма из двух полей. `Enter` — заменить
     /// все вхождения одной записью отмены, как в HEX-палитре.
     ReplaceText,
@@ -467,6 +473,8 @@ impl Dialog {
                 // Номер строки: как у «Путь» и поиска — открылся с готовым значением,
                 // значит его видно выделенным, а не спрятанным за кареткой.
                 | DialogKind::GotoLine => dialog.select_all(),
+                // «Сохранить как…» открыто с текущим путём: выделено имя, путь остаётся.
+                | DialogKind::SaveViewAs => dialog.select_name(),
                 DialogKind::Search => {}
                 DialogKind::Confirm(_)
                 | DialogKind::Conflict
@@ -544,6 +552,7 @@ impl Dialog {
                 ("Файл изменён снаружи", String::new(), "Заменить")
             }
             ConfirmAction::EditorReload => ("Перечитать с диска?", String::new(), "Перечитать"),
+            ConfirmAction::LowSpace => ("Мало места на диске", String::new(), "Продолжить"),
         };
         let _ = keep;
         Self::build(
@@ -613,6 +622,24 @@ impl Dialog {
             Some(name.to_string()),
         );
         // Отказ по умолчанию: `Enter` — «Отмена».
+        if let Some(index) = dialog.choices.iter().position(|choice| *choice == Choice::Cancel) {
+            dialog.selected = index;
+        }
+        dialog
+    }
+
+    /// «Мало места на диске» — перед копированием или межтомным переносом, когда объём источников
+    /// превышает свободное место целевого тома. По умолчанию выбрана «Отмена», а «Да» позволяет
+    /// принудительно продолжить (сжатые ФС, разрежённые файлы, перезапись существующих целей).
+    pub fn low_space(volume: &str, needed: &str, available: &str) -> Self {
+        let mut dialog = Self::build(
+            DialogKind::Confirm(ConfirmAction::LowSpace),
+            "Мало места на диске",
+            format!("На томе {volume} свободно {available}, нужно {needed}. Всё равно продолжить?"),
+            String::new(),
+            vec![Choice::Yes, Choice::No, Choice::Cancel],
+            Some(volume.to_string()),
+        );
         if let Some(index) = dialog.choices.iter().position(|choice| *choice == Choice::Cancel) {
             dialog.selected = index;
         }
@@ -855,6 +882,18 @@ impl Dialog {
         )
     }
 
+    /// «Сохранить как…» в просмотре: путь нового файла, открыто с текущим.
+    pub fn save_view_as(current: &std::path::Path) -> Self {
+        Self::build(
+            DialogKind::SaveViewAs,
+            "Сохранить как",
+            "Новый путь; существующий файл не затирается".to_string(),
+            current.display().to_string(),
+            vec![Choice::Ok, Choice::Cancel],
+            None,
+        )
+    }
+
     /// Оглавление: заголовки списком, курсор — на первом. Вложенность видна отступом в два пробела
     /// на уровень; подпись — то, что человек видит в документе, плюс номер строки для `Ctrl+G`.
     pub fn goto_heading(headings: &[crate::markdown::Heading]) -> Self {
@@ -1000,6 +1039,18 @@ impl Dialog {
     }
 
     /// `Ctrl+A` в поле: выделить всё. Выделение живёт до первого изменения текста.
+    /// Выделить имя файла в пути — последний компонент после `/` или `\`: «Сохранить как…»
+    /// открывается с путём текущего файла, и печатать сразу значит менять имя, а не дописывать в конец.
+    pub fn select_name(&mut self) {
+        let start = self
+            .text
+            .rfind(['/', '\\'])
+            .map(|at| at + 1)
+            .unwrap_or(0);
+        self.caret = self.text.len();
+        self.selection = (start < self.text.len()).then_some((start, self.text.len()));
+    }
+
     pub fn select_all(&mut self) {
         self.caret = self.text.len();
         self.selection = if self.text.is_empty() {
@@ -1067,6 +1118,7 @@ impl Dialog {
                 | DialogKind::FindText
                 | DialogKind::GotoLine
                 | DialogKind::ReplaceText
+                | DialogKind::SaveViewAs
         )
     }
 

@@ -5,7 +5,7 @@ use super::*;
 
 impl Shell {
     pub fn new_at(left: &Path, right: &Path) -> Result<Self, FsError> {
-        Self::with_scans(left, right, ScanPool::default())
+        Self::with_scans(left, right, ScanPool::production()?)
     }
 
     /// То же, но с явным путём настроек: так тест не трогает настоящий конфиг.
@@ -14,7 +14,7 @@ impl Shell {
         right: &Path,
         keys_path: PathBuf,
     ) -> Result<Self, FsError> {
-        let mut shell = Self::with_scans(left, right, ScanPool::default())?;
+        let mut shell = Self::with_scans(left, right, ScanPool::production()?)?;
         shell.keys_path = keys_path;
         shell.load_keys();
         Ok(shell)
@@ -65,7 +65,7 @@ impl Shell {
             dialog: None,
             keys: None,
             pending_op: None,
-            jobs: Jobs::default(),
+            jobs: Jobs::production()?,
             scans,
             scan_epoch: [0, 0],
             pending_scans: Vec::new(),
@@ -89,8 +89,12 @@ impl Shell {
             text_zoom: TEXT_ZOOM_DEFAULT,
             text_wrap: false,
             viewer_follow: false,
+            viewer_encoding: None,
+            view_history: Vec::new(),
             help_back: None,
             window_menu_open: [0, 0],
+            window_menu_shown: [false, false],
+            window_menu_item: [None, None],
             measured: HashMap::new(),
             measuring: None,
             watch: None,
@@ -413,16 +417,20 @@ impl Shell {
             return outcome;
         }
         // Редактор — самый верхний слой: он забирает и буквы, и `Esc`,
-        // иначе набор уходил бы в панель под ним (I20).
+        // иначе набор уходил бы в панель под ним (I20). Раскрытое меню окна — над ним.
         if self.editor.is_some()
-            && let Some(outcome) = self.editor_press(text)
+            && let Some(outcome) = self
+                .press_in_window_menu_of(tn_core::winmenu::WindowKind::Editor, text)
+                .or_else(|| self.editor_press(text))
         {
             return outcome;
         }
         // Просмотр — следующий слой после диалогов и меню: `Esc` закрывает его,
-        // а не снимает фильтр панели под ним (I20, порядок `Esc`).
+        // а не снимает фильтр панели под ним (I20, порядок `Esc`). Раскрытое меню — над ним.
         if self.viewer.is_some()
-            && let Some(outcome) = self.press_in_viewer(text)
+            && let Some(outcome) = self
+                .press_in_window_menu_of(tn_core::winmenu::WindowKind::Viewer, text)
+                .or_else(|| self.press_in_viewer(text))
         {
             return outcome;
         }

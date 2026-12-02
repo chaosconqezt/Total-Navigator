@@ -90,7 +90,7 @@ pub(crate) fn mass_rename_text(plan: &tn_fs::massrename::RenamePlan) -> String {
 pub(crate) fn properties_rows(
     objects: &[tn_fs::properties::FileProperties],
     paths: &[PathBuf],
-    marked: bool,
+    marked: &[String],
     filter: &str,
 ) -> Vec<CheckRow> {
     let time = |value: Option<std::time::SystemTime>| {
@@ -148,25 +148,37 @@ pub(crate) fn properties_rows(
             RowGroup::System,
         ));
     }
-    // Владелец и цель ссылки — только у одного объекта: у пачки это разные люди
-    // и разные цели, и строка «разное» здесь ничего бы не сообщала.
-    if objects.len() == 1 {
-        if let Some(owner) = tn_fs::link::owner(&paths[0]) {
-            rows.push(CheckRow::text(
-                "owner",
-                "владелец",
-                format!("uid {owner}"),
-                RowGroup::System,
-            ));
-        }
-        if let Some(target) = objects[0].link_target.as_deref() {
-            rows.push(CheckRow::text(
-                "target",
-                "ссылка на",
-                target.display().to_string(),
-                RowGroup::System,
-            ));
-        }
+    // Владелец и цель ссылки: по пачке через `differ` — общий владелец или общая
+    // цель видны сразу, а расхождение честно помечается как «разное».
+    let owners: Vec<String> = paths
+        .iter()
+        .filter_map(|path| tn_fs::link::owner(path))
+        .map(|owner| format!("uid {owner}"))
+        .collect();
+    if !owners.is_empty() && owners.len() == paths.len() {
+        rows.push(CheckRow::text(
+            "owner",
+            "владелец",
+            differ(&owners),
+            RowGroup::System,
+        ));
+    }
+    if !objects.is_empty() && objects.iter().all(|props| props.link_target.is_some()) {
+        let targets: Vec<String> = objects
+            .iter()
+            .filter_map(|props| {
+                props
+                    .link_target
+                    .as_deref()
+                    .map(|target| target.display().to_string())
+            })
+            .collect();
+        rows.push(CheckRow::text(
+            "target",
+            "ссылка на",
+            differ(&targets),
+            RowGroup::System,
+        ));
     }
     #[cfg(windows)]
     {
@@ -255,18 +267,24 @@ pub(crate) fn properties_rows(
     rows.push(CheckRow::text(
         "marked",
         "отмечен",
-        if marked { "да" } else { "нет" },
+        differ(marked),
         RowGroup::Manager,
     ));
     // Том и фильтр — то, чего не скажет ни один файл: это наше сведение о панели.
     // Том — корень, который система считает отдельным: `volume_root` отдаёт сам
     // путь, если ни один диск не подошёл, и врать про «том» тогда не надо.
-    let volume = tn_fs::drives::volume_root(&paths[0]);
-    if volume != paths[0] {
+    let volumes: Vec<String> = paths
+        .iter()
+        .filter_map(|path| {
+            let root = tn_fs::drives::volume_root(path);
+            (root != *path).then(|| root.display().to_string())
+        })
+        .collect();
+    if !volumes.is_empty() && volumes.len() == paths.len() {
         rows.push(CheckRow::text(
             "volume",
             "том",
-            volume.display().to_string(),
+            differ(&volumes),
             RowGroup::Manager,
         ));
     }
@@ -379,11 +397,10 @@ pub(crate) fn patch_for(
             patch.permissions = Some(mode);
         }
     }
-    #[allow(unreachable_code)]
-    {
-        let _ = (path, rows, &touched);
-        Ok(patch)
-    }
+    // Ни Windows, ни Unix: патч с датами и без битов, `path` в нём не участвует.
+    #[cfg(not(any(windows, unix)))]
+    let _ = path;
+    Ok(patch)
 }
 
 /// Маски атрибутов всех целей: `None`, если хоть один файл не прочитался.

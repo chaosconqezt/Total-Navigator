@@ -529,8 +529,43 @@ out=$(tn 'view open '$LEFT'/f1.txt
 view menu
 quit
 ')
-expect 'меню просмотра: раздел «Переход»' 'Переход' "$out"
-expect 'меню просмотра: нереализованное помечено' '✗ Сменить кодировку…' "$out"
+# Меню просмотра — карта Lister (Файл, Правка, Вид, Кодировка), затем «Наше»; у TC-пунктов,
+# которых у нас нет, стоит `✗`, у наших — наша клавиша.
+expect 'меню просмотра: разделы как в Lister' 'Правка' "$out"
+expect 'меню просмотра: раздел «Наше»' 'Наше' "$out"
+expect 'меню просмотра: кодовая страница без декодера помечена' '✗ Греческая' "$out"
+expect 'меню просмотра: выбранная кодировка отмечена' '● Настроенная для текущего шрифта' "$out"
+expect 'меню просмотра: наш пункт жмёт нашу клавишу' 'Следующий файл' "$out"
+# Раскрывашка меню окна — состояние модели: `open` раскрывает, стрелки ходят по выбираемым
+# строкам (мимо `✗` и разделителей), `Enter` жмёт и сворачивает, `Esc` сворачивает без действия.
+out=$(tn 'view open '$LEFT'/f1.txt
+view menu open 0
+state
+key down
+key down
+key down
+key down
+state
+key enter
+state
+quit
+')
+expect 'меню окна: раскрыто по open' '"window_menu":{"editor":{"section":0,"shown":false,"item":null},"viewer":{"section":0,"shown":true' "$out"
+expect 'меню окна: стрелки идут мимо крестика и разделителя' '"shown":true,"item":6' "$out"
+expect 'меню окна: Enter жмёт пункт и сворачивает' '"viewer":{"section":0,"shown":false,"item":null}' "$out"
+out=$(tn 'view open '$LEFT'/f1.txt
+view menu open 2
+state
+key left
+state
+key escape
+state
+view switch-file
+quit
+')
+expect 'меню окна: стрелка влево — соседний раздел' '"viewer":{"section":1,"shown":true' "$out"
+# `Esc` свернул меню, а не окно: просмотр всё ещё открыт (`switch-file` спрашивает файл).
+expect 'меню окна: Esc сворачивает меню, окно остаётся' 'question: Переключить файл' "$out"
 out=$(tn 'view open '$LEFT'/f1.txt
 view next-file
 state
@@ -610,9 +645,65 @@ view menu features 0
 quit
 ')
 expect 'пункт раздела «Фичи» не нажимается' 'error: menu-missing' "$out"
-out=$(tn 'view menu
+# Кодировка по выбору: байты E9 E8 читаются выбранной страницей, авто возвращает определитель.
+printf '\351\350\n' >"$LEFT/cp.txt"
+out=$(tn 'view open '$LEFT'/cp.txt
+view encoding
+view encoding Windows-1251
+view
+state
 quit
 ')
+expect 'кодировка: до выбора — авто' 'выбрано: auto' "$out"
+expect 'кодировка: выбранная страница декодирует' 'йи' "$out"
+expect 'кодировка: выбор виден в state' '"encoding_auto":false' "$out"
+out=$(tn 'view open '$LEFT'/cp.txt
+view encoding koi8-r
+view encoding nonsense
+quit
+')
+expect 'кодировка: имя без регистра и дефисов' 'ok' "$out"
+expect 'кодировка: неизвестное имя — отказ' 'error: unknown-encoding: nonsense' "$out"
+# Режимы «Вид → 1…5»: hex для любого файла, HTML без тегов, «Графика» на тексте отказывает.
+printf '<html><h1>Title</h1><p>a<br>b</p></html>\n' >"$LEFT/page.html"
+out=$(tn 'view open '$LEFT'/page.html
+view mode
+view mode html
+view
+view mode nonsense
+view mode image
+quit\n')
+expect 'режим: без выбора — авто' 'mode: auto' "$out"
+expect 'режим: html без тегов' ' Title' "$out"
+expect_not 'режим: html снял теги' '<h1>' "$out"
+expect 'режим: неизвестное имя — отказ' 'error: unknown-mode: nonsense' "$out"
+out=$(tn 'view open '$LEFT'/page.html
+view mode hex
+view
+view mode
+state
+view mode image
+quit\n')
+expect 'режим: графика на не-картинке — отказ' 'error: not-an-image:' "$out"
+expect 'режим: hex любого файла' '00000000  3C 68 74 6D 6C' "$out"
+expect 'режим: выбор виден в state' '"mode":"hex"' "$out"
+# Копия без сессии честно отказывает; список просмотренных открывается диалогом; «Сохранить как…» пишет.
+out=$(tn 'view open '$LEFT'/page.html
+view mode html
+view copy
+view switch-file
+key escape
+view save-as '$LEFT'/saved.txt
+view save-as '$LEFT'/saved.txt
+quit\n')
+expect 'копировать как текст: без буфера — отказ' 'error: no-clipboard' "$out"
+expect 'переключить файл: список просмотренных' 'question: Переключить файл' "$out"
+expect 'сохранить как: запись' 'ok' "$out"
+expect 'сохранить как: существующее не затирается' 'error: already-exists' "$out"
+expect 'сохранить как: текст без тегов' 'Title' "$(cat "$LEFT/saved.txt")"
+out=$(tn 'view menu
+quit\n')
+expect 'меню просмотра: режим Lister с точкой' 'Шестнадцатеричный' "$out"
 expect 'раздел «Фичи» виден в меню просмотра' '✗ Сплит: исходник и разметка' "$out"
 
 printf '\nменю, палитра, низ окна\n'
@@ -816,9 +907,11 @@ quit
 expect 'суммы: вид отчёта в состоянии' '"kind":"report"' "$out"
 expect 'суммы: CRC-32 в отчёте' 'CBF43926' "$out"
 expect 'суммы: SHA-256 в отчёте' '15E2B0D3' "$out"
+# Проверка списка — работа очереди (аудит 011, A4): отчёт открывается после `wait`.
 out=$(tn "filter list.sfv
 cursor 2
 cmd checksums_verify
+wait
 state
 quit
 ")
@@ -936,13 +1029,16 @@ expect 'размеры всех подкаталогов — в очередь' 
 # --- Заход 6: сравнение каталогов, выделение в файл, командная строка -------
 fresh compare
 : >"$RIGHT/apple.txt"
+# Сравнение каталогов — работа очереди (аудит 011, A4): отчёт открывается после `wait`.
 out=$(tn 'key shift-f2
+wait
 state
 quit
 ')
 expect 'сравнение каталогов открывает отчёт' '"title":"Сравнить каталоги"' "$out"
 expect 'сравнение показывает расхождение' 'weight' "$out"
 out=$(tn 'cmd compare_dirs_recursive
+wait
 state
 quit
 ')
@@ -950,7 +1046,7 @@ expect 'сравнение с подкаталогами' 'Сравнить ка
 out=$(tn 'key shift-f2
 quit
 ' | sed -n 1p)
-expect 'сравнение — вопрос с отчётом' 'question: Сравнить каталоги' "$out"
+expect 'сравнение — принято в очередь, а не сделано в потоке окна' 'queued: 1' "$out"
 
 fresh save-selection
 out=$(tn 'mark apple.txt
@@ -1353,6 +1449,11 @@ expect 'диалог панели из окна правки не открыва
 expect 'никакого «Нового каталога» нет' '"dialog":null' "$out"
 expect 'Ctrl+B без скобки остаётся у окна' 'error: no-bracket' "$out"
 expect '«ветка» панели не включилась' '"branch":false' "$out"
+
+# Свободное место тома (FM-12): после ответа потока оно и в `state`, и в `status`.
+out=$({ printf 'wait\nstate\n'; sleep 0.1; printf 'status\nstate\nquit\n'; } | "$BIN" --left "$LEFT" --right "$RIGHT" 2>&1)
+expect 'свободное место: приписка в status' ' · free ' "$out"
+expect_not 'свободное место: ноль не подставляется' '"free":0' "$out"
 
 printf '\nитог: %s ок, %s провалов\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

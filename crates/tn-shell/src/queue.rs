@@ -29,15 +29,33 @@ impl Shell {
         policy: ConflictPolicy,
         moving: bool,
     ) -> Outcome {
-        let id = self.jobs.enqueue(
+        self.run_transfer_opts(kind, sources, destination, policy, moving, false)
+    }
+
+    pub(crate) fn run_transfer_opts(
+        &mut self,
+        kind: &'static str,
+        sources: &[PathBuf],
+        destination: &Path,
+        policy: ConflictPolicy,
+        moving: bool,
+        ignore_space: bool,
+    ) -> Outcome {
+        let id = self.jobs.enqueue_transfer(
             kind,
             moving,
             sources.to_vec(),
             destination.to_path_buf(),
             policy,
+            ignore_space,
         );
         self.stats.scans += 0;
         Outcome::Queued(id)
+    }
+
+    /// Подменить опрос свободного места целевого тома для очереди задач (тестам и сценариям).
+    pub fn set_free_space_probe(&mut self, probe: jobs::FreeSpaceFn) {
+        self.jobs.set_free_space_probe(probe);
     }
 
     /// Подтянуть очередь без команды: так `state` и `screen` видят свежий прогресс, а не тот, что
@@ -295,6 +313,29 @@ impl Shell {
                 let _ = self.dialog_open(Dialog::report(&title, lines.join("\n"), None));
                 return Some(Outcome::Done);
             }
+            // Отчёт из рабочего потока — сравнение файлов и каталогов, проверка `.sfv`,
+            // разбиение и склейка (аудит 011, A4): окно отчёта, как у сумм. Разбиение и
+            // склейка меняли диск — панели перечитываются, итог пишется в `last_op`.
+            if let Some(report) = finished.report.clone() {
+                return Some(match report {
+                    Ok(done) => {
+                        if let Some((kind, files)) = done.last_op {
+                            self.remember_op(kind, OpReport {
+                                files,
+                                ..OpReport::default()
+                            });
+                        }
+                        if done.refresh {
+                            self.refresh_both();
+                        }
+                        if done.dialog {
+                            let _ = self.dialog_open(Dialog::report(&done.title, done.body, done.context));
+                        }
+                        Outcome::Done
+                    }
+                    Err(error) => Outcome::Error(error.wire()),
+                });
+            }
             if let Some(undone) = finished.undo.clone() {
                 self.refresh_both();
                 return Some(match (undone.is_clean(), finished.result.as_ref()) {
@@ -308,6 +349,22 @@ impl Shell {
                             .unwrap_or_default()
                     )),
                 });
+            }
+            if let Some(low) = finished.low_space {
+                self.pending_op = Some(PendingOp {
+                    kind: finished.kind,
+                    moving: finished.moving,
+                    remaining: finished.sources.clone(),
+                    destination: finished.destination.clone(),
+                    policy: finished.policy,
+                });
+                let root = tn_fs::drives::volume_root(&finished.destination);
+                let dialog = Dialog::low_space(
+                    &tn_fs::drives::drive_label(&root),
+                    &free_text(low.needed),
+                    &free_text(low.available),
+                );
+                return Some(self.dialog_open(dialog));
             }
             match finished.result {
                 Ok(report) => {
@@ -334,6 +391,7 @@ impl Shell {
                             moving: finished.moving,
                             remaining: finished.sources[index..].to_vec(),
                             destination: finished.destination.clone(),
+                            policy: ConflictPolicy::Ask,
                         });
                         let dialog = Dialog::conflict(
                             &pending.source.display().to_string(),
@@ -418,12 +476,13 @@ impl Shell {
 
         if apply_all {
             let remaining = pending.remaining.clone();
-            return self.run_transfer(
+            return self.run_transfer_opts(
                 pending.kind,
                 &remaining,
                 &pending.destination,
                 policy,
                 pending.moving,
+                true,
             );
         }
 
@@ -433,25 +492,43 @@ impl Shell {
         let Some(head) = pending.remaining.first().cloned() else {
             return Outcome::Done;
         };
-        let first = self.run_transfer(
+        let first = self.run_transfer_opts(
             pending.kind,
             &[head],
             &pending.destination,
             policy,
             pending.moving,
+            true,
         );
         let rest: Vec<PathBuf> = pending.remaining[1..].to_vec();
         if rest.is_empty() {
             return first;
         }
-        self.run_transfer(
+        self.run_transfer_opts(
             pending.kind,
             &rest,
             &pending.destination,
             ConflictPolicy::Ask,
             pending.moving,
+            true,
         );
         first
+    }
+
+    /// Человек ответил «Да» на предупреждение о нехватке места: запускаем ту же передачу с
+    /// `ignore_space = true`.
+    pub(crate) fn continue_low_space(&mut self) -> Outcome {
+        let Some(pending) = self.pending_op.take() else {
+            return Outcome::Error("no-pending-operation".to_string());
+        };
+        self.run_transfer_opts(
+            pending.kind,
+            &pending.remaining,
+            &pending.destination,
+            pending.policy,
+            pending.moving,
+            true,
+        )
     }
 
     /// Общий хвост операции: прогон, отчёт, перечитывание панелей. Режим удаления известен здесь,

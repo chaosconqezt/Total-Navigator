@@ -81,15 +81,24 @@ pub(super) fn report(out: &mut impl Write, outcome: Outcome) {
         }
         Outcome::Question(title) => {
             // Не «ок»: работа ждёт ответа, и агент обязан это увидеть.
-            let _ = writeln!(out, "question: {title}");
+            let _ = writeln!(out, "question: {}", frame(&title));
         }
         Outcome::NotImplemented(command) => {
             let _ = writeln!(out, "error: not-implemented: {}", command.id());
         }
         Outcome::Error(message) => {
-            let _ = writeln!(out, "error: {message}");
+            let _ = writeln!(out, "error: {}", frame(&message));
         }
     }
+}
+
+/// Однострочный кадр из текста, в котором есть имя файла: имя может содержать перевод строки
+/// (I18: пути не обязаны быть UTF-8, а тем более — однострочными), и без экранирования один
+/// ответ `error: …` распадался бы на несколько строк протокола (аудит 011, 3.7). Перевод строки
+/// и возврат каретки печатаются как два знака — обратный слеш и буква; сам обратный слеш не трогаем:
+/// Windows-пути читаются как были.
+pub(super) fn frame(text: &str) -> String {
+    text.replace('\r', "\\r").replace('\n', "\\n")
 }
 
 /// Вид диалога для `state` — идентификатор, а не русская подпись.
@@ -107,6 +116,7 @@ pub(super) fn dialog_title_id(dialog: &tn_core::dialog::Dialog) -> &'static str 
         DialogKind::Confirm(ConfirmAction::EditorSave) => "confirm-editor-save",
         DialogKind::Confirm(ConfirmAction::EditorOverwrite) => "confirm-editor-overwrite",
         DialogKind::Confirm(ConfirmAction::EditorReload) => "confirm-editor-reload",
+        DialogKind::Confirm(ConfirmAction::LowSpace) => "confirm-low-space",
         DialogKind::Conflict => "conflict",
         DialogKind::Filter => "filter",
         DialogKind::Properties => "properties",
@@ -121,6 +131,7 @@ pub(super) fn dialog_title_id(dialog: &tn_core::dialog::Dialog) -> &'static str 
         DialogKind::Search => "search",
         DialogKind::FindText => "find-text",
         DialogKind::GotoLine => "goto-line",
+        DialogKind::SaveViewAs => "save-view-as",
         DialogKind::ReplaceText => "replace-text",
     }
 }
@@ -134,5 +145,18 @@ pub(super) fn conflict_policy(text: &str) -> Result<ConflictPolicy, String> {
         "keep-both" => Ok(ConflictPolicy::KeepBoth),
         "merge" => Ok(ConflictPolicy::Merge),
         other => Err(format!("unknown-conflict-policy: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::frame;
+
+    /// Кадр — одна строка при любом тексте: имя файла с переводом строки не рвёт протокол.
+    #[test]
+    fn frame_keeps_newlines_inside_one_line() {
+        assert_eq!(frame("a\nb\r\nc"), "a\\nb\\r\\nc");
+        assert_eq!(frame("C:\\dir\\file.txt"), "C:\\dir\\file.txt", "слеши не трогаем");
+        assert_eq!(frame(""), "");
     }
 }

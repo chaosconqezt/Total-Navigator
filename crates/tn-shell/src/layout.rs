@@ -196,6 +196,17 @@ impl Shell {
                 self.pane_mut(self.active).set_cursor_to_path(&path);
                 outcome
             }
+            // «Переключить файл»: строка списка — путь (с пометкой `● ` у текущего).
+            PickAction::ViewFile => {
+                let chosen = chosen.strip_prefix("● ").unwrap_or(chosen.as_str());
+                self.open_view_path(Path::new(chosen))
+            }
+            // «Другая кодировка»: строка списка — подпись декодера или `auto`.
+            PickAction::ViewerEncoding => {
+                let name = chosen.strip_prefix("● ").unwrap_or(chosen.as_str());
+                let name = name.split(" — ").next().unwrap_or(name);
+                self.viewer_set_encoding(name)
+            }
         }
     }
 
@@ -412,28 +423,18 @@ impl Shell {
         if left == right {
             return Outcome::Error("same-directory".to_string());
         }
-        let rows = match tn_fs::compare_dirs(&left, &right, recursive, hide_same) {
-            Ok(rows) => rows,
-            Err(error) => return Outcome::Error(error.wire()),
-        };
-        let differs = rows.iter().filter(|row| !row.same()).count();
-        let mut body: Vec<String> = rows.iter().map(tn_fs::DirDiffRow::line).collect();
-        if body.is_empty() {
-            body.push("совпадений нет: каталоги пусты или одинаковы".to_string());
-        }
-        body.push(format!(
-            "итого: {} строк, расхождений {differs}",
-            rows.len()
-        ));
-        let title = if recursive {
-            "Сравнить каталоги (с подкаталогами)"
-        } else {
-            "Сравнить каталоги"
-        };
-        self.dialog_open(Dialog::report(
-            title,
-            body.join("\n"),
-            Some(format!("{} ↔ {}", left.display(), right.display())),
-        ))
+        // Обход двух деревьев (с подкаталогами — сотни тысяч `stat`) — работа потока задач,
+        // не окна (аудит 011, A4). Отчёт собирается там же и открывается по завершении.
+        let id = self.jobs.enqueue_report(
+            "compare-dirs",
+            vec![left.clone(), right.clone()],
+            jobs::ReportWork::CompareDirs {
+                left,
+                right,
+                recursive,
+                hide_same,
+            },
+        );
+        Outcome::Queued(id)
     }
 }

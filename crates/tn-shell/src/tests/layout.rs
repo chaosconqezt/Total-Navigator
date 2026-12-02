@@ -452,3 +452,27 @@ fn sync_watch_filters_and_excludes_are_switches_that_do_something() {
     assert!(names.iter().any(|name| name == "note.txt"), "{names:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Аудит 011, A8: вывод команды копился в память целиком — `find /` или `cat` гигабайтного
+/// файла задавали объём памяти процесса. Теперь удерживается ровно потолок, остаток читается
+/// «в никуда» (иначе команда встала бы на полном канале) и называется обрезанным.
+#[cfg(unix)]
+#[test]
+fn command_output_is_capped_so_a_chatty_command_does_not_decide_our_memory() {
+    let dir = work_dir("cmdcap");
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    shell.command_line_set("head -c 300000 /dev/zero | tr '\\0' x");
+
+    assert!(matches!(shell.command_line_exec(), Outcome::Question(_)));
+    let output = shell.command_output().expect("отчёт о команде");
+
+    assert!(output.contains("вывод обрезан"), "{output:.200}");
+    assert!(output.contains("код возврата: 0"), "команда дошла до конца: {output:.200}");
+    let shown = output
+        .lines()
+        .find(|line| line.starts_with('x'))
+        .map(str::len)
+        .expect("строка с выводом");
+    assert_eq!(shown, crate::compare::COMMAND_OUTPUT_CAP, "удержан ровно потолок, не больше");
+    assert!(output.len() < crate::compare::COMMAND_OUTPUT_CAP + 256, "хвост не удержан: {}", output.len());
+}

@@ -32,14 +32,14 @@ pub mod watch;
 pub use compare::{compare_dirs, compare_files, CompareReport, DirDiffRow};
 pub use busy::{busy_note, BUSY_NOTE};
 pub use drives::{drive_label, drives, root_of};
-pub use digest::{checksums, parse_sfv, verify_sfv, Checksums, VerifyRow};
+pub use digest::{checksums, checksums_with, parse_sfv, verify_sfv, Checksums, VerifyRow};
 pub use error::FsError;
 pub use image::{image_info, info_of, probe_image, ImageInfo};
 pub use link::{create_shortcut, permissions, set_permissions, shortcut_name, Perms};
 pub use names::{check_name, check_windows_name, NameProblem};
 pub use ops::{
-    measure, undo, CancelToken, ConflictPolicy, Control, DeleteMode, NameRules, OpReport, UndoPlan,
-    UndoReport,
+    copy_file_as, measure, regular_file, undo, CancelToken, ConflictPolicy, Control, DeleteMode,
+    NameRules, OpReport, UndoPlan, UndoReport,
 };
 pub use split::{base_of_part, join_parts, part_index, part_path, split_file, DEFAULT_PART_SIZE};
 pub use scan::{
@@ -48,7 +48,8 @@ pub use scan::{
 pub use paged::{PagedFile, PREVIEW_PAGE_LINES};
 pub use textfile::{
     content_hash, decode_file_bytes, detect_encoding, file_content_hash, file_stamp,
-    read_text_file, write_text_file, write_text_file_checked, FileStamp, LineEnding, TextEncoding,
-    TextFile, WrittenText,
+    read_text_file, read_text_file_as, read_text_file_forced, write_text_file,
+    write_text_file_checked, FileStamp,
+    LineEnding, TextEncoding, TextFile, WrittenText,
 };
 pub use watch::{DirStamp, WatchProbe};

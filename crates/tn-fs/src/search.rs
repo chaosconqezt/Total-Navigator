@@ -239,6 +239,8 @@ pub fn search(query: &SearchQuery, control: &dyn Control) -> SearchReport {
 fn first_line_with(path: &Path, needle: &str) -> Option<(usize, String)> {
     use std::io::Read as _;
 
+    // FIFO в дереве поиска заблокировал бы поток очереди без отмены.
+    crate::ops::regular_file(path).ok()?;
     let file = std::fs::File::open(path).ok()?;
     let mut probe = Vec::new();
     file.take(CONTENT_LIMIT).read_to_end(&mut probe).ok()?;

@@ -25,9 +25,20 @@ pub fn part_path(path: &Path, index: usize) -> PathBuf {
 
 /// Разбить файл на части по `part_size` байт. Возвращает список частей.
 pub fn split_file(path: &Path, part_size: u64) -> Result<Vec<PathBuf>, FsError> {
+    split_file_with(path, part_size, &crate::ops::CancelToken::new())
+}
+
+/// То же с отменой: спрашивается перед каждой частью. Отмена посреди разбиения оставляет
+/// уже готовые части на диску — они видны в панели как обычные файлы `.001`, `.002`, …
+pub fn split_file_with(
+    path: &Path,
+    part_size: u64,
+    control: &dyn crate::ops::Control,
+) -> Result<Vec<PathBuf>, FsError> {
     if part_size == 0 {
         return Err(FsError::Io { path: None, message: "нулевой размер части".to_string() });
     }
+    crate::ops::regular_file(path)?;
     let mut source = std::fs::File::open(path).map_err(|error| FsError::from_io(&error, path))?;
     let size = source.metadata().map_err(|e| FsError::from_io(&e, path))?.len();
     let count = size.div_ceil(part_size);
@@ -43,6 +54,9 @@ pub fn split_file(path: &Path, part_size: u64) -> Result<Vec<PathBuf>, FsError> 
     let mut buffer = vec![0u8; 64 * 1024];
     let mut index = 1;
     loop {
+        if control.is_cancelled() {
+            return Err(FsError::Canceled);
+        }
         let first_read = source.read(&mut buffer[..(part_size.min(64 * 1024)) as usize])
             .map_err(|error| FsError::from_io(&error, path))?;
         if first_read == 0 { break; }
@@ -100,6 +114,12 @@ pub fn base_of_part(path: &Path) -> Option<PathBuf> {
 ///
 /// Дыра в нумерации — отказ до записи: половинчатый файл хуже, чем ничего.
 pub fn join_parts(first: &Path) -> Result<PathBuf, FsError> {
+    join_parts_with(first, &crate::ops::CancelToken::new())
+}
+
+/// То же с отменой: спрашивается перед каждой частью. Отмена посреди склейки оставляет
+/// недособранный файл под финальным именем — он виден в панели, как и при любом отказе.
+pub fn join_parts_with(first: &Path, control: &dyn crate::ops::Control) -> Result<PathBuf, FsError> {
     let base = base_of_part(first)
         .ok_or_else(|| FsError::Io { path: None, message: "это не часть файла".to_string() })?;
     // Check the selected part before creating the result; never replace an existing file.
@@ -108,7 +128,18 @@ pub fn join_parts(first: &Path) -> Result<PathBuf, FsError> {
         .open(&base).map_err(|error| FsError::from_io(&error, &base))?;
     let mut index = part_index(first).unwrap_or(1);
     loop {
+        if control.is_cancelled() {
+            return Err(FsError::Canceled);
+        }
         let part = part_path(&base, index);
+        // Специальный файл под именем части — отказ до `open` (FIFO блокирует поток навсегда);
+        // «нет такой части» — не ошибка, а конец ряда, его разбирает `open` ниже.
+        if let Ok(kind) = std::fs::metadata(&part)
+            && !kind.is_file()
+            && !kind.is_dir()
+        {
+            return Err(FsError::SpecialFile { path: part });
+        }
         let mut source = match std::fs::File::open(&part) {
             Ok(file) => file,
             Err(error) => {

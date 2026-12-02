@@ -4,7 +4,7 @@
 //! всегда `\n`, целевой EOL восстанавливается при сохранении.
 
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use encoding_rs::Encoding;
@@ -171,11 +171,44 @@ pub struct WrittenText {
 
 /// Читает текстовый файл и определяет его кодировку.
 pub fn read_text_file(path: impl AsRef<Path>, limit: u64) -> Result<TextFile, FsError> {
+    read_text_file_as(path, limit, None)
+}
+
+/// То же с кодировкой, выбранной человеком (просмотр: кодовая страница Lister держится, пока её
+/// не сменить). `None` — автоопределитель; `Some` декодирует ею независимо от того, что он
+/// сказал, — чужой текст в неверной кодировке лечится выбором, а не правкой файла. BOM UTF-8 под
+/// выбранной `UTF-8` всё равно снимается (иначе в первой строке стоял бы невидимый знак).
+/// Двоичность и метка файла считаются так же, как при автоопределении.
+pub fn read_text_file_as(
+    path: impl AsRef<Path>,
+    limit: u64,
+    chosen: Option<TextEncoding>,
+) -> Result<TextFile, FsError> {
+    read_text_impl(path, limit, chosen, false)
+}
+
+/// «Только текст» (Lister, `Вид → 1`): прочитать байты как текст там, где автоопределитель видит
+/// двоичный файл. NUL и прочие управляющие, кроме таба и перевода строки, выбрасываются (иначе
+/// кадр текстового экрана ломался бы), UTF-16 декодируется без строгой проверки. Нужно, чтобы
+/// посмотреть заголовок PNG текстом или прочитать UTF-16 без BOM, выбрав кодировку руками.
+pub fn read_text_file_forced(
+    path: impl AsRef<Path>,
+    limit: u64,
+    chosen: Option<TextEncoding>,
+) -> Result<TextFile, FsError> {
+    read_text_impl(path, limit, chosen, true)
+}
+
+fn read_text_impl(
+    path: impl AsRef<Path>,
+    limit: u64,
+    chosen: Option<TextEncoding>,
+    force: bool,
+) -> Result<TextFile, FsError> {
     let path = path.as_ref().to_path_buf();
-    let metadata = std::fs::metadata(&path).map_err(|error| FsError::from_io(&error, &path))?;
-    if metadata.is_dir() {
-        return Err(FsError::IsADirectory { path });
-    }
+    // Каталог и специальный файл (FIFO, сокет) — отказ до `open`: `open` на FIFO блокирует
+    // поток без отмены, а `F4` читает в потоке окна.
+    let metadata = crate::ops::regular_file(&path)?;
 
     let file = std::fs::File::open(&path).map_err(|error| FsError::from_io(&error, &path))?;
     let mut bytes = Vec::new();
@@ -184,12 +217,16 @@ pub fn read_text_file(path: impl AsRef<Path>, limit: u64) -> Result<TextFile, Fs
         .map_err(|error| FsError::from_io(&error, &path))?;
 
     let truncated = metadata.len() > limit;
-    let encoding = detect_encoding(&bytes);
-    if is_binary(&bytes, encoding) {
+    let encoding = match chosen {
+        Some(TextEncoding::Utf8) if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) => TextEncoding::Utf8Bom,
+        Some(encoding) => encoding,
+        None => detect_encoding(&bytes),
+    };
+    if !force && is_binary(&bytes, encoding) {
         return Err(FsError::NotText { path });
     }
 
-    if encoding.is_utf16() && !truncated {
+    if !force && encoding.is_utf16() && !truncated {
         let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|b| {
             if encoding == TextEncoding::Utf16Le { u16::from_le_bytes([b[0], b[1]]) }
             else { u16::from_be_bytes([b[0], b[1]]) }
@@ -199,6 +236,14 @@ pub fn read_text_file(path: impl AsRef<Path>, limit: u64) -> Result<TextFile, Fs
         }
     }
     let decoded = decode_bytes(&bytes, encoding);
+    let decoded = if force {
+        decoded
+            .chars()
+            .filter(|c| matches!(c, '\n' | '\r' | '\t') || !c.is_control())
+            .collect()
+    } else {
+        decoded
+    };
     Ok(TextFile {
         text: normalize_newlines(&decoded),
         encoding,
@@ -262,6 +307,7 @@ pub fn content_hash(bytes: &[u8]) -> u64 {
 pub fn file_content_hash(path: impl AsRef<Path>) -> Result<u64, FsError> {
     use std::io::Read as _;
     let path = path.as_ref().to_path_buf();
+    crate::ops::regular_file(&path)?;
     let mut file = std::fs::File::open(&path).map_err(|error| FsError::from_io(&error, &path))?;
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut buffer = vec![0u8; 64 * 1024];
@@ -405,48 +451,68 @@ fn encode_text(text: &str, encoding: TextEncoding, line_ending: LineEnding) -> O
     }
 }
 
+/// Чем кончилась запись файла правки: чем именно опубликованы байты.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Published {
+    /// Временное имя → `rename`: читатель видит либо старый файл целиком, либо новый. Цена — новый
+    /// inode: жёсткие ссылки, xattr, владелец (и ADS на Windows) остаются на старом.
+    Renamed,
+    /// Запись через тот же inode: жёсткие ссылки, xattr и владелец на месте. Не атомарна: сбой посреди
+    /// записи оставляет файл недописанным, поэтому выбирается только там, где замена имени хуже.
+    InPlace,
+}
+
 /// Атомарная запись: `.tn-part-*` в том же каталоге, затем `rename` (так же публикуются копии в `ops`):
 /// пока файл не переименован, читатель видит либо старое содержимое целиком, либо новое. `expected` —
 /// сверка содержимого цели, стоит **перед** `rename`: раньше проверять бессмысленно, между проверкой и
 /// публикацией проходит всё время записи буфера.
+///
+/// Два отступления от замены имени — оба ради того, чтобы правка не теряла то, что принадлежит файлу:
+/// * на Unix у файла с жёсткими ссылками (`nlink > 1`) замена имени оставила бы остальные имена со
+///   старым содержимым молча, поэтому такой файл пишется на месте (`Published::InPlace`);
+/// * файла на диске нет, а человек уже ответил «Заменить на диске» (`expected == None`): запись создаёт
+///   файл заново в его каталоге вместо `not-found` — иначе текст из буфера сохранить нечем вообще.
+///   Висящая ссылка под этим именем файлом не заменяется: это отказ, а не догадка.
 fn write_bytes_atomically_checked(
     path: &Path,
     contents: &[u8],
     expected: Option<u64>,
-) -> Result<(), FsError> {
-    let Some(parent) = path.parent() else {
-        return Err(FsError::Io {
-            path: Some(path.to_path_buf()),
-            message: "у файла нет каталога".to_string(),
-        });
-    };
-    use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
+) -> Result<Published, FsError> {
+    let given_parent = path.parent().ok_or_else(|| FsError::Io {
+        path: Some(path.to_path_buf()),
+        message: "у файла нет каталога".to_string(),
+    })?;
     // Resolve an existing symlink: saving edits its target, not the link itself.
-    let resolved = std::fs::canonicalize(path).map_err(|e| FsError::from_io(&e, path))?;
-    let path = resolved.as_path();
-    let parent = path.parent().unwrap_or(parent);
-    let metadata = std::fs::metadata(path).map_err(|e| FsError::from_io(&e, path))?;
-    let (temporary, mut file) = loop {
-        let temporary = parent.join(format!(".tn-part-{}-edit-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
-        match options.open(&temporary) {
-            Ok(file) => break (temporary, file),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(FsError::from_io(&e, path)),
+    let resolved = match std::fs::canonicalize(path) {
+        Ok(resolved) => resolved,
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && expected.is_none()
+                && std::fs::symlink_metadata(path).is_err() =>
+        {
+            return recreate_missing(path, given_parent, contents);
         }
+        Err(error) => return Err(FsError::from_io(&error, path)),
     };
+    let path = resolved.as_path();
+    let parent = path.parent().unwrap_or(given_parent);
+    let metadata = std::fs::metadata(path).map_err(|e| FsError::from_io(&e, path))?;
+
+    if hard_linked(&metadata) {
+        if let Some(expected) = expected {
+            // Та же сверка, что и перед `rename`: чужую правку не затираем и на месте.
+            if file_content_hash(path)? != expected {
+                return Err(FsError::ChangedOnDisk {
+                    path: path.to_path_buf(),
+                });
+            }
+        }
+        return write_in_place(path, contents);
+    }
+
+    let (temporary, mut file) = create_temporary(parent, path)?;
     let result = (|| -> Result<(), FsError> {
-        file.write_all(contents)
-            .map_err(|error| FsError::from_io(&error, path))?;
-        file.set_permissions(metadata.permissions())
-            .map_err(|error| FsError::from_io(&error, path))?;
-        file.sync_all()
-            .map_err(|error| FsError::from_io(&error, path))?;
+        fill_temporary(&mut file, contents, Some(&metadata.permissions()), path)?;
         drop(file);
         if let Some(expected) = expected {
             // Свёртку считаем по диску, а не по прочитанным ранее байтам:
@@ -463,6 +529,100 @@ fn write_bytes_atomically_checked(
         let _ = std::fs::remove_file(&temporary);
         return Err(error);
     }
+    Ok(Published::Renamed)
+}
+
+/// Файл удалили снаружи, человек сказал «Заменить на диске»: тот же путь — временно, затем `rename`.
+/// Права взять неоткуда (файла нет), поэтому новый файл получает 0600 — закрытый, пока человек сам
+/// не откроет его: это лучше, чем оставить сохранённый текст доступным всем.
+fn recreate_missing(path: &Path, parent: &Path, contents: &[u8]) -> Result<Published, FsError> {
+    let path = path.to_path_buf();
+    let (temporary, mut file) = create_temporary(parent, &path)?;
+    let result = (|| -> Result<(), FsError> {
+        fill_temporary(&mut file, contents, None, &path)?;
+        drop(file);
+        std::fs::rename(&temporary, &path).map_err(|error| FsError::from_io(&error, &path))
+    })();
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    Ok(Published::Renamed)
+}
+
+/// Больше одного имени у файла (Unix): замена inode разъединила бы имена молча.
+#[cfg(unix)]
+fn hard_linked(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    metadata.nlink() > 1
+}
+
+/// На Windows число имён `std` не отдаёт; замена имени остаётся единственным путём.
+#[cfg(not(unix))]
+fn hard_linked(_metadata: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// Запись на место: тот же inode, права и владелец не трогаются. Усечение — после записи: отказ
+/// на первом же байте (нет места, квота) оставил бы файл пустым, а так — прежним.
+fn write_in_place(path: &Path, contents: &[u8]) -> Result<Published, FsError> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|error| FsError::from_io(&error, path))?;
+    file.write_all(contents)
+        .map_err(|error| FsError::from_io(&error, path))?;
+    file.set_len(contents.len() as u64)
+        .map_err(|error| FsError::from_io(&error, path))?;
+    file.sync_all()
+        .map_err(|error| FsError::from_io(&error, path))?;
+    Ok(Published::InPlace)
+}
+
+/// Временное имя рядом с целью. Только эксклюзивно (`create_new`): чужое имя с таким же
+/// номером не затирается, а берётся следующее. 0600 на Unix — содержимое правки не читает никто,
+/// права оригинала переносятся перед публикацией.
+fn create_temporary(parent: &Path, context: &Path) -> Result<(PathBuf, std::fs::File), FsError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let temporary = parent.join(format!(
+            ".tn-part-{}-edit-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&temporary) {
+            Ok(file) => return Ok((temporary, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(FsError::from_io(&e, context)),
+        }
+    }
+}
+
+/// Содержимое, права (если есть откуда взять) и сброс на диск — всё во временном имени.
+fn fill_temporary(
+    file: &mut std::fs::File,
+    contents: &[u8],
+    permissions: Option<&std::fs::Permissions>,
+    context: &Path,
+) -> Result<(), FsError> {
+    use std::io::Write;
+    file.write_all(contents)
+        .map_err(|error| FsError::from_io(&error, context))?;
+    if let Some(permissions) = permissions {
+        file.set_permissions(permissions.clone())
+            .map_err(|error| FsError::from_io(&error, context))?;
+    }
+    file.sync_all()
+        .map_err(|error| FsError::from_io(&error, context))?;
     Ok(())
 }
 
@@ -482,6 +642,57 @@ fn stamp_of(metadata: &std::fs::Metadata) -> FileStamp {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_chosen_encoding_wins_over_the_detector_and_keeps_the_rest_of_the_file() {
+        // Байты `E9 E8` валидны и в 1251, и в 1252: автоопределитель говорит одно, человек — другое.
+        let dir = std::env::temp_dir().join(format!(
+            "tn-textfile-chosen-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|passed| passed.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).expect("каталог теста");
+        let path = dir.join("ambig.txt");
+        std::fs::write(&path, [0xE9, 0xE8, b'\r', b'\n']).expect("файл");
+        let auto = super::read_text_file(&path, 1 << 20).expect("авто");
+        let forced = super::read_text_file_as(&path, 1 << 20, Some(super::TextEncoding::Windows1251))
+            .expect("выбранная");
+        assert_eq!(forced.encoding, super::TextEncoding::Windows1251);
+        assert_eq!(forced.text, "йи\n", "декодировано выбранной кодировкой");
+        assert_eq!(forced.line_ending, super::LineEnding::Crlf, "концы строк — из файла");
+        assert_eq!(forced.bytes, auto.bytes, "байты те же, меняется только чтение");
+        // BOM под выбранной `UTF-8` снимается, а не становится знаком в первой строке.
+        let bom = dir.join("bom.txt");
+        std::fs::write(&bom, [0xEF, 0xBB, 0xBF, b'a', b'b']).expect("файл с BOM");
+        let forced = super::read_text_file_as(&bom, 1 << 20, Some(super::TextEncoding::Utf8))
+            .expect("utf-8 с BOM");
+        assert_eq!(forced.text, "ab");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_forced_read_shows_a_binary_file_as_text_and_drops_control_bytes() {
+        // «Только текст»: NUL делает файл двоичным для автоопределителя, а forced-чтение всё равно
+        // отдаёт текст — без NUL и без escape-последовательностей, но с табом.
+        let path = temp_file("bin.txt", b"AB\x00CD\x1b[0m\tE\n");
+        assert!(matches!(
+            super::read_text_file(&path, 1 << 20),
+            Err(FsError::NotText { .. })
+        ));
+        let forced = super::read_text_file_forced(&path, 1 << 20, None).expect("только текст");
+        assert_eq!(forced.text, "ABCD[0m\tE\n");
+        assert_eq!(forced.size, 12);
+        // UTF-16 без BOM: авто видит двоичный, выбранная страница читает как текст.
+        let utf16 = temp_file("u16.txt", b"P\x00r\x00i\x00v\x00e\x00t\x00");
+        let forced = super::read_text_file_forced(&utf16, 1 << 20, Some(super::TextEncoding::Utf16Le))
+            .expect("utf-16 le");
+        assert_eq!(forced.text, "Privet");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&utf16);
+    }
+
     use super::*;
     use std::path::PathBuf;
 
@@ -582,5 +793,81 @@ mod tests {
         std::fs::write(&path, b"one and more").expect("правка снаружи");
         let after = file_stamp(&path).expect("отпечаток");
         assert_ne!(before, after, "внешняя правка видна по отпечатку");
+    }
+
+    /// Аудит 011, A1: замена inode молча разъединяла жёсткие ссылки — второе имя оставалось
+    /// со старым содержимым. Файл с `nlink > 1` пишется на месте: оба имени видят правку.
+    #[cfg(unix)]
+    #[test]
+    fn a_hard_linked_file_is_written_in_place_so_every_name_sees_the_edit() {
+        use std::os::unix::fs::MetadataExt;
+        let first = temp_file("linked-a.txt", b"hello\n");
+        let dir = first.parent().expect("каталог");
+        let second = dir.join("linked-b.txt");
+        std::fs::hard_link(&first, &second).expect("жёсткая ссылка");
+        let inode_before = std::fs::metadata(&first).expect("метаданные").ino();
+
+        write_text_file(&first, "brave\n", TextEncoding::Utf8, LineEnding::Lf).expect("записано");
+
+        assert_eq!(std::fs::read(&first).expect("байты"), b"brave\n");
+        assert_eq!(
+            std::fs::read(&second).expect("байты второго имени"),
+            b"brave\n",
+            "второе имя осталось со старым содержимым — ссылка разъединена"
+        );
+        assert_eq!(std::fs::metadata(&first).expect("метаданные").ino(), inode_before, "inode заменён");
+        assert_eq!(std::fs::metadata(&first).expect("метаданные").nlink(), 2, "ссылка потеряна");
+    }
+
+    /// На месте — не значит «поверх чужой правки»: сверка содержимого работает и там.
+    #[cfg(unix)]
+    #[test]
+    fn a_hard_linked_file_changed_outside_is_not_overwritten() {
+        let first = temp_file("linked-c.txt", b"hello\n");
+        let second = first.parent().expect("каталог").join("linked-d.txt");
+        std::fs::hard_link(&first, &second).expect("жёсткая ссылка");
+        let expected = file_content_hash(&first).expect("свёртка");
+        std::fs::write(&first, b"someone else\n").expect("правка снаружи");
+
+        let result = write_text_file_checked(&first, "mine", TextEncoding::Utf8, LineEnding::Lf, Some(expected));
+
+        assert!(
+            matches!(result, Err(FsError::ChangedOnDisk { .. })),
+            "чужая правка затёрта: {result:?}"
+        );
+        assert_eq!(std::fs::read(&first).expect("байты"), b"someone else\n");
+    }
+
+    /// Аудит 011, A2: файл удалили снаружи, человек ответил «Заменить на диске» — раньше отказ
+    /// `not-found`, и текст из буфера терялся. Теперь файл создаётся заново; без подтверждения
+    /// (`expected` есть) — по-прежнему отказ: сверка невозможна.
+    #[test]
+    fn a_file_deleted_outside_is_recreated_only_when_the_person_overwrites() {
+        let path = temp_file("gone.txt", b"one\n");
+        let expected = file_content_hash(&path).expect("свёртка");
+        std::fs::remove_file(&path).expect("удалено снаружи");
+
+        let refused = write_text_file_checked(&path, "two", TextEncoding::Utf8, LineEnding::Lf, Some(expected));
+        assert!(matches!(refused, Err(FsError::NotFound { .. })), "без подтверждения: {refused:?}");
+        assert!(!path.exists(), "файл появился без разрешения");
+
+        let written = write_text_file_checked(&path, "two", TextEncoding::Utf8, LineEnding::Lf, None);
+        assert!(written.is_ok(), "с подтверждением: {written:?}");
+        assert_eq!(std::fs::read(&path).expect("байты"), b"two");
+    }
+
+    /// Висящая ссылка — не «файла нет»: заменить её регулярным файлом значило бы потерять ссылку.
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_is_not_replaced_by_a_regular_file() {
+        let target = temp_file("target.txt", b"one\n");
+        let link = target.with_file_name("dangling.txt");
+        std::fs::remove_file(&target).expect("цель удалена");
+        std::os::unix::fs::symlink("target.txt", &link).expect("ссылка");
+
+        let result = write_text_file_checked(&link, "two", TextEncoding::Utf8, LineEnding::Lf, None);
+
+        assert!(matches!(result, Err(FsError::NotFound { .. })), "{result:?}");
+        assert!(std::fs::symlink_metadata(&link).expect("ссылка жива").file_type().is_symlink());
     }
 }

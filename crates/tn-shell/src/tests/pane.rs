@@ -19,11 +19,13 @@ fn comparing_directories_lists_only_the_differences_and_refuses_one_directory() 
 
     let mut shell = Shell::with_scans(&left, &right, ScanPool::default()).expect("оболочка");
     // Разные каталоги: отчёт собирается, одинаковые строки скрыты флагом.
-    // Отчёт открывается диалогом: `Question` с заголовком сравнения.
+    // Обход деревьев — работа очереди (аудит 011, A4): команда принимает задачу,
+    // отчёт открывается диалогом по её завершении.
     assert!(matches!(
         shell.compare_directories(false, true),
-        Outcome::Question(_)
+        Outcome::Queued(_)
     ));
+    shell.wait_jobs(std::time::Duration::from_secs(30));
     // Тело отчёта лежит в `prompt`: `text` — это поле ввода, у отчёта оно пустое.
     let body = shell
         .dialog()

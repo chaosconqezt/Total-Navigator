@@ -250,6 +250,8 @@ impl Shell {
                 // Свойства: не записалось — окно открывается снова с теми же
                 // галочками, а не с потерянной правкой.
                 | DialogKind::Properties
+                // «Сохранить как…»: путь не подошёл (пустой, существует) — поле остаётся.
+                | DialogKind::SaveViewAs
         );
         let outcome = match dialog.kind {
             DialogKind::Name(NameAction::CreateDir) => self.create_dir_here(&dialog.text),
@@ -300,6 +302,13 @@ impl Shell {
                 ConfirmAction::EditorReload => match choice {
                     Choice::Reload => self.editor_reload_force(),
                     _ => Outcome::Done,
+                },
+                ConfirmAction::LowSpace => match choice {
+                    Choice::Yes => self.continue_low_space(),
+                    _ => {
+                        self.pending_op = None;
+                        Outcome::Done
+                    }
                 },
             },
             DialogKind::Conflict => self.resolve_conflict(choice),
@@ -367,6 +376,8 @@ impl Shell {
                     self.viewer_goto(&dialog.text)
                 }
             }
+            // «Сохранить как…»: показанный текст или байты файла — под новым именем.
+            DialogKind::SaveViewAs => self.viewer_save_as(Path::new(dialog.text.trim())),
             // Оглавление: `Enter` ведёт к выбранному заголовку. Номер строки
             // взят из разбора, а не из строки списка — подпись человеку можно
             // менять, номер строки в файле остаётся верным.

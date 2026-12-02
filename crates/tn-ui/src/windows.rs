@@ -13,26 +13,14 @@ use gpui_kit::{
     Window, WindowBounds, WindowOptions, div, img, px, size,
 };
 
-use crate::gui::{NavigatorRoot, Palette, ansi_color, class_color, fade, hex_color, wheel_rows};
+use crate::dropdown::{dropdown, menu_bar};
+use crate::gui::{
+    MENU_BAR_HEIGHT, MENU_MIN_WIDTH, NavigatorRoot, Palette, ansi_color, class_color, fade,
+    hex_color, wheel_rows,
+};
 use crate::input::{Press, chord_text, typed_char};
 use crate::roles::DIM_OPACITY;
 use tn_core::command::Command;
-
-/// Размер файла для футера: `512 Б`, `12,4 Кб`, `2,4 Мб` — коротко, как в панели. Своя копия, а не
-/// `tn_fs::quick::size_text`: та живёт внутри быстрого просмотра, и тянуть её через крейты незачем.
-fn size_text(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    let value = bytes as f64;
-    if bytes < 1024 {
-        format!("{bytes} Б")
-    } else if value < KIB * KIB {
-        format!("{:.0} Кб", value / KIB)
-    } else if value < KIB * KIB * KIB {
-        format!("{:.1} Мб", value / (KIB * KIB))
-    } else {
-        format!("{:.1} Гб", value / (KIB * KIB * KIB))
-    }
-}
 
 /// Сдвиг по горизонтали: начало строки срезается, когда перенос выключен. Знаки, а не байты: в UTF-8
 /// сдвиг по байтам разрезал бы букву — окно показывало бы мусор вместо кириллицы.
@@ -231,7 +219,8 @@ fn line_height(zoom: Zoom) -> f32 {
 /// прятала конец файла за краем.
 fn text_rows(window: &Window, zoom: Zoom, banner: bool) -> usize {
     let bars = if banner { 3.0 } else { 2.0 };
-    let available = (f32::from(window.viewport_size().height) - BAR_HEIGHT * bars).max(0.0);
+    let chrome = BAR_HEIGHT * bars + MENU_BAR_HEIGHT;
+    let available = (f32::from(window.viewport_size().height) - chrome).max(0.0);
     ((available / line_height(zoom)).floor() as usize).max(1)
 }
 
@@ -337,38 +326,104 @@ fn status_bar(palette: Palette) -> gpui_kit::Div {
         .text_color(fade(palette.text_muted, DIM_OPACITY))
 }
 
-/// Две полосы меню под заголовком окна: разделы и пункты открытого раздела.
-/// Кнопки собирает окно (им нужны слушатели), здесь только раскладка: две полосы в столбик, с
-/// рамкой снизу, как у шапки — так меню правки и меню просмотра выглядят одинаково.
-fn window_menu(bar: Vec<gpui_kit::Div>, items: Vec<gpui_kit::Div>) -> gpui_kit::Div {
-    div()
-        .flex()
-        .flex_col()
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .h(px(BAR_HEIGHT * 0.8))
-                .px_2()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .children(bar),
+/// Что окно делает со своим меню: двери — в модели (`NavigatorRoot`), окна `F3` и `F4` отличаются
+/// только `kind`. Полоса и раскрывашка собираются один раз на оба окна (`window_menu`) тем же
+/// компонентом, что меню панелей (`dropdown::menu_bar` + `dropdown::dropdown`).
+trait MenuHost: Sized + 'static {
+    /// Нажатие или наведение на название раздела.
+    fn menu_open_section(&mut self, index: usize, cx: &mut Context<Self>);
+    /// Повторный клик по раскрытому разделу.
+    fn menu_close(&mut self, cx: &mut Context<Self>);
+    /// Мышь наведена на строку раскрывашки: курсор на неё.
+    fn menu_hover_item(&mut self, item: usize, cx: &mut Context<Self>);
+    /// Клик по строке: выполнить пункт, меню сворачивается (а «Выход» убирает и само окно).
+    fn menu_run_item(&mut self, item: usize, window: &mut Window, cx: &mut Context<Self>);
+}
+
+/// Снимок меню окна из модели: разделы, раскрытый раздел и его строки. Читается один раз до
+/// сборки: `root.read(cx)` держит `cx`, а слушателям полосы и раскрывашки нужен `&mut`.
+#[derive(Clone)]
+struct WindowMenuState {
+    sections: Vec<(&'static str, &'static str)>,
+    open: usize,
+    shown: bool,
+    lines: Vec<tn_core::menu::MenuLine>,
+}
+
+impl WindowMenuState {
+    fn read(kind: tn_core::winmenu::WindowKind, shell: &tn_shell::Shell) -> Self {
+        Self {
+            sections: tn_core::winmenu::menus(kind)
+                .iter()
+                .map(|menu| (menu.id, menu.title))
+                .collect(),
+            open: shell.window_menu_section(kind),
+            shown: shell.window_menu_is_open(kind),
+            lines: shell.window_menu_lines(kind),
+        }
+    }
+}
+
+/// Меню окна: полоса разделов (`menu_bar`) и раскрывашка открытого раздела (`dropdown`) — тот же
+/// компонент, что меню панелей («Справка» у правого края, строки высотой со строку панели, `✗` в
+/// своей колонке). Клик по названию раскрывает или сворачивает (как `F10`), наведение при раскрытом
+/// меню переводит на соседний раздел, как в TC.
+fn window_menu<V: MenuHost>(
+    menu: &WindowMenuState,
+    palette: Palette,
+    viewport_width: f32,
+    section_x: std::rc::Rc<std::cell::RefCell<Vec<(usize, f32)>>>,
+    cx: &mut Context<V>,
+) -> (gpui_kit::Div, Option<gpui_kit::Div>) {
+    let WindowMenuState {
+        sections,
+        open,
+        shown,
+        lines,
+    } = menu;
+    let (open, shown) = (*open, *shown);
+    let bar = menu_bar(
+        sections,
+        shown.then_some(open),
+        palette,
+        std::rc::Rc::clone(&section_x),
+        cx,
+        move |this, index, _click_x, cx| {
+            // Повторный клик по раскрытому разделу сворачивает меню — как `F10`.
+            if shown && index == open {
+                this.menu_close(cx);
+            } else {
+                this.menu_open_section(index, cx);
+            }
+        },
+        move |this, index, cx| {
+            if shown && index != open {
+                this.menu_open_section(index, cx);
+            }
+        },
+    );
+    let menu_open = shown.then(|| {
+        let anchor = section_x
+            .borrow()
+            .iter()
+            .find(|(slot, _)| *slot == open)
+            .map(|(_, x)| *x)
+            .unwrap_or(0.0)
+            .min((viewport_width - MENU_MIN_WIDTH).max(0.0));
+        dropdown(
+            lines.clone(),
+            anchor,
+            // Под полосой меню: заголовок окна + сама полоса (та же высота, что у панелей).
+            BAR_HEIGHT + MENU_BAR_HEIGHT,
+            palette,
+            cx,
+            |this: &mut V, item: usize, cx: &mut Context<V>| this.menu_hover_item(item, cx),
+            |this: &mut V, item: usize, window: &mut Window, cx: &mut Context<V>| {
+                this.menu_run_item(item, window, cx);
+            },
         )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .h(px(BAR_HEIGHT))
-                .px_2()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .children(items),
-        )
-        .border_b_1()
+    });
+    (bar, menu_open)
 }
 
 /// Строка текста с кареткой и выделением.
@@ -453,6 +508,9 @@ pub struct ViewerWindow {
     /// `Some` — полоса видна и забирает буквы себе, иначе они уходили бы в
     /// привязки (`n` листало бы совпадения вместо того, чтобы печататься).
     search: Option<String>,
+    /// Где отрисованы названия разделов меню (`x` в координатах окна): по ним раскрывашка
+    /// встаёт под своим названием — так же, как меню панелей (`NavigatorRoot::section_x`).
+    section_x: std::rc::Rc<std::cell::RefCell<Vec<(usize, f32)>>>,
 }
 
 impl ViewerWindow {
@@ -483,6 +541,7 @@ impl ViewerWindow {
             focus,
             _root_changes: root_changes,
             search: None,
+            section_x: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
         }
     }
 
@@ -573,8 +632,29 @@ impl ViewerWindow {
             }
             return;
         }
-        // `Ctrl+F` — поиск в самом окне, как `viewer.find` первой версии.
-        if text == "ctrl-f" {
+        // `Ctrl+F` — поиск в самом окне, как `viewer.find` первой версии (и то же — `Enter` на
+        // «Поиск…» в раскрытом меню окна, чтобы диалог не открывался позади просмотра).
+        let menu_runs_search = text == "enter" && {
+            let root = self.root.read(cx);
+            let shell = root.shell();
+            let kind = tn_core::winmenu::WindowKind::Viewer;
+            shell.window_menu_is_open(kind)
+                && shell.window_menu_item(kind).is_some_and(|item| {
+                    matches!(
+                        tn_core::winmenu::menus(kind)[shell.window_menu_section(kind)]
+                            .entries
+                            .get(item),
+                        Some(tn_core::winmenu::WindowEntry::Key { chord: "ctrl-f", .. })
+                    )
+                })
+        };
+        if text == "ctrl-f" || menu_runs_search {
+            if menu_runs_search {
+                self.root.update(cx, |root, cx| {
+                    root.window_menu_close(tn_core::winmenu::WindowKind::Viewer);
+                    cx.notify();
+                });
+            }
             self.search = Some(String::new());
             cx.notify();
             return;
@@ -631,73 +711,22 @@ impl Render for ViewerWindow {
             });
         }
         // Меню под заголовком — до чтения модели: у его пунктов свои слушатели,
-        // а `root.read` ниже занимает `cx` до конца кадра.
-        let (menu_titles, open_section, menu_items, menu_section) = {
-            let root = self.root.read(cx);
-            let shell = root.shell();
-            let kind = tn_core::winmenu::WindowKind::Viewer;
-            let menus = shell.window_menus(kind);
-            let open = shell.window_menu_section(kind);
-            let current = menus.get(open);
-            (
-                menus.iter().map(|menu| menu.title.to_string()).collect::<Vec<_>>(),
-                open,
-                current.map(|menu| menu.items.clone()).unwrap_or_default(),
-                current.map(|menu| menu.id).unwrap_or("file"),
+        // а `root.read` ниже занимает `cx` до конца кадра. Полоса разделов и раскрывашка —
+        // общий компонент меню (`dropdown`): подписи, клавиши и `✗` считает модель.
+        let viewport_width = f32::from(window.viewport_size().width);
+        let (menu_bar, menu_open) = {
+            let state = WindowMenuState::read(
+                tn_core::winmenu::WindowKind::Viewer,
+                self.root.read(cx).shell(),
+            );
+            window_menu(
+                &state,
+                palette,
+                viewport_width,
+                std::rc::Rc::clone(&self.section_x),
+                cx,
             )
         };
-        let bar = menu_titles
-            .iter()
-            .enumerate()
-            .map(|(index, title)| {
-                let active = index == open_section;
-                chrome_action(palette, title.as_str())
-                    .text_color(if active { palette.folder } else { palette.text_muted })
-                    .on_mouse_down(
-                        gpui_kit::MouseButton::Left,
-                        cx.listener(move |this, _: &gpui_kit::MouseDownEvent, _window, cx| {
-                            this.root.update(cx, |root, cx| {
-                                root.window_menu_open(tn_core::winmenu::WindowKind::Viewer, index);
-                                cx.notify();
-                            });
-                            cx.notify();
-                        }),
-                    )
-            })
-            .collect::<Vec<_>>();
-        let items = menu_items
-            .iter()
-            .enumerate()
-            .map(|(index, item)| {
-                if item.separator {
-                    return div()
-                        .flex_none()
-                        .w(px(1.))
-                        .h(px(BAR_HEIGHT * 0.6))
-                        .bg(palette.border);
-                }
-                if item.missing {
-                    return chrome_muted(palette, format!("✗ {}", item.label));
-                }
-                if item.state {
-                    return chrome_muted(palette, item.label.clone());
-                }
-                chrome_action(palette, item.label.as_str()).on_mouse_down(
-                    gpui_kit::MouseButton::Left,
-                    cx.listener(move |this, _: &gpui_kit::MouseDownEvent, _window, cx| {
-                        this.root.update(cx, |root, cx| {
-                            root.window_menu_choose(
-                                tn_core::winmenu::WindowKind::Viewer,
-                                menu_section,
-                                index,
-                            );
-                            cx.notify();
-                        });
-                        cx.notify();
-                    }),
-                )
-            })
-            .collect::<Vec<_>>();
         let root = self.root.read(cx);
         let shell = root.shell();
         // Шапка — только имя: строки, размер, кодировка и концы строк живут в футере, иначе одно и то же
@@ -776,7 +805,7 @@ impl Render for ViewerWindow {
         // У картинки вместо строк — формат и разрешение (`ImageInfo::label`).
         let (file_size, encoding_label, eol_label, cut_short) = match shell.viewer() {
             Some(viewer) => (
-                size_text(viewer.bytes()),
+                tn_core::units::size_text(viewer.bytes()),
                 viewer.encoding().label(),
                 viewer.line_ending().label(),
                 viewer.truncated(),
@@ -806,6 +835,7 @@ impl Render for ViewerWindow {
         );
 
         div()
+            .relative()
             .flex()
             .flex_col()
             .size_full()
@@ -914,8 +944,9 @@ impl Render for ViewerWindow {
                         }),
                     )),
             )
-            // Меню под заголовком: разделы и пункты открытого раздела.
-            .child(window_menu(bar, items))
+            // Меню под заголовком: названия разделов; пункты открытого раздела —
+            // раскрывашкой поверх файла (последним ребёнком, как меню панелей).
+            .child(menu_bar)
             // Файл изменили снаружи: показываем это до `F5`, а не после.
             .children(external.then(|| {
                 external_banner(palette).child(
@@ -1061,8 +1092,105 @@ impl Render for ViewerWindow {
                     .child(facts)
                     .child(format!("{} · {} %", hint, zoom.percent())),
             )
+            // Раскрывашка меню лежит поверх файла и футера: последний ребёнок корня,
+            // как `menu_panel` в главном окне.
+            .children(menu_open)
     }
 }
+
+/// Двери меню окна в модель: всё — через `NavigatorRoot`, окно само ничего не решает.
+/// Правка и просмотр отличаются только `kind`.
+macro_rules! menu_host {
+    ($window:ty, $kind:expr, $is_closed:expr) => {
+        impl MenuHost for $window {
+            fn menu_open_section(&mut self, index: usize, cx: &mut Context<Self>) {
+                self.root.update(cx, |root, cx| {
+                    root.window_menu_open($kind, index);
+                    cx.notify();
+                });
+                cx.notify();
+            }
+
+            fn menu_close(&mut self, cx: &mut Context<Self>) {
+                self.root.update(cx, |root, cx| {
+                    root.window_menu_close($kind);
+                    cx.notify();
+                });
+                cx.notify();
+            }
+
+            fn menu_hover_item(&mut self, item: usize, cx: &mut Context<Self>) {
+                if self.root.read(cx).shell().window_menu_item($kind) == Some(item) {
+                    return;
+                }
+                self.root.update(cx, |root, cx| {
+                    root.window_menu_select($kind, item);
+                    cx.notify();
+                });
+                cx.notify();
+            }
+
+            fn menu_run_item(&mut self, item: usize, window: &mut Window, cx: &mut Context<Self>) {
+                if self.intercept_menu_item(item, cx) {
+                    return;
+                }
+                let closed = self.root.update(cx, |root, cx| {
+                    root.window_menu_run($kind, item);
+                    cx.notify();
+                    let is_closed: fn(&tn_shell::Shell) -> bool = $is_closed;
+                    is_closed(root.shell())
+                });
+                if closed {
+                    window.remove_window();
+                } else {
+                    cx.notify();
+                }
+            }
+        }
+    };
+}
+
+impl ViewerWindow {
+    /// «Поиск…» (`Ctrl+F`) в меню просмотра открывает полосу поиска в самом окне, как и клавиша.
+    fn intercept_menu_item(&mut self, item: usize, cx: &mut Context<Self>) -> bool {
+        let kind = tn_core::winmenu::WindowKind::Viewer;
+        let is_search = {
+            let root = self.root.read(cx);
+            let section = root.shell().window_menu_section(kind);
+            matches!(
+                tn_core::winmenu::menus(kind)[section].entries.get(item),
+                Some(tn_core::winmenu::WindowEntry::Key { chord: "ctrl-f", .. })
+            )
+        };
+        if !is_search {
+            return false;
+        }
+        self.root.update(cx, |root, cx| {
+            root.window_menu_close(kind);
+            cx.notify();
+        });
+        self.search = Some(String::new());
+        cx.notify();
+        true
+    }
+}
+
+impl EditorWindow {
+    fn intercept_menu_item(&mut self, _item: usize, _cx: &mut Context<Self>) -> bool {
+        false
+    }
+}
+
+menu_host!(
+    ViewerWindow,
+    tn_core::winmenu::WindowKind::Viewer,
+    |shell| shell.viewer().is_none()
+);
+menu_host!(
+    EditorWindow,
+    tn_core::winmenu::WindowKind::Editor,
+    |shell| shell.editor().is_none()
+);
 
 // ---- Правка -------------------------------------------------------------
 
@@ -1073,6 +1201,8 @@ pub struct EditorWindow {
     /// Проверка, внешняя правка и курсор меняются в модели — окно обязано
     /// услышать это, а не ждать следующего нажатия.
     _root_changes: gpui_kit::Subscription,
+    /// Где отрисованы названия разделов меню — якорь раскрывашки (как у просмотра).
+    section_x: std::rc::Rc<std::cell::RefCell<Vec<(usize, f32)>>>,
 }
 
 impl EditorWindow {
@@ -1117,6 +1247,7 @@ impl EditorWindow {
             root,
             focus,
             _root_changes: root_changes,
+            section_x: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
         }
     }
 
@@ -1215,76 +1346,22 @@ impl Render for EditorWindow {
         }
 
         // Меню под заголовком — до чтения модели: у его пунктов свои слушатели,
-        // а `root.read` ниже занимает `cx` до конца кадра. Данные приходят
-        // готовыми из модели: подписи, клавиши и отметки `✗` считает она.
-        let (menu_titles, open_section, menu_items, menu_section) = {
-            let root = self.root.read(cx);
-            let shell = root.shell();
-            let kind = tn_core::winmenu::WindowKind::Editor;
-            let menus = shell.window_menus(kind);
-            let open = shell.window_menu_section(kind);
-            let current = menus.get(open);
-            (
-                menus.iter().map(|menu| menu.title.to_string()).collect::<Vec<_>>(),
-                open,
-                current.map(|menu| menu.items.clone()).unwrap_or_default(),
-                current.map(|menu| menu.id).unwrap_or("file"),
+        // а `root.read` ниже занимает `cx` до конца кадра. Полоса разделов и раскрывашка —
+        // тот же компонент, что у просмотра и у панелей: подписи, клавиши и `✗` считает модель.
+        let viewport_width = f32::from(window.viewport_size().width);
+        let (menu_bar, menu_open) = {
+            let state = WindowMenuState::read(
+                tn_core::winmenu::WindowKind::Editor,
+                self.root.read(cx).shell(),
+            );
+            window_menu(
+                &state,
+                palette,
+                viewport_width,
+                std::rc::Rc::clone(&self.section_x),
+                cx,
             )
         };
-        let bar = menu_titles
-            .iter()
-            .enumerate()
-            .map(|(index, title)| {
-                let active = index == open_section;
-                chrome_action(palette, title.as_str())
-                    .text_color(if active { palette.folder } else { palette.text_muted })
-                    .on_mouse_down(
-                        gpui_kit::MouseButton::Left,
-                        cx.listener(move |this, _: &gpui_kit::MouseDownEvent, _window, cx| {
-                            this.root.update(cx, |root, cx| {
-                                root.window_menu_open(tn_core::winmenu::WindowKind::Editor, index);
-                                cx.notify();
-                            });
-                            cx.notify();
-                        }),
-                    )
-            })
-            .collect::<Vec<_>>();
-        let items = menu_items
-            .iter()
-            .enumerate()
-            .map(|(index, item)| {
-                if item.separator {
-                    return div()
-                        .flex_none()
-                        .w(px(1.))
-                        .h(px(BAR_HEIGHT * 0.6))
-                        .bg(palette.border);
-                }
-                // Нереализованный пункт виден и помечен, но не нажимается.
-                if item.missing {
-                    return chrome_muted(palette, format!("✗ {}", item.label));
-                }
-                // Пункт-состояние (`Кодировка: UTF-8`) только показывает.
-                if item.state {
-                    return chrome_muted(palette, item.label.clone());
-                }
-                chrome_action(palette, item.label.as_str()).on_mouse_down(
-                    gpui_kit::MouseButton::Left,
-                    cx.listener(move |this, _: &gpui_kit::MouseDownEvent, _window, cx| {
-                        this.root.update(cx, |root, cx| {
-                            root.window_menu_choose(
-                                tn_core::winmenu::WindowKind::Editor,
-                                menu_section,
-                                index,
-                            );
-                            cx.notify();
-                        });
-                        cx.notify();
-                    }),
-                )
-            })
-            .collect::<Vec<_>>();
         // Палитру собираем до чтения модели: её элементы держат слушателей, а
         // `root.read` ниже занимает `cx` до конца кадра.
         let colors = color_strip(&self.root, palette, cx);
@@ -1356,6 +1433,7 @@ impl Render for EditorWindow {
         let track_height = line_height(zoom) * rows_visible as f32;
 
         div()
+            .relative()
             .flex()
             .flex_col()
             .size_full()
@@ -1451,7 +1529,7 @@ impl Render for EditorWindow {
                     ),
             )
             // Меню под заголовком: разделы и пункты открытого раздела.
-            .child(window_menu(bar, items))
+            .child(menu_bar)
             // Баннер внешней правки: те же три выхода, что у окна первой версии.
             .children(external.then(|| {
                 external_banner(palette)
@@ -1609,7 +1687,7 @@ impl Render for EditorWindow {
                         "стр {} кол {} · {total} строк · {}{}",
                         cursor_row + 1,
                         cursor_col + 1,
-                        size_text(editor_size),
+                        tn_core::units::size_text(editor_size),
                         if read_only { " · только чтение" } else { "" }
                     ))
                     .child(
@@ -1660,6 +1738,8 @@ impl Render for EditorWindow {
                         zoom.percent()
                     )),
             )
+            // Раскрывашка меню — поверх текста и футера, как в просмотре.
+            .children(menu_open)
     }
 }
 

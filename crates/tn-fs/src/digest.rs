@@ -25,19 +25,34 @@ pub struct Checksums {
 }
 
 impl Checksums {
-    /// Строка для диалога и протокола: `crc32  md5  sha256  имя`.
+    /// Строка для диалога и протокола: `crc32  md5  sha256  имя (размер)`. Размер — тем же
+    /// правилом, что панель и сводка (`tn_core::units::size_text`: `2.9 Мб`, не `3000000 Б`):
+    /// одно число — одна подпись на всё приложение.
     pub fn line(&self, name: &str) -> String {
         format!(
-            "{}  {}  {}  {name}  ({} Б)",
-            self.crc32, self.md5, self.sha256, self.size
+            "{}  {}  {}  {name}  ({})",
+            self.crc32,
+            self.md5,
+            self.sha256,
+            tn_core::units::size_text(self.size)
         )
     }
 }
 
-/// Посчитать суммы файла. `cancelled` спрашивается между кусками: большой файл
-/// не должен держать пользователя в заложниках.
+/// Посчитать суммы файла целиком, без отмены.
 pub fn checksums(path: impl AsRef<Path>) -> Result<Checksums, FsError> {
+    checksums_with(path, &crate::ops::CancelToken::new())
+}
+
+/// Посчитать суммы файла, спрашивая `control` перед каждым куском: отмена приходит посреди
+/// большого файла, а не после него. Раньше комментарий обещал именно это, а параметра не было —
+/// и файл на сто гигабайт считался до конца при любом «Отменить», держа однозадачную очередь.
+pub fn checksums_with(
+    path: impl AsRef<Path>,
+    control: &dyn crate::ops::Control,
+) -> Result<Checksums, FsError> {
     let path = path.as_ref();
+    crate::ops::regular_file(path)?;
     let file = std::fs::File::open(path).map_err(|error| FsError::from_io(&error, path))?;
     let mut reader = BufReader::new(file);
     let mut crc = crc32fast::Hasher::new();
@@ -46,6 +61,9 @@ pub fn checksums(path: impl AsRef<Path>) -> Result<Checksums, FsError> {
     let mut size = 0u64;
     let mut buffer = vec![0u8; CHUNK];
     loop {
+        if control.is_cancelled() {
+            return Err(FsError::Canceled);
+        }
         let read = reader
             .read(&mut buffer)
             .map_err(|error| FsError::from_io(&error, path))?;
@@ -131,15 +149,29 @@ impl VerifyRow {
     }
 }
 
-/// Проверить файлы по `.sfv`. Имена ищутся рядом со списком.
+/// Проверить файлы по `.sfv` без отмены. Имена ищутся рядом со списком.
 pub fn verify_sfv(list: impl AsRef<Path>) -> Result<Vec<VerifyRow>, FsError> {
+    verify_sfv_with(list, &crate::ops::CancelToken::new())
+}
+
+/// То же с отменой: перед каждым файлом из списка и внутри него — список на тысячу файлов
+/// не считается до конца после «Отменить».
+pub fn verify_sfv_with(
+    list: impl AsRef<Path>,
+    control: &dyn crate::ops::Control,
+) -> Result<Vec<VerifyRow>, FsError> {
     let list = list.as_ref();
+    crate::ops::regular_file(list)?;
     let text = std::fs::read_to_string(list).map_err(|error| FsError::from_io(&error, list))?;
     let base: PathBuf = list.parent().unwrap_or(Path::new(".")).to_path_buf();
     let mut rows = Vec::new();
     for entry in parse_sfv(&text) {
+        if control.is_cancelled() {
+            return Err(FsError::Canceled);
+        }
         let path = base.join(entry.name.replace('\\', "/"));
-        match checksums(&path) {
+        match checksums_with(&path, control) {
+            Err(FsError::Canceled) => return Err(FsError::Canceled),
             Ok(actual) => {
                 let problem = (actual.crc32 != entry.crc32).then_some("bad");
                 rows.push(VerifyRow {
@@ -226,6 +258,48 @@ mod tests {
         assert_eq!(rows[1].problem, Some("bad"));
         assert_eq!(rows[2].problem, Some("нет"));
         assert!(rows[1].line().contains("CBF43926"), "{}", rows[1].line());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Размер в строке сумм назван так же, как в панели (`2.9 Мб`), а не сырыми байтами:
+    /// одно число — одна подпись (`units.rs`).
+    #[test]
+    fn the_size_in_a_checksum_line_is_named_the_way_the_pane_names_it() {
+        let sums = Checksums {
+            size: 3_000_000,
+            crc32: "CBF43926".to_string(),
+            md5: "MD5".to_string(),
+            sha256: "SHA".to_string(),
+        };
+        let line = sums.line("data.bin");
+        assert!(line.ends_with("(2.9 Мб)"), "{line}");
+        assert!(!line.contains("3000000"), "{line}");
+    }
+
+    /// Отмена спрашивается между кусками: файл в несколько кусков, «Отменить» после первого —
+    /// и сумма не считается, а не доходит до конца. Раньше отмена была только между файлами.
+    #[test]
+    fn cancellation_is_heard_between_chunks_not_after_the_whole_file() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// «Пульт», который отменяет после `after`-го вопроса.
+        struct StopAfter(AtomicUsize);
+        impl crate::ops::Control for StopAfter {
+            fn is_cancelled(&self) -> bool {
+                self.0.fetch_add(1, Ordering::SeqCst) >= 1
+            }
+        }
+
+        let dir = dir("cancel");
+        let path = dir.join("big.bin");
+        std::fs::write(&path, vec![7u8; 5 * CHUNK]).expect("файл в пять кусков");
+        let whole = checksums(&path).expect("без отмены");
+        assert_eq!(whole.size, 5 * CHUNK as u64);
+
+        let control = StopAfter(AtomicUsize::new(0));
+        let result = checksums_with(&path, &control);
+
+        assert!(matches!(result, Err(FsError::Canceled)), "{result:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

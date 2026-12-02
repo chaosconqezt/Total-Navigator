@@ -110,7 +110,10 @@ fn hex_view(path: &Path, size: u64) -> QuickView {
     // весь файл ради 256 байт, и `Ctrl+Q` на образе диска стоил гигабайты.
     const SHOWN: usize = QUICK_LINES * 16;
     let mut bytes = Vec::new();
-    if let Ok(file) = std::fs::File::open(path) {
+    // FIFO под именем заблокировал бы `open` навсегда — только обычные файлы.
+    if crate::ops::regular_file(path).is_ok()
+        && let Ok(file) = std::fs::File::open(path)
+    {
         let _ = file.take(SHOWN as u64).read_to_end(&mut bytes);
     }
     let lines: Vec<String> = bytes

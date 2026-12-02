@@ -122,23 +122,32 @@ impl AttributePatch {
 /// Текущие атрибуты элемента: на Windows четыре бита, на Unix «только чтение». Отдельная дверь
 /// от `current_text`: окну нужны биты (по ним строятся галочки), текстовому диалогу — строка.
 pub fn read(path: &Path) -> Result<Attributes, FsError> {
-    #[cfg(windows)]
-    {
-        return read_windows(path);
-    }
-    #[cfg(unix)]
-    {
-        // На Unix из четырёх битов Windows есть только «только чтение»: его и
-        // показываем, остальные — выключены и не притворяются доступными.
-        let perms = crate::link::permissions(path).ok_or_else(|| FsError::NotFound {
-            path: path.to_path_buf(),
-        })?;
-        return Ok(Attributes {
-            readonly: perms.mode & 0o222 == 0,
-            ..Attributes::default()
-        });
-    }
-    #[allow(unreachable_code)]
+    platform_read(path)
+}
+
+/// Платформенная часть `read`: у каждой ОС своя, без `allow(unreachable_code)` в теле.
+#[cfg(windows)]
+fn platform_read(path: &Path) -> Result<Attributes, FsError> {
+    read_windows(path)
+}
+
+/// На Unix из четырёх битов Windows есть только «только чтение»: его и показываем,
+/// остальные — выключены и не притворяются доступными.
+#[cfg(unix)]
+fn platform_read(path: &Path) -> Result<Attributes, FsError> {
+    let perms = crate::link::permissions(path).ok_or_else(|| FsError::NotFound {
+        path: path.to_path_buf(),
+    })?;
+    Ok(Attributes {
+        readonly: perms.mode & 0o222 == 0,
+        ..Attributes::default()
+    })
+}
+
+/// Ни Windows, ни Unix: атрибутов нет — честный отказ.
+#[cfg(not(any(windows, unix)))]
+fn platform_read(path: &Path) -> Result<Attributes, FsError> {
+    let _ = path;
     Err(FsError::Unsupported { what: "атрибуты" })
 }
 
@@ -156,41 +165,44 @@ pub fn apply_patch(path: &Path, patch: &AttributePatch) -> Result<(), FsError> {
     {
         set_modified(path, modified)?;
     }
-    #[cfg(windows)]
-    {
-        if let Some(attributes) = patch.attributes {
-            return write_windows(path, attributes);
-        }
-        return Ok(());
+    platform_apply(path, patch)
+}
+
+/// Биты патча — платформенно: Windows пишет четыре бита, Unix — права.
+#[cfg(windows)]
+fn platform_apply(path: &Path, patch: &AttributePatch) -> Result<(), FsError> {
+    match patch.attributes {
+        Some(attributes) => write_windows(path, attributes),
+        None => Ok(()),
     }
-    #[cfg(unix)]
-    {
-        // Права на Unix — это и есть галочки (три тройки `rwx`): пишем их одним
-        // `set_permissions`, а бит «только чтение» отдельно не трогаем — он уже
-        // входит в `u-w`.
-        if let Some(mode) = patch.permissions {
-            return crate::link::set_permissions(
-                path,
-                crate::Perms {
-                    mode: mode & 0o777,
-                },
-            );
-        }
-        if let Some(attributes) = patch.attributes {
-            let perms = crate::link::permissions(path).ok_or_else(|| FsError::NotFound {
-                path: path.to_path_buf(),
-            })?;
-            let mut mode = perms.mode & 0o777;
-            if attributes.readonly {
-                mode &= !0o222;
-            } else {
-                mode |= 0o200;
-            }
-            return crate::link::set_permissions(path, crate::Perms { mode });
-        }
-        return Ok(());
+}
+
+/// Права на Unix — это и есть галочки (три тройки `rwx`): пишем их одним `set_permissions`,
+/// а бит «только чтение» отдельно не трогаем — он уже входит в `u-w`.
+#[cfg(unix)]
+fn platform_apply(path: &Path, patch: &AttributePatch) -> Result<(), FsError> {
+    if let Some(mode) = patch.permissions {
+        return crate::link::set_permissions(path, crate::Perms { mode: mode & 0o777 });
     }
-    #[allow(unreachable_code)]
+    if let Some(attributes) = patch.attributes {
+        let perms = crate::link::permissions(path).ok_or_else(|| FsError::NotFound {
+            path: path.to_path_buf(),
+        })?;
+        let mut mode = perms.mode & 0o777;
+        if attributes.readonly {
+            mode &= !0o222;
+        } else {
+            mode |= 0o200;
+        }
+        return crate::link::set_permissions(path, crate::Perms { mode });
+    }
+    Ok(())
+}
+
+/// Ни Windows, ни Unix: битов нет — честный отказ (даты выше уже записаны).
+#[cfg(not(any(windows, unix)))]
+fn platform_apply(path: &Path, patch: &AttributePatch) -> Result<(), FsError> {
+    let _ = (path, patch);
     Err(FsError::Unsupported { what: "атрибуты" })
 }
 
@@ -199,6 +211,15 @@ pub fn apply_patch(path: &Path, patch: &AttributePatch) -> Result<(), FsError> {
 /// иначе отказывает по правам), а каталог на Unix открывается только на чтение — поэтому пробуем оба
 /// вида и говорим ошибкой, лишь когда не вышло ни одного.
 fn set_modified(path: &Path, when: std::time::SystemTime) -> Result<(), FsError> {
+    // Файл или каталог: `open` на запись FIFO блокируется до появления читателя — навсегда.
+    let kind = std::fs::metadata(path)
+        .map_err(|error| FsError::from_io(&error, path))?
+        .file_type();
+    if !(kind.is_file() || kind.is_dir()) {
+        return Err(FsError::SpecialFile {
+            path: path.to_path_buf(),
+        });
+    }
     let times = std::fs::FileTimes::new().set_modified(when);
     let writable = std::fs::OpenOptions::new().write(true).open(path);
     let file = match writable {
@@ -211,63 +232,79 @@ fn set_modified(path: &Path, when: std::time::SystemTime) -> Result<(), FsError>
 
 /// Что диалог показывает сейчас: на Windows — буквы атрибутов, на Unix — права.
 pub fn current_text(path: &Path) -> Result<String, FsError> {
-    #[cfg(windows)]
-    {
-        return Ok(read_windows(path)?.label());
-    }
-    #[cfg(unix)]
-    {
-        return crate::link::permissions(path)
-            .map(|perms| perms.label())
-            .ok_or_else(|| FsError::NotFound {
-                path: path.to_path_buf(),
-            });
-    }
-    #[allow(unreachable_code)]
+    platform_text(path)
+}
+
+#[cfg(windows)]
+fn platform_text(path: &Path) -> Result<String, FsError> {
+    Ok(read_windows(path)?.label())
+}
+
+#[cfg(unix)]
+fn platform_text(path: &Path) -> Result<String, FsError> {
+    crate::link::permissions(path)
+        .map(|perms| perms.label())
+        .ok_or_else(|| FsError::NotFound {
+            path: path.to_path_buf(),
+        })
+}
+
+/// Ни Windows, ни Unix: атрибутов нет — честный отказ.
+#[cfg(not(any(windows, unix)))]
+fn platform_text(path: &Path) -> Result<String, FsError> {
+    let _ = path;
     Err(FsError::Unsupported { what: "атрибуты" })
 }
 
 /// Применить строку из диалога: на Windows — буквы атрибутов, на Unix — права.
 pub fn apply_text(path: &Path, text: &str) -> Result<(), FsError> {
-    #[cfg(windows)]
-    {
-        let attributes = Attributes::parse(text).ok_or(FsError::BadAttributes {
-            text: text.to_string(),
-        })?;
-        return write_windows(path, attributes);
-    }
-    #[cfg(unix)]
-    {
-        if let Some(attributes) = Attributes::parse(text) {
-            // На Unix есть только «только чтение»: остальные три атрибута — понятие
-            // Windows, и обещать их здесь было бы враньём.
-            if attributes.hidden || attributes.system || attributes.archive {
-                return Err(FsError::Unsupported {
-                    what: "скрытый/системный/архивный атрибут",
-                });
-            }
-            let mut perms = crate::link::permissions(path).ok_or_else(|| FsError::NotFound {
-                path: path.to_path_buf(),
-            })?;
-            let mut mode = perms.mode & 0o777;
-            // «Только чтение» на Unix — это снятые биты записи; остальные права
-            // сохраняются как были (иначе `r---` на файле `640` давал бы `444`).
-            if attributes.readonly {
-                mode &= !0o222;
-            } else {
-                mode |= 0o200;
-            }
-            perms.mode = mode;
-            return crate::link::set_permissions(path, perms);
+    platform_apply_text(path, text)
+}
+
+#[cfg(windows)]
+fn platform_apply_text(path: &Path, text: &str) -> Result<(), FsError> {
+    let attributes = Attributes::parse(text).ok_or(FsError::BadAttributes {
+        text: text.to_string(),
+    })?;
+    write_windows(path, attributes)
+}
+
+#[cfg(unix)]
+fn platform_apply_text(path: &Path, text: &str) -> Result<(), FsError> {
+    if let Some(attributes) = Attributes::parse(text) {
+        // На Unix есть только «только чтение»: остальные три атрибута — понятие
+        // Windows, и обещать их здесь было бы враньём.
+        if attributes.hidden || attributes.system || attributes.archive {
+            return Err(FsError::Unsupported {
+                what: "скрытый/системный/архивный атрибут",
+            });
         }
-        return match crate::Perms::parse(text) {
-            Some(perms) => crate::link::set_permissions(path, perms),
-            None => Err(FsError::BadAttributes {
-                text: text.to_string(),
-            }),
-        };
+        let mut perms = crate::link::permissions(path).ok_or_else(|| FsError::NotFound {
+            path: path.to_path_buf(),
+        })?;
+        let mut mode = perms.mode & 0o777;
+        // «Только чтение» на Unix — это снятые биты записи; остальные права
+        // сохраняются как были (иначе `r---` на файле `640` давал бы `444`).
+        if attributes.readonly {
+            mode &= !0o222;
+        } else {
+            mode |= 0o200;
+        }
+        perms.mode = mode;
+        return crate::link::set_permissions(path, perms);
     }
-    #[allow(unreachable_code)]
+    match crate::Perms::parse(text) {
+        Some(perms) => crate::link::set_permissions(path, perms),
+        None => Err(FsError::BadAttributes {
+            text: text.to_string(),
+        }),
+    }
+}
+
+/// Ни Windows, ни Unix: атрибутов нет — честный отказ.
+#[cfg(not(any(windows, unix)))]
+fn platform_apply_text(path: &Path, text: &str) -> Result<(), FsError> {
+    let _ = (path, text);
     Err(FsError::Unsupported { what: "атрибуты" })
 }
 

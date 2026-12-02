@@ -13,6 +13,12 @@ fn the_pane_knows_how_much_space_is_left_on_its_volume() {
     let dir = work_dir("free-space");
     let mut shell = Shell::new(&dir).expect("оболочка");
     shell.settle_scans();
+    // До первого кадра поток ещё не спрашивали: ни `status`, ни нижняя строка не выдумывают `0`.
+    assert!(!shell.status().contains(" · free "), "{}", shell.status());
+    let before: serde_json::Value =
+        serde_json::from_str(&shell.state_json()).expect("state — JSON");
+    assert!(before["left"]["free"].is_null(), "{before}");
+
     // Ответ считает отдельный поток, поэтому ждём его тиками — как окно.
     let start = Instant::now();
     while shell.free_space(Side::Left).is_none() && start.elapsed() < Duration::from_secs(3) {
@@ -24,6 +30,8 @@ fn the_pane_knows_how_much_space_is_left_on_its_volume() {
             assert!(bytes > 0, "ноль читался бы как «места нет»");
             let summary = shell.pane_summary(Side::Left);
             assert!(summary.contains("свободно"), "{summary}");
+            let status = shell.status();
+            assert!(status.contains(" · free "), "{status}");
             let state: serde_json::Value =
                 serde_json::from_str(&shell.state_json()).expect("state — JSON");
             assert_eq!(state["left"]["free"], serde_json::json!(bytes), "{state}");
@@ -32,6 +40,8 @@ fn the_pane_knows_how_much_space_is_left_on_its_volume() {
         None => {
             let summary = shell.pane_summary(Side::Left);
             assert!(!summary.contains("свободно"), "{summary}");
+            let status = shell.status();
+            assert!(!status.contains(" · free "), "{status}");
             let state: serde_json::Value =
                 serde_json::from_str(&shell.state_json()).expect("state — JSON");
             assert!(state["left"]["free"].is_null(), "{state}");

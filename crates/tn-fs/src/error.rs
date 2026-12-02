@@ -13,6 +13,9 @@ pub enum FsError {
     IsADirectory { path: PathBuf },
     /// В файле NUL в первых килобайтах: текстом он не открывается, только hex.
     NotText { path: PathBuf },
+    /// Не обычный файл: FIFO, сокет или устройство. `File::open` на таком блокировал бы поток
+    /// без отмены (а очередь однозадачная), поэтому отказ — до открытия, по `metadata`.
+    SpecialFile { path: PathBuf },
     /// Имя не прошло проверку по правилам места назначения (`FS-SAFETY.md` §5).
     BadName {
         name: String,
@@ -63,6 +66,7 @@ impl FsError {
             FsError::NotADirectory { .. } => "not-a-directory",
             FsError::IsADirectory { .. } => "is-a-directory",
             FsError::NotText { .. } => "not-text",
+            FsError::SpecialFile { .. } => "special-file",
             FsError::BadName { .. } => "bad-name",
             FsError::Unsupported { .. } => "unsupported",
             FsError::BadAttributes { .. } => "bad-attributes",
@@ -80,6 +84,7 @@ impl FsError {
             | FsError::NotADirectory { path }
             | FsError::IsADirectory { path }
             | FsError::NotText { path }
+            | FsError::SpecialFile { path }
             | FsError::ChangedOnDisk { path } => Some(path),
             FsError::Io { path, .. } => path.as_deref(),
             FsError::BadName { .. }
@@ -99,6 +104,11 @@ impl fmt::Display for FsError {
             FsError::NotADirectory { path } => write!(f, "не каталог: {}", path.display()),
             FsError::IsADirectory { path } => write!(f, "это каталог, а не файл: {}", path.display()),
             FsError::NotText { path } => write!(f, "двоичный файл: {}", path.display()),
+            FsError::SpecialFile { path } => write!(
+                f,
+                "не обычный файл (FIFO, сокет или устройство): {}",
+                path.display()
+            ),
             FsError::BadName { name, problem } => {
                 write!(f, "имя «{name}» неприемлемо: {problem:?}")
             }

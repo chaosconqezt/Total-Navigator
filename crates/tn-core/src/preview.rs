@@ -37,7 +37,14 @@ impl HexRow {
 
 /// Число строк HEX-дампа для файла размером `size`.
 pub fn hex_line_count(size: u64) -> usize {
-    let rows = size.div_ceil(HEX_BYTES_PER_ROW as u64);
+    hex_line_count_with(size, HEX_BYTES_PER_ROW)
+}
+
+/// То же для строки дампа другой длины («двоичный» вид Lister — 64 знака). Нулевая ширина
+/// считается как [`HEX_BYTES_PER_ROW`]: делить на ноль здесь нечему, а пустой файл — ноль строк.
+pub fn hex_line_count_with(size: u64, per_row: usize) -> usize {
+    let per_row = (per_row.max(1)) as u64;
+    let rows = size.div_ceil(per_row);
     rows.min(usize::MAX as u64) as usize
 }
 

@@ -47,6 +47,8 @@ impl Shell {
             ),
             "dialog": self.dialog_state_json(),
             "menu": self.menu_state_json(),
+            // Меню окон `F3`/`F4`: раскрытый раздел (`shown` — раскрывашка в окне, `item` — курсор).
+            "window_menu": self.window_menu_state_json(),
             "palette": self.palette_state_json(),
             "keys": self.keys_state_json(),
             "clipboard": self.clipboard_json(),
@@ -139,6 +141,18 @@ impl Shell {
     }
 
     /// Блок `menu` контракта `state`.
+    fn window_menu_state_json(&self) -> Value {
+        use tn_core::winmenu::WindowKind;
+        let one = |kind: WindowKind| {
+            json!({
+                "section": self.window_menu_section(kind),
+                "shown": self.window_menu_is_open(kind),
+                "item": self.window_menu_item(kind),
+            })
+        };
+        json!({ "editor": one(WindowKind::Editor), "viewer": one(WindowKind::Viewer) })
+    }
+
     fn menu_state_json(&self) -> Value {
         match self.menu {
             Some(state) => json!({
@@ -336,6 +350,11 @@ impl Shell {
                 "binary": viewer.binary(),
                 "truncated": viewer.truncated(),
                 "encoding": viewer.encoding().label(),
+                // Кодировку выбрал человек (`view encoding`, меню «Кодировка»), а не автоопределитель.
+                "encoding_auto": self.viewer_encoding.is_none(),
+                // Вид показа: `auto` (текст, hex или картинка — как определила модель) или `text`,
+                // `binary`, `hex`, `image`, `html` («Вид → 1…5», `view mode`).
+                "mode": viewer.mode().id(),
                 "line_ending": viewer.line_ending().label(),
                 "query": viewer.query(),
                 "matches": viewer.matches(),

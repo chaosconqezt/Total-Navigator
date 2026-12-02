@@ -14,6 +14,7 @@ pub mod edit;
 pub mod entry;
 pub mod filter;
 pub mod help;
+pub mod html;
 pub mod highlight;
 pub mod json;
 pub mod indent;

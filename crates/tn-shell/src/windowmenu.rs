@@ -1,9 +1,12 @@
 //! Меню под заголовком окна правки и окна просмотра: показ и нажатие.
 //! Данные меню — в ядре (`tn_core::winmenu`), здесь две вещи: собрать подписи из состояния
-//! (кодировка, концы строк, режим, follow) и нажать пункт. Нажатие идёт **тем же путём, что
-//! клавиша** (`Сохранить` жмёт `f2`), поэтому меню не может разъехаться с картой клавиш.
+//! (кодировка, концы строк, режим, follow, отметки `✓` переключателей) и нажать пункт. Нажатие
+//! идёт **тем же путём, что клавиша** (`Сохранить` жмёт `f2`), поэтому меню не может разъехаться
+//! с картой клавиш.
 
+use crate::viewer::ViewerMode;
 use crate::{Outcome, Shell};
+use tn_core::menu::MenuLine;
 use tn_core::winmenu::{WindowEntry, WindowKind};
 
 /// Пункт меню окна, готовый к показу: подпись уже собрана.
@@ -19,6 +22,14 @@ pub struct WindowMenuItem {
     /// Подпись собрана из состояния (`Кодировка: Windows-1251`) — только показ.
     pub state: bool,
 }
+
+/// Отметка переключателя в подписи: `✓ `, пока включён, иначе два пробела — чтобы неподвижные
+/// пункты стояли на одной оси с отмеченными, как в «Виде» у Lister.
+pub(crate) const TOGGLE_ON: &str = "✓ ";
+pub(crate) const TOGGLE_OFF: &str = "  ";
+/// Отметка «один из нескольких» (`●`, как кодовая страница у Lister) — та же ось, что у `✓`.
+pub(crate) const RADIO_ON: &str = "● ";
+pub(crate) const RADIO_OFF: &str = "  ";
 
 /// Раздел меню окна, готовый к показу.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,6 +72,40 @@ impl Shell {
                             separator: false,
                             state: true,
                         },
+                        // Клавишу Lister (`1`…`5`) показываем в колонке; без неё — дверь, которую
+                        // `chord_label` не подписывает (в ней пробел).
+                        WindowEntry::Radio { label, chord, id } => WindowMenuItem {
+                            label: format!(
+                                "{}{label}",
+                                if self.window_radio_on(kind, id) {
+                                    RADIO_ON
+                                } else {
+                                    RADIO_OFF
+                                }
+                            ),
+                            chord: if chord.is_empty() {
+                                id.to_string()
+                            } else {
+                                chord.to_string()
+                            },
+                            missing: false,
+                            separator: false,
+                            state: false,
+                        },
+                        WindowEntry::Toggle { label, chord, id } => WindowMenuItem {
+                            label: format!(
+                                "{}{label}",
+                                if self.window_toggle_on(kind, id) {
+                                    TOGGLE_ON
+                                } else {
+                                    TOGGLE_OFF
+                                }
+                            ),
+                            chord: chord.to_string(),
+                            missing: false,
+                            separator: false,
+                            state: false,
+                        },
                         WindowEntry::Missing { label, chord } => WindowMenuItem {
                             label: label.to_string(),
                             chord: chord.to_string(),
@@ -91,17 +136,168 @@ impl Shell {
         open.min(tn_core::winmenu::menus(kind).len().saturating_sub(1))
     }
 
-    /// Открыть раздел меню по номеру: клик по названию раздела в окне.
+    /// Открыть раздел меню по номеру: клик по названию раздела в окне, `←`/`→`, `view menu open N`.
+    /// Меню при этом раскрыто, клавиатурного курсора нет — его ставит стрелка или мышь.
     pub fn window_menu_open_section(&mut self, kind: WindowKind, index: usize) -> Outcome {
         let count = tn_core::winmenu::menus(kind).len();
         if index >= count {
             return Outcome::Error(format!("menu-section-out-of-range: {index} (0..{count})"));
         }
-        match kind {
-            WindowKind::Editor => self.window_menu_open[0] = index,
-            WindowKind::Viewer => self.window_menu_open[1] = index,
-        }
+        self.window_menu_open[kind.index()] = index;
+        self.window_menu_shown[kind.index()] = true;
+        self.window_menu_item[kind.index()] = None;
         Outcome::Done
+    }
+
+    /// Раскрыто ли выпадающее меню окна (в окне `F3`/`F4`; текстовый экран показывает только полосу).
+    pub fn window_menu_is_open(&self, kind: WindowKind) -> bool {
+        self.window_menu_shown[kind.index()]
+    }
+
+    /// Клавиатурный курсор раскрытого меню: номер строки раздела, `None` — курсора нет.
+    pub fn window_menu_item(&self, kind: WindowKind) -> Option<usize> {
+        self.window_menu_item[kind.index()]
+    }
+
+    /// Свернуть меню окна: `Esc`, повторный `F10`, выбор пункта — как в TC.
+    pub fn window_menu_close(&mut self, kind: WindowKind) -> Outcome {
+        self.window_menu_shown[kind.index()] = false;
+        self.window_menu_item[kind.index()] = None;
+        Outcome::Done
+    }
+
+    /// `F10`: раскрыть текущий раздел или свернуть уже раскрытый.
+    pub fn window_menu_toggle(&mut self, kind: WindowKind) -> Outcome {
+        if self.window_menu_is_open(kind) {
+            self.window_menu_close(kind)
+        } else {
+            let section = self.window_menu_section(kind);
+            self.window_menu_open_section(kind, section)
+        }
+    }
+
+    /// Можно ли встать на строку раздела: всё, кроме `✗`, разделителей и подписей-состояний.
+    fn window_menu_selectable(&self, kind: WindowKind, index: usize) -> bool {
+        tn_core::winmenu::menus(kind)[self.window_menu_section(kind)]
+            .entries
+            .get(index)
+            .is_some_and(|entry| {
+                matches!(
+                    entry,
+                    WindowEntry::Key { .. }
+                        | WindowEntry::Action { .. }
+                        | WindowEntry::Toggle { .. }
+                        | WindowEntry::Radio { .. }
+                )
+            })
+    }
+
+    /// Мышь наведена на строку раскрытого меню: курсор — на неё (`menu_select` меню панелей).
+    pub fn window_menu_select(&mut self, kind: WindowKind, index: usize) -> Outcome {
+        if !self.window_menu_is_open(kind) {
+            return Outcome::Error("menu-closed".to_string());
+        }
+        if self.window_menu_selectable(kind, index) {
+            self.window_menu_item[kind.index()] = Some(index);
+            Outcome::Done
+        } else {
+            Outcome::Error(format!("menu-not-selectable: {index}"))
+        }
+    }
+
+    /// `↑`/`↓`: соседний выбираемый пункт по кругу; `✗`, разделители и подписи пропускаются.
+    pub fn window_menu_step(&mut self, kind: WindowKind, delta: isize) -> Outcome {
+        if !self.window_menu_is_open(kind) {
+            return Outcome::Error("menu-closed".to_string());
+        }
+        let entries = tn_core::winmenu::menus(kind)[self.window_menu_section(kind)].entries;
+        let selectable: Vec<usize> = (0..entries.len())
+            .filter(|index| self.window_menu_selectable(kind, *index))
+            .collect();
+        if selectable.is_empty() {
+            return Outcome::Error("menu-nothing-to-select".to_string());
+        }
+        let position = self
+            .window_menu_item(kind)
+            .and_then(|current| selectable.iter().position(|index| *index == current))
+            .map_or(if delta > 0 { -1 } else { 0 }, |position| position as isize);
+        let next = (position + delta).rem_euclid(selectable.len() as isize) as usize;
+        self.window_menu_item[kind.index()] = Some(selectable[next]);
+        Outcome::Done
+    }
+
+    /// `←`/`→`: соседний раздел по кругу, меню остаётся раскрытым, курсор снимается.
+    pub fn window_menu_section_step(&mut self, kind: WindowKind, delta: isize) -> Outcome {
+        if !self.window_menu_is_open(kind) {
+            return Outcome::Error("menu-closed".to_string());
+        }
+        let count = tn_core::winmenu::menus(kind).len();
+        let next = (self.window_menu_section(kind) as isize + delta).rem_euclid(count as isize) as usize;
+        self.window_menu_open_section(kind, next)
+    }
+
+    /// `Enter`: выполнить пункт под курсором; меню сворачивается, как после клика.
+    pub fn window_menu_run(&mut self, kind: WindowKind) -> Outcome {
+        if !self.window_menu_is_open(kind) {
+            return Outcome::Error("menu-closed".to_string());
+        }
+        let Some(item) = self.window_menu_item(kind) else {
+            return Outcome::Error("menu-no-selection".to_string());
+        };
+        let section = tn_core::winmenu::menus(kind)[self.window_menu_section(kind)].id;
+        self.window_menu_choose(kind, section, item)
+    }
+
+    /// Строки раскрытого раздела в форме выпадающего меню (`tn_core::menu::MenuLine`): меню панелей
+    /// и меню окон рисует один компонент, поэтому подписи, клавиши, `✗` и выбор — одни и те же.
+    pub fn window_menu_lines(&self, kind: WindowKind) -> Vec<MenuLine> {
+        let section = self.window_menu_section(kind);
+        let current = self.window_menu_item(kind);
+        self.window_menus(kind)
+            .get(section)
+            .map(|menu| {
+                menu.items
+                    .iter()
+                    .enumerate()
+                    .map(|(index, item)| {
+                        let key = chord_label(&item.chord);
+                        let selectable = !item.missing && !item.separator && !item.state;
+                        MenuLine {
+                            text: item.label.clone(),
+                            title: item.label.clone(),
+                            key: (!key.is_empty()).then_some(key),
+                            missing: item.missing,
+                            selected: current == Some(index),
+                            header: false,
+                            selectable,
+                            item: selectable.then_some(index),
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Клавиши раскрытого меню конкретного окна: стрелки, `Enter`, `Esc`/`F10` — как у меню
+    /// панелей (`I20`); остальное проходит в само окно. Просмотр и правка держат свои раскрывашки
+    /// раздельно: раскрытое меню одного окна не перехватывает клавиши другого.
+    pub(crate) fn press_in_window_menu_of(
+        &mut self,
+        kind: WindowKind,
+        text: &str,
+    ) -> Option<Outcome> {
+        if !self.window_menu_is_open(kind) {
+            return None;
+        }
+        match text {
+            "up" => Some(self.window_menu_step(kind, -1)),
+            "down" => Some(self.window_menu_step(kind, 1)),
+            "left" => Some(self.window_menu_section_step(kind, -1)),
+            "right" => Some(self.window_menu_section_step(kind, 1)),
+            "enter" => Some(self.window_menu_run(kind)),
+            "escape" | "f10" => Some(self.window_menu_close(kind)),
+            _ => None,
+        }
     }
 
     /// Меню окна, открытым разделом и его пунктами — для окна и протокола.
@@ -113,6 +309,8 @@ impl Shell {
         };
         serde_json::json!({
             "open": open,
+            "shown": self.window_menu_is_open(kind),
+            "item": self.window_menu_item(kind),
             "sections": menus.iter().map(|menu| menu.title).collect::<Vec<_>>(),
             "id": menu.id,
             "title": menu.title,
@@ -143,16 +341,54 @@ impl Shell {
         let Some(entry) = menu.entries.get(index) else {
             return Outcome::Error(format!("menu-index-out-of-range: {index}"));
         };
+        // Меню сворачивается до выполнения пункта: `Esc` пункта «Выход» идёт в окно, а не в меню.
+        self.window_menu_shown[kind.index()] = false;
+        self.window_menu_item[kind.index()] = None;
         match *entry {
             // Клавиша — та же дверь, что у человека: никакой второй логики.
             WindowEntry::Key { chord, .. } => self.press(chord),
             WindowEntry::Action { id, .. } => self.window_action(id),
             // Пункт-состояние только показывает: нажимать в нём нечего.
             WindowEntry::State { .. } => Outcome::Done,
+            // Переключатель — та же клавиша, что у человека; отметку подпись возьмёт при показе.
+            WindowEntry::Toggle { chord, .. } => self.press(chord),
+            // «Один из нескольких» — дверь протокола; отметку подпись берёт из состояния.
+            WindowEntry::Radio { id, .. } => self.window_action(id),
             WindowEntry::Missing { label, .. } => {
                 Outcome::Error(format!("menu-missing: {label}"))
             }
             WindowEntry::Separator => Outcome::Error("menu-separator".to_string()),
+        }
+    }
+
+    /// Включён ли переключатель меню окна: одно состояние с окном, без второй копии.
+    fn window_toggle_on(&self, kind: WindowKind, id: &str) -> bool {
+        match (kind, id) {
+            (_, "wrap") => self.text_wrap,
+            (WindowKind::Viewer, "follow") => self.viewer_follow,
+            (WindowKind::Viewer, "ansi") => self.viewer_ansi_enabled(),
+            (WindowKind::Viewer, "raw") => self.viewer_raw_enabled(),
+            _ => false,
+        }
+    }
+
+    /// Выбран ли пункт «один из нескольких»: кодировка просмотра — та, что выбрал человек
+    /// (`●` стоит ровно на одном пункте: на «авто», пока выбора не было, иначе на выбранной странице).
+    fn window_radio_on(&self, kind: WindowKind, id: &str) -> bool {
+        if kind != WindowKind::Viewer {
+            return false;
+        }
+        if let Some(name) = id.strip_prefix("mode ") {
+            // Вид показа живёт в открытом просмотре; `auto` — и когда окна нет.
+            return ViewerMode::parse(name) == Some(self.viewer_mode());
+        }
+        let Some(name) = id.strip_prefix("encoding ") else {
+            return false;
+        };
+        match crate::viewer::parse_encoding_choice(name) {
+            Some(None) => self.viewer_encoding.is_none(),
+            Some(Some(encoding)) => self.viewer_encoding == Some(encoding),
+            None => false,
         }
     }
 
@@ -176,6 +412,19 @@ impl Shell {
                 Some(sheet) => self.open_sheet(sheet),
                 None => Outcome::Error(format!("unknown-sheet: {tail}")),
             },
+            // Кодировка просмотра: `encoding auto` — автоопределитель, `encoding Windows-1251` —
+            // страница, `encoding list` — список всех декодеров («Другая кодировка»).
+            "encoding" => {
+                if tail == "list" {
+                    self.open_encoding_list()
+                } else {
+                    self.viewer_set_encoding(tail)
+                }
+            }
+            // «Сохранить как…» — диалог пути; сама запись — `view save-as <путь>`.
+            "saveas" => self.open_save_view_as(),
+            // Вид показа: `mode text`, `mode hex`, `mode auto` — та же дверь, что клавиши `1`…`5`.
+            "mode" => self.viewer_set_mode(tail),
             _ => Outcome::Error(format!("unknown-menu-action: {id}")),
         }
     }
@@ -205,7 +454,9 @@ impl Shell {
                     "запись".to_string()
                 }
             }
+            // Авто называет то, что показано; выбранный из «Вида» — себя (`hex`, `двоичный`, `html`).
             (WindowKind::Viewer, "mode") => match self.viewer.as_ref() {
+                Some(viewer) if viewer.mode() != ViewerMode::Auto => viewer.mode().label().to_string(),
                 Some(viewer) if viewer.is_image() => "картинка".to_string(),
                 Some(viewer) if viewer.binary() => "hex".to_string(),
                 Some(viewer) if viewer.raw() => "исходник".to_string(),
@@ -302,7 +553,7 @@ impl Shell {
                 if chord.is_empty() {
                     out.push_str(&format!("{mark}{}\n", item.label));
                 } else {
-                    out.push_str(&format!("{mark}{:<34}{chord}\n", item.label));
+                    out.push_str(&format!("{mark}{:<42}{chord}\n", item.label));
                 }
             }
         }
@@ -325,9 +576,13 @@ pub(crate) fn chord_label(chord: &str) -> String {
     if chord.contains(' ') {
         return String::new();
     }
+    // `ctrl--` — это `Ctrl` и клавиша «минус»: без замены пустой кусок между двумя дефисами
+    // давал бы «Ctrl++».
     chord
+        .replace("--", "-minus")
         .split('-')
         .map(|part| match part {
+            "minus" => "-".to_string(),
             "ctrl" => "Ctrl".to_string(),
             "shift" => "Shift".to_string(),
             "alt" => "Alt".to_string(),
@@ -358,6 +613,7 @@ mod tests {
         assert_eq!(chord_label("alt-up"), "Alt+↑");
         assert_eq!(chord_label("escape"), "Esc");
         assert_eq!(chord_label("ctrl-/"), "Ctrl+/");
+        assert_eq!(chord_label("ctrl--"), "Ctrl+-", "минус под Ctrl");
         // Дверь без клавиши подписи не имеет: пустая колонка, а не `TRANSFORM SORT`.
         assert_eq!(chord_label("transform sort"), "");
         assert_eq!(chord_label(""), "");

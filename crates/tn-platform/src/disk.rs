@@ -39,6 +39,9 @@ pub fn free_space(path: &Path) -> Option<u64> {
 /// писателю», то есть ответ на вопрос «сколько ещё влезет». `f_frsize` — размер блока ФС; `f_bsize`
 /// берётся только если первое поле нулевое (так бывает у некоторых ФС), иначе произведение врёт.
 #[cfg(unix)]
+// `c_ulong`/`fsblkcnt_t` — `u64` на LP64 (clippy видит преобразование лишним) и `u32`
+// на 32-бит, где без него не собрать: оставляем оба варианта рабочими.
+#[allow(clippy::useless_conversion)]
 fn unix_free(path: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let raw = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;

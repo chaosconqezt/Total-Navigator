@@ -66,14 +66,17 @@ impl Shell {
         if right.kind() != EntryKind::File {
             return Outcome::Error(format!("not-a-file: {}", right.path().display()));
         }
-        let body = match tn_fs::compare::compare_files(left.path(), right.path()) {
-            Ok(report) => report.line(
-                &left.path().display().to_string(),
-                &right.path().display().to_string(),
-            ),
-            Err(error) => return Outcome::Error(error.wire()),
-        };
-        self.dialog_open(Dialog::report("Сравнить по содержимому", body, None))
+        // Оба файла читаются целиком — это работа потока задач: в потоке окна гигабайты
+        // значили «Не отвечает» (аудит 011, A4). Отчёт откроется, когда задача придёт.
+        let id = self.jobs.enqueue_report(
+            "compare",
+            vec![left.path().to_path_buf(), right.path().to_path_buf()],
+            jobs::ReportWork::Compare {
+                left: left.path().to_path_buf(),
+                right: right.path().to_path_buf(),
+            },
+        );
+        Outcome::Queued(id)
     }
 
     /// «Посчитать CRC-суммы…»: файлы под отметкой, а если её нет — под курсором.
@@ -121,24 +124,14 @@ impl Shell {
         if extension != "sfv" {
             return Outcome::Error(format!("unsupported-checksum-list: {extension}"));
         }
-        match tn_fs::verify_sfv(entry.path()) {
-            Ok(rows) if rows.is_empty() => self.dialog_open(Dialog::report(
-                "Проверить CRC-суммы",
-                "список пуст: проверять нечего".to_string(),
-                Some(entry.display().to_string()),
-            )),
-            Ok(rows) => {
-                let bad = rows.iter().filter(|row| !row.ok()).count();
-                let mut body = rows.iter().map(tn_fs::VerifyRow::line).collect::<Vec<_>>();
-                body.push(format!("итого: {} файлов, расхождений {bad}", rows.len()));
-                self.dialog_open(Dialog::report(
-                    "Проверить CRC-суммы",
-                    body.join("\n"),
-                    Some(entry.display().to_string()),
-                ))
-            }
-            Err(error) => Outcome::Error(error.wire()),
-        }
+        // Список хеширует каждый свой файл — минуты на больших списках, поэтому в очереди,
+        // а не в потоке окна (аудит 011, A4). Отчёт откроется по завершении задачи.
+        let id = self.jobs.enqueue_report(
+            "verify",
+            vec![entry.path().to_path_buf()],
+            jobs::ReportWork::Verify(entry.path().to_path_buf()),
+        );
+        Outcome::Queued(id)
     }
 
     /// «Разбить файл…»: спросить размер части.
@@ -163,20 +156,17 @@ impl Shell {
         let Some(part) = parse_size(size) else {
             return Outcome::Error("bad-size".to_string());
         };
-        match tn_fs::split_file(entry.path(), part) {
-            Ok(parts) => {
-                self.refresh_both();
-                self.last_op = Some(LastOp {
-                    kind: "split",
-                    report: OpReport {
-                        files: parts.len(),
-                        ..OpReport::default()
-                    },
-                });
-                Outcome::Done
-            }
-            Err(error) => Outcome::Error(error.wire()),
-        }
+        // Разбиение копирует файл целиком — в очереди (аудит 011, A4); панели перечитаются
+        // и `last_op` запишется по завершении задачи (`queue.rs`).
+        let id = self.jobs.enqueue_report(
+            "split",
+            vec![entry.path().to_path_buf()],
+            jobs::ReportWork::Split {
+                path: entry.path().to_path_buf(),
+                part,
+            },
+        );
+        Outcome::Queued(id)
     }
 
     /// «Собрать файлы…»: часть под курсором и следующие за ней.
@@ -187,21 +177,13 @@ impl Shell {
         if tn_fs::part_index(entry.path()).is_none() {
             return Outcome::Error("not-a-part".to_string());
         }
-        match tn_fs::join_parts(entry.path()) {
-            Ok(base) => {
-                self.refresh_both();
-                self.last_op = Some(LastOp {
-                    kind: "join",
-                    report: OpReport {
-                        files: 1,
-                        ..OpReport::default()
-                    },
-                });
-                let _ = base;
-                Outcome::Done
-            }
-            Err(error) => Outcome::Error(error.wire()),
-        }
+        // Склейка копирует все части — в очереди (аудит 011, A4), как и разбиение.
+        let id = self.jobs.enqueue_report(
+            "join",
+            vec![entry.path().to_path_buf()],
+            jobs::ReportWork::Join(entry.path().to_path_buf()),
+        );
+        Outcome::Queued(id)
     }
 
     /// «Изменить атрибуты…»: показать текущие права в поле.
@@ -306,9 +288,18 @@ impl Shell {
                 .unwrap_or_else(|| path.display().to_string()),
             _ => format!("{} объектов", targets.len()),
         };
-        let marked = self.pane(self.active).is_marked(&targets[0]);
+        let marks: Vec<String> = targets
+            .iter()
+            .map(|path| {
+                if self.pane(self.active).is_marked(path) {
+                    "да".to_string()
+                } else {
+                    "нет".to_string()
+                }
+            })
+            .collect();
         let filter = self.pane(self.active).filter().to_string();
-        let rows = properties_rows(&objects, &targets, marked, &filter);
+        let rows = properties_rows(&objects, &targets, &marks, &filter);
         self.properties_targets = targets.clone();
         self.dialog_open(Dialog::properties(
             &title,
@@ -415,10 +406,8 @@ impl Shell {
         self.text_wrap = !self.text_wrap;
         // Перенос включили — сдвиг по горизонтали обнуляется: иначе окно
         // показывало бы середину строки, которая уже сломана по краю.
-        if self.text_wrap {
-            if let Some(viewer) = self.viewer.as_mut() {
-                viewer.hscroll = 0;
-            }
+        if self.text_wrap && let Some(viewer) = self.viewer.as_mut() {
+            viewer.hscroll = 0;
         }
         Outcome::Done
     }

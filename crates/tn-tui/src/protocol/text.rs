@@ -165,13 +165,15 @@ pub(super) fn handle(
                         ("open", None) => {
                             Outcome::Error("usage: editor menu open <номер>".to_string())
                         }
+                        // Свернуть раскрывашку окна: то же, что `Esc` или `F10` в окне правки.
+                        ("close", _) => shell.window_menu_close(tn_core::winmenu::WindowKind::Editor),
                         (section, Some(index)) => shell.window_menu_choose(
                             tn_core::winmenu::WindowKind::Editor,
                             section,
                             index,
                         ),
                         _ => Outcome::Error(
-                            "usage: editor menu [open <номер>|«раздел» <номер>]".to_string(),
+                            "usage: editor menu [open <номер>|close|«раздел» <номер>]".to_string(),
                         ),
                     }
                 }
@@ -328,13 +330,15 @@ pub(super) fn handle(
                         ("open", None) => {
                             Outcome::Error("usage: view menu open <номер>".to_string())
                         }
+                        // Свернуть раскрывашку окна: то же, что `Esc` или `F10` в окне просмотра.
+                        ("close", _) => shell.window_menu_close(tn_core::winmenu::WindowKind::Viewer),
                         (section, Some(index)) => shell.window_menu_choose(
                             tn_core::winmenu::WindowKind::Viewer,
                             section,
                             index,
                         ),
                         _ => Outcome::Error(
-                            "usage: view menu [open <номер>|«раздел» <номер>]".to_string(),
+                            "usage: view menu [open <номер>|close|«раздел» <номер>]".to_string(),
                         ),
                     };
                     report(&mut out, outcome);
@@ -347,6 +351,53 @@ pub(super) fn handle(
                         let _ = writeln!(out, "error: bad-ansi: {other}");
                     }
                 },
+                // Кодировка просмотра по выбору (`auto` — автоопределение; иначе подпись `tn_fs`,
+                // например `Windows-1251`). Без аргумента — какая сейчас и кто её выбрал.
+                "encoding" => {
+                    if arg.is_empty() {
+                        let current = shell
+                            .viewer()
+                            .map(|viewer| viewer.encoding().label().to_string())
+                            .unwrap_or_else(|| "-".to_string());
+                        let chosen = shell
+                            .viewer_chosen_encoding()
+                            .map(|encoding| encoding.label().to_string())
+                            .unwrap_or_else(|| "auto".to_string());
+                        let _ = writeln!(out, "encoding: {current} · выбрано: {chosen}");
+                        report(&mut out, Outcome::Done);
+                    } else if arg == "list" {
+                        // «Другая кодировка» — список всех декодеров (диалог выбора).
+                        report(&mut out, shell.open_encoding_list());
+                    } else {
+                        report(&mut out, shell.viewer_set_encoding(arg));
+                    }
+                }
+                // Вид показа — режимы Lister «Вид → 1…5»: `text`, `binary`, `hex`, `image`, `html`;
+                // `auto` — как определила модель. Без аргумента — какой сейчас.
+                "mode" => {
+                    if arg.is_empty() {
+                        let current = shell.viewer_mode();
+                        let _ = writeln!(
+                            out,
+                            "mode: {} · {}",
+                            current.id(),
+                            current.label()
+                        );
+                        report(&mut out, Outcome::Done);
+                    } else {
+                        report(&mut out, shell.viewer_set_mode(arg));
+                    }
+                }
+                // «Копировать как текст»: показанный текст — в системный буфер (без сессии — `no-clipboard`).
+                "copy" => report(&mut out, shell.viewer_copy_text()),
+                // «Переключить файл»: список просмотренных (открытый диалог — `dialog pick N`, `dialog ok`).
+                "switch-file" => report(&mut out, shell.viewer_switch_file()),
+                // «Сохранить как…»: без аргумента — диалог пути, с путём — запись сразу.
+                "save" if arg.is_empty() => report(&mut out, shell.open_save_view_as()),
+                // Путь берётся из `arg` целиком: в нём бывают пробелы.
+                "save-as" if !arg.is_empty() => {
+                    report(&mut out, shell.viewer_save_as(Path::new(arg)))
+                }
                 // Разметка Markdown ↔ исходник; у обычного текста переключать нечего.
                 "raw" => match arg {
                     "on" => report(&mut out, shell.viewer_set_raw(true)),
@@ -364,7 +415,7 @@ pub(super) fn handle(
                 _ => report(
                     &mut out,
                     Outcome::Error(
-                        "usage: view [open <путь>|search <текст>|goto <строка>|heading <номер|текст>|outline|stats|help [markdown|keys]|ansi on|off|toggle|raw on|off|toggle|reload|watch|close]"
+                        "usage: view [open <путь>|close|next|prev|problem|next-file|prev-file|goto <строка>|heading <номер|текст>|outline|stats|search <текст>|help [markdown|keys]|encoding [имя|auto]|mode [auto|text|binary|hex|image|html]|copy|switch-file|save|save-as <путь>|ansi on|off|toggle|raw on|off|toggle|reload|follow on|off|toggle|watch|menu [open <номер>|раздел <номер>]]"
                             .to_string(),
                     ),
                 ),

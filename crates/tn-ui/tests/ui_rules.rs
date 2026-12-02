@@ -248,33 +248,97 @@ fn the_menu_lives_on_the_panel_grid() {
     // Живой скриншот (007b): «меню ужасное, расстояние между пунктами очень
     // большое; панель меню рендерится всегда огромная». Обе вещи были заданы
     // числами в коде: у строки `py_1()`, у панели `h_full()` и `min_w(полокна)`.
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("gui.rs");
-    let source = fs::read_to_string(&path).expect("gui.rs читается");
+    let source = |file: &str| {
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(file))
+            .unwrap_or_else(|_| panic!("{file} читается"))
+    };
+    let gui = source("gui.rs");
 
-    let panel = slice(&source, "fn menu_panel(", "fn menu_bar(");
+    // Полосу разделов и раскрывашку рисует один компонент на весь проект (`dropdown.rs`):
+    // меню панелей и меню окон `F3`/`F4`. Правила сетки — на нём.
+    let dropdown = source("dropdown.rs");
     assert!(
-        panel.contains(".h(px(ROW_HEIGHT))"),
+        dropdown.contains(".h(px(ROW_HEIGHT))"),
         "строка меню должна быть высотой со строку панели (`h(px(ROW_HEIGHT))`)"
     );
     // Именно вызов, иначе правило срабатывает на комментарий, где `h_full()`
     // вспомянут как то, что убрали.
     assert!(
-        !panel.contains(".h_full()"),
+        !dropdown.contains(".h_full()"),
         "панель меню снова растягивается на всё окно: высота — по содержимому"
     );
     assert!(
-        panel.contains(".min_w(px(MENU_MIN_WIDTH))"),
+        dropdown.contains(".min_w(px(MENU_MIN_WIDTH))"),
         "ширина меню задаётся MENU_MIN_WIDTH, а не полотном окна"
     );
     assert!(
-        panel.contains(".top(px(MENU_BAR_HEIGHT))"),
-        "меню должно начинаться ровно под полосой меню — та же константа"
+        dropdown.contains(".absolute()"),
+        "раскрывашка — плавающий слой поверх содержимого, а не строка в потоке"
+    );
+    assert!(
+        dropdown.contains(".h(px(MENU_BAR_HEIGHT))"),
+        "полоса меню — фиксированной высоты `MENU_BAR_HEIGHT`"
     );
 
-    let bar = slice(&source, "fn menu_bar(", "fn dialog_panel(");
+    // Меню панелей: позиция и ширина — из констант полосы меню.
+    let panel = slice(&gui, "fn menu_panel(", "fn menu_bar(");
     assert!(
-        bar.contains(".h(px(MENU_BAR_HEIGHT))"),
-        "полоса меню — фиксированной высоты `MENU_BAR_HEIGHT`"
+        panel.contains("dropdown("),
+        "меню панелей должно рисоваться общим компонентом `dropdown`"
+    );
+    assert!(
+        panel.contains("MENU_MIN_WIDTH") && panel.contains("MENU_BAR_HEIGHT"),
+        "ширина — MENU_MIN_WIDTH, верх — ровно под полосой меню (MENU_BAR_HEIGHT)"
+    );
+    assert!(
+        !panel.contains(".h_full()"),
+        "панель меню снова растягивается на всё окно: высота — по содержимому"
+    );
+
+    let bar = slice(&gui, "fn menu_bar(", "fn dialog_panel(");
+    assert!(
+        bar.contains("menu_bar("),
+        "полоса меню панелей должна рисоваться общим компонентом `dropdown::menu_bar`"
+    );
+}
+
+#[test]
+fn the_window_menus_are_the_same_dropdown_as_the_panels() {
+    // Скриншот с живой машины: «у вьюера не меню, просто подписи в топ-баре одной
+    // строкой. Меню должно быть как в TN, один компонент на весь проект». Окна
+    // `F3`/`F4` рисуют и полосу разделов (`menu_bar`), и раскрывашку (`dropdown`)
+    // тем же модулем `dropdown.rs`, что и панели, а строки берут из модели.
+    let source = |file: &str| {
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(file))
+            .unwrap_or_else(|_| panic!("{file} читается"))
+    };
+    let windows = source("windows.rs");
+    assert!(
+        windows.contains("use crate::dropdown::{dropdown, menu_bar};"),
+        "окна должны рисовать полосу и раскрывашку общим модулем `dropdown`"
+    );
+    assert!(
+        windows.contains("shell.window_menu_lines(kind)"),
+        "строки меню окна — из модели (`MenuLine`), а не из своей вёрстки"
+    );
+    assert!(
+        !windows.contains("items: Vec<gpui_kit::Div>") && !windows.contains("fn window_menu_bar("),
+        "окно снова собирает свою полосу меню вместо общего компонента"
+    );
+    // Одна сборка на оба окна: одно определение (`fn window_menu<`) и два вызова (`F3` и `F4`).
+    assert_eq!(
+        windows.matches("fn window_menu<").count(),
+        1,
+        "меню окна определяется один раз"
+    );
+    assert_eq!(
+        windows.matches("window_menu(").count(),
+        2,
+        "меню окна вызывается ровно из просмотра и из правки"
+    );
+    assert!(
+        windows.contains("menu_open") && windows.contains(".child(menu_bar)"),
+        "полоса разделов — в потоке, раскрывашка — поверх содержимого"
     );
 }
 
@@ -283,12 +347,12 @@ fn the_pointer_stays_an_arrow() {
     // Решение человека (02.12): «только стрелка, палец только на ссылках, а у нас
     // не браузер». Рука обещает переход, которого не будет; в окнах менеджера
     // файлов ссылок нет вовсе, поэтому `cursor_pointer` не ставится нигде.
-    for file in ["gui.rs", "windows.rs", "view.rs", "roles.rs"] {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(file);
+    for path in sources() {
         let source = fs::read_to_string(&path).expect("исходник окна читается");
         assert!(
             !source.contains("cursor_pointer"),
-            "в `{file}` снова курсор-рука: у нас стрелка, рука — только на ссылках"
+            "в `{}` снова курсор-рука: у нас стрелка, рука — только на ссылках",
+            path.display()
         );
     }
 }

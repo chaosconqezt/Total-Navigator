@@ -71,24 +71,33 @@ fn format_name(path: &Path) -> &'static str {
 pub fn thumbnail(path: impl AsRef<Path>, max: u32) -> Result<Thumb, FsError> {
     let path = path.as_ref();
     let max = max.max(1);
-    let metadata = std::fs::metadata(path).map_err(|error| FsError::from_io(&error, path))?;
-    if metadata.is_dir() {
-        return Err(FsError::IsADirectory {
-            path: path.to_path_buf(),
-        });
-    }
+    // Каталог и специальный файл (FIFO — `open` блокируется навсегда) — отказ до чтения.
+    let metadata = crate::ops::regular_file(path)?;
     if metadata.len() > MAX_SOURCE_BYTES {
         return Err(FsError::Unsupported {
             what: "картинка больше 64 МБ",
         });
     }
     // `image` читает файл сам: сигнатура и декодер — его дело, а не наше.
-    let reader = image::ImageReader::open(path)
+    let mut reader = image::ImageReader::open(path)
         .map_err(|error| FsError::from_io(&error, path))?
         .with_guessed_format()
         .map_err(|error| FsError::from_io(&error, path))?;
-    let decoded = reader.decode().map_err(|_| FsError::Unsupported {
-        what: "не картинка или формат не поддержан",
+    // Предел стороны — **до** декодирования, по заголовку: «бомба» в 100 КБ с размером
+    // 50 000×50 000 иначе разворачивается в гигабайты RGBA раньше, чем мы взглянем на размеры
+    // (проверка ниже когда-то стояла единственной — и была после `decode`). Декодер сверяет
+    // размеры из заголовка с лимитом и отвечает `ImageError::Limits`, не выделяя буфер.
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SOURCE_SIDE);
+    limits.max_image_height = Some(MAX_SOURCE_SIDE);
+    reader.limits(limits);
+    let decoded = reader.decode().map_err(|error| match error {
+        image::ImageError::Limits(_) => FsError::Unsupported {
+            what: "сторона картинки больше 20000 px или она не влезает в пределы памяти",
+        },
+        _ => FsError::Unsupported {
+            what: "не картинка или формат не поддержан",
+        },
     })?;
     let source = (decoded.width(), decoded.height());
     if source.0 == 0 || source.1 == 0 {
@@ -227,5 +236,60 @@ mod tests {
         assert_eq!(fit((1000, 1), 96), (96, 1), "тонкая полоса не исчезает");
         assert_eq!(fit((0, 10), 96), (0, 0), "пустого не рисуем");
         assert_eq!(fit((96, 96), 96), (96, 96));
+    }
+
+    /// PNG из одних заголовков: подпись, `IHDR` с заданными размерами, `IEND`. CRC настоящие —
+    /// декодеру хватает, чтобы прочитать размеры. Данных нет, и не нужно: предел проверяется по ним.
+    fn png_header(width: u32, height: u32) -> Vec<u8> {
+        fn chunk(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            let mut chunk = Vec::with_capacity(12 + body.len());
+            chunk.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            chunk.extend_from_slice(kind);
+            chunk.extend_from_slice(body);
+            let mut crc = crc32fast::Hasher::new();
+            crc.update(kind);
+            crc.update(body);
+            chunk.extend_from_slice(&crc.finalize().to_be_bytes());
+            chunk
+        }
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8 бит на канал, RGB, без фильтра, не чересстрочный
+        png.extend(chunk(b"IHDR", &ihdr));
+        png.extend(chunk(b"IEND", &[]));
+        png
+    }
+
+    /// Сто байт, которые разворачиваются в гигабайты RGBA: отказ обязан прийти из заголовка,
+    /// до выделения буфера. Раньше предел стороны проверялся **после** `decode()` — то есть
+    /// уже после того, как память занята.
+    #[test]
+    fn a_bomb_is_refused_by_its_header_before_any_pixel_is_decoded() {
+        let dir = work_dir("bomb");
+        let path = dir.join("bomb.png");
+        std::fs::write(&path, png_header(50_000, 50_000)).expect("заголовок");
+
+        match thumbnail(&path, THUMB_MAX) {
+            Err(error) => assert_eq!(error.code(), "unsupported", "{error:?}"),
+            Ok(thumb) => panic!("бомба декодирована: {:?}", thumb.source),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Тот же заголовок в пределах — декодер отказывает по другой причине (нет данных), но не
+    /// из-за предела: проверка не путает «слишком велико» с «битый файл».
+    #[test]
+    fn a_small_header_without_data_is_not_mistaken_for_a_bomb() {
+        let dir = work_dir("nobomb");
+        let path = dir.join("empty.png");
+        std::fs::write(&path, png_header(10, 10)).expect("заголовок");
+
+        match thumbnail(&path, THUMB_MAX) {
+            Err(error) => assert_eq!(error.code(), "unsupported", "{error:?}"),
+            Ok(thumb) => panic!("без данных декодировано: {:?}", thumb.source),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

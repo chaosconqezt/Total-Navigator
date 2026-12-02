@@ -318,12 +318,19 @@ impl Shell {
                     external_change: false,
                     content_hash: tn_fs::content_hash(&file.bytes),
                     bytes: file.bytes,
-                    readonly: false,
+                    // Атрибут «только чтение» (бит файла на Windows, `mode & 0o222 == 0` на Unix)
+                    // открывает файл в режиме «только чтение»: запись идёт через временное имя и
+                    // иначе обошла бы атрибут молча (аудит 011, A3). Снять режим — явное решение
+                    // человека: «Только чтение» в меню окна, `editor readonly off` в протоколе.
+                    readonly: tn_fs::attributes::read(path)
+                        .map(|attributes| attributes.readonly)
+                        .unwrap_or(false),
                     ignored_stamp: None,
                     last_check: Instant::now(),
                     problem_return: None,
                 });
                 self.viewer = None;
+                let _ = self.window_menu_close(tn_core::winmenu::WindowKind::Viewer);
                 self.refresh_editor_check();
                 self.refresh_editor_colors();
                 Outcome::Done
@@ -696,6 +703,7 @@ impl Shell {
         }
         self.editor = None;
         self.text_rows[tn_core::winmenu::WindowKind::Editor.index()] = None;
+        let _ = self.window_menu_close(tn_core::winmenu::WindowKind::Editor);
         Outcome::Done
     }
 
@@ -1369,6 +1377,10 @@ impl Shell {
             "ctrl-shift-e" => Some(EditorPress::Return(self.editor_toggle_line_ending())),
             "ctrl-r" => Some(EditorPress::Return(self.editor_toggle_read_only())),
             "f5" => Some(EditorPress::Return(self.editor_reload())),
+            // `F10` — меню этого окна (свернуть/раскрыть); стрелки и `Enter` — слою меню.
+            "f10" => Some(EditorPress::Return(
+                self.window_menu_toggle(tn_core::winmenu::WindowKind::Editor),
+            )),
             "f2" => Some(EditorPress::Return(self.editor_save())),
             _ => None,
         }
@@ -2654,5 +2666,62 @@ mod tests {
         );
         // Курсор панели за это время не сдвинулся: редактор забирает ввод.
         assert_eq!(shell.pane(Side::Left).cursor(), 0);
+    }
+
+    /// Аудит 011, A3: файл с атрибутом «только чтение» правился молча — запись через временное
+    /// имя обходила бит. Теперь атрибут читается при открытии, и все правящие двери отвечают
+    /// `read-only`, как после явного `editor readonly on`.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_file_opens_in_read_only_mode() {
+        let dir = work_dir("editor-readonly-attribute");
+        let file = dir.join("ro.txt");
+        std::fs::write(&file, b"one\n").expect("файл");
+        let mut permissions = std::fs::metadata(&file).expect("метаданные").permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&file, permissions).expect("только чтение");
+
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+        shell.settle_scans();
+        assert_eq!(shell.open_edit_path(&file), Outcome::Done);
+        assert!(shell.editor_read_only(), "атрибут файла не прочитан при открытии");
+
+        let denied = Outcome::Error("read-only".to_string());
+        assert_eq!(shell.editor_type("Q"), denied.clone());
+        assert_eq!(shell.editor_save(), denied);
+        assert_eq!(std::fs::read_to_string(&file).expect("текст"), "one\n", "файл с битом изменён");
+
+        // Явное решение человека — снять режим и записать: атрибут при этом остаётся на месте.
+        assert_eq!(shell.editor_set_read_only(false), Outcome::Done);
+        assert_eq!(shell.editor_type("Q"), Outcome::Done);
+        assert_eq!(shell.editor_save(), Outcome::Done);
+        assert_eq!(std::fs::read_to_string(&file).expect("текст"), "Qone\n");
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(&file).expect("метаданные").permissions().mode() & 0o777
+        };
+        assert!(mode & 0o222 == 0, "атрибут «только чтение» потерян: {mode:o}");
+    }
+
+    /// Аудит 011, A2: файл удалили снаружи, человек подтвердил «Заменить на диске» — и получал
+    /// `not-found`: текст из буфера сохранить было нечем. Теперь перезапись создаёт файл заново.
+    #[test]
+    fn overwrite_after_the_file_vanished_recreates_it_from_the_buffer() {
+        let dir = work_dir("editor-overwrite-vanished");
+        let file = dir.join("gone.txt");
+        std::fs::write(&file, b"one\n").expect("файл");
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+        shell.settle_scans();
+        assert_eq!(shell.open_edit_path(&file), Outcome::Done);
+        assert_eq!(shell.editor_type("Q"), Outcome::Done);
+        std::fs::remove_file(&file).expect("удалено снаружи");
+
+        // Без подтверждения — отказ: сверить не с чем, а молча создать файл нельзя.
+        assert!(matches!(shell.editor_save(), Outcome::Error(_)));
+        assert!(!file.exists());
+        // Подтверждение — файл появляется с содержимым буфера, окно чистое.
+        assert_eq!(shell.editor_overwrite(), Outcome::Done);
+        assert_eq!(std::fs::read_to_string(&file).expect("текст"), "Qone\n");
+        assert!(!shell.editor().expect("правка открыта").is_dirty());
     }
 }

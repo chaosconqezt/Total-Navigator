@@ -90,6 +90,8 @@ fn is_markdown(path: &Path) -> bool {
 
 /// Сколько байт просмотр читает в память. Дальше — «показано начало».
 const VIEW_LIMIT: u64 = 8 * 1024 * 1024;
+/// Сколько просмотренных файлов помнит «Переключить файл».
+const VIEW_HISTORY_LIMIT: usize = 30;
 
 /// Сколько байт редактор берёт в буфер. Больше — не редактор, а просмотр.
 const EDIT_LIMIT: u64 = 8 * 1024 * 1024;
@@ -352,13 +354,14 @@ impl TabbedPane {
     }
 }
 
-/// Операция, которая ждёт ответа на конфликт (`FS-SAFETY.md` §4).
+/// Операция, которая ждёт ответа на конфликт (`FS-SAFETY.md` §4) или на предупреждение о месте.
 #[derive(Clone, Debug)]
 struct PendingOp {
     kind: &'static str,
     moving: bool,
     remaining: Vec<PathBuf>,
     destination: PathBuf,
+    policy: ConflictPolicy,
 }
 
 /// Открытое меню: какой раздел и какой пункт подсвечен.
@@ -412,6 +415,10 @@ enum PickAction {
     GoToSide(Side),
     /// Перейти к найденному файлу: каталог файла + курсор на нём (`Alt+F7`).
     SearchHit,
+    /// Открыть на просмотр файл из списка «Переключить файл» (`F2` в окне `F3`).
+    ViewFile,
+    /// Выбрать кодировку из списка «Другая кодировка» (меню «Кодировка»).
+    ViewerEncoding,
 }
 
 /// Состояние поиска файлов (`Alt+F7`): запрос, номер задачи и последний отчёт. Отчёт живёт
@@ -627,9 +634,22 @@ pub struct Shell {
     /// Какой раздел меню окна раскрыт: `[правка, просмотр]`, номера в списке
     /// разделов. Меню — такая же часть состояния, как кегль и перенос (I16).
     window_menu_open: [usize; 2],
+    /// Выпадающее меню окна (`F3`/`F4`) раскрыто: клик по названию раздела, `F10`, `view menu open N`.
+    /// Полоса меню в текстовом экране видна всегда, а раскрывашка — состояние модели, поэтому клик
+    /// в окне и команда протокола — одно и то же (I16). `Esc`, `F10` и выбор пункта сворачивают его.
+    window_menu_shown: [bool; 2],
+    /// Клавиатурный курсор в раскрытом меню — номер строки раздела; `None` — курсора нет.
+    window_menu_item: [Option<usize>; 2],
     /// Дочитывать хвост растущего файла в просмотре (`tail -f`). Живёт в модели, а не в окне:
     /// протокол обязан видеть режим и менять его, иначе окно знало бы то, чего не знает `state`.
     viewer_follow: bool,
+    /// Кодировка просмотра, выбранная человеком (меню «Кодировка», `view encoding`): держится, пока
+    /// её не сменить или не выбрать авто, — как кодовая страница в Lister. `None` — автоопределение
+    /// при каждом чтении. Живёт в модели: окно и протокол видят одно и то же.
+    viewer_encoding: Option<tn_fs::TextEncoding>,
+    /// Просмотренные файлы, последний — первым: список «Переключить файл» (`F2`). Живёт в модели,
+    /// чтобы окно, меню и протокол видели один список.
+    view_history: Vec<PathBuf>,
     /// Посчитанные размеры каталогов: `space` на каталоге кладёт сюда сумму.
     /// Живёт до перечитывания каталога — размер мог измениться.
     measured: HashMap<PathBuf, u64>,
@@ -923,6 +943,7 @@ fn dialog_kind_id(kind: DialogKind) -> &'static str {
         DialogKind::Confirm(ConfirmAction::EditorSave) => "confirm-editor-save",
         DialogKind::Confirm(ConfirmAction::EditorOverwrite) => "confirm-editor-overwrite",
         DialogKind::Confirm(ConfirmAction::EditorReload) => "confirm-editor-reload",
+        DialogKind::Confirm(ConfirmAction::LowSpace) => "confirm-low-space",
         DialogKind::Conflict => "conflict",
         DialogKind::Filter => "filter",
         DialogKind::Properties => "properties",
@@ -936,6 +957,7 @@ fn dialog_kind_id(kind: DialogKind) -> &'static str {
         DialogKind::MassRename => "mass-rename",
         DialogKind::FindText => "find-text",
         DialogKind::GotoLine => "goto-line",
+        DialogKind::SaveViewAs => "save-view-as",
         DialogKind::Outline => "outline",
         DialogKind::ReplaceText => "replace-text",
     }

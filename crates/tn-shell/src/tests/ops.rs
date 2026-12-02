@@ -222,10 +222,13 @@ fn compare_by_content_names_the_first_different_byte() {
 
     cursor_to_side(&mut shell, Side::Left, "a.bin");
     cursor_to_side(&mut shell, Side::Right, "same.bin");
+    // Оба файла читаются в рабочем потоке (аудит 011, A4): команда принимает задачу,
+    // отчёт открывается по её завершении.
     assert!(matches!(
         shell.dispatch(Command::CompareByContent),
-        Outcome::Question(_)
+        Outcome::Queued(_)
     ));
+    shell.wait_jobs(Duration::from_secs(30));
     let body = shell.dialog().expect("окно отчёта").prompt.clone();
     assert!(body.contains("одинаковые"), "{body}");
     shell.dialog_choose(Choice::Ok);
@@ -233,8 +236,9 @@ fn compare_by_content_names_the_first_different_byte() {
     cursor_to_side(&mut shell, Side::Right, "b.bin");
     assert!(matches!(
         shell.dispatch(Command::CompareByContent),
-        Outcome::Question(_)
+        Outcome::Queued(_)
     ));
+    shell.wait_jobs(Duration::from_secs(30));
     let body = shell.dialog().expect("окно отчёта").prompt.clone();
     assert!(body.contains("4321"), "номер байта в отчёте: {body}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -569,5 +573,84 @@ fn counting_every_folder_queues_one_job_per_folder() {
         shell.measured_size(&dir.join("one")).is_some(),
         "размер каталога посчитан"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn low_disk_space_warns_before_copy_and_respects_cancel_or_yes() {
+    let dir = work_dir("low-space-copy");
+    let left = dir.join("left");
+    let right = dir.join("right");
+    std::fs::create_dir_all(&left).expect("левый");
+    std::fs::create_dir_all(&right).expect("правый");
+    std::fs::write(left.join("big.bin"), vec![7u8; 4096]).expect("источник");
+
+    let mut shell = Shell::with_scans(&left, &right, ScanPool::default()).expect("оболочка");
+    shell.settle_scans();
+    // На целевом томе свободно только 512 байт при размере файла 4096 байт.
+    shell.set_free_space_probe(std::sync::Arc::new(|_| Some(512)));
+    let _ = shell.mark_mask("*.bin");
+
+    // 1. Первая попытка копирования встаёт на предупреждении, не создав файл и `.tn-part-*`.
+    assert!(matches!(shell.dispatch(Command::Copy), Outcome::Queued(_)));
+    let paused = shell.wait_jobs(std::time::Duration::from_secs(10));
+    assert_eq!(
+        paused,
+        Outcome::Question("Мало места на диске".to_string()),
+        "{paused:?}"
+    );
+    assert!(
+        !right.join("big.bin").exists(),
+        "до ответа человека ничего не копируется"
+    );
+    let entries: Vec<_> = std::fs::read_dir(&right).expect("чтение").collect();
+    assert!(entries.is_empty(), "никаких .tn-part не создано: {entries:?}");
+
+    // По умолчанию выбрана «Отмена»: слепой Enter отменяет операцию, а не забивает диск.
+    assert_eq!(
+        shell.dialog().and_then(Dialog::selected_choice),
+        Some(Choice::Cancel)
+    );
+    assert_eq!(shell.press("enter"), Outcome::Done);
+    assert!(shell.dialog().is_none());
+    assert!(!right.join("big.bin").exists());
+    assert_eq!(shell.open_jobs(), 0, "висящей задачи не осталось");
+
+    // 2. Вторая попытка + явное «Да» (`Choice::Yes`) принудительно завершает копию.
+    assert!(matches!(shell.dispatch(Command::Copy), Outcome::Queued(_)));
+    let paused = shell.wait_jobs(std::time::Duration::from_secs(10));
+    assert_eq!(paused, Outcome::Question("Мало места на диске".to_string()));
+    let resumed = shell.dialog_choose(Choice::Yes);
+    assert!(matches!(resumed, Outcome::Queued(_)), "{resumed:?}");
+    let done = shell.wait_jobs(std::time::Duration::from_secs(10));
+    assert_eq!(done, Outcome::Done, "{done:?}");
+    assert_eq!(
+        std::fs::metadata(right.join("big.bin")).expect("скопирован").len(),
+        4096
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn same_volume_move_does_not_warn_when_free_space_is_low() {
+    let dir = work_dir("low-space-same-vol-move");
+    let left = dir.join("left");
+    let right = dir.join("right");
+    std::fs::create_dir_all(&left).expect("левый");
+    std::fs::create_dir_all(&right).expect("правый");
+    std::fs::write(left.join("big.bin"), vec![3u8; 4096]).expect("источник");
+
+    let mut shell = Shell::with_scans(&left, &right, ScanPool::default()).expect("оболочка");
+    shell.settle_scans();
+    // Даже при 64 байтах свободного места перенос внутри одного тома не требует новых блоков.
+    shell.set_free_space_probe(std::sync::Arc::new(|_| Some(64)));
+    let _ = shell.mark_mask("*.bin");
+
+    assert!(matches!(shell.dispatch(Command::Move), Outcome::Queued(_)));
+    let done = shell.wait_jobs(std::time::Duration::from_secs(10));
+    assert_eq!(done, Outcome::Done, "перенос внутри тома не должен спрашивать: {done:?}");
+    assert!(shell.dialog().is_none());
+    assert!(right.join("big.bin").exists());
+    assert!(!left.join("big.bin").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }

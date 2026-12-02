@@ -257,6 +257,151 @@ fn view_raw_switches_markdown_to_source_and_back() {
     assert!(answers[8].contains("1  Title"), "{}", answers[8]);
 }
 
+/// `view encoding` — та же дверь, что пункты меню «Кодировка»: выбранная страница декодирует файл,
+/// `auto` возвращает определитель, неизвестное имя — честный отказ, а `state` говорит, кто выбрал.
+#[test]
+fn view_encoding_chooses_the_page_and_auto_returns_to_the_detector() {
+    let dir = fixture();
+    let file = dir.join("cp.txt");
+    std::fs::write(&file, [0xE9, 0xE8, b'\n']).unwrap();
+    let open = format!("view open {}", file.display());
+    let answers = run(
+        &[
+            open.as_str(),
+            "view encoding",
+            "view encoding Windows-1251",
+            "view encoding",
+            "view",
+            "state",
+            "view encoding auto",
+            "state",
+            "view encoding nonsense",
+            "quit",
+        ],
+        &dir,
+    );
+
+    assert_eq!(answers[0], "ok", "{}", answers[0]);
+    assert!(answers[1].contains("выбрано: auto"), "{}", answers[1]);
+    assert_eq!(answers[2], "ok", "{}", answers[2]);
+    assert!(
+        answers[3].contains("Windows-1251") && answers[3].contains("выбрано: Windows-1251"),
+        "{}",
+        answers[3]
+    );
+    assert!(answers[4].contains("йи"), "{}", answers[4]);
+    assert!(answers[5].contains("\"encoding_auto\":false"), "{}", answers[5]);
+    assert_eq!(answers[6], "ok", "{}", answers[6]);
+    assert!(answers[7].contains("\"encoding_auto\":true"), "{}", answers[7]);
+    assert_eq!(answers[8], "error: unknown-encoding: nonsense", "{}", answers[8]);
+}
+
+/// Режимы «Вид → 1…5», копия, «Переключить файл» и «Сохранить как…» — двери протокола: ответы
+/// те же, что у клавиш окна, отказы названы.
+#[test]
+fn view_modes_copy_switch_and_save_as_answer_through_the_protocol() {
+    let dir = fixture();
+    let html = dir.join("page.html");
+    std::fs::write(&html, b"<html><h1>Title</h1><p>a<br>b</p></html>\n").unwrap();
+    let saved = dir.join("saved.txt");
+    let open = format!("view open {}", html.display());
+    let save = format!("view save-as {}", saved.display());
+    let answers = run(
+        &[
+            open.as_str(),
+            "view mode",
+            "view mode html",
+            "view",
+            "view mode nonsense",
+            "view mode image",
+            "view copy",
+            "view switch-file",
+            "key escape",
+            save.as_str(),
+            save.as_str(),
+            "view mode hex",
+            "view",
+            "view mode auto",
+            "view menu view 2",
+            "view mode",
+            "quit",
+        ],
+        &dir,
+    );
+
+    assert_eq!(answers[0], "ok", "{}", answers[0]);
+    assert!(answers[1].contains("mode: auto"), "{}", answers[1]);
+    assert_eq!(answers[2], "ok", "{}", answers[2]);
+    assert!(
+        answers[3].contains("Title") && !answers[3].contains("<h1>"),
+        "теги сняты: {}",
+        answers[3]
+    );
+    assert_eq!(answers[4], "error: unknown-mode: nonsense", "{}", answers[4]);
+    assert_eq!(
+        answers[5],
+        format!("error: not-an-image: {}", html.display()),
+        "{}",
+        answers[5]
+    );
+    assert_eq!(answers[6], "error: no-clipboard", "{}", answers[6]);
+    assert_eq!(answers[7], "question: Переключить файл", "{}", answers[7]);
+    assert_eq!(answers[8], "ok", "{}", answers[8]);
+    assert_eq!(answers[9], "ok", "{}", answers[9]);
+    assert_eq!(std::fs::read_to_string(&saved).unwrap(), "Title\na\nb\n");
+    assert!(
+        answers[10].starts_with("error: already-exists"),
+        "существующее не затирается: {}",
+        answers[10]
+    );
+    assert_eq!(answers[11], "ok", "{}", answers[11]);
+    assert!(
+        answers[12].contains("00000000  3C 68 74 6D 6C"),
+        "hex любого файла: {}",
+        answers[12]
+    );
+    assert_eq!(answers[13], "ok", "{}", answers[13]);
+    // Пункт «Вид → Шестнадцатеричный» (номер 2 в разделе) — та же дверь, что клавиша `3`.
+    assert_eq!(answers[14], "ok", "{}", answers[14]);
+    assert!(answers[15].contains("mode: hex"), "{}", answers[15]);
+}
+
+/// Меню окна — как меню панелей: `view menu open` раскрывает, стрелки и `Enter` — ему,
+/// выбор сворачивает; `state.window_menu` показывает раскрытый раздел и курсор.
+#[test]
+fn the_viewer_menu_opens_walks_with_arrows_and_runs_from_the_protocol() {
+    let dir = fixture();
+    let open = format!("view open {}", dir.join("a9.txt").display());
+    let answers = run(
+        &[
+            open.as_str(),
+            "view menu open 0",
+            "state",
+            "key down",
+            "key down",
+            "key down",
+            "state",
+            "key escape",
+            "state",
+            "view menu open 2",
+            "state",
+            "view menu close",
+            "state",
+            "quit",
+        ],
+        &dir,
+    );
+    assert_eq!(answers[0], "ok", "{}", answers[0]);
+    assert_eq!(answers[1], "ok", "{}", answers[1]);
+    assert!(answers[2].contains("\"window_menu\":{\"editor\":{\"section\":0,\"shown\":false"), "{}", answers[2]);
+    assert!(answers[2].contains("\"viewer\":{\"section\":0,\"shown\":true,\"item\":null"), "{}", answers[2]);
+    // «Файл»: `✗ Открыть…` пропущен; три стрелки вниз — «Сохранить как…», «Следующий», «Предыдущий» (строка 3).
+    assert!(answers[6].contains("\"shown\":true,\"item\":3"), "{}", answers[6]);
+    assert!(answers[8].contains("\"shown\":false"), "`Esc` свернул: {}", answers[8]);
+    assert!(answers[10].contains("\"section\":2,\"shown\":true"), "{}", answers[10]);
+    assert!(answers[12].contains("\"section\":2,\"shown\":false"), "{}", answers[12]);
+}
+
 #[test]
 fn f4_opens_the_editor_and_f2_writes_the_file_back() {
     // Приёмка `F4`: набрали, записали, закрыли. Кодировка и концы строк — из

@@ -2,7 +2,6 @@
 //! Файлы читаются двумя потоками по 64 КиБ: сравнение не поднимает гигабайты в память и не
 //! врёт про «одинаковые» по одному размеру.
 
-use std::io::Read;
 use std::path::Path;
 
 use crate::error::FsError;
@@ -45,7 +44,7 @@ impl CompareReport {
 /// Сравнивать «сколько прочиталось у каждого» нельзя: короткое чтение читалось как «файл
 /// кончился», и два одинаковых файла объявлялись разными на байте 4096. Дочитываем — тогда
 /// меньше полного буфера значит ровно одно: конец файла.
-fn fill(file: &mut std::fs::File, buffer: &mut [u8], path: &Path) -> Result<usize, FsError> {
+fn fill<R: std::io::Read>(file: &mut R, buffer: &mut [u8], path: &Path) -> Result<usize, FsError> {
     let mut filled = 0;
     while filled < buffer.len() {
         match file.read(&mut buffer[filled..]) {
@@ -60,6 +59,19 @@ fn fill(file: &mut std::fs::File, buffer: &mut [u8], path: &Path) -> Result<usiz
 
 /// Сравнить два файла.
 pub fn compare_files(left: &Path, right: &Path) -> Result<CompareReport, FsError> {
+    compare_files_with(left, right, &crate::ops::CancelToken::new())
+}
+
+/// То же с отменой: спрашивается перед каждым куском, поэтому гигабайты сравниваются
+/// в рабочем потоке и останавливаются по «Отменить», а не по окончании файлов.
+pub fn compare_files_with(
+    left: &Path,
+    right: &Path,
+    control: &dyn crate::ops::Control,
+) -> Result<CompareReport, FsError> {
+    // `open` на FIFO блокировал бы поток без отмены — отказ до него.
+    crate::ops::regular_file(left)?;
+    crate::ops::regular_file(right)?;
     let mut a = std::fs::File::open(left).map_err(|error| FsError::from_io(&error, left))?;
     let mut b = std::fs::File::open(right).map_err(|error| FsError::from_io(&error, right))?;
     let left_size = a
@@ -74,6 +86,9 @@ pub fn compare_files(left: &Path, right: &Path) -> Result<CompareReport, FsError
     let mut buffer_b = vec![0u8; CHUNK];
     let mut offset = 0u64;
     loop {
+        if control.is_cancelled() {
+            return Err(FsError::Canceled);
+        }
         let read_a = fill(&mut a, &mut buffer_a, left)?;
         let read_b = fill(&mut b, &mut buffer_b, right)?;
         let common = read_a.min(read_b);
@@ -151,45 +166,73 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Канал отдаёт данные кусками: `read` возвращает меньше запрошенного. Одинаковые байты не должны
-    /// превращаться в «разные» только потому, что один источник отдаёт по 4 КиБ, а другой — по 64.
-    #[cfg(unix)]
+    /// Источник отдаёт данные кусками: `read` возвращает меньше запрошенного. Одинаковые байты не
+    /// должны превращаться в «разные» только потому, что один источник отдаёт по 100 байт, а другой —
+    /// по 64 КиБ. Раньше вторым источником был настоящий FIFO; теперь канал под именем — отказ
+    /// (см. следующий тест), поэтому куски отдаёт читатель в памяти — проверяется та же `fill`.
     #[test]
     fn a_stream_that_answers_in_pieces_is_not_a_difference() {
-        use std::io::Write as _;
-        let dir = dir("pipes");
+        /// Отдаёт данные двумя кусками: сначала `first` байт, потом всё остальное.
+        struct Dribble<'a> {
+            data: &'a [u8],
+            given: usize,
+            first: usize,
+        }
+        impl std::io::Read for Dribble<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                if self.given == self.data.len() {
+                    return Ok(0);
+                }
+                let take = if self.given == 0 { self.first } else { buffer.len() }
+                    .min(self.data.len() - self.given);
+                buffer[..take].copy_from_slice(&self.data[self.given..self.given + take]);
+                self.given += take;
+                Ok(take)
+            }
+        }
+        let data: Vec<u8> = (0..200_000u32).map(|index| (index % 251) as u8).collect();
+        let mut left = Dribble { data: &data, given: 0, first: 100 };
+        let mut right = Dribble { data: &data, given: 0, first: 65_536 };
+        let mut buffer_a = vec![0u8; CHUNK];
+        let mut buffer_b = vec![0u8; CHUNK];
+        let mut compared = 0usize;
+        loop {
+            let read_a = fill(&mut left, &mut buffer_a, Path::new("left")).expect("чтение");
+            let read_b = fill(&mut right, &mut buffer_b, Path::new("right")).expect("чтение");
+            // Короткое чтение — не конец файла: оба дочитаны до одного размера.
+            assert_eq!(read_a, read_b, "кусочки разной длины объявлены разным размером");
+            if read_a == 0 {
+                break;
+            }
+            assert_eq!(&buffer_a[..read_a], &buffer_b[..read_b], "одинаковые байты — не расхождение");
+            compared += read_a;
+        }
+        assert_eq!(compared, data.len(), "прочитано всё");
+    }
+
+    /// Канал под именем — отказ **до** `open`: сравнение идёт в потоке окна, а `open` на FIFO
+    /// без писателя блокируется навсегда, и отменить его нечем.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_is_refused_before_it_can_block_the_caller() {
+        let dir = dir("fifo");
         let file = dir.join("a.bin");
         let pipe = dir.join("b.fifo");
-        let data: Vec<u8> = (0..200_000u32).map(|index| (index % 251) as u8).collect();
-        std::fs::write(&file, &data).expect("файл");
+        std::fs::write(&file, b"payload").expect("файл");
         let path = std::ffi::CString::new(pipe.to_str().expect("путь")).expect("cstring");
         // `libc` — зависимость не этого крейта: объявление своё, как в `time.rs`.
         unsafe extern "C" {
             fn mkfifo(pathname: *const std::ffi::c_char, mode: u32) -> std::ffi::c_int;
         }
-        let created = unsafe { mkfifo(path.as_ptr(), 0o600) };
-        assert_eq!(created, 0, "канал создан");
-        let writer = {
-            let pipe = pipe.clone();
-            let data = data.clone();
-            std::thread::spawn(move || {
-                let mut out = std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(&pipe)
-                    .expect("канал на запись");
-                // Первый кусок приходит отдельно от остальных: `read` вернёт его
-                // целиком, и это не конец файла.
-                out.write_all(&data[..100]).expect("первый кусок");
-                out.flush().expect("сброс");
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                out.write_all(&data[100..]).expect("остальное");
-            })
-        };
-        let report = compare_files(&file, &pipe).expect("сравнение");
-        writer.join().expect("писатель");
+        assert_eq!(unsafe { mkfifo(path.as_ptr(), 0o600) }, 0, "канал создан");
+
+        let refused = compare_files(&file, &pipe);
+
+        assert!(
+            matches!(refused, Err(FsError::SpecialFile { .. })),
+            "канал открыт вместо отказа: {refused:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(report.same, "одинаковые байты — не расхождение: {report:?}");
-        assert_eq!(report.difference, None);
     }
 
     #[test]

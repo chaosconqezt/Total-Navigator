@@ -17,25 +17,26 @@ use tn_core::dialog::{Choice, Dialog, RowValue};
 use tn_core::menu;
 use tn_shell::{Outcome, Shell, Side};
 
+use crate::dropdown::{dropdown, menu_bar};
 use crate::input::{Press, chord_text};
 use crate::roles::{Background, DIM_OPACITY, NameColor};
 use crate::view::{Pane, Row, pane_of};
 
 /// Высота строки списка в пикселях: одна на все панели, чтобы клик считал номер
 /// строки тем же числом, что и отрисовка.
-const ROW_HEIGHT: f32 = 20.0;
+pub(crate) const ROW_HEIGHT: f32 = 20.0;
 
 /// Высота полосы меню: она стоит над панелями и отдаёт им остаток высоты.
 /// Одна константа на полосу и на якорь выпадающего меню — иначе они расходятся
 /// на пару пикселей, и меню «висит» над разделом или под ним.
-const MENU_BAR_HEIGHT: f32 = 22.0;
+pub(crate) const MENU_BAR_HEIGHT: f32 = 22.0;
 
 /// Наименьшая ширина выпадающего меню.
 /// Раньше ширину задавало полотно (`viewport / 2` — полокна): короткое меню «Инструменты»
 /// растягивалось на 600 px и читалось как пустая панель. Теперь ширина по содержимому, а нижняя
 /// граница — столько, чтобы длинные подписи TC («Декодировать (MIME, UUE, XXE, BinHex, yEnc)…»)
 /// не переносились.
-const MENU_MIN_WIDTH: f32 = 360.0;
+pub(crate) const MENU_MIN_WIDTH: f32 = 360.0;
 
 /// Ширина диалога: не меньше — иначе короткое «Ок?» повисает в пустой панели,
 /// не больше — иначе подпись и значение уезжают друг от друга. Оба числа названы:
@@ -46,7 +47,7 @@ const DIALOG_MAX_WIDTH: f32 = 620.0;
 /// Кегль окна. Один на всё окно: меню, панели, статус, диалоги — всё одним
 /// размером. 13 px — на пункт меньше предыдущего шага (14) и на три меньше
 /// базового 16: пользователь дважды просил мельче.
-const FONT_SIZE: f32 = 13.0;
+pub(crate) const FONT_SIZE: f32 = 13.0;
 /// Высота «хрома» вокруг списка: меню-бар, заголовки панелей, строка состояния и нижняя строка.
 /// Считается один раз здесь, чтобы окно и мысль о нём не расходились: строки списка занимают
 /// всё остальное.
@@ -115,7 +116,7 @@ const HOVER_TEXT: f32 = 0.05;
 /// Плашка заголовка активной панели: мягкий тент акцента, без подчёркивания.
 const PANE_HEADER_TINT: f32 = 0.18;
 /// Мягкий акцент: ховер пункта меню и текущая строка в списке выбора.
-const SOFT_ACCENT_FILL: f32 = 0.35;
+pub(crate) const SOFT_ACCENT_FILL: f32 = 0.35;
 
 /// Клик по строке или ячейке с учётом модификаторов (`Shift` — диапазон,
 /// `Ctrl` — точечное переключение отметки). Возвращает `(Outcome, allow_double_click)`.
@@ -651,9 +652,10 @@ pub struct NavigatorRoot {
 
 impl NavigatorRoot {
 
-/// Выпадающее меню.
-/// Ширина — половина окна: меню закрывает левую панель целиком, а не оставляет от неё полоску в 24
-/// пикселя (из-под меню торчали первые буквы имён). Строка под `Enter` залита цветом курсора.
+/// Выпадающее меню панелей: строки — из модели (`menu_view`), позиция — под своим разделом
+/// (позиция раздела измерена отрисовкой, работает и для мыши, и для `F9`; клик — запасной путь),
+/// наведение ставит выбор, клик запускает. Рисует его общий компонент `dropdown` — тот же, что меню
+/// окон `F3`/`F4`.
 fn menu_panel(
     &self,
     palette: Palette,
@@ -661,14 +663,7 @@ fn menu_panel(
     cx: &mut Context<Self>,
 ) -> Option<gpui_kit::Div> {
     self.shell.menu()?;
-    let lines: Vec<menu::MenuLine> = self
-        .shell
-        .menu_view()
-        .into_iter()
-        .filter(|line| !line.header)
-        .collect();
-    // Меню встаёт под своим разделом: позиция раздела измерена отрисовкой
-    // (работает и для мыши, и для `F9`), клик — только запасной путь.
+    let lines: Vec<menu::MenuLine> = self.shell.menu_view();
     let open_section = self.shell.menu().map(|state| state.section);
     let measured = open_section.and_then(|index| {
         self.section_x
@@ -680,126 +675,28 @@ fn menu_panel(
     let anchor = measured
         .unwrap_or(self.menu_anchor)
         .min((viewport_width - MENU_MIN_WIDTH).max(0.0));
-    Some(
-        div()
-            .absolute()
-            .top(px(MENU_BAR_HEIGHT))
-            .left(px(anchor))
-            // Высота и ширина — по содержимому. Раньше здесь стояли `h_full()` и
-            // `min_w(полокна)`: меню из пяти пунктов рисовалось панелью во всё
-            // окно и читалось как «сломанная вёрстка» (живой скриншот, 007b).
-            .min_w(px(MENU_MIN_WIDTH))
-            .text_size(px(FONT_SIZE))
-            .py_1()
-            .flex()
-            .flex_col()
-            .bg(palette.panel)
-            .border_r_1()
-            .border_color(palette.border)
-            .children(lines.into_iter().map(move |menu_line| {
-                // Разделитель — линия, а не строка из дефисов: так он и выглядит
-                // разделителем, и не спорит за ширину с названиями.
-                if menu_line.title.is_empty() && menu_line.key.is_none() && !menu_line.missing {
-                    return div()
-                        .my_1()
-                        .mx_2()
-                        .h(px(1.))
-                        .bg(palette.border)
-                        .into_any_element();
-                }
-                let text_color = if menu_line.missing {
-                    // Пункт без функции: приглушённый, но читаемый — это карта
-                    // плана, а не мусор.
-                    fade(palette.text, 0.45)
-                } else if menu_line.selected {
-                    // Цветом фона на плашке текст пропадал (живой скриншот: пункт
-                    // почти не виден) — выбранный пункт красим обычным цветом.
-                    palette.text
-                } else {
-                    // Пункт меню — обычным цветом текста: синим по белому он
-                    // читался плохо (живой скриншот пользователя: «никакого
-                    // контраста»). Синий остаётся именам каталогов в панелях.
-                    palette.text
-                };
-                let key_color = fade(palette.text, 0.6);
-                // `id` есть у каждой строки меню: `hover` требует интерактивный
-                // элемент, а менять тип на середине цепочки нельзя.
-                let mut row = div()
-                    .id(format!("menu-row-{}", menu_line.item.unwrap_or(0)))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .px_2()
-                    // Высота строки — та же, что у строки панели: меню и списки
-                    // должны читаться одной сеткой (живой скриншот: «очень
-                    // большое расстояние между пунктами»).
-                    .h(px(ROW_HEIGHT))
-                    .w_full()
-                    .text_color(text_color)
-                    // Крестик в своей колонке: названия начинаются на одной оси,
-                    // есть он или нет.
-                    .child(
-                        div()
-                            .w(px(14.))
-                            .flex_shrink_0()
-                            .text_color(fade(palette.mark, 0.9))
-                            .child(if menu_line.missing { "✗" } else { "" }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .whitespace_nowrap()
-                            .child(menu_line.title.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .text_color(key_color)
-                            .child(menu_line.key.clone().unwrap_or_default()),
-                    );
-                if menu_line.selected {
-                    row = row.bg(palette.accent);
-                } else if menu_line.item.is_some() {
-                    // Ховер виден, но слабее выбора: иначе не понять, что
-                    // подсвечено мышью, а что выбрано клавиатурой.
-                    let hover = fade(palette.accent, SOFT_ACCENT_FILL);
-                    row = row.hover(move |this| this.bg(hover));
-                }
-                // Мышь ведёт себя как в TC (round 57, с живой машины: «меню не
-                // двигается с ховером»): наведение ставит выбор на пункт, клик —
-                // запускает. Подписи с `✗` ничего не делают: у них нет номера.
-                if let Some(item) = menu_line.item {
-                    let row = row
-                        // Идентификатор нужен интерактивности: без него `on_hover`
-                        // не за что зацепиться.
-                        .id(format!("menu-row-{item}"))
-                        .on_hover(cx.listener(move |this: &mut Self, hovered: &bool, _w, cx| {
-                            if !*hovered {
-                                return;
-                            }
-                            // Только если меню открыто и выбор ещё не здесь: иначе
-                            // каждый кадр перерисовывал бы одно и то же.
-                            let current = this.shell.menu().map(|state| state.item);
-                            if current != Some(item) {
-                                let _ = this.shell.menu_select(item);
-                                cx.notify();
-                            }
-                        }))
-                        .on_mouse_down(
-                            gpui_kit::MouseButton::Left,
-                            cx.listener(move |this: &mut Self, _: &gpui_kit::MouseDownEvent, _w, cx| {
-                                let _ = this.shell.menu_select(item);
-                                let outcome = this.shell.menu_run();
-                                this.status = status_text(&outcome);
-                                cx.notify();
-                            }),
-                        );
-                    return row.into_any_element();
-                }
-                row.into_any_element()
-            })),
-    )
+    Some(dropdown(
+        lines,
+        anchor,
+        MENU_BAR_HEIGHT,
+        palette,
+        cx,
+        // Только если меню открыто и выбор ещё не здесь: иначе каждый кадр
+        // перерисовывал бы одно и то же.
+        |this, item, cx| {
+            let current = this.shell.menu().map(|state| state.item);
+            if current != Some(item) {
+                let _ = this.shell.menu_select(item);
+                cx.notify();
+            }
+        },
+        |this, item, _window, cx| {
+            let _ = this.shell.menu_select(item);
+            let outcome = this.shell.menu_run();
+            this.status = status_text(&outcome);
+            cx.notify();
+        },
+    ))
 }
     pub fn new(shell: Shell, cx: &mut Context<Self>) -> Self {
         // `Tab` перехватывается **до привязок**, а не в `on_key_down`.
@@ -1170,91 +1067,38 @@ fn menu_panel(
     /// Разделы идут слева подряд, а `RIGHT_SECTIONS` («Справка») прижаты к правому
     /// краю, как в TC: между ними распорка на всю оставшуюся ширину.
     fn menu_bar(&self, palette: Palette, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let sections: Vec<(&'static str, &'static str)> = menu::SECTIONS
+            .iter()
+            .map(|section| (section.id, section.title))
+            .collect();
         let open = self.shell.menu().map(|state| state.section);
-        let tab = |index: usize, section: &'static menu::MenuSection| -> gpui_kit::AnyElement {
-            let active = open == Some(index);
-            div()
-                .id(format!("menu-section-{index}"))
-                .px_1()
-                .on_mouse_down(
-                    gpui_kit::MouseButton::Left,
-                    cx.listener(move |this: &mut Self, event: &gpui_kit::MouseDownEvent, _w, cx| {
-                        // Якорь меню — то место, где нажали раздел.
-                        this.menu_anchor = f32::from(event.position.x).max(0.0);
-                        // Повторный клик по открытому разделу закрывает меню — как F10.
-                        let outcome = if this.shell.menu().map(|state| state.section) == Some(index) {
-                            this.shell.menu_close()
-                        } else {
-                            this.shell.menu_open_at(index)
-                        };
-                        this.status = status_text(&outcome);
-                        cx.notify();
-                    }),
-                )
-                .text_color(if active {
-                    palette.folder
+        menu_bar(
+            &sections,
+            open,
+            palette,
+            std::rc::Rc::clone(&self.section_x),
+            cx,
+            |this, index, click_x, cx| {
+                // Якорь меню — то место, где нажали раздел (запасной путь до первого кадра).
+                this.menu_anchor = click_x;
+                // Повторный клик по открытому разделу закрывает меню — как F10.
+                let outcome = if this.shell.menu().map(|state| state.section) == Some(index) {
+                    this.shell.menu_close()
                 } else {
-                    palette.text
-                })
-                // Открытое меню ходит за мышью по полосе разделов, как в TC:
-                // навёл на «Вид» при открытых «Файлах» — открылся «Вид».
-                .on_hover(cx.listener(move |this: &mut Self, hovered: &bool, _w, cx| {
-                    if !*hovered {
-                        return;
-                    }
-                    let open = this.shell.menu();
-                    let Some(state) = open else {
-                        return;
-                    };
-                    if state.section != index {
-                        let _ = this.shell.menu_open_at(index);
-                        cx.notify();
-                    }
-                }))
-                .child(section.title)
-                .into_any_element()
-        };
-        let mut children: Vec<gpui_kit::AnyElement> = Vec::new();
-        // Порядок детей и порядок их границ совпадают: по этой карте отрисовка
-        // скажет, где стоит каждый раздел (`None` — распорка).
-        let mut order: Vec<Option<usize>> = Vec::new();
-        for (index, section) in menu::SECTIONS.iter().enumerate() {
-            if !menu::RIGHT_SECTIONS.contains(&section.id) {
-                children.push(tab(index, section));
-                order.push(Some(index));
-            }
-        }
-        // Распорка: она и держит «Справку» у правого края.
-        children.push(div().flex_1().into_any_element());
-        order.push(None);
-        for (index, section) in menu::SECTIONS.iter().enumerate() {
-            if menu::RIGHT_SECTIONS.contains(&section.id) {
-                children.push(tab(index, section));
-                order.push(Some(index));
-            }
-        }
-        let store = std::rc::Rc::clone(&self.section_x);
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_3()
-            .px_2()
-            .h(px(MENU_BAR_HEIGHT))
-            .bg(palette.content)
-            .border_b_1()
-            .border_color(palette.border)
-            // Границы разделов знает только отрисовка; из них берётся якорь меню.
-            .on_children_prepainted(move |bounds, _window, _cx| {
-                let mut xs = store.borrow_mut();
-                xs.clear();
-                for (slot, bounds) in order.iter().zip(bounds.iter()) {
-                    if let Some(index) = slot {
-                        xs.push((*index, f32::from(bounds.origin.x)));
-                    }
+                    this.shell.menu_open_at(index)
+                };
+                this.status = status_text(&outcome);
+                cx.notify();
+            },
+            |this, index, cx| {
+                if let Some(state) = this.shell.menu()
+                    && state.section != index
+                {
+                    let _ = this.shell.menu_open_at(index);
+                    cx.notify();
                 }
-            })
-            .children(children)
+            },
+        )
     }
 
     /// Диалог с кликабельными кнопками. Клавиатура работает независимо: `Tab`/`Enter`.
@@ -1478,6 +1322,24 @@ fn menu_panel(
     pub(crate) fn window_menu_open(&mut self, kind: tn_core::winmenu::WindowKind, index: usize) {
         let outcome = self.shell.window_menu_open_section(kind, index);
         self.status = status_text(&outcome);
+    }
+
+    /// Свернуть раскрывашку меню окна: повторный клик по разделу (то же, что `Esc`/`F10`).
+    pub(crate) fn window_menu_close(&mut self, kind: tn_core::winmenu::WindowKind) {
+        let outcome = self.shell.window_menu_close(kind);
+        self.status = status_text(&outcome);
+    }
+
+    /// Мышь наведена на строку раскрывашки: курсор на неё.
+    pub(crate) fn window_menu_select(&mut self, kind: tn_core::winmenu::WindowKind, index: usize) {
+        let outcome = self.shell.window_menu_select(kind, index);
+        self.status = status_text(&outcome);
+    }
+
+    /// Клик по строке раскрывашки: пункт открытого раздела, меню сворачивается.
+    pub(crate) fn window_menu_run(&mut self, kind: tn_core::winmenu::WindowKind, index: usize) {
+        let section = tn_core::winmenu::menus(kind)[self.shell.window_menu_section(kind)].id;
+        self.window_menu_choose(kind, section, index);
     }
 
     /// Пункт меню под заголовком окна правки или просмотра.

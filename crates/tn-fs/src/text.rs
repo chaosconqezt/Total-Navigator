@@ -53,12 +53,7 @@ impl TextFile {
 
 /// Прочитать файл для просмотра. Каталог — не файл: `is-a-directory`.
 pub fn read_text(path: &Path) -> Result<TextFile, FsError> {
-    let metadata = std::fs::metadata(path).map_err(|error| FsError::from_io(&error, path))?;
-    if metadata.is_dir() {
-        return Err(FsError::IsADirectory {
-            path: path.to_path_buf(),
-        });
-    }
+    let metadata = crate::ops::regular_file(path)?;
 
     let file = std::fs::File::open(path).map_err(|error| FsError::from_io(&error, path))?;
     let mut data = Vec::new();

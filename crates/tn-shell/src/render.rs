@@ -190,6 +190,11 @@ impl Shell {
             tab = tabs.active_index() + 1,
             count = tabs.count(),
         );
+        // Свободное место тома активной панели — только когда поток уже ответил:
+        // «не знаю» молчит, а не притворяется нулём.
+        if let Some(bytes) = self.free_space(self.active) {
+            status.push_str(&format!(" · free {}", free_text(bytes)));
+        }
         // Счёт размера идёт в фоне; «считаю» — это то, что человек вправе знать,
         // иначе прочерк в колонке выглядит как «тут ничего нет».
         if let Some(path) = &self.measuring {

@@ -316,7 +316,10 @@ fn split_and_join_run_from_the_dialog_and_restore_the_bytes() {
     );
     shell.dialog_select_all();
     shell.dialog_type("300");
-    assert_eq!(shell.dialog_accept(), Outcome::Done);
+    // Разбиение и склейка — работы очереди, а не потока окна (аудит 011, A4): ответ диалога
+    // принимает задачу, панели перечитываются по её завершении.
+    assert!(matches!(shell.dialog_accept(), Outcome::Queued(_)));
+    shell.wait_jobs(std::time::Duration::from_secs(30));
     shell.settle_scans();
     assert_eq!(
         shell
@@ -339,7 +342,8 @@ fn split_and_join_run_from_the_dialog_and_restore_the_bytes() {
     let mut shell = Shell::new(&back).expect("оболочка");
     shell.settle_scans();
     cursor_to(&mut shell, "source.bin.001");
-    assert_eq!(shell.dispatch(Command::JoinFiles), Outcome::Done);
+    assert!(matches!(shell.dispatch(Command::JoinFiles), Outcome::Queued(_)));
+    shell.wait_jobs(std::time::Duration::from_secs(30));
     let joined = std::fs::read(back.join("source.bin")).expect("собранный файл");
     assert_eq!(joined, payload, "байты совпали");
     let _ = std::fs::remove_dir_all(&dir);
@@ -386,5 +390,46 @@ fn alt_mnemonics_open_the_named_section_not_the_numbered_one() {
         shell.menu_open_section("nosuch"),
         Outcome::Error(ref code) if code.starts_with("no-section")
     ));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn batch_properties_show_shared_owner_and_mixed_symlink_targets() {
+    use std::os::unix::fs::symlink;
+
+    let dir = work_dir("batch-props-links");
+    std::fs::write(dir.join("target-a.txt"), b"a").expect("цель A");
+    std::fs::write(dir.join("target-b.txt"), b"b").expect("цель B");
+    symlink("target-a.txt", dir.join("link-1")).expect("ссылка 1");
+    symlink("target-b.txt", dir.join("link-2")).expect("ссылка 2");
+
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    let _ = shell.mark_mask("link-*");
+    assert_eq!(
+        shell.dispatch(Command::Properties),
+        Outcome::Question("Свойства: 2 объектов".to_string())
+    );
+
+    let state: serde_json::Value =
+        serde_json::from_str(&shell.state_json()).expect("state — JSON");
+    let rows = state["dialog"]["rows"].as_array().expect("строки свойств");
+    let find_val = |id: &str| -> Option<String> {
+        rows.iter()
+            .find(|r| r["id"] == id)
+            .and_then(|r| r["value"].as_str())
+            .map(str::to_string)
+    };
+    assert!(
+        find_val("owner").is_some_and(|v| v.starts_with("uid ")),
+        "у пачки одного владельца строка owner сохраняется: {rows:?}"
+    );
+    assert_eq!(
+        find_val("target").as_deref(),
+        Some("разное"),
+        "у двух ссылок на разные цели target = разное: {rows:?}"
+    );
+    assert_eq!(find_val("marked").as_deref(), Some("да"));
     let _ = std::fs::remove_dir_all(&dir);
 }

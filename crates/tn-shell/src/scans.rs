@@ -81,21 +81,37 @@ pub struct ScanPool {
     from_worker: Receiver<Answer>,
 }
 
+/// Чтение настоящих каталогов — так пул создаёт оболочка; тестам нужен `default` с тем же
+/// читателем, но без требования `Result`.
+#[cfg(test)]
 impl Default for ScanPool {
     fn default() -> Self {
-        Self::new(Box::new(
-            |path: &Path, emit: &mut dyn FnMut(Vec<FileEntry>, bool) -> bool| {
-                tn_fs::scan_dir_batched(path, emit)
-            },
-        ))
+        Self::new(Box::new(scan_real))
     }
 }
 
+/// Читатель настоящих каталогов: партиями, как `tn_fs::scan_dir_batched`.
+fn scan_real(path: &Path, emit: &mut dyn FnMut(Vec<FileEntry>, bool) -> bool) -> Result<(), FsError> {
+    tn_fs::scan_dir_batched(path, emit)
+}
+
 impl ScanPool {
+    /// Пул с настоящим читателем — так его создаёт оболочка. Отказ потока на старте — ошибка
+    /// `Shell::new`, а не паника: паника в продакшене запрещена (§7).
+    pub fn production() -> Result<Self, FsError> {
+        Self::start(Box::new(scan_real))
+    }
+
+    /// Пул с подставленным читателем — тестам; без потока тест не имеет смысла.
+    #[cfg(test)]
     pub fn new(scanner: Scanner) -> Self {
+        Self::start(scanner).expect("поток чтения каталогов")
+    }
+
+    /// Без потока чтения панели не наполнятся никогда — отказ `spawn` возвращается ошибкой.
+    fn start(scanner: Scanner) -> Result<Self, FsError> {
         let (to_worker, requests) = channel::<Request>();
         let (answers, from_worker) = channel::<Answer>();
-        #[allow(clippy::expect_used)] // отказ на старте обязан быть громким
         std::thread::Builder::new()
             .name("tn-scans".to_string())
             .spawn(move || {
@@ -144,13 +160,14 @@ impl ScanPool {
                     }
                 }
             })
-            // Без потока чтения панели не наполнятся никогда — это отказ на
-            // старте, и он обязан быть громким.
-            .expect("поток чтения каталогов");
-        Self {
+            .map_err(|error| FsError::Io {
+                path: None,
+                message: format!("поток чтения каталогов не запущен: {error}"),
+            })?;
+        Ok(Self {
             to_worker: Some(to_worker),
             from_worker,
-        }
+        })
     }
 
     /// Попросить прочитать каталог под поколением `epoch`. Ответ придёт в `poll`.

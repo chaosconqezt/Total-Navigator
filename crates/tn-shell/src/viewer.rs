@@ -46,6 +46,10 @@ pub struct Viewer {
     current: Option<usize>,
     /// Метка файла на момент чтения: по ней видно правку снаружи.
     stamp: Option<tn_fs::FileStamp>,
+    /// Вид показа — выбор человека из «Вида» (`1`…`5`), см. [`ViewerMode`].
+    mode: ViewerMode,
+    /// Заканчивался ли текст переводом строки (строки в `lines` его не хранят).
+    trailing_newline: bool,
     /// Файл изменили снаружи после чтения — окно показывает это, а не молчит.
     pub(super) external_change: bool,
     /// Показывать ANSI-цвета. `false` — escape-последовательности вырезаны,
@@ -68,6 +72,119 @@ pub struct Viewer {
     headings: Vec<tn_core::markdown::Heading>,
 }
 
+/// Имя кодировки из меню и протокола. Внешний `None` — такого имени нет; внутренний — «авто».
+/// Иначе подпись `tn_fs` (`Windows-1251`, `KOI8-R`, `UTF-16 LE`) без учёта регистра, дефисов,
+/// подчёркиваний и пробелов: `windows1251`, `koi8r`, `utf16le` понимаются тоже.
+pub(crate) fn parse_encoding_choice(name: &str) -> Option<Option<tn_fs::TextEncoding>> {
+    let squash = |text: &str| -> String {
+        text.chars()
+            .filter(|c| !matches!(c, '-' | '_' | ' '))
+            .flat_map(|c| c.to_lowercase())
+            .collect()
+    };
+    let wanted = squash(name);
+    if wanted == "auto" {
+        return Some(None);
+    }
+    tn_fs::TextEncoding::ALL
+        .into_iter()
+        .find(|encoding| squash(encoding.label()) == wanted)
+        .map(Some)
+}
+
+/// Вид показа — режимы Lister «Вид → 1…5». `Auto` — как определила модель (текст, hex или
+/// картинка); остальные форсируют вид для любого файла. Живёт в открытом просмотре: `F5` и смена
+/// режима его держат, новый файл (`F3`, `Ctrl+N`) открывается снова в авто — как в Lister.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewerMode {
+    Auto,
+    /// «Только текст»: байты читаются как текст, даже если файл двоичный.
+    Text,
+    /// «Двоичный (фиксированная длина строки)»: строки по 64 печатных знака, без смещений.
+    Binary,
+    /// «Шестнадцатеричный»: hex-дамп любого файла.
+    Hex,
+    /// «Графика»: только для картинки, иначе честный отказ.
+    Image,
+    /// «HTML (без показа тегов)»: текст без тегов (`tn_core::html`).
+    Html,
+}
+
+impl ViewerMode {
+    /// Имя для меню (`mode hex`), протокола и `state`.
+    pub fn id(self) -> &'static str {
+        match self {
+            ViewerMode::Auto => "auto",
+            ViewerMode::Text => "text",
+            ViewerMode::Binary => "binary",
+            ViewerMode::Hex => "hex",
+            ViewerMode::Image => "image",
+            ViewerMode::Html => "html",
+        }
+    }
+
+    /// Подпись по-русски — в «Наше → Режим» и в футере.
+    pub fn label(self) -> &'static str {
+        match self {
+            ViewerMode::Auto => "авто",
+            ViewerMode::Text => "текст",
+            ViewerMode::Binary => "двоичный",
+            ViewerMode::Hex => "hex",
+            ViewerMode::Image => "картинка",
+            ViewerMode::Html => "html",
+        }
+    }
+
+    /// Имя режима без регистра и дефисов; `None` — такого режима нет.
+    pub fn parse(name: &str) -> Option<ViewerMode> {
+        let wanted: String = name
+            .chars()
+            .filter(|c| !matches!(c, '-' | '_' | ' '))
+            .flat_map(|c| c.to_lowercase())
+            .collect();
+        [
+            ViewerMode::Auto,
+            ViewerMode::Text,
+            ViewerMode::Binary,
+            ViewerMode::Hex,
+            ViewerMode::Image,
+            ViewerMode::Html,
+        ]
+        .into_iter()
+        .find(|mode| mode.id() == wanted)
+    }
+
+    /// Клавиша Lister («Вид → 1…5») → режим; `None` — цифра не про режим.
+    pub fn from_key(text: &str) -> Option<ViewerMode> {
+        match text {
+            "1" => Some(ViewerMode::Text),
+            "2" => Some(ViewerMode::Binary),
+            "3" => Some(ViewerMode::Hex),
+            "4" => Some(ViewerMode::Image),
+            "5" => Some(ViewerMode::Html),
+            _ => None,
+        }
+    }
+}
+
+/// Строк дампа в файле `size` при ширине строки режима `mode`.
+pub(super) fn dump_line_count(size: u64, mode: ViewerMode) -> usize {
+    tn_core::preview::hex_line_count_with(size, dump_row_bytes(mode))
+}
+
+/// Ширина строки дампа: 16 байт у hex, 64 у «двоичного».
+pub(super) fn dump_row_bytes(mode: ViewerMode) -> usize {
+    if mode == ViewerMode::Binary {
+        BINARY_ROW_BYTES
+    } else {
+        tn_core::preview::HEX_BYTES_PER_ROW
+    }
+}
+
+/// Сколько байт в строке «двоичного» вида: строка вдвое шире hex-строки, зато без смещений и
+/// шестнадцатеричных колонок — только печатные знаки на фиксированной длине.
+pub const BINARY_ROW_BYTES: usize = 64;
+
 /// Готовое содержимое файла для просмотра — то, что переживает закрытие окна.
 /// Читает один раз `Shell::load_view_data`; повторный показ берёт копию отсюда, а не
 /// перечитывает. Ключ — `PreviewKey` (путь, длина, время изменения), счётчики — в `state.preview`.
@@ -84,6 +201,10 @@ pub(super) struct ViewerData {
     image: Option<tn_fs::ImageInfo>,
     stamp: Option<tn_fs::FileStamp>,
     has_ansi: bool,
+    /// Вид, которым это прочитано: в кэш попадает только авто, поэтому у кэша всегда `Auto`.
+    mode: ViewerMode,
+    /// Заканчивался ли текст переводом строки: «Сохранить как…» и копия пишут файл как он был.
+    trailing_newline: bool,
 }
 
 impl ViewerData {
@@ -106,7 +227,7 @@ impl ViewerData {
         // при 125 строках дампа (находка D).
         let mut stats = tn_core::stats::TextStats::of(&self.lines);
         if self.binary && self.image.is_none() {
-            stats.lines = tn_core::preview::hex_line_count(self.bytes);
+            stats.lines = dump_line_count(self.bytes, self.mode);
         }
         let headings: Vec<tn_core::markdown::Heading> = self
             .markup
@@ -132,6 +253,8 @@ impl ViewerData {
             matches: Vec::new(),
             current: None,
             stamp: self.stamp,
+            mode: self.mode,
+            trailing_newline: self.trailing_newline,
             external_change: false,
             // Цвета в файле есть — значит показываем цветами, пока человек не
             // тронул переключатель (`ansi_touched` сбрасывается вместе с окном).
@@ -168,6 +291,8 @@ impl Viewer {
             matches: Vec::new(),
             current: None,
             stamp: None,
+            mode: ViewerMode::Auto,
+            trailing_newline: false,
             external_change: false,
             ansi: false,
             ansi_touched: false,
@@ -225,10 +350,15 @@ impl Viewer {
             return self.lines.len().max(1);
         }
         if self.binary {
-            tn_core::preview::hex_line_count(self.bytes)
+            dump_line_count(self.bytes, self.mode)
         } else {
             self.lines.len()
         }
+    }
+
+    /// Вид показа: авто или выбранный из «Вида».
+    pub fn mode(&self) -> ViewerMode {
+        self.mode
     }
 
     /// В просмотре картинка: окно рисует файл, протокол — карточку формата.
@@ -335,6 +465,16 @@ impl Viewer {
         self.lines.join("\n")
     }
 
+    /// Текст файла как он читается: строки через перевод строки и перевод строки в конце, если он был
+    /// (строки в `lines` его не хранят). То, что уходит в буфер и в «Сохранить как…».
+    pub fn plain_text(&self) -> String {
+        let mut text = self.raw_text();
+        if self.trailing_newline && !text.is_empty() {
+            text.push('\n');
+        }
+        text
+    }
+
     fn toggle_raw(&mut self) -> bool {
         if self.markup.is_none() {
             return false;
@@ -383,7 +523,11 @@ impl Viewer {
                 .collect();
         }
         if self.binary {
-            return self.hex_rows(visible);
+            return if self.mode == ViewerMode::Binary {
+                self.binary_rows(visible)
+            } else {
+                self.hex_rows(visible)
+            };
         }
         if self.lines.is_empty() {
             return vec![ViewerRow {
@@ -435,6 +579,39 @@ impl Viewer {
             });
         }
         rows
+    }
+
+    /// «Двоичный (фиксированная длина строки)»: те же окна байт, что у hex, но строка — 64
+    /// печатных знака (`.` на месте непечатных), без смещений и колонок.
+    fn binary_rows(&self, visible: usize) -> Vec<ViewerRow> {
+        let width = BINARY_ROW_BYTES as u64;
+        let offset = (self.window.scroll() as u64) * width;
+        let Some(paged) = self.paged.as_ref() else {
+            return Vec::new();
+        };
+        let bytes = paged
+            .read_bytes(offset, visible * BINARY_ROW_BYTES)
+            .unwrap_or_default();
+        bytes
+            .chunks(BINARY_ROW_BYTES)
+            .map(|chunk| ViewerRow {
+                number: String::new(),
+                text: chunk
+                    .iter()
+                    .map(|byte| {
+                        if (0x20..=0x7E).contains(byte) {
+                            char::from(*byte)
+                        } else if byte.is_ascii_whitespace() {
+                            ' '
+                        } else {
+                            '.'
+                        }
+                    })
+                    .collect(),
+                class: tn_core::highlight::LineClass::Plain,
+                runs: Vec::new(),
+            })
+            .collect()
     }
 
     fn hex_rows(&self, visible: usize) -> Vec<ViewerRow> {
@@ -720,14 +897,23 @@ impl Shell {
                         continue;
                     }
                     let chord = crate::windowmenu::chord_label(&item.chord);
+                    // Отметку переключателя (`✓ ` / два пробела) из шпаргалки убираем: лист
+                    // печатается один раз, а состояние меняется — в нём только клавиши.
+                    let plain = item
+                        .label
+                        .strip_prefix(crate::windowmenu::TOGGLE_ON)
+                        .or_else(|| item.label.strip_prefix(crate::windowmenu::TOGGLE_OFF))
+                        .or_else(|| item.label.strip_prefix(crate::windowmenu::RADIO_ON))
+                        .or_else(|| item.label.strip_prefix(crate::windowmenu::RADIO_OFF))
+                        .unwrap_or(&item.label);
                     let label = if item.missing {
                         format!("- ✗ {}", item.label)
                     } else {
                         match (item.state, chord.is_empty()) {
                             // Состояние: подпись уже с значением.
                             (true, _) => format!("- {}", item.label),
-                            (false, false) => format!("- {} — {chord}", item.label),
-                            (false, true) => format!("- {}", item.label),
+                            (false, false) => format!("- {plain} — {chord}"),
+                            (false, true) => format!("- {plain}"),
                         }
                     };
                     lines.push(label);
@@ -763,7 +949,7 @@ impl Shell {
                     viewer.bytes()
                 ));
             }
-            let per_line = tn_core::preview::HEX_BYTES_PER_ROW as u64;
+            let per_line = dump_row_bytes(viewer.mode()) as u64;
             let line = (offset / per_line) as usize + 1;
             viewer.scroll_to(line, visible);
             return Outcome::Done;
@@ -861,7 +1047,16 @@ impl Shell {
             // буквы в просмотре не печатаются, поиск идёт через диалог.
             "f" => Some(self.viewer_toggle_follow()),
             "ctrl-shift-a" => Some(self.viewer_toggle_ansi()),
-            _ => None,
+            // `F10` — меню этого окна: раскрыть текущий раздел или свернуть (стрелки и `Enter`
+            // обрабатывает слой меню, `press_in_window_menu`).
+            "f10" => Some(self.window_menu_toggle(tn_core::winmenu::WindowKind::Viewer)),
+            // Кодировка по кругу — та же клавиша, что в правке (`Ctrl+E` там делает то же).
+            "ctrl-e" => Some(self.viewer_cycle_encoding()),
+            // Lister: «Переключить файл» — список просмотренных, «Копировать как текст» — в буфер.
+            "f2" => Some(self.viewer_switch_file()),
+            "ctrl-c" => Some(self.viewer_copy_text()),
+            // Режимы «Вид → 1…5»; другие цифры окну не принадлежат.
+            other => ViewerMode::from_key(other).map(|mode| self.viewer_set_mode(mode.id())),
         }
     }
 
@@ -895,48 +1090,64 @@ impl Shell {
             // ответит ошибкой, а кэш не должен врать про «тот же файл».
             Err(_) => tn_core::preview::PreviewKey::of(path, 0, None),
         };
-        let data = match self.preview_cache.get(&key) {
+        // Вид показа держится, пока открыт тот же файл (`F5`, смена режима, возврат из справки);
+        // новый файл открывается в авто — как в Lister, где режим не переносится на соседа.
+        let mode = self
+            .viewer
+            .as_ref()
+            .filter(|viewer| viewer.builtin().is_none() && viewer.path() == path)
+            .map_or(ViewerMode::Auto, |viewer| viewer.mode());
+        // Выбранная кодировка и выбранный вид — не свойства файла: в кэш их не кладём и из кэша
+        // не берём, иначе авто-показ взял бы чужую кодировку, а выбор — авто-данные.
+        let plain = self.viewer_encoding.is_none() && mode == ViewerMode::Auto;
+        let cached = plain
+            .then(|| self.preview_cache.get(&key))
+            .flatten();
+        let data = match cached {
             Some(data) => data,
-            None => match self.load_view_data(path) {
+            None => match self.load_view_data(path, mode) {
                 Ok(data) => {
-                    self.preview_cache.put(key, data.clone());
+                    if plain {
+                        self.preview_cache.put(key, data.clone());
+                    }
                     data
                 }
                 Err(outcome) => return outcome,
             },
         };
         self.viewer = Some(data.into_viewer(path));
+        // История просмотренных — для «Переключить файл»: последний открытый первым.
+        self.view_history.retain(|seen| seen != path);
+        self.view_history.insert(0, path.to_path_buf());
+        self.view_history.truncate(VIEW_HISTORY_LIMIT);
         Outcome::Done
     }
 
     /// Прочитать файл для просмотра. Это единственное место, где `F3` трогает диск.
-    fn load_view_data(&mut self, path: &Path) -> Result<ViewerData, Outcome> {
-        // Картинка узнаётся по сигнатуре до чтения текста: иначе PNG открывался
-        // бы hex-дампом, хотя это картинка (`fm-fs/src/preview.rs`, перенос).
-        if let Some(image) = tn_fs::image_info(path) {
-            let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
-            let mut lines = vec![format!("{} — {}", image.label(), path.display())];
-            lines.push(String::new());
-            lines.push("Картинка: окно рисует файл целиком, вписанным в окно.".to_string());
-            lines.push("Здесь — формат, размеры и размер файла; в текстовом".to_string());
-            lines.push("протоколе самой картинки нет.".to_string());
-            lines.push(format!("файл: {size} Б"));
-            let classes = vec![tn_core::highlight::LineClass::default(); lines.len()];
-            return Ok(ViewerData {
-                lines,
-                classes,
-                markup: None,
-                bytes: size,
-                encoding: tn_fs::TextEncoding::Utf8,
-                line_ending: tn_fs::LineEnding::Lf,
-                truncated: false,
-                binary: true,
-                image: Some(image),
-                stamp: tn_fs::file_stamp(path).ok(),
-                has_ansi: false,
-            });
+    fn load_view_data(&mut self, path: &Path, mode: ViewerMode) -> Result<ViewerData, Outcome> {
+        let html = mode == ViewerMode::Html;
+        // Картинка узнаётся по сигнатуре до чтения текста: иначе PNG открывался бы hex-дампом,
+        // хотя это картинка (`fm-fs/src/preview.rs`, перенос). В авто и по выбору
+        // («Графика»); в тексте, hex и «двоичном» картинка читается как любые байты. «Графика» на
+        // не-картинке — честный отказ, а не пустое окно.
+        if mode != ViewerMode::Text && mode != ViewerMode::Hex && mode != ViewerMode::Binary {
+            match tn_fs::image_info(path) {
+                Some(image) => return Ok(Self::image_data(path, image, mode)),
+                None if mode == ViewerMode::Image => {
+                    return Err(Outcome::Error(format!("not-an-image: {}", path.display())));
+                }
+                None => {}
+            }
         }
-        match tn_fs::read_text_file(path, VIEW_LIMIT) {
+        if mode == ViewerMode::Hex || mode == ViewerMode::Binary {
+            return Ok(Self::binary_data(path, mode));
+        }
+        let read = match mode {
+            // «Только текст»: двоичный файл читается как текст, NUL выбрасывается.
+            ViewerMode::Text => tn_fs::read_text_file_forced(path, VIEW_LIMIT, self.viewer_encoding),
+            _ => tn_fs::read_text_file_as(path, VIEW_LIMIT, self.viewer_encoding),
+        };
+        match read {
             Ok(file) => {
                 let diff = file
                     .text
@@ -947,22 +1158,29 @@ impl Shell {
                     || path
                         .extension()
                         .map(|ext| matches!(ext.to_string_lossy().as_ref(), "diff" | "patch"))
-                        .unwrap_or(false);
+                        .unwrap_or(false)
+                    && !html;
                 let mut lines: Vec<String> = file.text.split('\n').map(str::to_string).collect();
                 // «a\n» в просмотре — одна строка: последний пустой кусок это
                 // перевод строки в конце файла, а не отдельная строка.
                 if lines.last().is_some_and(String::is_empty) && lines.len() > 1 {
                     lines.pop();
                 }
+                // «HTML (без показа тегов)»: теги сняты, мнемоники развёрнуты — дальше это
+                // обычный текст, без разметки Markdown и без раскраски логов.
+                if html {
+                    lines = tn_core::html::to_text(&file.text);
+                }
                 // `.md` разбирается как разметка (`tn_core::markdown`, перенос из
                 // первой версии): заголовки, цитаты и код получают свой тон,
                 // а показ идёт по `render` — маркеры скрыты.
-                let markup = is_markdown(path).then(|| tn_core::markdown::parse(&lines));
+                let markup = (!html && is_markdown(path)).then(|| tn_core::markdown::parse(&lines));
                 let classes = match markup.as_ref() {
                     Some(markup) => markup
                         .iter()
                         .map(|line| tn_core::markdown::line_class(&line.kind))
                         .collect(),
+                    None if html => vec![tn_core::highlight::LineClass::default(); lines.len()],
                     None => lines
                         .iter()
                         .map(|line| tn_core::highlight::classify(line, diff))
@@ -983,29 +1201,287 @@ impl Shell {
                     image: None,
                     stamp: Some(file.stamp),
                     has_ansi,
+                    mode,
+                    trailing_newline: file.text.ends_with('\n'),
                 })
             }
-            // Двоичный файл — не отказ, а другой вид: hex-дамп, как в первой версии.
-            Err(tn_fs::FsError::NotText { path }) => {
-                let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
-                let stamp = tn_fs::file_stamp(&path).ok();
-                Ok(ViewerData {
-                    lines: Vec::new(),
-                    classes: Vec::new(),
-                    markup: None,
-                    bytes: size,
-                    encoding: tn_fs::TextEncoding::Utf8,
-                    line_ending: tn_fs::LineEnding::Lf,
-                    truncated: false,
-                    binary: true,
-                    image: None,
-                    stamp,
-                    has_ansi: false,
-                })
-            }
+            // Двоичный файл — не отказ, а другой вид: hex-дамп, как в первой версии (в «Только
+            // текст» сюда не попадают: forced-чтение двоичным не считает).
+            Err(tn_fs::FsError::NotText { path }) => Ok(Self::binary_data(&path, mode)),
             Err(error) => {
                 self.stats.errors += 1;
                 Err(Outcome::Error(error.wire()))
+            }
+        }
+    }
+
+    /// Карточка картинки: формат, размеры, размер файла — сама картинка рисуется окном.
+    fn image_data(path: &Path, image: tn_fs::ImageInfo, mode: ViewerMode) -> ViewerData {
+        let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+        let mut lines = vec![format!("{} — {}", image.label(), path.display())];
+        lines.push(String::new());
+        lines.push("Картинка: окно рисует файл целиком, вписанным в окно.".to_string());
+        lines.push("Здесь — формат, размеры и размер файла; в текстовом".to_string());
+        lines.push("протоколе самой картинки нет.".to_string());
+        lines.push(format!("файл: {size} Б"));
+        ViewerData {
+            classes: vec![tn_core::highlight::LineClass::default(); lines.len()],
+            lines,
+            markup: None,
+            bytes: size,
+            encoding: tn_fs::TextEncoding::Utf8,
+            line_ending: tn_fs::LineEnding::Lf,
+            truncated: false,
+            binary: true,
+            image: Some(image),
+            stamp: tn_fs::file_stamp(path).ok(),
+            has_ansi: false,
+            mode,
+            trailing_newline: false,
+        }
+    }
+
+    /// Двоичные данные для hex-дампа и «двоичного» вида: строки читаются окнами байт (`PagedFile`),
+    /// поэтому здесь только размер и метка.
+    fn binary_data(path: &Path, mode: ViewerMode) -> ViewerData {
+        let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+        ViewerData {
+            lines: Vec::new(),
+            classes: Vec::new(),
+            markup: None,
+            bytes: size,
+            encoding: tn_fs::TextEncoding::Utf8,
+            line_ending: tn_fs::LineEnding::Lf,
+            truncated: false,
+            binary: true,
+            image: None,
+            stamp: tn_fs::file_stamp(path).ok(),
+            has_ansi: false,
+            mode,
+            trailing_newline: false,
+        }
+    }
+
+    /// Кодировка просмотра, выбранная человеком: `None` — автоопределение.
+    pub fn viewer_chosen_encoding(&self) -> Option<tn_fs::TextEncoding> {
+        self.viewer_encoding
+    }
+
+    /// Выбрать кодировку просмотра: `auto` — определять заново при каждом чтении, иначе — данная,
+    /// пока человек не выберет другую (как кодовая страница в Lister: держится и для соседних
+    /// файлов, и для `F5`). Открытый файл перечитывается сразу — той же дверью, что `F5`, поэтому
+    /// место и поиск сохраняются. Справка кодировки не имеет — честный отказ, как у follow.
+    pub fn viewer_set_encoding(&mut self, name: &str) -> Outcome {
+        let Some(encoding) = parse_encoding_choice(name) else {
+            return Outcome::Error(format!("unknown-encoding: {name}"));
+        };
+        if let Some(viewer) = self.viewer.as_ref()
+            && viewer.builtin().is_some()
+        {
+            return Outcome::Error("help-not-a-file".to_string());
+        }
+        self.viewer_encoding = encoding;
+        if self.viewer.is_some() {
+            return self.viewer_reload();
+        }
+        Outcome::Done
+    }
+
+    /// Следующая кодировка по кругу (`Ctrl+E`, как в правке): после последнего декодера — снова
+    /// авто, чтобы `●` вернулся на «Настроенная для текущего шрифта».
+    pub fn viewer_cycle_encoding(&mut self) -> Outcome {
+        let Some(viewer) = self.viewer.as_ref() else {
+            return Outcome::Error("no-viewer".to_string());
+        };
+        if viewer.builtin().is_some() {
+            return Outcome::Error("help-not-a-file".to_string());
+        }
+        let all = tn_fs::TextEncoding::ALL;
+        let next = match self.viewer_encoding {
+            None => all[0],
+            Some(current) => all
+                .iter()
+                .position(|encoding| *encoding == current)
+                .and_then(|index| all.get(index + 1))
+                .copied()
+                .unwrap_or(tn_fs::TextEncoding::Utf8),
+        };
+        // После последней страницы — авто: `viewer_encoding` сбрасывается, а не идёт по кругу.
+        let last = self
+            .viewer_encoding
+            .is_some_and(|current| Some(current) == all.last().copied());
+        if last {
+            return self.viewer_set_encoding("auto");
+        }
+        self.viewer_set_encoding(next.label())
+    }
+
+    /// Вид показа: `auto`, `text`, `binary`, `hex`, `image`, `html` («Вид → 1…5»). Открытый файл
+    /// перечитывается тем же путём, что `F5` (место и поиск сохраняются); «Графика» на не-картинке
+    /// и любой режим у справки — честный отказ. Режим держится, пока открыт тот же файл.
+    pub fn viewer_set_mode(&mut self, name: &str) -> Outcome {
+        let Some(mode) = ViewerMode::parse(name) else {
+            return Outcome::Error(format!("unknown-mode: {name}"));
+        };
+        let Some(viewer) = self.viewer.as_ref() else {
+            return Outcome::Error("no-viewer".to_string());
+        };
+        if viewer.builtin().is_some() {
+            return Outcome::Error("help-not-a-file".to_string());
+        }
+        if mode == ViewerMode::Image && tn_fs::image_info(viewer.path()).is_none() {
+            return Outcome::Error(format!("not-an-image: {}", viewer.path().display()));
+        }
+        let previous = viewer.mode;
+        if previous == mode {
+            return Outcome::Done;
+        }
+        if let Some(viewer) = self.viewer.as_mut() {
+            viewer.mode = mode;
+        }
+        let outcome = self.viewer_reload();
+        if !matches!(outcome, Outcome::Done) {
+            // Перечитать не вышло — окно осталось с прежним содержимым, и режим его честно называет.
+            if let Some(viewer) = self.viewer.as_mut() {
+                viewer.mode = previous;
+            }
+        }
+        outcome
+    }
+
+    /// Вид показа, который знает `state` и меню.
+    pub fn viewer_mode(&self) -> ViewerMode {
+        self.viewer.as_ref().map_or(ViewerMode::Auto, |viewer| viewer.mode)
+    }
+
+    /// «Копировать как текст» (`Ctrl+C` в просмотре): показанный текст — в системный буфер.
+    /// Текст — целиком, как прочитан (до предела просмотра); hex и «двоичный» — видимые строки
+    /// дампа (весь дамп большого файла в буфер не кладём); картинка и справка — их карточка.
+    pub fn viewer_copy_text(&mut self) -> Outcome {
+        let Some(viewer) = self.viewer.as_ref() else {
+            return Outcome::Error("no-viewer".to_string());
+        };
+        let text = if viewer.binary() && viewer.image.is_none() {
+            let visible = self.viewer_rows_count();
+            viewer
+                .rows(visible)
+                .iter()
+                .map(|row| row.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            viewer.plain_text()
+        };
+        if text.is_empty() {
+            return Outcome::Error("nothing-to-copy".to_string());
+        }
+        self.system_write("viewer-copy", 1, text)
+    }
+
+    /// «Переключить файл» (`F2`): список просмотренных файлов, последний — первым. Выбор —
+    /// та же дверь, что `F3` по пути; у списка курсор стоит на текущем файле.
+    pub fn viewer_switch_file(&mut self) -> Outcome {
+        if self.viewer.is_none() {
+            return Outcome::Error("no-viewer".to_string());
+        }
+        let current = self.viewer.as_ref().map(|viewer| viewer.path());
+        let items: Vec<String> = self
+            .view_history
+            .iter()
+            .map(|path| {
+                if current == Some(path.as_path()) {
+                    format!("● {}", path.display())
+                } else {
+                    path.display().to_string()
+                }
+            })
+            .collect();
+        if items.is_empty() {
+            return Outcome::Error("no-viewed-files".to_string());
+        }
+        self.pending_pick = Some(PickAction::ViewFile);
+        self.dialog_open(Dialog::pick("Переключить файл", items, None))
+    }
+
+    /// «Другая кодировка» — список всех декодеров и авто, текущий помечен.
+    pub fn open_encoding_list(&mut self) -> Outcome {
+        if self.viewer.is_none() {
+            return Outcome::Error("no-viewer".to_string());
+        }
+        let current = self.viewer_chosen_encoding();
+        let mut items: Vec<String> = tn_fs::TextEncoding::ALL
+            .iter()
+            .map(|encoding| encoding.label().to_string())
+            .collect();
+        items.push("auto — настроенная для текущего шрифта".to_string());
+        let items: Vec<String> = items
+            .into_iter()
+            .map(|item| {
+                let name = item.split(" — ").next().unwrap_or(&item).to_string();
+                match current {
+                    Some(encoding) if encoding.label() == name => format!("● {item}"),
+                    None if name == "auto" => format!("● {item}"),
+                    _ => item,
+                }
+            })
+            .collect();
+        self.pending_pick = Some(PickAction::ViewerEncoding);
+        self.dialog_open(Dialog::pick("Кодировка", items, None))
+    }
+
+    /// «Сохранить как…» — диалог с путём нового файла, открытым с текущим пути.
+    pub fn open_save_view_as(&mut self) -> Outcome {
+        let Some(viewer) = self.viewer.as_ref() else {
+            return Outcome::Error("no-viewer".to_string());
+        };
+        if viewer.builtin().is_some() {
+            return Outcome::Error("help-not-a-file".to_string());
+        }
+        self.dialog_open(Dialog::save_view_as(viewer.path()))
+    }
+
+    /// Записать показанное под новым именем: текст (в том числе HTML без тегов) — в кодировке и
+    /// с концами строк файла; hex, «двоичный» и картинка — байты файла как есть. Существующий файл
+    /// не затирается (`already-exists`), запись — тем же путём, что сохранение правки.
+    pub fn viewer_save_as(&mut self, target: &Path) -> Outcome {
+        let Some(viewer) = self.viewer.as_ref() else {
+            return Outcome::Error("no-viewer".to_string());
+        };
+        if viewer.builtin().is_some() {
+            return Outcome::Error("help-not-a-file".to_string());
+        }
+        if target.as_os_str().is_empty() {
+            return Outcome::Error("bad-path: empty".to_string());
+        }
+        if target.exists() {
+            return Outcome::Error(
+                tn_fs::FsError::AlreadyExists {
+                    path: target.to_path_buf(),
+                }
+                .wire(),
+            );
+        }
+        let source = viewer.path().to_path_buf();
+        let result = if viewer.binary() {
+            tn_fs::copy_file_as(&source, target).map(|_| ())
+        } else {
+            tn_fs::write_text_file(
+                target,
+                &viewer.plain_text(),
+                viewer.encoding(),
+                viewer.line_ending(),
+            )
+            .map(|_| ())
+        };
+        match result {
+            Ok(()) => {
+                // Каталог под окном мог смениться — панели перечитываются, как после любой записи.
+                self.refresh_both();
+                Outcome::Done
+            }
+            Err(error) => {
+                self.stats.errors += 1;
+                Outcome::Error(error.wire())
             }
         }
     }
@@ -1038,8 +1514,14 @@ impl Shell {
             human_size(viewer.bytes),
             viewer.encoding().label()
         );
-        if viewer.binary() {
-            title.push_str(" · hex");
+        if viewer.binary() && viewer.image.is_none() {
+            // Авто называет hex; выбранный из «Вида» — себя («двоичный» — строки по 64 знака).
+            title.push_str(" · ");
+            title.push_str(if viewer.mode() == ViewerMode::Auto {
+                "hex"
+            } else {
+                viewer.mode().label()
+            });
         }
         if !viewer.binary() && viewer.line_ending() == tn_fs::LineEnding::Crlf {
             title.push_str(" · CRLF");
@@ -1385,6 +1867,7 @@ impl Shell {
         self.help_back = None;
         self.viewer = None;
         self.set_viewer_rows(None);
+        let _ = self.window_menu_close(tn_core::winmenu::WindowKind::Viewer);
         Outcome::Done
     }
 
@@ -1419,12 +1902,26 @@ impl Shell {
                 viewer.stats_label()
             )
         } else {
-            format!(
-                "-- строка {} из {} · {} · Esc закрыть",
+            // Сведения о файле — те же, что в заголовке окна: размер, кодировка, вид.
+            let mut facts = format!(
+                "-- строка {} из {} · {} · {}",
                 viewer.scroll() + 1,
                 viewer.line_count().max(1),
-                viewer.stats().short()
-            )
+                human_size(viewer.bytes()),
+                viewer.encoding().label()
+            );
+            if let Some(image) = viewer.image_info() {
+                facts.push_str(&format!(" · {}", image.label()));
+            } else if viewer.binary() {
+                facts.push_str(&format!(" · {}", viewer.mode().label()));
+            } else if viewer.has_markup() && !viewer.raw() {
+                facts.push_str(" · разметка");
+            }
+            if !viewer.binary() && viewer.line_ending() == tn_fs::LineEnding::Crlf {
+                facts.push_str(" · CRLF");
+            }
+            facts.push_str(&format!(" · {} · Esc закрыть", viewer.stats().short()));
+            facts
         };
         self.render_screen(TextScreen {
             title: self.viewer_title(),
@@ -2291,6 +2788,524 @@ mod tests {
             shell.window_menu_choose(WindowKind::Viewer, "features", 0),
             Outcome::Error("menu-missing: Сплит: исходник и разметка".to_string())
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Кодировка просмотра по выбору: байты `E9 E8` читаются выбранной страницей, а не той, что
+    /// назвал автоопределитель; выбор держится для соседнего файла и снимается словом `auto`.
+    #[test]
+    fn a_chosen_encoding_redecodes_the_open_file_and_sticks_until_auto() {
+        let dir = work_dir("viewer-encoding");
+        std::fs::write(dir.join("a.txt"), [0xE9, 0xE8, b'\n']).expect("файл");
+        std::fs::write(dir.join("b.txt"), [0xE9, 0xE8, b'\n']).expect("файл");
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+        shell.settle_scans();
+        assert!(matches!(
+            shell.open_view_path(&dir.join("a.txt")),
+            Outcome::Done
+        ));
+        let auto_text = shell.render_viewer();
+        assert_eq!(shell.viewer_chosen_encoding(), None, "до выбора — авто");
+
+        assert_eq!(shell.viewer_set_encoding("Windows-1251"), Outcome::Done);
+        assert_eq!(
+            shell.viewer().map(|viewer| viewer.encoding()),
+            Some(tn_fs::TextEncoding::Windows1251)
+        );
+        let shown = shell.render_viewer();
+        assert!(shown.contains("йи"), "декодировано 1251: {shown}");
+        assert_eq!(shell.viewer_chosen_encoding(), Some(tn_fs::TextEncoding::Windows1251));
+
+        // Соседний файл читается той же страницей — как кодовая страница в Lister.
+        assert_eq!(shell.viewer_step_file(1), Outcome::Done);
+        assert_eq!(
+            shell.viewer().map(|viewer| viewer.encoding()),
+            Some(tn_fs::TextEncoding::Windows1251)
+        );
+        // Имя без дефисов и регистра понимается; `auto` возвращает определитель.
+        assert_eq!(shell.viewer_set_encoding("windows1252"), Outcome::Done);
+        let shown = shell.render_viewer();
+        assert!(shown.contains("éè"), "декодировано 1252: {shown}");
+        assert_eq!(shell.viewer_set_encoding("auto"), Outcome::Done);
+        assert_eq!(shell.viewer_chosen_encoding(), None);
+        // Кэш не подсовывает выбранную кодировку под авто: текст снова такой, как при первом показе.
+        assert_eq!(shell.viewer_step_file(-1), Outcome::Done, "обратно к первому файлу");
+        assert_eq!(shell.render_viewer(), auto_text);
+
+        assert_eq!(
+            shell.viewer_set_encoding("nonsense"),
+            Outcome::Error("unknown-encoding: nonsense".to_string())
+        );
+        // У справки кодировки нет — отказ, как у follow.
+        assert_eq!(
+            shell.open_sheet(tn_core::help::Sheet::Markdown),
+            Outcome::Done
+        );
+        assert_eq!(
+            shell.viewer_set_encoding("KOI8-R"),
+            Outcome::Error("help-not-a-file".to_string())
+        );
+        assert_eq!(shell.viewer_chosen_encoding(), None, "отказ ничего не меняет");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Меню «Кодировка»: пункт страницы выбирает её, `●` стоит ровно на одном пункте, и у каждого
+    /// декодера `tn-fs` есть свой пункт — новый декодер без пункта тест заметит.
+    #[test]
+    fn the_encoding_menu_covers_every_decoder_and_marks_the_chosen_one() {
+        use tn_core::winmenu::{WindowEntry, WindowKind};
+        for encoding in tn_fs::TextEncoding::ALL {
+            if encoding == tn_fs::TextEncoding::Utf8Bom {
+                continue;
+            }
+            let id = format!("encoding {}", encoding.label());
+            assert!(
+                tn_core::winmenu::menus(WindowKind::Viewer)
+                    .iter()
+                    .any(|menu| menu.entries.iter().any(|entry| matches!(
+                        entry,
+                        WindowEntry::Radio { id: found, .. } if *found == id
+                    ))),
+                "у {} нет пункта меню",
+                encoding.label()
+            );
+        }
+        let dir = work_dir("viewer-encoding-menu");
+        std::fs::write(dir.join("a.txt"), [0xE9, 0xE8, b'\n']).expect("файл");
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+        shell.settle_scans();
+        assert!(matches!(
+            shell.open_view_path(&dir.join("a.txt")),
+            Outcome::Done
+        ));
+        let index = |label: &str| {
+            tn_core::winmenu::menus(WindowKind::Viewer)
+                .iter()
+                .find(|menu| menu.id == "encoding")
+                .and_then(|menu| {
+                    menu.entries.iter().position(|entry| matches!(
+                        entry,
+                        WindowEntry::Radio { label: text, .. } if *text == label
+                    ))
+                })
+                .unwrap_or_else(|| panic!("в «Кодировке» нет пункта «{label}»"))
+        };
+        let marks = |shell: &Shell| {
+            let menu = shell
+                .window_menus(WindowKind::Viewer)
+                .into_iter()
+                .find(|menu| menu.id == "encoding")
+                .expect("раздел «Кодировка»");
+            let marked: Vec<String> = menu
+                .items
+                .iter()
+                .filter(|item| item.label.starts_with(crate::windowmenu::RADIO_ON))
+                .map(|item| item.label.clone())
+                .collect();
+            marked
+        };
+        // Пока выбора не было — `●` у авто, и только один.
+        assert_eq!(
+            marks(&shell),
+            vec![format!("{}Настроенная для текущего шрифта", crate::windowmenu::RADIO_ON)]
+        );
+        assert_eq!(
+            shell.window_menu_choose(WindowKind::Viewer, "encoding", index("Кириллица Windows")),
+            Outcome::Done
+        );
+        assert_eq!(
+            shell.viewer().map(|viewer| viewer.encoding()),
+            Some(tn_fs::TextEncoding::Windows1251)
+        );
+        assert_eq!(
+            marks(&shell),
+            vec![format!("{}Кириллица Windows", crate::windowmenu::RADIO_ON)]
+        );
+        // `✗`-страница не нажимается, кодировка на месте.
+        let greek = tn_core::winmenu::menus(WindowKind::Viewer)
+            .iter()
+            .find(|menu| menu.id == "encoding")
+            .and_then(|menu| {
+                menu.entries.iter().position(|entry| matches!(
+                    entry,
+                    WindowEntry::Missing { label, .. } if *label == "Греческая"
+                ))
+            })
+            .expect("✗ Греческая");
+        assert_eq!(
+            shell.window_menu_choose(WindowKind::Viewer, "encoding", greek),
+            Outcome::Error("menu-missing: Греческая".to_string())
+        );
+        assert_eq!(
+            shell.viewer().map(|viewer| viewer.encoding()),
+            Some(tn_fs::TextEncoding::Windows1251)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Режимы «Вид → 1…5»: hex и «двоичный» — для любого файла, «Только текст» читает двоичный,
+    /// HTML снимает теги, «Графика» на не-картинке отказывает; `F5` режим держит, новый файл — авто.
+    #[test]
+    fn viewer_modes_follow_the_lister_digits_and_reset_for_a_new_file() {
+        use tn_core::winmenu::{WindowEntry, WindowKind};
+        let dir = work_dir("viewer-modes");
+        std::fs::write(dir.join("a-note.txt"), "plain text line\n").expect("файл");
+        std::fs::write(dir.join("b-bin.dat"), b"\x89PNG\r\n\x1a\n\x00\x01\x02").expect("файл");
+        std::fs::write(
+            dir.join("c-page.html"),
+            "<html><body><h1>Привет &amp; мир</h1><p>Первый<br>второй</p></body></html>\n",
+        )
+        .expect("файл");
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+        shell.settle_scans();
+        assert_eq!(shell.viewer_mode(), ViewerMode::Auto, "без окна — авто");
+        assert!(matches!(
+            shell.open_view_path(&dir.join("a-note.txt")),
+            Outcome::Done
+        ));
+        assert_eq!(shell.viewer_mode(), ViewerMode::Auto);
+
+        // `3` — hex-дамп текстового файла: смещение и байты, как у двоичного.
+        assert_eq!(shell.press("3"), Outcome::Done);
+        assert_eq!(shell.viewer_mode(), ViewerMode::Hex);
+        let shown = shell.render_viewer();
+        assert!(shown.contains("00000000  70 6C 61 69 6E"), "hex текстового: {shown}");
+        // `2` — строки по 64 знака без смещений; перевод строки показан пробелом.
+        assert_eq!(shell.press("2"), Outcome::Done);
+        assert_eq!(shell.viewer_mode(), ViewerMode::Binary);
+        let shown = shell.render_viewer();
+        assert!(
+            shown.contains("plain text line ") && !shown.contains("00000000"),
+            "двоичный вид: {shown}"
+        );
+        assert_eq!(shell.viewer_goto("0x8"), Outcome::Done, "смещение в пределах файла");
+        // `4` на тексте — отказ, режим на месте; неизвестное имя — отказ.
+        assert_eq!(
+            shell.press("4"),
+            Outcome::Error(format!("not-an-image: {}", dir.join("a-note.txt").display()))
+        );
+        assert_eq!(shell.viewer_mode(), ViewerMode::Binary);
+        assert_eq!(
+            shell.viewer_set_mode("nonsense"),
+            Outcome::Error("unknown-mode: nonsense".to_string())
+        );
+        // `F5` держит режим; меню «Вид» жмёт ту же дверь и ставит `●`.
+        assert_eq!(shell.viewer_reload(), Outcome::Done);
+        assert_eq!(shell.viewer_mode(), ViewerMode::Binary);
+        let hex_index = tn_core::winmenu::menus(WindowKind::Viewer)
+            .iter()
+            .find(|menu| menu.id == "view")
+            .and_then(|menu| {
+                menu.entries.iter().position(|entry| matches!(
+                    entry,
+                    WindowEntry::Radio { label, .. } if *label == "Шестнадцатеричный"
+                ))
+            })
+            .expect("пункт «Шестнадцатеричный»");
+        assert_eq!(
+            shell.window_menu_choose(WindowKind::Viewer, "view", hex_index),
+            Outcome::Done
+        );
+        assert_eq!(shell.viewer_mode(), ViewerMode::Hex);
+        let marked = |shell: &Shell, section: &str| -> Vec<String> {
+            shell
+                .window_menus(WindowKind::Viewer)
+                .into_iter()
+                .find(|menu| menu.id == section)
+                .expect("раздел")
+                .items
+                .iter()
+                .filter(|item| item.label.starts_with(crate::windowmenu::RADIO_ON))
+                .map(|item| item.label.clone())
+                .collect()
+        };
+        assert_eq!(
+            marked(&shell, "view"),
+            vec![format!("{}Шестнадцатеричный", crate::windowmenu::RADIO_ON)]
+        );
+        assert!(marked(&shell, "own").is_empty(), "авто не выбрано");
+
+        // Соседний файл открывается в авто: у двоичного это hex, `1` читает его как текст.
+        assert_eq!(shell.viewer_step_file(1), Outcome::Done);
+        assert_eq!(
+            shell.viewer().map(|viewer| viewer.path().to_path_buf()),
+            Some(dir.join("b-bin.dat"))
+        );
+        assert_eq!(shell.viewer_mode(), ViewerMode::Auto);
+        assert!(shell.viewer().is_some_and(|viewer| viewer.binary()));
+        assert_eq!(shell.press("1"), Outcome::Done);
+        assert_eq!(shell.viewer_mode(), ViewerMode::Text);
+        assert!(!shell.viewer().is_some_and(|viewer| viewer.binary()));
+        let shown = shell.render_viewer();
+        assert!(shown.contains("PNG"), "текст двоичного: {shown}");
+
+        // `5` — HTML без тегов и мнемоник.
+        assert_eq!(shell.viewer_step_file(1), Outcome::Done);
+        assert_eq!(shell.press("5"), Outcome::Done);
+        assert_eq!(shell.viewer_mode(), ViewerMode::Html);
+        let shown = shell.render_viewer();
+        assert!(shown.contains("Привет & мир"), "мнемоника развёрнута: {shown}");
+        assert!(!shown.contains("<h1>") && !shown.contains("<br>"), "теги сняты: {shown}");
+        assert!(shown.contains("второй"), "строка после <br>: {shown}");
+        assert_eq!(shell.viewer().map(|viewer| viewer.line_count()), Some(3));
+        // Авто снова: теги на месте, `●` в «Нашем» на «Режим: авто».
+        assert_eq!(shell.viewer_set_mode("auto"), Outcome::Done);
+        assert_eq!(shell.viewer_mode(), ViewerMode::Auto);
+        assert!(shell.render_viewer().contains("<h1>"));
+        assert_eq!(
+            marked(&shell, "own"),
+            vec![format!("{}Режим: авто", crate::windowmenu::RADIO_ON)]
+        );
+        // У справки режима нет — как у кодировки и follow.
+        assert_eq!(
+            shell.open_sheet(tn_core::help::Sheet::Markdown),
+            Outcome::Done
+        );
+        assert_eq!(
+            shell.viewer_set_mode("hex"),
+            Outcome::Error("help-not-a-file".to_string())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `Ctrl+E` — кодировка по кругу до авто; `Ctrl+C` — текст в буфер; `F2` — список
+    /// просмотренных; «Сохранить как…» — диалог пути, запись без затирания.
+    #[test]
+    fn viewer_keys_copy_switch_files_and_save_as() {
+        let dir = work_dir("viewer-keys");
+        std::fs::write(dir.join("a.txt"), "one\n").expect("файл");
+        std::fs::write(dir.join("b.html"), "<p>two</p>\n").expect("файл");
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default())
+            .expect("оболочка")
+            .with_clipboard(Box::new(tn_core::clipboard::MemoryClipboard::new()));
+        shell.settle_scans();
+        assert!(matches!(
+            shell.open_view_path(&dir.join("a.txt")),
+            Outcome::Done
+        ));
+        assert_eq!(shell.viewer_chosen_encoding(), None);
+        assert_eq!(shell.press("ctrl-e"), Outcome::Done);
+        assert_eq!(
+            shell.viewer_chosen_encoding(),
+            Some(tn_fs::TextEncoding::ALL[0]),
+            "первое нажатие — первая страница"
+        );
+        for _ in 0..tn_fs::TextEncoding::ALL.len() {
+            assert_eq!(shell.press("ctrl-e"), Outcome::Done);
+        }
+        assert_eq!(shell.viewer_chosen_encoding(), None, "по кругу — снова авто");
+
+        // Копия как текст: файл как он есть, с переводом строки в конце.
+        assert_eq!(shell.press("ctrl-c"), Outcome::Done);
+        assert_eq!(shell.last_clipboard(), Some("one\n"));
+        // `F2` — список просмотренных: текущий помечен, второй — на месте.
+        assert!(matches!(
+            shell.open_view_path(&dir.join("b.html")),
+            Outcome::Done
+        ));
+        assert_eq!(
+            shell.press("f2"),
+            Outcome::Question("Переключить файл".to_string())
+        );
+        let items = shell
+            .dialog()
+            .map(|dialog| dialog.pick_items().to_vec())
+            .unwrap_or_default();
+        assert_eq!(items.len(), 2, "в истории два файла: {items:?}");
+        assert!(items[0].starts_with("● ") && items[0].ends_with("b.html"));
+        assert_eq!(shell.dialog_pick_to(1), Outcome::Done);
+        assert_eq!(shell.dialog_accept(), Outcome::Done);
+        assert!(shell.dialog().is_none());
+        assert_eq!(
+            shell.viewer().map(|viewer| viewer.path().to_path_buf()),
+            Some(dir.join("a.txt"))
+        );
+
+        // «Сохранить как…»: HTML без тегов пишется текстом, существующее не затирается.
+        assert!(matches!(
+            shell.open_view_path(&dir.join("b.html")),
+            Outcome::Done
+        ));
+        assert_eq!(shell.viewer_set_mode("html"), Outcome::Done);
+        assert_eq!(
+            shell.open_save_view_as(),
+            Outcome::Question("Сохранить как".to_string())
+        );
+        let (text, selection) = shell
+            .dialog()
+            .map(|dialog| (dialog.text.clone(), dialog.selection()))
+            .expect("диалог пути");
+        assert!(text.ends_with("b.html"));
+        assert_eq!(
+            selection,
+            Some((text.len() - "b.html".len(), text.len())),
+            "выделено имя"
+        );
+        assert_eq!(shell.dialog_cancel(), Outcome::Done);
+        let target = dir.join("saved.txt");
+        assert_eq!(shell.viewer_save_as(&target), Outcome::Done);
+        assert_eq!(std::fs::read_to_string(&target).expect("записано"), "two\n");
+        assert!(matches!(
+            shell.viewer_save_as(&target),
+            Outcome::Error(code) if code.starts_with("already-exists")
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("не затёрто"),
+            "two\n"
+        );
+        assert_eq!(shell.viewer_save_as(Path::new("")), Outcome::Error("bad-path: empty".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Меню окна — как меню панелей: `F10` раскрывает, стрелки ходят по выбираемым строкам
+    /// (мимо `✗`, разделителей и подписей), `Enter` жмёт и сворачивает, `Esc`/`F10` сворачивают
+    /// без действия; `←`/`→` переводят на соседний раздел. Строки — `MenuLine` того же компонента.
+    #[test]
+    fn the_window_menu_opens_by_f10_walks_by_arrows_and_runs_by_enter() {
+        use tn_core::winmenu::WindowKind;
+        let dir = work_dir("viewer-menu-keys");
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(dir.join(name), format!("{name}\n")).expect("файл");
+        }
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+        shell.settle_scans();
+        assert!(matches!(
+            shell.open_view_path(&dir.join("a.txt")),
+            Outcome::Done
+        ));
+        assert!(!shell.window_menu_is_open(WindowKind::Viewer), "окно открылось — меню скрыто");
+        assert_eq!(
+            shell.press("down"),
+            Outcome::Done,
+            "стрелка при скрытом меню — прокрутка окна, не меню"
+        );
+        assert_eq!(shell.press("f10"), Outcome::Done);
+        assert!(shell.window_menu_is_open(WindowKind::Viewer));
+        assert_eq!(shell.window_menu_item(WindowKind::Viewer), None);
+        // «Файл»: 0 — `✗ Открыть…`, 1 — «Сохранить как…», 2 — «Следующий файл».
+        assert_eq!(shell.press("down"), Outcome::Done);
+        assert_eq!(shell.window_menu_item(WindowKind::Viewer), Some(1), "мимо `✗`");
+        assert_eq!(shell.press("down"), Outcome::Done);
+        assert_eq!(shell.window_menu_item(WindowKind::Viewer), Some(2));
+        // `Enter` жмёт «Следующий файл» и сворачивает меню.
+        assert_eq!(shell.press("enter"), Outcome::Done);
+        assert!(!shell.window_menu_is_open(WindowKind::Viewer));
+        assert_eq!(
+            shell.viewer().map(|viewer| viewer.path().to_path_buf()),
+            Some(dir.join("b.txt"))
+        );
+        // `←`/`→` — соседний раздел; строки — `MenuLine` с клавишей и `✗` без номера.
+        assert_eq!(shell.press("f10"), Outcome::Done);
+        assert_eq!(shell.press("right"), Outcome::Done);
+        let lines = shell.window_menu_lines(WindowKind::Viewer);
+        assert!(lines.iter().any(|line| line.title.contains("Копировать как текст")
+            && line.key.as_deref() == Some("Ctrl+C")
+            && line.item.is_some()), "{lines:?}");
+        let missing = lines.iter().find(|line| line.title.contains("Выделить всё")).expect("`✗`");
+        assert!(missing.missing && missing.item.is_none(), "{missing:?}");
+        assert!(lines.iter().any(|line| line.title.is_empty() && line.key.is_none() && !line.missing),
+            "разделитель — пустая строка без клавиши");
+        assert_eq!(shell.press("left"), Outcome::Done);
+        // Мышь: наведение ставит курсор на выбираемую строку, на `✗` — отказ.
+        assert_eq!(shell.window_menu_select(WindowKind::Viewer, 2), Outcome::Done);
+        assert!(shell.window_menu_lines(WindowKind::Viewer)[2].selected);
+        assert_eq!(
+            shell.window_menu_select(WindowKind::Viewer, 4),
+            Outcome::Error("menu-not-selectable: 4".to_string())
+        );
+        // `Esc` сворачивает меню, а не окно; без курсора `Enter` отказывает.
+        assert_eq!(shell.press("escape"), Outcome::Done);
+        assert!(shell.viewer().is_some(), "окно остаётся");
+        assert_eq!(shell.press("f10"), Outcome::Done);
+        assert_eq!(
+            shell.press("enter"),
+            Outcome::Error("menu-no-selection".to_string())
+        );
+        assert_eq!(shell.press("f10"), Outcome::Done, "повторный `F10` сворачивает");
+        assert!(!shell.window_menu_is_open(WindowKind::Viewer));
+        assert_eq!(
+            shell.window_menu_run(WindowKind::Viewer),
+            Outcome::Error("menu-closed".to_string())
+        );
+        // У правки меню своё: раскрытие в `F3` не трогает `F4`.
+        assert!(!shell.window_menu_is_open(WindowKind::Editor));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Меню просмотра — карта Lister: «Файл → Следующий файл» листает файлы, `✗ Печать…` не жмёт
+    /// `Ctrl+P` (в Lister это печать, у нас — предыдущий файл), а «Вид → Переносить строки» стоит
+    /// с `✓`, пока перенос включён, и переключает его той же клавишей.
+    #[test]
+    fn the_viewer_menu_presses_our_keys_where_lister_has_its_points() {
+        use tn_core::winmenu::WindowKind;
+        let dir = work_dir("viewer-lister-menu");
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(dir.join(name), format!("{name}\n")).expect("файл");
+        }
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+        shell.settle_scans();
+        assert!(matches!(
+            shell.open_view_path(&dir.join("a.txt")),
+            Outcome::Done
+        ));
+        let label_of = |entry: &tn_core::winmenu::WindowEntry| match *entry {
+            tn_core::winmenu::WindowEntry::Missing { label, .. }
+            | tn_core::winmenu::WindowEntry::Key { label, .. }
+            | tn_core::winmenu::WindowEntry::Toggle { label, .. } => Some(label),
+            _ => None,
+        };
+        let index = |section: &str, label: &str| {
+            tn_core::winmenu::menus(WindowKind::Viewer)
+                .iter()
+                .find(|menu| menu.id == section)
+                .and_then(|menu| {
+                    menu
+                        .entries
+                        .iter()
+                        .position(|entry| label_of(entry) == Some(label))
+                })
+                .unwrap_or_else(|| panic!("в «{section}» нет пункта «{label}»"))
+        };
+        // «Следующий файл» — наш `Ctrl+N`: файл под курсором сменился.
+        assert_eq!(
+            shell.window_menu_choose(WindowKind::Viewer, "file", index("file", "Следующий файл")),
+            Outcome::Done
+        );
+        assert_eq!(
+            shell.viewer().map(|viewer| viewer.path().to_path_buf()),
+            Some(dir.join("b.txt"))
+        );
+        // `✗ Печать…` с клавишей `Ctrl+P` ничего не жмёт: файл тот же.
+        let print = index("file", "Печать…");
+        assert_eq!(
+            shell.window_menu_choose(WindowKind::Viewer, "file", print),
+            Outcome::Error("menu-missing: Печать…".to_string())
+        );
+        assert_eq!(
+            shell.viewer().map(|viewer| viewer.path().to_path_buf()),
+            Some(dir.join("b.txt")),
+            "✗ не нажимает соседнюю клавишу"
+        );
+        // Переключатель: отметка из состояния, нажатие — та же `Alt+Z`.
+        let toggle = index("view", "Переносить строки");
+        let shown = |shell: &Shell| {
+            let view = shell
+                .window_menus(WindowKind::Viewer)
+                .into_iter()
+                .find(|menu| menu.id == "view")
+                .expect("раздел «Вид»");
+            view.items[toggle].label.clone()
+        };
+        let before = shell.text_wrap;
+        let marked = format!("{}Переносить строки", crate::windowmenu::TOGGLE_ON);
+        let unmarked = format!("{}Переносить строки", crate::windowmenu::TOGGLE_OFF);
+        assert_eq!(shown(&shell), if before { marked.clone() } else { unmarked.clone() });
+        assert_eq!(
+            shell.window_menu_choose(WindowKind::Viewer, "view", toggle),
+            Outcome::Done
+        );
+        assert_ne!(shell.text_wrap, before, "переключилось");
+        assert_eq!(shown(&shell), if before { unmarked } else { marked });
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

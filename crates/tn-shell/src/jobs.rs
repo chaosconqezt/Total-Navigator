@@ -37,6 +37,17 @@ pub type ThumbAnswer = (
     Result<Thumb, FsError>,
 );
 
+/// Предупреждение о нехватке свободного места до начала записи.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LowSpace {
+    pub needed: u64,
+    pub available: u64,
+}
+
+/// Функция опроса свободного места целевого каталога (по умолчанию — `tn_platform::disk::free_space`
+/// по `volume_root`; в тестах подменяется без заполнения настоящего диска).
+pub type FreeSpaceFn = Arc<dyn Fn(&std::path::Path) -> Option<u64> + Send + Sync>;
+
 #[derive(Clone, Debug)]
 pub struct Work {
     pub id: u64,
@@ -45,6 +56,8 @@ pub struct Work {
     pub sources: Vec<PathBuf>,
     pub destination: PathBuf,
     pub policy: ConflictPolicy,
+    /// Человек уже подтвердил продолжение при нехватке места (или это хвост после конфликта).
+    pub ignore_space: bool,
     /// Удаление было в корзину: от него зависит, можно ли отменить операцию.
     pub trash: bool,
     /// Задача-отмена: вместо копии или переноса возвращает план назад.
@@ -58,10 +71,49 @@ pub struct Work {
     pub search: Option<SearchQuery>,
     /// Быстрый просмотр: файл, о котором надо рассказать.
     pub quick: Option<PathBuf>,
+    /// Работа с текстовым итогом (окно отчёта): так уходят из потока интерфейса двери,
+    /// которые читают содержимое файлов — сравнение, проверка `.sfv`, разбиение и склейка.
+    pub report: Option<ReportWork>,
     /// Эскизы: файлы, для которых надо сделать миниатюры, и их отпечатки
     /// (размер и время правки из строки панели — без файловых вызовов).
     pub thumbs: Option<Vec<ThumbRequest>>,
     pub progress: Arc<Progress>,
+}
+
+/// Какая работа с отчётом заказана. Параметры копируются в задачу целиком — поток не держит
+/// ссылок на `Shell`. Аудит 011, A4: эти двери читали файлы прямо в обработчике команды,
+/// то есть в потоке окна (I24).
+#[derive(Clone, Debug)]
+pub enum ReportWork {
+    /// «Сравнить по содержимому…»: файл под курсором левой панели против файла правой.
+    Compare { left: PathBuf, right: PathBuf },
+    /// «Проверить CRC-суммы…»: файл-список `.sfv`.
+    Verify(PathBuf),
+    /// «Разбить файл…»: путь и размер части в байтах (строка поля уже разобрана).
+    Split { path: PathBuf, part: u64 },
+    /// «Собрать файлы…»: часть под курсором, с неё и идём.
+    Join(PathBuf),
+    /// «Сравнить каталоги»: две панели; рекурсия и скрытие одинаковых — отдельные пункты.
+    CompareDirs {
+        left: PathBuf,
+        right: PathBuf,
+        recursive: bool,
+        hide_same: bool,
+    },
+}
+
+/// Итог работы с отчётом: что показать и что поменялось на диске.
+#[derive(Clone, Debug)]
+pub struct ReportDone {
+    pub title: String,
+    pub body: String,
+    pub context: Option<String>,
+    /// Показать окно отчёта (`false` у разбиения и склейки — их итог виден в панели и `last_op`).
+    pub dialog: bool,
+    /// Диск изменился — панели перечитываются.
+    pub refresh: bool,
+    /// Запись в `last_op`: вид операции и число элементов.
+    pub last_op: Option<(&'static str, usize)>,
 }
 
 /// Живой прогресс задачи: байты и файлы, плюс кнопка «стоп».
@@ -118,8 +170,12 @@ pub struct Finished {
     pub sources: Vec<PathBuf>,
     /// Куда шла работа: по ней конфликт продолжается с того же каталога.
     pub destination: PathBuf,
+    /// Политика конфликтов исходного вызова — чтобы продолжение после предупреждения о месте не теряло её.
+    pub policy: ConflictPolicy,
     /// Корзина или окончательное удаление — для журнала отмены.
     pub trash: bool,
+    /// Сработавшая до записи проверка свободного места целевого тома.
+    pub low_space: Option<LowSpace>,
     pub result: Result<OpReport, FsError>,
     /// Итог отмены: `None` у обычных операций.
     pub undo: Option<UndoReport>,
@@ -133,6 +189,31 @@ pub struct Finished {
     pub quick: Option<Result<QuickView, FsError>>,
     /// Готовые эскизы: путь, отпечаток и миниатюра (или причина отказа).
     pub thumbs: Vec<ThumbAnswer>,
+    /// Итог работы с отчётом: `None`, если это была не такая задача.
+    pub report: Option<Result<ReportDone, FsError>>,
+}
+
+impl Finished {
+    fn from_work(work: &Work, result: Result<OpReport, FsError>) -> Self {
+        Self {
+            id: work.id,
+            kind: work.kind,
+            moving: work.moving,
+            sources: work.sources.clone(),
+            destination: work.destination.clone(),
+            policy: work.policy,
+            trash: work.trash,
+            low_space: None,
+            result,
+            undo: None,
+            measure: None,
+            digest: None,
+            search: None,
+            quick: None,
+            thumbs: Vec::new(),
+            report: None,
+        }
+    }
 }
 
 /// Суммы одного файла в отчёте.
@@ -263,29 +344,77 @@ pub struct Jobs {
     finished: VecDeque<Finished>,
     next_id: u64,
     paused: bool,
+    free_probe: Arc<std::sync::Mutex<FreeSpaceFn>>,
 }
 
-impl Default for Jobs {
-    fn default() -> Self {
-        Self::new(Box::new(real_runner))
+impl Jobs {
+    /// Очередь с настоящим движком — так её создаёт оболочка. Отказ рабочего потока на старте
+    /// (ресурсы системы) — ошибка `Shell::new`, а не паника: паника в продакшене запрещена (§7).
+    pub fn production() -> Result<Self, FsError> {
+        Self::start(Box::new(real_runner))
+    }
+
+    /// Подменить опрос свободного места целевого каталога (для детерминированных тестов без
+    /// заполнения диска).
+    pub fn set_free_space_probe(&mut self, probe: FreeSpaceFn) {
+        if let Ok(mut guard) = self.free_probe.lock() {
+            *guard = probe;
+        }
     }
 }
 
 /// Рабочий поток очереди: берёт задачи по одной, пока жив отправитель.
 ///
 /// `false` из `run_work` — «отправлять больше некому», пора выходить.
-fn worker_loop(requests: Receiver<Work>, results: Sender<Event>, runner: Runner) {
+fn worker_loop(
+    requests: Receiver<Work>,
+    results: Sender<Event>,
+    runner: Runner,
+    free_probe: Arc<std::sync::Mutex<FreeSpaceFn>>,
+) {
     while let Ok(work) = requests.recv() {
-        if !run_work(work, &runner, &results) {
+        let probe = free_probe
+            .lock()
+            .map(|guard| Arc::clone(&guard))
+            .unwrap_or_else(|poison| Arc::clone(&poison.into_inner()));
+        if !run_work(work, &runner, &probe, &results) {
             break;
         }
     }
 }
 
+/// Сколько байт действительно потребует передача на целевом томе: для копирования — весь объём
+/// источников (`bytes`), для переноса — только те элементы, которые лежат на другом томе (перенос
+/// внутри одного тома идёт через `rename` и нового места не просит).
+fn transfer_needed_bytes(work: &Work, measured_bytes: u64) -> u64 {
+    if work.destination.as_os_str().is_empty()
+        || work.ignore_space
+        || work.measure.is_some()
+        || work.undo.is_some()
+        || work.digest.is_some()
+    {
+        return 0;
+    }
+    if !work.moving {
+        return measured_bytes;
+    }
+    let dest_root = tn_fs::drives::volume_root(&work.destination);
+    work.sources
+        .iter()
+        .filter(|src| tn_fs::drives::volume_root(src) != dest_root)
+        .map(|src| tn_fs::measure(std::slice::from_ref(src)).1)
+        .sum()
+}
+
 /// Одна задача целиком: оценка объёма, ветки «маленькой» работы и движок.
 ///
 /// `false` — получатель результатов закрылся: дальше работать не для кого.
-fn run_work(work: Work, runner: &Runner, results: &Sender<Event>) -> bool {
+fn run_work(
+    work: Work,
+    runner: &Runner,
+    free_probe: &FreeSpaceFn,
+    results: &Sender<Event>,
+) -> bool {
     // Оценка объёма — здесь же, в рабочем потоке: обход дерева
     // в потоке интерфейса был бы вводом-выводом не на своём месте (I24).
     let (files, bytes) = tn_fs::measure(&work.sources);
@@ -312,6 +441,20 @@ fn run_work(work: Work, runner: &Runner, results: &Sender<Event>) -> bool {
         let finished = run_search(&work, query);
         return results.send(Event::Done(Box::new(finished))).is_ok();
     }
+    if let Some(report) = work.report.as_ref() {
+        let finished = run_report(&work, report);
+        return results.send(Event::Done(Box::new(finished))).is_ok();
+    }
+    // Проверка свободного места на целевом томе — до записи первого байта.
+    let needed = transfer_needed_bytes(&work, bytes);
+    if needed > 0
+        && let Some(available) = free_probe(&work.destination)
+        && needed > available
+    {
+        let mut finished = Finished::from_work(&work, Ok(OpReport::default()));
+        finished.low_space = Some(LowSpace { needed, available });
+        return results.send(Event::Done(Box::new(finished))).is_ok();
+    }
     // Суммы — отдельная работа: файлы уже известны, и передавать их движку незачем.
     let (result, undo, digest) = run_engine(&work, runner);
     let measure = work.measure.clone().map(|path| {
@@ -321,53 +464,30 @@ fn run_work(work: Work, runner: &Runner, results: &Sender<Event>) -> bool {
         };
         SizeReport { path, files, bytes }
     });
-    let finished = Finished {
-        id: work.id,
-        kind: work.kind,
-        moving: work.moving,
-        sources: work.sources,
-        destination: work.destination,
-        trash: work.trash,
-        result,
-        undo,
-        measure,
-        digest,
-        search: None,
-        quick: None,
-        thumbs: Vec::new(),
-    };
+    let mut finished = Finished::from_work(&work, result);
+    finished.undo = undo;
+    finished.measure = measure;
+    finished.digest = digest;
     results.send(Event::Done(Box::new(finished))).is_ok()
 }
 
 /// Быстрый просмотр: первое чтение маленького куска файла.
 fn run_quick(work: &Work, path: &std::path::Path) -> Finished {
     let view = tn_fs::quick::quick_view(path);
-    let failed = view.is_err();
-    Finished {
-        id: work.id,
-        kind: work.kind,
-        moving: false,
-        sources: vec![path.to_path_buf()],
-        destination: PathBuf::new(),
-        trash: false,
-        result: if failed {
-            Err(match &view {
-                Err(error) => error.clone(),
-                Ok(_) => FsError::Canceled,
-            })
-        } else {
-            Ok(OpReport {
-                files: 1,
-                ..OpReport::default()
-            })
-        },
-        undo: None,
-        measure: None,
-        digest: None,
-        search: None,
-        quick: Some(view),
-        thumbs: Vec::new(),
-    }
+    let result = match &view {
+        Err(error) => Err(error.clone()),
+        Ok(_) => Ok(OpReport {
+            files: 1,
+            ..OpReport::default()
+        }),
+    };
+    let mut finished = Finished::from_work(work, result);
+    finished.moving = false;
+    finished.sources = vec![path.to_path_buf()];
+    finished.destination = PathBuf::new();
+    finished.trash = false;
+    finished.quick = Some(view);
+    finished
 }
 
 /// Эскизы: декодирование картинок — самая тяжёлая работа из «небольших»,
@@ -383,28 +503,21 @@ fn run_thumbs(work: &Work, paths: &[(PathBuf, u64, Option<std::time::SystemTime>
         let thumb = tn_fs::thumb::thumbnail(path, THUMB_MAX);
         made.push((path.clone(), *size, *modified, thumb));
     }
-    Finished {
-        id: work.id,
-        kind: work.kind,
-        moving: false,
-        sources: paths.iter().map(|(path, _, _)| path.clone()).collect(),
-        destination: PathBuf::new(),
-        trash: false,
-        result: if cancelled {
-            Err(FsError::Canceled)
-        } else {
-            Ok(OpReport {
-                files: made.len(),
-                ..OpReport::default()
-            })
-        },
-        undo: None,
-        measure: None,
-        digest: None,
-        search: None,
-        quick: None,
-        thumbs: made,
-    }
+    let result = if cancelled {
+        Err(FsError::Canceled)
+    } else {
+        Ok(OpReport {
+            files: made.len(),
+            ..OpReport::default()
+        })
+    };
+    let mut finished = Finished::from_work(work, result);
+    finished.moving = false;
+    finished.sources = paths.iter().map(|(path, _, _)| path.clone()).collect();
+    finished.destination = PathBuf::new();
+    finished.trash = false;
+    finished.thumbs = made;
+    finished
 }
 
 /// Поиск: обход дерева целиком в рабочем потоке. Отмена — тот же `Progress`,
@@ -412,8 +525,7 @@ fn run_thumbs(work: &Work, paths: &[(PathBuf, u64, Option<std::time::SystemTime>
 fn run_search(work: &Work, query: &SearchQuery) -> Finished {
     let control: &dyn Control = work.progress.as_ref();
     let report = tn_fs::search::search(query, control);
-    let canceled = report.cancelled;
-    let result = if canceled {
+    let result = if report.cancelled {
         Err(FsError::Canceled)
     } else {
         Ok(OpReport {
@@ -421,20 +533,113 @@ fn run_search(work: &Work, query: &SearchQuery) -> Finished {
             ..OpReport::default()
         })
     };
-    Finished {
-        id: work.id,
-        kind: work.kind,
-        moving: false,
-        sources: work.sources.clone(),
-        destination: PathBuf::new(),
-        trash: false,
-        result,
-        undo: None,
-        measure: None,
-        digest: None,
-        search: Some(report),
-        quick: None,
-        thumbs: Vec::new(),
+    let mut finished = Finished::from_work(work, result);
+    finished.moving = false;
+    finished.destination = PathBuf::new();
+    finished.trash = false;
+    finished.search = Some(report);
+    finished
+}
+
+/// Работа с отчётом: чтение файлов — здесь, в рабочем потоке; окно только показывает итог.
+/// Отмена спрашивается там, где работа идёт по многим файлам или кускам (проверка `.sfv`,
+/// разбиение, сравнение); отказ по отмене — `Canceled`, как у копии.
+fn run_report(work: &Work, report: &ReportWork) -> Finished {
+    let control: &dyn Control = work.progress.as_ref();
+    let done = run_report_task(report, control);
+    let result = match &done {
+        Err(FsError::Canceled) => Err(FsError::Canceled),
+        _ => Ok(OpReport::default()),
+    };
+    let mut finished = Finished::from_work(work, result);
+    finished.moving = false;
+    finished.destination = PathBuf::new();
+    finished.trash = false;
+    finished.report = Some(done);
+    finished
+}
+
+fn run_report_task(report: &ReportWork, control: &dyn Control) -> Result<ReportDone, FsError> {
+    match report {
+        ReportWork::Compare { left, right } => {
+            let report = tn_fs::compare::compare_files_with(left, right, control)?;
+            Ok(ReportDone {
+                title: "Сравнить по содержимому".to_string(),
+                body: report.line(&left.display().to_string(), &right.display().to_string()),
+                context: None,
+                dialog: true,
+                refresh: false,
+                last_op: None,
+            })
+        }
+        ReportWork::Verify(list) => {
+            let rows = tn_fs::digest::verify_sfv_with(list, control)?;
+            let body = if rows.is_empty() {
+                "список пуст: проверять нечего".to_string()
+            } else {
+                let bad = rows.iter().filter(|row| !row.ok()).count();
+                let mut lines: Vec<String> = rows.iter().map(tn_fs::VerifyRow::line).collect();
+                lines.push(format!("итого: {} файлов, расхождений {bad}", rows.len()));
+                lines.join("\n")
+            };
+            Ok(ReportDone {
+                title: "Проверить CRC-суммы".to_string(),
+                body,
+                context: Some(list.display().to_string()),
+                dialog: true,
+                refresh: false,
+                last_op: None,
+            })
+        }
+        ReportWork::Split { path, part } => {
+            let parts = tn_fs::split::split_file_with(path, *part, control)?;
+            Ok(ReportDone {
+                title: String::new(),
+                body: String::new(),
+                context: None,
+                dialog: false,
+                refresh: true,
+                last_op: Some(("split", parts.len())),
+            })
+        }
+        ReportWork::Join(first) => {
+            tn_fs::split::join_parts_with(first, control)?;
+            Ok(ReportDone {
+                title: String::new(),
+                body: String::new(),
+                context: None,
+                dialog: false,
+                refresh: true,
+                last_op: Some(("join", 1)),
+            })
+        }
+        ReportWork::CompareDirs {
+            left,
+            right,
+            recursive,
+            hide_same,
+        } => {
+            let rows = tn_fs::compare_dirs(left, right, *recursive, *hide_same)?;
+            let differs = rows.iter().filter(|row| !row.same()).count();
+            let mut body: Vec<String> = rows.iter().map(tn_fs::DirDiffRow::line).collect();
+            if body.is_empty() {
+                body.push("совпадений нет: каталоги пусты или одинаковы".to_string());
+            }
+            body.push(format!("итого: {} строк, расхождений {differs}", rows.len()));
+            let title = if *recursive {
+                "Сравнить каталоги (с подкаталогами)"
+            } else {
+                "Сравнить каталоги"
+            };
+            Ok(ReportDone {
+                title: title.to_string(),
+                body: body.join("\n"),
+                context: Some(format!("{} ↔ {}", left.display(), right.display())),
+                dialog: true,
+                refresh: false,
+                last_op: None,
+            })
+        }
     }
 }
 
@@ -458,13 +663,19 @@ fn run_engine(
                     canceled = true;
                     break;
                 }
-                match tn_fs::checksums(path) {
+                // Отмена спрашивается и внутри файла (по кускам): гигабайт не считается до конца
+                // только потому, что «Отменить» нажали на первом мегабайте.
+                match tn_fs::checksums_with(path, control) {
                     Ok(checksums) => {
                         bytes += checksums.size;
                         report.entries.push(DigestEntry {
                             path: path.clone(),
                             checksums,
                         });
+                    }
+                    Err(FsError::Canceled) => {
+                        canceled = true;
+                        break;
                     }
                     Err(error) => report.failed.push((path.clone(), format!("{error}"))),
                 }
@@ -491,17 +702,32 @@ fn run_engine(
 }
 
 impl Jobs {
+    /// Очередь с подставленным движком — тестам. Без потока тест не имеет смысла,
+    /// поэтому отказ — падение теста (`expect` в тестах разрешён).
+    #[cfg(test)]
     pub fn new(runner: Runner) -> Self {
+        Self::start(runner).expect("рабочий поток очереди")
+    }
+
+    /// Очередь без потока — менеджер, который молча ничего не делает: поэтому отказ `spawn`
+    /// возвращается ошибкой наверх, а не глотается.
+    fn start(runner: Runner) -> Result<Self, FsError> {
         let (to_worker, requests) = channel::<Work>();
         let (results, from_worker) = channel::<Event>();
-        #[allow(clippy::expect_used)] // отказ на старте обязан быть громким
+        let default_probe: FreeSpaceFn = Arc::new(|dest| {
+            let root = tn_fs::drives::volume_root(dest);
+            tn_platform::disk::free_space(&root)
+        });
+        let free_probe = Arc::new(std::sync::Mutex::new(default_probe));
+        let worker_probe = Arc::clone(&free_probe);
         std::thread::Builder::new()
             .name("tn-jobs".to_string())
-            .spawn(move || worker_loop(requests, results, runner))
-            // Очередь без рабочего потока — это менеджер, который молча ничего не
-            // делает; лучше упасть на старте, чем потерять операцию в тишине.
-            .expect("рабочий поток очереди");
-        Self {
+            .spawn(move || worker_loop(requests, results, runner, worker_probe))
+            .map_err(|error| FsError::Io {
+                path: None,
+                message: format!("рабочий поток очереди не запущен: {error}"),
+            })?;
+        Ok(Self {
             to_worker: Some(to_worker),
             from_worker,
             queued: VecDeque::new(),
@@ -509,7 +735,8 @@ impl Jobs {
             finished: VecDeque::new(),
             next_id: 0,
             paused: false,
-        }
+            free_probe,
+        })
     }
 
     /// Удаление в очередь: режим важен для журнала отмены (корзину вернуть можно,
@@ -541,20 +768,43 @@ impl Jobs {
         destination: PathBuf,
         policy: ConflictPolicy,
     ) -> u64 {
-        self.enqueue_work(
+        self.enqueue_transfer(kind, moving, sources, destination, policy, false)
+    }
+
+    /// Передача с явным флагом `ignore_space` (`true`, когда человек уже подтвердил продолжение
+    /// после предупреждения о месте или отвечает на конфликт имён).
+    pub fn enqueue_transfer(
+        &mut self,
+        kind: &'static str,
+        moving: bool,
+        sources: Vec<PathBuf>,
+        destination: PathBuf,
+        policy: ConflictPolicy,
+        ignore_space: bool,
+    ) -> u64 {
+        self.next_id += 1;
+        let work = Work {
+            id: self.next_id,
             kind,
             moving,
             sources,
             destination,
             policy,
-            false,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
+            ignore_space,
+            trash: false,
+            undo: None,
+            measure: None,
+            digest: None,
+            search: None,
+            quick: None,
+            report: None,
+            thumbs: None,
+            progress: Arc::new(Progress::new()),
+        };
+        let id = work.id;
+        self.queued.push_back(work);
+        self.pump();
+        id
     }
 
     /// Задача «сколько весит каталог»: тот же поток и та же очередь, работа — обход.
@@ -576,6 +826,33 @@ impl Jobs {
     }
 
     /// Задача «посчитать суммы»: файлы уже выбраны, работа — чтение в потоке.
+    /// Работа с отчётом: исходные пути — для `state.jobs`, отчёт придёт окном.
+    pub fn enqueue_report(&mut self, kind: &'static str, sources: Vec<PathBuf>, report: ReportWork) -> u64 {
+        self.next_id += 1;
+        let work = Work {
+            id: self.next_id,
+            kind,
+            moving: false,
+            sources,
+            destination: PathBuf::new(),
+            policy: ConflictPolicy::Ask,
+            ignore_space: false,
+            trash: false,
+            undo: None,
+            measure: None,
+            digest: None,
+            search: None,
+            quick: None,
+            report: Some(report),
+            thumbs: None,
+            progress: Arc::new(Progress::new()),
+        };
+        let id = work.id;
+        self.queued.push_back(work);
+        self.pump();
+        id
+    }
+
     pub fn enqueue_digest(&mut self, files: Vec<PathBuf>) -> u64 {
         self.enqueue_work(
             "checksums",
@@ -694,12 +971,14 @@ impl Jobs {
             sources,
             destination,
             policy,
+            ignore_space: false,
             trash,
             undo: undo.map(Box::new),
             measure,
             digest,
             search,
             quick,
+            report: None,
             thumbs,
             progress: Arc::new(Progress::new()),
         };
@@ -722,24 +1001,13 @@ impl Jobs {
         };
         if sender.send(work.clone()).is_err() {
             // Поток умер: задача не потеряется молча, она станет ошибкой.
-            self.finish(Finished {
-                id: work.id,
-                kind: work.kind,
-                moving: work.moving,
-                sources: work.sources.clone(),
-                destination: work.destination.clone(),
-                trash: work.trash,
-                result: Err(FsError::Io {
+            self.finish(Finished::from_work(
+                &work,
+                Err(FsError::Io {
                     path: None,
                     message: "очередь задач недоступна".to_string(),
                 }),
-                undo: None,
-                measure: None,
-                digest: None,
-                search: None,
-                quick: None,
-                thumbs: Vec::new(),
-            });
+            ));
             return;
         }
         self.running = Some(Running {
@@ -816,28 +1084,18 @@ impl Jobs {
             let Some(work) = self.queued.remove(index) else {
                 return Cancel::Unknown;
             };
-            let finished = Finished {
-                id: work.id,
-                kind: work.kind,
-                moving: work.moving,
-                sources: work.sources.clone(),
-                destination: work.destination,
-                trash: work.trash,
-                result: Ok(OpReport {
+            let mut finished = Finished::from_work(
+                &work,
+                Ok(OpReport {
                     canceled: true,
                     ..OpReport::default()
                 }),
-                undo: None,
-                measure: None,
-                digest: None,
-                // Поиск, снятый до старта, отвечает честно: обход не начинался.
-                search: work.search.as_ref().map(|_| SearchReport {
-                    cancelled: true,
-                    ..SearchReport::default()
-                }),
-                quick: None,
-                thumbs: Vec::new(),
-            };
+            );
+            // Поиск, снятый до старта, отвечает честно: обход не начинался.
+            finished.search = work.search.as_ref().map(|_| SearchReport {
+                cancelled: true,
+                ..SearchReport::default()
+            });
             self.finish(finished.clone());
             return Cancel::NeverStarted(Box::new(finished));
         }

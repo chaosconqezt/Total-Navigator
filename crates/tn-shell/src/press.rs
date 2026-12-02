@@ -13,12 +13,12 @@ impl Shell {
             return outcome;
         }
         let handled = match kind {
-            tn_core::winmenu::WindowKind::Editor if self.editor.is_some() => {
-                self.editor_press(text)
-            }
-            tn_core::winmenu::WindowKind::Viewer if self.viewer.is_some() => {
-                self.press_in_viewer(text)
-            }
+            tn_core::winmenu::WindowKind::Editor if self.editor.is_some() => self
+                .press_in_window_menu_of(kind, text)
+                .or_else(|| self.editor_press(text)),
+            tn_core::winmenu::WindowKind::Viewer if self.viewer.is_some() => self
+                .press_in_window_menu_of(kind, text)
+                .or_else(|| self.press_in_viewer(text)),
             _ => None,
         };
         if let Some(outcome) = handled {

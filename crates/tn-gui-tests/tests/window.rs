@@ -755,8 +755,8 @@ fn the_editor_palette_opens_the_color_dialog_on_click(cx: &mut TestAppContext) {
         .expect("отдельное окно правки");
     cx.update_window(editor_window, |_, window, cx| {
         window.render_frame(cx);
-        // Палитра прижата к правому краю, первый цвет — верхняя строка.
-        let position = point(px(f32::from(window.viewport_size().width) - 70.0), px(40.0));
+        // Палитра прижата к правому краю под шапкой (26 px) и полосой меню (22 px).
+        let position = point(px(f32::from(window.viewport_size().width) - 70.0), px(58.0));
         window.pointer_down(position, MouseButton::Left, cx);
         window.pointer_up(position, MouseButton::Left, cx);
     })
@@ -773,5 +773,125 @@ fn the_editor_palette_opens_the_color_dialog_on_click(cx: &mut TestAppContext) {
         Some("#FF0000"),
         "клик по цвету открывает диалог замены именно этого цвета"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
+fn the_viewer_menu_is_a_dropdown_with_hover_and_help_on_the_right(cx: &mut TestAppContext) {
+    // Живая машина: «у вьюера не меню, просто подписи в топ-баре одной строкой.
+    // Меню должно быть как в TN, один компонент на весь проект». Проверяем на
+    // настоящем окне просмотра: по умолчанию раскрывашка закрыта, клик по полосе
+    // разделов раскрывает её, «Справка» стоит у правого края, наведение по полосе
+    // переключает раздел, наведение в раскрывашке двигает выбор, а `Esc` закрывает
+    // меню, оставляя сам просмотр открытым.
+    let dir = fixture("viewer-dropdown", 2);
+    init(cx);
+    let (root, cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    cx.run_until_parked();
+
+    let main_window = cx.window_handle();
+    cx.simulate_keystrokes("down");
+    cx.simulate_keystrokes("f3");
+    cx.run_until_parked();
+
+    let kind = tn_core::winmenu::WindowKind::Viewer;
+    assert!(
+        !cx.read(|app| root.read(app).shell().window_menu_is_open(kind)),
+        "при открытии F3 раскрывашка свёрнута"
+    );
+
+    let viewer_window = cx
+        .windows()
+        .into_iter()
+        .find(|handle| *handle != main_window)
+        .expect("отдельное окно просмотра");
+
+    // Полоса разделов стоит сразу под шапкой (26 px + 11 px = 37 px); у правого
+    // края, как и в главном окне, прижата «Справка».
+    let width = cx
+        .update_window(viewer_window, |_, window, cx| {
+            window.render_frame(cx);
+            let w = f32::from(window.viewport_size().width);
+            let help_pos = point(px(w - 24.0), px(37.0));
+            window.pointer_down(help_pos, MouseButton::Left, cx);
+            window.pointer_up(help_pos, MouseButton::Left, cx);
+            w
+        })
+        .expect("клик по Справке в окне просмотра");
+    cx.run_until_parked();
+
+    let opened_id = cx.read(|app| {
+        let shell = root.read(app).shell();
+        shell
+            .window_menu_is_open(kind)
+            .then(|| tn_core::winmenu::menus(kind)[shell.window_menu_section(kind)].id)
+    });
+    assert_eq!(opened_id, Some("help"), "у правого края полосы стоит «Справка»");
+
+    // Клик по первому разделу («Файл») и ведение мыши вправо по полосе разделов:
+    // открытый раздел обязан переключиться, как в меню панелей.
+    cx.update_window(viewer_window, |_, window, cx| {
+        window.render_frame(cx);
+        let first = point(px(20.0), px(37.0));
+        window.pointer_down(first, MouseButton::Left, cx);
+        window.pointer_up(first, MouseButton::Left, cx);
+    })
+    .expect("клик по Файл");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read(|app| root.read(app).shell().window_menu_section(kind)),
+        0,
+        "открылся первый раздел («Файл»)"
+    );
+
+    let mut switched = None;
+    let mut x = 60.0;
+    while x < width - 80.0 {
+        cx.update_window(viewer_window, |_, window, cx| {
+            window.render_frame(cx);
+            window.pointer_move(point(px(x), px(37.0)), None, cx);
+        })
+        .expect("наведение по полосе разделов");
+        cx.run_until_parked();
+        let section = cx.read(|app| root.read(app).shell().window_menu_section(kind));
+        if section != 0 {
+            switched = Some(section);
+            break;
+        }
+        x += 8.0;
+    }
+    assert!(switched.is_some(), "открытое меню ходит за мышью по полосе разделов");
+
+    // Ведём мышь вниз по раскрывашке: выбор встаёт на выбираемый пункт.
+    let mut hovered_item = None;
+    let mut y = 56.0;
+    while y < 220.0 {
+        cx.update_window(viewer_window, |_, window, cx| {
+            window.render_frame(cx);
+            window.pointer_move(point(px(x + 12.0), px(y)), None, cx);
+        })
+        .expect("наведение в раскрывашке");
+        cx.run_until_parked();
+        let item = cx.read(|app| root.read(app).shell().window_menu_item(kind));
+        if item.is_some() {
+            hovered_item = item;
+            break;
+        }
+        y += 8.0;
+    }
+    assert!(hovered_item.is_some(), "наведение в раскрывашке ставит выбор на строку");
+
+    // `Esc` сворачивает раскрывашку, а само окно просмотра остаётся открытым.
+    cx.update_window(viewer_window, |_, window, cx| {
+        window.press("escape", cx);
+    })
+    .expect("Esc в окне просмотра");
+    cx.run_until_parked();
+    let (menu_open, viewer_open) = cx.read(|app| {
+        let shell = root.read(app).shell();
+        (shell.window_menu_is_open(kind), shell.viewer().is_some())
+    });
+    assert!(!menu_open, "Esc сворачивает раскрывашку меню окна");
+    assert!(viewer_open, "сам просмотр при этом остаётся открытым");
     let _ = std::fs::remove_dir_all(&dir);
 }

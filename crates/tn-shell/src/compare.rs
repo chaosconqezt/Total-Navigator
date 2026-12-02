@@ -559,26 +559,49 @@ impl Shell {
         let dir = self.pane(self.active).location().to_path_buf();
         let shell = if cfg!(windows) { "cmd" } else { "sh" };
         let flag = if cfg!(windows) { "/C" } else { "-c" };
-        let output = std::process::Command::new(shell)
+        let mut child = match std::process::Command::new(shell)
             .arg(flag)
             .arg(&line)
             .current_dir(&dir)
-            .output();
-        let output = match output {
-            Ok(output) => output,
+            // Как у `Command::output()`: stdin закрыт, вывод — в трубу, но читаем его сами
+            // и с потолком (см. `drain`).
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(error) => return Outcome::Error(format!("command-failed: {error}")),
+        };
+        // Поток чтения не завёлся — труба закрывается вместе с задачей: вывод теряется, но
+        // команда не виснет на полном канале, а код возврата доходит. Это отказ, а не паника (I26).
+        let readers = [
+            spawn_drain(child.stdout.take()),
+            spawn_drain(child.stderr.take()),
+        ];
+        let status = child.wait();
+        let status = match status {
+            Ok(status) => status,
             Err(error) => return Outcome::Error(format!("command-failed: {error}")),
         };
         let mut text = String::new();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        for part in [stdout.as_ref(), stderr.as_ref()] {
-            let trimmed = part.trim_end();
+        for reader in readers {
+            let captured = reader.and_then(|reader| reader.join().ok()).unwrap_or_default();
+            let shown = String::from_utf8_lossy(&captured.shown);
+            let trimmed = shown.trim_end();
             if !trimmed.is_empty() {
                 text.push_str(trimmed);
                 text.push('\n');
             }
+            if captured.truncated {
+                text.push_str(&format!(
+                    "… вывод обрезан: показаны первые {} из {}\n",
+                    tn_core::units::size_text(captured.shown.len() as u64),
+                    tn_core::units::size_text(captured.total)
+                ));
+            }
         }
-        let code = output.status.code().unwrap_or(-1);
+        let code = status.code().unwrap_or(-1);
         text.push_str(&format!("код возврата: {code}"));
         self.command_output = Some(text.clone());
         if !self.command_history.iter().any(|item| item == &line) {
@@ -623,4 +646,55 @@ impl Shell {
             Err(error) => Outcome::Error(error.wire()),
         }
     }
+}
+
+/// Сколько вывода команды удерживается в памяти на каждый поток (stdout, stderr). Дальше команда
+/// читается «в никуда» — иначе она встала бы на полном канале, — но в отчёт попадает ровно
+/// столько. `Command::output()` копил всё: `find /` или `cat` гигабайтного файла задавали объём
+/// памяти процесса, и это было единственное место, где его определяет чужой процесс.
+pub(crate) const COMMAND_OUTPUT_CAP: usize = 64 * 1024;
+
+/// Что осталось от потока вывода: первые `COMMAND_OUTPUT_CAP` байт и честный счётчик остального.
+#[derive(Default)]
+struct Captured {
+    shown: Vec<u8>,
+    total: u64,
+    truncated: bool,
+}
+
+fn spawn_drain<R: std::io::Read + Send + 'static>(
+    pipe: Option<R>,
+) -> Option<std::thread::JoinHandle<Captured>> {
+    std::thread::Builder::new()
+        .name("tn-command-output".to_string())
+        .spawn(move || drain(pipe))
+        .ok()
+}
+
+/// Читать трубу до конца, удерживая первые `COMMAND_OUTPUT_CAP` байт: остаток считается и
+/// выбрасывается — иначе команда встала бы на полном канале и никогда не закончилась.
+fn drain<R: std::io::Read>(pipe: Option<R>) -> Captured {
+    let mut captured = Captured::default();
+    let Some(mut pipe) = pipe else {
+        return captured;
+    };
+    let mut buffer = [0u8; 8192];
+    loop {
+        match pipe.read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                captured.total += read as u64;
+                let room = COMMAND_OUTPUT_CAP.saturating_sub(captured.shown.len());
+                if room == 0 {
+                    captured.truncated = true;
+                } else {
+                    captured.shown.extend_from_slice(&buffer[..room.min(read)]);
+                    if read > room {
+                        captured.truncated = true;
+                    }
+                }
+            }
+        }
+    }
+    captured
 }

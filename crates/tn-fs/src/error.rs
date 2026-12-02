@@ -23,6 +23,9 @@ pub enum FsError {
     /// Строка диалога не разобралась: лучше отказ, чем «применил как понял».
     BadAttributes { text: String },
     Canceled,
+    /// Файл изменился снаружи между чтением и записью: молча перезаписывать
+    /// чужую правку нельзя, человек должен решить сам (`F5`/«Перезаписать»).
+    ChangedOnDisk { path: PathBuf },
     Io { path: Option<PathBuf>, message: String },
 }
 
@@ -41,6 +44,16 @@ impl FsError {
         }
     }
 
+    /// Строка для протокола: `error: <wire>`. Одно место вместо двух десятков копий
+    /// `format!("{}: {error}", …)` в `tn-shell`. У `changed-on-disk` подробности нет: протокол обещает ровно
+    /// `changed-on-disk`, а «файл изменён снаружи» — фраза заголовка окна.
+    pub fn wire(&self) -> String {
+        match self {
+            FsError::ChangedOnDisk { .. } => self.code().to_string(),
+            _ => format!("{}: {self}", self.code()),
+        }
+    }
+
     /// Код для протокола и логов; текст для человека живёт во вьюхе.
     pub fn code(&self) -> &'static str {
         match self {
@@ -54,6 +67,7 @@ impl FsError {
             FsError::Unsupported { .. } => "unsupported",
             FsError::BadAttributes { .. } => "bad-attributes",
             FsError::Canceled => "canceled",
+            FsError::ChangedOnDisk { .. } => "changed-on-disk",
             FsError::Io { .. } => "io",
         }
     }
@@ -65,7 +79,8 @@ impl FsError {
             | FsError::AlreadyExists { path }
             | FsError::NotADirectory { path }
             | FsError::IsADirectory { path }
-            | FsError::NotText { path } => Some(path),
+            | FsError::NotText { path }
+            | FsError::ChangedOnDisk { path } => Some(path),
             FsError::Io { path, .. } => path.as_deref(),
             FsError::BadName { .. }
             | FsError::Unsupported { .. }
@@ -94,6 +109,7 @@ impl fmt::Display for FsError {
                 write!(f, "атрибуты «{text}» не разобрались")
             }
             FsError::Canceled => write!(f, "отменено"),
+            FsError::ChangedOnDisk { .. } => write!(f, "файл изменён снаружи"),
             FsError::Io { path, message } => match path {
                 Some(path) => write!(f, "{}: {message}", path.display()),
                 None => write!(f, "{message}"),

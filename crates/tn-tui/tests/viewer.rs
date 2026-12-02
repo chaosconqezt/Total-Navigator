@@ -238,3 +238,39 @@ fn both_windows_reject_unknown_subcommands_with_usage() {
         answers[1]
     );
 }
+
+#[test]
+fn the_outline_the_stats_and_the_help_are_reachable_from_the_protocol() {
+    let f = Fixture::new();
+    f.write("left/note.md", "# Начало\n\nтекст\n\n## Второй раздел\n".as_bytes());
+    let open = format!("view open {}", f.path("left/note.md").display());
+    let replies = f.run(&[
+        &open,
+        "view outline",
+        "view stats",
+        "view heading 2",
+        "view help markdown",
+        "state",
+        "view help keys",
+        "view help nonsense",
+        "quit",
+    ]);
+    assert_eq!(replies[0], "ok");
+    assert!(
+        replies[1].starts_with("1. Начало"),
+        "оглавление списком: {}",
+        replies[1]
+    );
+    assert!(replies[2].contains("слов:"), "статистика: {}", replies[2]);
+    assert_eq!(replies[3], "ok");
+    assert_eq!(replies[4], "ok");
+    // Справка — не файл: в `state` видно, какая именно, и у неё нет пути.
+    assert!(
+        replies[5].contains("\"builtin\":\"markdown\""),
+        "{}",
+        replies[5]
+    );
+    assert!(replies[5].contains("\"headings\":"), "{}", replies[5]);
+    assert_eq!(replies[6], "ok");
+    assert_eq!(replies[7], "error: unknown-sheet: nonsense");
+}

@@ -1,0 +1,225 @@
+//! Клавиши: роутер по слоям — диалог, меню, палитра, глобальные. — методы `Shell` по темам:
+//! правила видимости и поля те же, что в `lib.rs`, меняется только адрес.
+
+use super::*;
+
+impl Shell {
+    /// Нажатие в конкретном окне: окно `F3` и окно `F4` не перебивают друг друга.
+    /// Фиксированный порядок `press` (правка, потом просмотр) верен для TUI, где фокус не бывает «в
+    /// просмотре», но не для двух окон GPUI: `n` в окне просмотра правило бы буфер правки под ним.
+    /// Диалоги, меню, палитра и настройка клавиш принадлежат оболочке, поэтому забирают клавишу и здесь.
+    pub fn press_in(&mut self, kind: tn_core::winmenu::WindowKind, text: &str) -> Outcome {
+        if let Some(outcome) = self.press_over_windows(text) {
+            return outcome;
+        }
+        let handled = match kind {
+            tn_core::winmenu::WindowKind::Editor if self.editor.is_some() => {
+                self.editor_press(text)
+            }
+            tn_core::winmenu::WindowKind::Viewer if self.viewer.is_some() => {
+                self.press_in_viewer(text)
+            }
+            _ => None,
+        };
+        if let Some(outcome) = handled {
+            return outcome;
+        }
+        self.press_global(text)
+    }
+
+    /// Слои над окнами: диалог, настройка клавиш, меню, палитра — по порядку.
+    pub(crate) fn press_over_windows(&mut self, text: &str) -> Option<Outcome> {
+        if self.dialog.is_some()
+            && let Some(outcome) = self.press_in_dialog(text)
+        {
+            return Some(outcome);
+        }
+        if self.keys.is_some()
+            && let Some(outcome) = self.press_in_keys(text)
+        {
+            return Some(outcome);
+        }
+        if self.menu.is_some()
+            && let Some(outcome) = self.press_in_menu(text)
+        {
+            return Some(outcome);
+        }
+        if self.palette.is_some()
+            && let Some(outcome) = self.press_in_palette(text)
+        {
+            return Some(outcome);
+        }
+        None
+    }
+
+    pub(crate) fn press_in_dialog(&mut self, text: &str) -> Option<Outcome> {
+        let has_input = self.dialog.as_ref().map(Dialog::has_input).unwrap_or(false);
+        let is_form = self.dialog.as_ref().map(Dialog::is_form).unwrap_or(false);
+        let is_pick = self
+            .dialog
+            .as_ref()
+            .map(|dialog| {
+                matches!(
+                    dialog.kind,
+                    tn_core::dialog::DialogKind::Pick | tn_core::dialog::DialogKind::Outline
+                )
+            })
+            .unwrap_or(false);
+        // Карточка свойств: таблица строк, а не поле и не кнопки.
+        let is_properties = self
+            .dialog
+            .as_ref()
+            .map(|dialog| dialog.kind == DialogKind::Properties && dialog.has_rows())
+            .unwrap_or(false);
+        let has_changes = self
+            .dialog
+            .as_ref()
+            .map(|dialog| dialog.dirty())
+            .unwrap_or(false);
+        match text {
+            // Список выбора: стрелки ходят по строкам, а не по кнопкам.
+            "up" if is_pick => Some(self.dialog_pick_step(-1)),
+            "down" if is_pick => Some(self.dialog_pick_step(1)),
+            // Цифра в списке (история `Alt+↓`, избранное, цепочки) — сразу
+            // переход на эту строку, как в TC. Номер видно и в протоколе, и в окне.
+            _ if is_pick && is_digit_key(text) => Some(self.dialog_pick_number(text)),
+            // Свойства: стрелки по строкам, `Space` — галочка. `Enter` нажимает
+            // «Применить» только когда есть что применять: у недоступной кнопки
+            // нажатие ничего не делает (`UI.md` §4), и окно остаётся открытым.
+            "up" if is_properties => Some(self.dialog_row_step(-1)),
+            "down" if is_properties => Some(self.dialog_row_step(1)),
+            "space" if is_properties => Some(self.dialog_toggle_row()),
+            "enter" if is_properties && !has_changes => Some(Outcome::Done),
+            "escape" => Some(self.dialog_cancel()),
+            "enter" => Some(self.dialog_accept()),
+            // В свойствах `Tab` ходит по строкам таблицы: кнопок две, и доскакать
+            // до них, чтобы вернуться на строку, — лишний круг.
+            "tab" if is_properties => Some(self.dialog_row_step(1)),
+            "shift-tab" if is_properties => Some(self.dialog_row_step(-1)),
+            // У формы `Tab` идёт по полям правила, а не по кнопкам: кнопок две,
+            // и добежавшая до них каретка «Ок» вместо «Заменить» — частая опечатка.
+            "tab" if is_form => Some(self.dialog_step_field(1)),
+            "shift-tab" | "up" if is_form => Some(self.dialog_step_field(-1)),
+            "down" if is_form => Some(self.dialog_step_field(1)),
+            "tab" | "down" if !has_input => Some(self.dialog_move_choice(1)),
+            "up" if !has_input => Some(self.dialog_move_choice(-1)),
+            "backspace" if has_input => Some(self.dialog_backspace()),
+            // В поле стрелки двигают каретку, а не курсор в панели: открытый диалог
+            // забирает ввод целиком (I20).
+            "left" if has_input => Some(self.dialog_move_caret(true)),
+            "right" if has_input => Some(self.dialog_move_caret(false)),
+            // В поле `Ctrl+A` — это «выделить всё», а не «отметить всё» в панели.
+            "ctrl-a" | "ctrl-shift-a" if has_input => Some(self.dialog_select_all()),
+            other => {
+                let chord = Chord::parse(other)?;
+                match chord.key {
+                    tn_core::keys::Key::Char(ch)
+                        if has_input && (ch.is_alphanumeric() || " ._-*?;".contains(ch)) =>
+                    {
+                        Some(self.dialog_type(&ch.to_string()))
+                    }
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    /// Клавиши в экране настроек: стрелки листают список, `Enter` ждёт новую
+    /// клавишу, `Delete` возвращает дефолт. В режиме ожидания первое же нажатие
+    /// становится привязкой — включая `F5`, поэтому экран и забирает ввод целиком.
+    pub(crate) fn press_in_keys(&mut self, text: &str) -> Option<Outcome> {
+        let capturing = self
+            .keys
+            .as_ref()
+            .map(|screen| screen.capturing)
+            .unwrap_or(false);
+        if capturing {
+            return Some(match text {
+                "escape" => self.keys_cancel_capture(),
+                _ => self.keys_bind(text),
+            });
+        }
+        match text {
+            "up" => Some(self.keys_move(-1)),
+            "down" => Some(self.keys_move(1)),
+            "enter" => Some(self.keys_capture()),
+            "delete" => Some(self.keys_reset()),
+            "escape" | "f10" => Some(self.keys_close()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn press_in_menu(&mut self, text: &str) -> Option<Outcome> {
+        match text {
+            "up" => Some(self.menu_move(-1)),
+            "down" => Some(self.menu_move(1)),
+            "left" => Some(self.menu_section(-1)),
+            "right" => Some(self.menu_section(1)),
+            "enter" => Some(self.menu_run()),
+            "escape" | "f10" => Some(self.menu_close()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn press_in_palette(&mut self, text: &str) -> Option<Outcome> {
+        let outcome = match text {
+            "escape" => {
+                self.palette = None;
+                Outcome::Done
+            }
+            "enter" => return Some(self.palette_run()),
+            "backspace" => {
+                if let Some(palette) = self.palette.as_mut() {
+                    palette.query.pop();
+                }
+                Outcome::Done
+            }
+            other => match Chord::parse(other).map(|chord| chord.key) {
+                Some(tn_core::keys::Key::Char(ch)) if ch.is_alphanumeric() || ch == ' ' => {
+                    if let Some(palette) = self.palette.as_mut() {
+                        palette.query.push(ch.to_lowercase().next().unwrap_or(ch));
+                    }
+                    Outcome::Done
+                }
+                _ => return None,
+            },
+        };
+        Some(outcome)
+    }
+
+    pub(crate) fn press_global(&mut self, text: &str) -> Outcome {
+        let Some(chord) = Chord::parse(text) else {
+            self.stats.errors += 1;
+            return Outcome::Error(format!("unknown-key: {text}"));
+        };
+        match self.map.command_for(&chord) {
+            Some(command) => {
+                // Пока открыто окно текста, клавиша не командует панелью под ним: `F7` в блокноте открывал «Новый
+                // каталог» для панели, которую человек не видит (аудит 93, находка I). Список разрешённого —
+                // данными, в `winmenu`.
+                let text_window = self.editor.is_some() || self.viewer.is_some();
+                if text_window && !tn_core::winmenu::command_allowed_under_text_window(command) {
+                    self.stats.errors += 1;
+                    return Outcome::Error(format!("window-open: {}", command.id()));
+                }
+                self.dispatch(command)
+            }
+            None => {
+                self.stats.errors += 1;
+                Outcome::Error(format!("unbound: {}", chord.label()))
+            }
+        }
+    }
+
+    /// Любая команда проходит здесь: после неё окно прокрутки обеих панелей
+    /// приведено в порядок. Иначе `state` показывал бы окно, из которого курсор
+    /// уже уехал, и агент читал бы два разных ответа про одну панель.
+    pub fn dispatch(&mut self, command: Command) -> Outcome {
+        // Очередь двигается до команды: ответ на `status` обязан видеть уже
+        // законченную работу, а не ту, что была закончена до неё.
+        let _ = self.drain_jobs();
+        let outcome = self.dispatch_command(command);
+        self.ensure_visible_all();
+        outcome
+    }
+}

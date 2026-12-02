@@ -1,12 +1,7 @@
 //! Настройки на диске: единственное место, где программа пишет свои файлы.
-//!
-//! Путь один и предсказуемый: `$TN_CONFIG_DIR`, иначе `$XDG_CONFIG_HOME/total-navigator`,
-//! иначе `$HOME/.config/total-navigator`. Переменная нужна тестам: иначе прогон
-//! переписывал бы настоящие настройки человека.
-//!
-//! Запись — атомарная: временное имя, затем `rename`. Настройки, потерянные из-за
-//! оборванного сохранения, — это клавиши, которые «сами сбросились», и объяснять
-//! это человеку неприятно.
+//! Путь один: `$TN_CONFIG_DIR`, иначе `$XDG_CONFIG_HOME/total-navigator`, иначе
+//! `$HOME/.config/total-navigator` (переменная нужна тестам — иначе прогон переписывал бы настоящие
+//! настройки). Запись атомарная (временное имя → `rename`): потерянные настройки = «клавиши сбросились».
 
 use std::path::{Path, PathBuf};
 
@@ -14,14 +9,39 @@ use crate::error::FsError;
 
 /// Каталог настроек. Не создаётся: создаст `write`.
 pub fn dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("TN_CONFIG_DIR") {
+    dir_from(|name| std::env::var_os(name))
+}
+
+/// Каталог настроек по значениям переменных окружения.
+/// Без `#[cfg]` и без чтения окружения — чтобы правила проверялись тестом на любой системе. Windows
+/// не знает `HOME` и `XDG_CONFIG_HOME`: раньше `dir()` брал `HOME`, не находил и возвращал
+/// `.config/total-navigator` — **путь относительно текущего каталога**, и настройки уезжали туда.
+fn dir_from(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
+    if let Some(dir) = env("TN_CONFIG_DIR") {
         return PathBuf::from(dir);
     }
-    if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME") {
+    if cfg!(windows) {
+        // `%APPDATA%` — то же место, куда пишут настройки программы Windows.
+        if let Some(dir) = env("APPDATA") {
+            return PathBuf::from(dir).join("total-navigator");
+        }
+        if let Some(profile) = env("USERPROFILE") {
+            return PathBuf::from(profile)
+                .join("AppData")
+                .join("Roaming")
+                .join("total-navigator");
+        }
+    }
+    if let Some(dir) = env("XDG_CONFIG_HOME") {
         return PathBuf::from(dir).join("total-navigator");
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    home.join(".config").join("total-navigator")
+    // Последняя опора — домашний каталог. Ни его, ни прочих переменных нет —
+    // остаётся системный временный каталог: писать в текущий каталог нельзя,
+    // оттуда настройки не найдутся при следующем запуске.
+    match env("HOME").or_else(|| env("USERPROFILE")) {
+        Some(home) => PathBuf::from(home).join(".config").join("total-navigator"),
+        None => std::env::temp_dir().join("total-navigator"),
+    }
 }
 
 /// Путь файла настроек клавиш.
@@ -45,9 +65,20 @@ pub fn write(path: &Path, text: &str) -> Result<(), FsError> {
         message: "у файла настроек нет каталога".to_string(),
     })?;
     std::fs::create_dir_all(parent).map_err(|error| FsError::from_io(&error, parent))?;
-    let spare = parent.join(".keys.conf.part");
+    // Временное имя — по имени файла и с номером процесса: два экземпляра программы пишут настройки
+    // одновременно, и общее имя `.keys.conf.part` означало бы, что один читает чужую половину строки.
+    // Имя файла в нём потому, что `write` пишет не только `keys.conf`.
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "config".to_string());
+    let spare = parent.join(format!(".{name}.part.{}", std::process::id()));
     std::fs::write(&spare, text).map_err(|error| FsError::from_io(&error, &spare))?;
-    std::fs::rename(&spare, path).map_err(|error| FsError::from_io(&error, path))?;
+    std::fs::rename(&spare, path).map_err(|error| {
+        // Не оставляем мусор рядом с настройками, если переименовать не вышло.
+        let _ = std::fs::remove_file(&spare);
+        FsError::from_io(&error, path)
+    })?;
     Ok(())
 }
 
@@ -83,6 +114,39 @@ mod tests {
             !dir.join(".keys.conf.part").exists(),
             "временное имя не должно оставаться рядом"
         );
+    }
+
+    #[test]
+    fn a_file_with_another_name_does_not_get_a_keys_conf_spare() {
+        // `write` пишет любой файл настроек, а временное имя было прибито к
+        // `keys.conf`: у чужого имени оставался бы `.keys.conf.part` рядом.
+        let dir = scratch("name");
+        let path = dir.join("dirs.conf");
+        write(&path, "left = /tmp\n").expect("запись");
+        let left: Vec<String> = std::fs::read_dir(&dir)
+            .expect("каталог")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, vec!["dirs.conf".to_string()], "рядом только сам файл");
+    }
+
+    #[test]
+    fn the_directory_is_never_relative_to_the_current_one() {
+        // Нет `HOME` — раньше выходило `.config/total-navigator`, то есть настройки
+        // писались в каталог, из которого запустили программу.
+        let none = |_: &str| None;
+        let path = dir_from(none);
+        assert!(path.is_absolute(), "путь настроек абсолютный: {path:?}");
+        let xdg = |name: &str| (name == "XDG_CONFIG_HOME").then(|| "/xdg".into());
+        assert_eq!(dir_from(xdg), PathBuf::from("/xdg/total-navigator"));
+        let home = |name: &str| (name == "HOME").then(|| "/home/tn".into());
+        assert_eq!(
+            dir_from(home),
+            PathBuf::from("/home/tn/.config/total-navigator")
+        );
+        let override_all = |name: &str| (name == "TN_CONFIG_DIR").then(|| "/tmp/tn".into());
+        assert_eq!(dir_from(override_all), PathBuf::from("/tmp/tn"), "переменная главнее");
     }
 
     #[test]

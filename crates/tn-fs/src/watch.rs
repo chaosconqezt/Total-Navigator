@@ -1,16 +1,12 @@
 //! Наблюдение за каталогом: панель видит чужой файл, не дожидаясь `F2`.
 //!
-//! Настоящий `inotify`/`ReadDirectoryChangesW` тянет зависимость и поток событий, а
-//! нам нужно одно: заметить, что каталог изменился, и перечитать его **тем же путём**,
-//! что `F2` (поколение — I3, чтение не в потоке интерфейса — I24). Поэтому наблюдатель
-//! сравнивает отпечаток каталога: время изменения и размер записи, а на Windows ещё
-//! и число имён — там mtime каталога не обновляется при появлении и удалении.
-//! На Unix это один `stat`, а не второй `read_dir`: дешевле — значит, можно
-//! спрашивать часто; на Windows перечисление имён и есть источник истины.
-//!
-//! Чего отпечаток не видит: правку содержимого файла и изменение вложенных каталогов
-//! (у них свой отпечаток). Для списка панели этого достаточно — она показывает имена,
-//! а не содержимое.
+//! `inotify`/`ReadDirectoryChangesW` тянут зависимость и поток событий, а нужно одно:
+//! заметить изменение и перечитать каталог **тем же путём**, что `F2` (поколение — I3,
+//! чтение не в потоке интерфейса — I24). Поэтому сравнивается отпечаток: время
+//! изменения и размер записи, на Windows ещё и число имён (там mtime каталога не
+//! обновляется при появлении и удалении). На Unix это один `stat`, а не второй
+//! `read_dir`: дёшево, значит можно спрашивать часто. Не видно: правку содержимого и
+//! вложенные каталоги (у них свой отпечаток) — для списка имён этого достаточно.
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -53,14 +49,21 @@ impl DirStamp {
 
     /// Изменился ли каталог после снимка.
     pub fn changed(&self) -> bool {
-        let now = Self::take(&self.path);
+        Self::take(&self.path).differs(self)
+    }
+
+    /// Отличается ли от другого снимка. Сравнение двух готовых отпечатков, без
+    /// диска: так проверяет зонд, снявший снимок в стороне от потока интерфейса.
+    pub fn differs(&self, other: &Self) -> bool {
         #[cfg(windows)]
         {
-            now.modified != self.modified || now.length != self.length || now.entries != self.entries
+            self.modified != other.modified
+                || self.length != other.length
+                || self.entries != other.entries
         }
         #[cfg(not(windows))]
         {
-            now.modified != self.modified || now.length != self.length
+            self.modified != other.modified || self.length != other.length
         }
     }
 
@@ -68,6 +71,69 @@ impl DirStamp {
     /// заставило бы перечитывать панель каждый кадр.
     pub fn refresh(&mut self) {
         *self = Self::take(&self.path);
+    }
+}
+
+/// Отпечаток каталога, снятый **не** в потоке интерфейса.
+/// `DirStamp::take` — обращение к диску (`stat`, на Windows ещё `read_dir`); раз в `WATCH_EVERY` в потоке
+/// интерфейса это заметный рывок на сетевом томе (I24). Снимает отдельный поток: интерфейс только просит
+/// и забирает готовый ответ — две отправки по каналу, без единого `stat` у себя. Очередь просьб не
+/// копится: важна последняя.
+pub struct WatchProbe {
+    /// `None` только в `Drop`: закрытый канал и есть команда «заканчивай».
+    requests: Option<std::sync::mpsc::Sender<PathBuf>>,
+    answers: std::sync::mpsc::Receiver<DirStamp>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl WatchProbe {
+    pub fn spawn() -> Self {
+        let (requests, request_rx) = std::sync::mpsc::channel::<PathBuf>();
+        let (answer_tx, answers) = std::sync::mpsc::channel::<DirStamp>();
+        let worker = std::thread::spawn(move || {
+            while let Ok(mut path) = request_rx.recv() {
+                // Последняя просьба важнее прошлых: каталог уже мог смениться.
+                while let Ok(newer) = request_rx.try_recv() {
+                    path = newer;
+                }
+                if answer_tx.send(DirStamp::take(&path)).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            requests: Some(requests),
+            answers,
+            worker: Some(worker),
+        }
+    }
+
+    /// Попросить снять отпечаток. Диска здесь нет — только канал.
+    /// `false` — поток уже закрыт (тогда проверка живёт только через `watch_now`).
+    pub fn ask(&self, path: &Path) -> bool {
+        match &self.requests {
+            Some(requests) => requests.send(path.to_path_buf()).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Забрать готовый отпечаток, если поток успел. Самая свежая — последняя.
+    pub fn poll(&self) -> Option<DirStamp> {
+        let mut last = None;
+        while let Ok(stamp) = self.answers.try_recv() {
+            last = Some(stamp);
+        }
+        last
+    }
+}
+
+impl Drop for WatchProbe {
+    fn drop(&mut self) {
+        // Сначала закрываем канал просьб: поток выйдет из `recv`, а не повиснет.
+        self.requests = None;
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 

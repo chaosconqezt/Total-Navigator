@@ -1,7 +1,6 @@
 //! Сравнение двух файлов по содержимому — пункт TC «Сравнить по содержимому…».
-//!
-//! Файлы читаются двумя потоками по 64 КиБ: сравнение не должно поднимать
-//! гигабайты в память и не должно врать про «одинаковые» по одному размеру.
+//! Файлы читаются двумя потоками по 64 КиБ: сравнение не поднимает гигабайты в память и не
+//! врёт про «одинаковые» по одному размеру.
 
 use std::io::Read;
 use std::path::Path;
@@ -41,6 +40,24 @@ impl CompareReport {
     }
 }
 
+/// Дочитать буфер до конца или до конца файла.
+/// `read` вправе вернуть меньше, чем просили: канал отдаёт кусками, сеть и FUSE — как получится.
+/// Сравнивать «сколько прочиталось у каждого» нельзя: короткое чтение читалось как «файл
+/// кончился», и два одинаковых файла объявлялись разными на байте 4096. Дочитываем — тогда
+/// меньше полного буфера значит ровно одно: конец файла.
+fn fill(file: &mut std::fs::File, buffer: &mut [u8], path: &Path) -> Result<usize, FsError> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match file.read(&mut buffer[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(FsError::from_io(&error, path)),
+        }
+    }
+    Ok(filled)
+}
+
 /// Сравнить два файла.
 pub fn compare_files(left: &Path, right: &Path) -> Result<CompareReport, FsError> {
     let mut a = std::fs::File::open(left).map_err(|error| FsError::from_io(&error, left))?;
@@ -57,12 +74,8 @@ pub fn compare_files(left: &Path, right: &Path) -> Result<CompareReport, FsError
     let mut buffer_b = vec![0u8; CHUNK];
     let mut offset = 0u64;
     loop {
-        let read_a = a
-            .read(&mut buffer_a)
-            .map_err(|error| FsError::from_io(&error, left))?;
-        let read_b = b
-            .read(&mut buffer_b)
-            .map_err(|error| FsError::from_io(&error, right))?;
+        let read_a = fill(&mut a, &mut buffer_a, left)?;
+        let read_b = fill(&mut b, &mut buffer_b, right)?;
         let common = read_a.min(read_b);
         if let Some(index) = (0..common).position(|index| buffer_a[index] != buffer_b[index]) {
             return Ok(CompareReport {
@@ -138,6 +151,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Канал отдаёт данные кусками: `read` возвращает меньше запрошенного. Одинаковые байты не должны
+    /// превращаться в «разные» только потому, что один источник отдаёт по 4 КиБ, а другой — по 64.
+    #[cfg(unix)]
+    #[test]
+    fn a_stream_that_answers_in_pieces_is_not_a_difference() {
+        use std::io::Write as _;
+        let dir = dir("pipes");
+        let file = dir.join("a.bin");
+        let pipe = dir.join("b.fifo");
+        let data: Vec<u8> = (0..200_000u32).map(|index| (index % 251) as u8).collect();
+        std::fs::write(&file, &data).expect("файл");
+        let path = std::ffi::CString::new(pipe.to_str().expect("путь")).expect("cstring");
+        // `libc` — зависимость не этого крейта: объявление своё, как в `time.rs`.
+        unsafe extern "C" {
+            fn mkfifo(pathname: *const std::ffi::c_char, mode: u32) -> std::ffi::c_int;
+        }
+        let created = unsafe { mkfifo(path.as_ptr(), 0o600) };
+        assert_eq!(created, 0, "канал создан");
+        let writer = {
+            let pipe = pipe.clone();
+            let data = data.clone();
+            std::thread::spawn(move || {
+                let mut out = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&pipe)
+                    .expect("канал на запись");
+                // Первый кусок приходит отдельно от остальных: `read` вернёт его
+                // целиком, и это не конец файла.
+                out.write_all(&data[..100]).expect("первый кусок");
+                out.flush().expect("сброс");
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                out.write_all(&data[100..]).expect("остальное");
+            })
+        };
+        let report = compare_files(&file, &pipe).expect("сравнение");
+        writer.join().expect("писатель");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(report.same, "одинаковые байты — не расхождение: {report:?}");
+        assert_eq!(report.difference, None);
+    }
+
     #[test]
     fn a_shorter_file_differs_at_its_end_not_by_size_alone() {
         let dir = dir("short");
@@ -180,10 +234,8 @@ impl DirDiffRow {
     }
 }
 
-/// Сравнить два каталога по именам и содержимому файлов.
-///
-/// * `recursive` — заходить во вложенные каталоги;
-/// * `hide_same` — не показывать совпавшие строки (в отчёте останутся расхождения).
+/// Сравнить два каталога по именам и содержимому файлов. `recursive` — заходить во вложенные
+/// каталоги; `hide_same` — не показывать совпавшие строки (в отчёте останутся расхождения).
 pub fn compare_dirs(
     left: &Path,
     right: &Path,

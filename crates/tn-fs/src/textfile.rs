@@ -1,9 +1,7 @@
 //! Чтение и запись текста с определением кодировки и концов строк.
-//!
-//! Редактор не должен молча портить файл: кодировка определяется по BOM,
-//! валидному UTF-8 или статистике `chardetng`, а запись идёт обратно в той
-//! же кодировке. Переводы строк внутри буфера всегда `\n`, целевой EOL
-//! восстанавливается при сохранении.
+//! Редактор не должен молча портить файл: кодировка определяется по BOM, валидному UTF-8 или
+//! статистике `chardetng`, запись идёт обратно в той же кодировке. Внутри буфера переводы строк
+//! всегда `\n`, целевой EOL восстанавливается при сохранении.
 
 use std::io::Read;
 use std::path::Path;
@@ -220,13 +218,27 @@ pub fn write_text_file(
     encoding: TextEncoding,
     line_ending: LineEnding,
 ) -> Result<WrittenText, FsError> {
+    write_text_file_checked(path, text, encoding, line_ending, None)
+}
+
+/// То же, но с обязательством: файл на диске должен быть тем самым, что читали.
+/// `expected` — свёртка содержимого на момент чтения; сверка идёт **не до** копирования буфера, а перед
+/// самой публикацией `.tn-part-*`: между проверкой и записью файл успевают поправить ещё раз, и подмена
+/// снаружи уезжала бы под нашу правку молча (I14б). `None` — писать как есть (человек нажал «Перезаписать»).
+pub fn write_text_file_checked(
+    path: impl AsRef<Path>,
+    text: &str,
+    encoding: TextEncoding,
+    line_ending: LineEnding,
+    expected: Option<u64>,
+) -> Result<WrittenText, FsError> {
     let path = path.as_ref().to_path_buf();
     let bytes = encode_text(text, encoding, line_ending).ok_or_else(|| FsError::Io {
         path: Some(path.clone()),
         message: format!("cannot encode text as {}", encoding.label()),
     })?;
 
-    write_bytes_atomically(&path, &bytes)?;
+    write_bytes_atomically_checked(&path, &bytes, expected)?;
 
     let metadata = std::fs::metadata(&path).map_err(|error| FsError::from_io(&error, &path))?;
     Ok(WrittenText {
@@ -235,10 +247,8 @@ pub fn write_text_file(
     })
 }
 
-/// Отпечаток содержимого: FNV-1a 64 по байтам.
-///
-/// Метки файла мало: правка с тем же размером и той же секундой не меняет
-/// `FileStamp`, а содержимое уже другое. Свёртка ловит именно это.
+/// Отпечаток содержимого: FNV-1a 64 по байтам. Метки файла мало: правка с тем же размером и той
+/// же секундой не меняет `FileStamp`, а содержимое уже другое — свёртка ловит именно это.
 pub fn content_hash(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in bytes {
@@ -395,11 +405,15 @@ fn encode_text(text: &str, encoding: TextEncoding, line_ending: LineEnding) -> O
     }
 }
 
-/// Атомарная запись: `.tn-part-*` в том же каталоге, затем `rename`.
-///
-/// Так же публикуются копии в `ops`: пока файл не переименован, читатель видит
-/// либо старое содержимое целиком, либо новое целиком — не половину.
-fn write_bytes_atomically(path: &Path, contents: &[u8]) -> Result<(), FsError> {
+/// Атомарная запись: `.tn-part-*` в том же каталоге, затем `rename` (так же публикуются копии в `ops`):
+/// пока файл не переименован, читатель видит либо старое содержимое целиком, либо новое. `expected` —
+/// сверка содержимого цели, стоит **перед** `rename`: раньше проверять бессмысленно, между проверкой и
+/// публикацией проходит всё время записи буфера.
+fn write_bytes_atomically_checked(
+    path: &Path,
+    contents: &[u8],
+    expected: Option<u64>,
+) -> Result<(), FsError> {
     let Some(parent) = path.parent() else {
         return Err(FsError::Io {
             path: Some(path.to_path_buf()),
@@ -426,16 +440,28 @@ fn write_bytes_atomically(path: &Path, contents: &[u8]) -> Result<(), FsError> {
             Err(e) => return Err(FsError::from_io(&e, path)),
         }
     };
-    let result = (|| {
-        file.write_all(contents)?;
-        file.set_permissions(metadata.permissions())?;
-        file.sync_all()?;
+    let result = (|| -> Result<(), FsError> {
+        file.write_all(contents)
+            .map_err(|error| FsError::from_io(&error, path))?;
+        file.set_permissions(metadata.permissions())
+            .map_err(|error| FsError::from_io(&error, path))?;
+        file.sync_all()
+            .map_err(|error| FsError::from_io(&error, path))?;
         drop(file);
-        std::fs::rename(&temporary, path)
+        if let Some(expected) = expected {
+            // Свёртку считаем по диску, а не по прочитанным ранее байтам:
+            // вопрос ровно в том, что лежит там сейчас.
+            if file_content_hash(path)? != expected {
+                return Err(FsError::ChangedOnDisk {
+                    path: path.to_path_buf(),
+                });
+            }
+        }
+        std::fs::rename(&temporary, path).map_err(|error| FsError::from_io(&error, path))
     })();
     if let Err(error) = result {
         let _ = std::fs::remove_file(&temporary);
-        return Err(FsError::from_io(&error, path));
+        return Err(error);
     }
     Ok(())
 }

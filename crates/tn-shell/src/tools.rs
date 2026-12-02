@@ -1,0 +1,587 @@
+//! Контрольные суммы, части, атрибуты, свойства, файловые операции. — методы `Shell` по темам:
+//! правила видимости и поля те же, что в `lib.rs`, меняется только адрес.
+
+use super::*;
+
+impl Shell {
+    pub fn open_cursor_dir_in(&mut self, target: Side) -> Outcome {
+        let Some(entry) = self.pane(self.active).cursor_entry() else {
+            return Outcome::Error("empty-pane".to_string());
+        };
+        let path = if entry.is_dir() {
+            entry.path().to_path_buf()
+        } else {
+            match entry.path().parent() {
+                Some(parent) => parent.to_path_buf(),
+                None => return Outcome::Error("no-parent".to_string()),
+            }
+        };
+        self.navigate(target, &path)
+    }
+
+    pub fn save_selection(&mut self) -> Outcome {
+        let paths = self.pane(self.active).mark_paths();
+        if paths.is_empty() {
+            return Outcome::Error("nothing-selected".to_string());
+        }
+        self.saved_selection = paths;
+        Outcome::Done
+    }
+
+    /// «Восстановить выделение»: отметить сохранённое, что ещё на месте.
+    pub fn restore_selection(&mut self) -> Outcome {
+        if self.saved_selection.is_empty() {
+            return Outcome::Error("nothing-saved".to_string());
+        }
+        let saved = self.saved_selection.clone();
+        let count = self.pane_mut(self.active).restore_marks(&saved);
+        if count == 0 {
+            return Outcome::Error("nothing-restored".to_string());
+        }
+        Outcome::Done
+    }
+
+    /// Сколько путей сохранено — для `state` и проверок.
+    pub fn saved_selection(&self) -> &[PathBuf] {
+        &self.saved_selection
+    }
+
+    /// Последний отчёт о суммах.
+    pub fn last_checksums(&self) -> Option<&jobs::DigestReport> {
+        self.last_checksums.as_ref()
+    }
+
+    /// «Сравнить по содержимому…»: файл под курсором против файла другой панели. Сравнение — по
+    /// байтам, без чтения целиком в память: два потока по 64 КиБ. Итог — «одинаковые» или первое
+    /// расхождение с номером байта.
+    pub fn compare_by_content(&mut self) -> Outcome {
+        let left = self.pane(Side::Left).cursor_entry().cloned();
+        let right = self.pane(Side::Right).cursor_entry().cloned();
+        let (Some(left), Some(right)) = (left, right) else {
+            return Outcome::Error("empty-pane".to_string());
+        };
+        if left.kind() != EntryKind::File {
+            return Outcome::Error(format!("not-a-file: {}", left.path().display()));
+        }
+        if right.kind() != EntryKind::File {
+            return Outcome::Error(format!("not-a-file: {}", right.path().display()));
+        }
+        let body = match tn_fs::compare::compare_files(left.path(), right.path()) {
+            Ok(report) => report.line(
+                &left.path().display().to_string(),
+                &right.path().display().to_string(),
+            ),
+            Err(error) => return Outcome::Error(error.wire()),
+        };
+        self.dialog_open(Dialog::report("Сравнить по содержимому", body, None))
+    }
+
+    /// «Посчитать CRC-суммы…»: файлы под отметкой, а если её нет — под курсором.
+    pub fn checksums_count(&mut self) -> Outcome {
+        let side = self.active;
+        let files = self.files_for_checksums(side);
+        if files.is_empty() {
+            return Outcome::Error("nothing-selected".to_string());
+        }
+        Outcome::Queued(self.jobs.enqueue_digest(files))
+    }
+
+    /// Файлы, для которых считаются суммы: отмеченные файлы или файл под курсором.
+    pub(crate) fn files_for_checksums(&self, side: Side) -> Vec<PathBuf> {
+        let pane = self.pane(side);
+        let marked: Vec<PathBuf> = pane
+            .marked()
+            .iter()
+            .filter(|entry| entry.kind() == EntryKind::File)
+            .map(|entry| entry.path().to_path_buf())
+            .collect();
+        if !marked.is_empty() {
+            return marked;
+        }
+        match pane.cursor_entry() {
+            Some(entry) if entry.kind() == EntryKind::File => vec![entry.path().to_path_buf()],
+            _ => Vec::new(),
+        }
+    }
+
+    /// «Проверить CRC-суммы…»: файл-список `.sfv` под курсором.
+    pub fn checksums_verify(&mut self) -> Outcome {
+        let Some(entry) = self.pane(self.active).cursor_entry().cloned() else {
+            return Outcome::Error("empty-pane".to_string());
+        };
+        if entry.kind() != EntryKind::File {
+            return Outcome::Error("not-a-file".to_string());
+        }
+        let extension = entry
+            .path()
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if extension != "sfv" {
+            return Outcome::Error(format!("unsupported-checksum-list: {extension}"));
+        }
+        match tn_fs::verify_sfv(entry.path()) {
+            Ok(rows) if rows.is_empty() => self.dialog_open(Dialog::report(
+                "Проверить CRC-суммы",
+                "список пуст: проверять нечего".to_string(),
+                Some(entry.display().to_string()),
+            )),
+            Ok(rows) => {
+                let bad = rows.iter().filter(|row| !row.ok()).count();
+                let mut body = rows.iter().map(tn_fs::VerifyRow::line).collect::<Vec<_>>();
+                body.push(format!("итого: {} файлов, расхождений {bad}", rows.len()));
+                self.dialog_open(Dialog::report(
+                    "Проверить CRC-суммы",
+                    body.join("\n"),
+                    Some(entry.display().to_string()),
+                ))
+            }
+            Err(error) => Outcome::Error(error.wire()),
+        }
+    }
+
+    /// «Разбить файл…»: спросить размер части.
+    pub fn ask_split(&mut self) -> Outcome {
+        let Some(entry) = self.pane(self.active).cursor_entry().cloned() else {
+            return Outcome::Error("empty-pane".to_string());
+        };
+        if entry.kind() != EntryKind::File {
+            return Outcome::Error("not-a-file".to_string());
+        }
+        self.dialog_open(Dialog::split(
+            &entry.path().display().to_string(),
+            &format!("{}", tn_fs::DEFAULT_PART_SIZE / (1024 * 1024)).replace("1", "1M"),
+        ))
+    }
+
+    /// Размер части из строки: `700K`, `1M`, `1024` (байт).
+    pub fn apply_split(&mut self, size: &str) -> Outcome {
+        let Some(entry) = self.pane(self.active).cursor_entry().cloned() else {
+            return Outcome::Error("empty-pane".to_string());
+        };
+        let Some(part) = parse_size(size) else {
+            return Outcome::Error("bad-size".to_string());
+        };
+        match tn_fs::split_file(entry.path(), part) {
+            Ok(parts) => {
+                self.refresh_both();
+                self.last_op = Some(LastOp {
+                    kind: "split",
+                    report: OpReport {
+                        files: parts.len(),
+                        ..OpReport::default()
+                    },
+                });
+                Outcome::Done
+            }
+            Err(error) => Outcome::Error(error.wire()),
+        }
+    }
+
+    /// «Собрать файлы…»: часть под курсором и следующие за ней.
+    pub fn join_parts_here(&mut self) -> Outcome {
+        let Some(entry) = self.pane(self.active).cursor_entry().cloned() else {
+            return Outcome::Error("empty-pane".to_string());
+        };
+        if tn_fs::part_index(entry.path()).is_none() {
+            return Outcome::Error("not-a-part".to_string());
+        }
+        match tn_fs::join_parts(entry.path()) {
+            Ok(base) => {
+                self.refresh_both();
+                self.last_op = Some(LastOp {
+                    kind: "join",
+                    report: OpReport {
+                        files: 1,
+                        ..OpReport::default()
+                    },
+                });
+                let _ = base;
+                Outcome::Done
+            }
+            Err(error) => Outcome::Error(error.wire()),
+        }
+    }
+
+    /// «Изменить атрибуты…»: показать текущие права в поле.
+    pub fn ask_attributes(&mut self) -> Outcome {
+        let Some(entry) = self.pane(self.active).cursor_entry().cloned() else {
+            return Outcome::Error("empty-pane".to_string());
+        };
+        // На Unix диалог показывает права (`rwxr-xr-x`), на Windows — четыре атрибута
+        // TC (`r--a`). Различие живёт в `tn_fs::attributes`, а не во вьюхе.
+        let current = match tn_fs::attributes::current_text(entry.path()) {
+            Ok(text) => text,
+            Err(error) => return Outcome::Error(error.wire()),
+        };
+        self.dialog_open(Dialog::attributes(
+            &entry.path().display().to_string(),
+            &current,
+        ))
+    }
+
+    /// Применить строку диалога к элементу под курсором: права (`rwxr-xr-x` / `755`)
+    /// на Unix, атрибуты (`r-sa`) на Windows.
+    pub fn apply_attributes(&mut self, text: &str) -> Outcome {
+        let Some(entry) = self.pane(self.active).cursor_entry().cloned() else {
+            return Outcome::Error("empty-pane".to_string());
+        };
+        match tn_fs::attributes::apply_text(entry.path(), text) {
+            Ok(()) => {
+                self.refresh_both();
+                self.last_op = Some(LastOp {
+                    kind: "attributes",
+                    report: OpReport {
+                        files: 1,
+                        ..OpReport::default()
+                    },
+                });
+                Outcome::Done
+            }
+            Err(error) => Outcome::Error(error.wire()),
+        }
+    }
+
+    /// «Создать ярлык…»: ярлык на файл под курсором кладётся в другую панель
+    /// (так это делает TC: ярлык виден рядом с целью, когда панели в одном месте).
+    pub fn create_shortcut_here(&mut self) -> Outcome {
+        let Some(entry) = self.pane(self.active).cursor_entry().cloned() else {
+            return Outcome::Error("empty-pane".to_string());
+        };
+        if entry.kind() == EntryKind::Parent {
+            return Outcome::Error("nothing-selected".to_string());
+        }
+        let other = self.active.other();
+        let destination = self.pane(other).location().to_path_buf();
+        match tn_fs::create_shortcut(entry.path(), &destination) {
+            Ok(link) => {
+                self.refresh_both();
+                self.last_op = Some(LastOp {
+                    kind: "shortcut",
+                    report: OpReport {
+                        files: 1,
+                        ..OpReport::default()
+                    },
+                });
+                let _ = link;
+                Outcome::Done
+            }
+            Err(error) => Outcome::Error(error.wire()),
+        }
+    }
+
+    /// `Alt+Enter`: окно свойств элемента под курсором (`UI.md` §5: одно окно на показ и правку).
+    /// Метаданные снимает `tn_fs::properties`, биты — `tn_fs::attributes`, строки собираются здесь:
+    /// что из них видно на этой платформе, решает окно. После записи окно перечитывается, а не
+    /// закрывается.
+    pub fn show_properties(&mut self) -> Outcome {
+        let mut targets = self.selection(self.active);
+        if targets.is_empty() {
+            // Строка `..` — не «ничего не выбрано»: это сам текущий каталог. TC и Far на «Свойствах» в `..`
+            // показывают свойства каталога, где стоишь; у нас выходило `error: empty-pane` на ровном месте
+            // (это ловил `scripts/smoke.sh`: курсор после входа в панель — на `..`).
+            let pane = self.pane(self.active);
+            if pane
+                .cursor_entry()
+                .is_some_and(|entry| entry.kind() == EntryKind::Parent)
+            {
+                targets.push(pane.location().to_path_buf());
+            }
+        }
+        if targets.is_empty() {
+            return Outcome::Error("empty-pane".to_string());
+        }
+        let mut objects = Vec::with_capacity(targets.len());
+        for path in &targets {
+            match tn_fs::properties::read_properties(path) {
+                Ok(props) => objects.push(props),
+                Err(error) => return Outcome::Error(error.wire()),
+            }
+        }
+        let title = match targets.as_slice() {
+            [path] => path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.display().to_string()),
+            _ => format!("{} объектов", targets.len()),
+        };
+        let marked = self.pane(self.active).is_marked(&targets[0]);
+        let filter = self.pane(self.active).filter().to_string();
+        let rows = properties_rows(&objects, &targets, marked, &filter);
+        self.properties_targets = targets.clone();
+        self.dialog_open(Dialog::properties(
+            &title,
+            rows,
+            Some(targets[0].display().to_string()),
+        ))
+    }
+
+    /// «Применить» в свойствах: пишем тронутое и перечитываем окно. Окно не закрывается — человек
+    /// видит, что стало. Ошибка записи возвращается кодом ОС (`FsError::wire`), а галочки остаются
+    /// как были: иначе неясно, что именно не записалось.
+    pub(crate) fn apply_properties(&mut self, dialog: &Dialog) -> Outcome {
+        if !dialog.dirty() {
+            return Outcome::Error("nothing-to-apply".to_string());
+        }
+        let mut targets = self.properties_targets.clone();
+        if targets.is_empty()
+            && let Some(path) = dialog
+                .context
+                .as_ref()
+                .map(PathBuf::from)
+                .filter(|path| !path.as_os_str().is_empty())
+        {
+            targets.push(path);
+        }
+        if targets.is_empty() {
+            return Outcome::Error("bad-context".to_string());
+        }
+        // Сперва собираем патчи для всех — и только потом пишем. Отказ на разборе
+        // даты не должен оставить первый файл изменённым, а третий нет.
+        let mut patches = Vec::with_capacity(targets.len());
+        for path in &targets {
+            match patch_for(path, dialog.rows()) {
+                Ok(patch) => patches.push(patch),
+                Err(code) => return Outcome::Error(code),
+            }
+        }
+        let total = targets.len();
+        let mut failed = 0usize;
+        let mut first_error = None;
+        for (path, patch) in targets.iter().zip(patches.iter()) {
+            if let Err(error) = tn_fs::attributes::apply_patch(path, patch) {
+                failed += 1;
+                first_error.get_or_insert_with(|| error.wire());
+            }
+        }
+        match first_error {
+            // Хоть один отказ — окно не врёт: код в ответ, галочки на месте.
+            Some(error) => Outcome::Error(format!("{error}; не записано {failed} из {total}")),
+            None => self.show_properties(),
+        }
+    }
+
+    /// Счётчики кэша превью: сколько показов взяли готовое, сколько пересчитали.
+    /// То же число печатает `state.preview` — окно и протокол видят одно.
+    pub fn preview_stats(&self) -> tn_core::preview::PreviewStats {
+        self.preview_cache.stats()
+    }
+
+    /// Открыто ли окно текста: кегль и перенос относятся к нему, а не к панели.
+    pub(crate) fn has_text_window(&self) -> bool {
+        self.viewer.is_some() || self.editor.is_some()
+    }
+
+    /// Кегль текста в процентах: его читает и окно, и протокол (`state`).
+    pub fn zoom_percent(&self) -> u16 {
+        self.text_zoom
+    }
+
+    /// Перенос длинных строк: состояние окна, а не файла.
+    pub fn wrap_enabled(&self) -> bool {
+        self.text_wrap
+    }
+
+    /// Шаг кегля — `Ctrl+=`/`Ctrl+-` и `Ctrl+колесо` в окне. На границе (50 % и 200 %) шаг ничего не
+    /// меняет и отвечает ошибкой: молчание читалось бы как «клавиша не работает»; `zoom_step` не
+    /// выпускает за границы, чем бы его ни крутили.
+    pub fn zoom_by(&mut self, delta: isize) -> Outcome {
+        if !self.has_text_window() {
+            return Outcome::Error("no-text-window".to_string());
+        }
+        let next = zoom_step(self.text_zoom, delta);
+        if next == self.text_zoom {
+            return Outcome::Error(format!("zoom-limit: {}%", self.text_zoom));
+        }
+        self.text_zoom = next;
+        Outcome::Done
+    }
+
+    /// Кегль обратно к 100 %: `Ctrl+0`.
+    pub fn zoom_reset(&mut self) -> Outcome {
+        if !self.has_text_window() {
+            return Outcome::Error("no-text-window".to_string());
+        }
+        self.text_zoom = TEXT_ZOOM_DEFAULT;
+        Outcome::Done
+    }
+
+    /// `Alt+Z` и кнопка «перенос» в шапке — одно и то же действие.
+    pub fn wrap_toggle(&mut self) -> Outcome {
+        if !self.has_text_window() {
+            return Outcome::Error("no-text-window".to_string());
+        }
+        self.text_wrap = !self.text_wrap;
+        // Перенос включили — сдвиг по горизонтали обнуляется: иначе окно
+        // показывало бы середину строки, которая уже сломана по краю.
+        if self.text_wrap {
+            if let Some(viewer) = self.viewer.as_mut() {
+                viewer.hscroll = 0;
+            }
+        }
+        Outcome::Done
+    }
+
+    /// `Ctrl+F`: форма поиска по открытому тексту. Одна форма на просмотр и правку: человек ищет
+    /// текст, а не «текст в окне номер два». Запрос помнится — второй `Ctrl+F` открывается с прошлым.
+    pub fn open_find(&mut self) -> Outcome {
+        let query = self.last_query();
+        self.dialog = Some(tn_core::dialog::Dialog::find_text(&query));
+        Outcome::Done
+    }
+
+    /// Запрос прошлого поиска: свой у правки, свой у просмотра.
+    pub(crate) fn last_query(&self) -> String {
+        if let Some(editor) = self.editor.as_ref() {
+            return editor.query().to_string();
+        }
+        self.viewer
+            .as_ref()
+            .map(|viewer| viewer.query().to_string())
+            .unwrap_or_default()
+    }
+
+    // ---- Правка (F4) ----------------------------------------------------
+
+    // ---- Возможности редактора из первой версии (F4) ---------------------
+
+    pub fn clipboard(&self) -> Option<&Clipboard> {
+        self.clipboard.as_ref()
+    }
+
+    /// `Ctrl+C` / `Ctrl+X`: в буфер идёт то, что отмечено, иначе строка под курсором.
+    pub fn clipboard_set(&mut self, cut: bool) -> Outcome {
+        let side = self.active;
+        let paths = self.selection(side);
+        if paths.is_empty() {
+            self.clipboard = None;
+            return Outcome::Error("nothing-selected".to_string());
+        }
+        self.clipboard = Some(Clipboard { paths, cut });
+        Outcome::Done
+    }
+
+    pub fn clipboard_clear(&mut self) -> Outcome {
+        self.clipboard = None;
+        Outcome::Done
+    }
+
+    /// `Ctrl+V`: вставка в текущий каталог активной панели.
+    pub fn paste(&mut self, policy: ConflictPolicy) -> Outcome {
+        let side = self.active;
+        let Some(clipboard) = self.clipboard.clone() else {
+            return Outcome::Error("clipboard-empty".to_string());
+        };
+        let destination = self.pane(side).location().to_path_buf();
+        let outcome = self.transfer(
+            if clipboard.cut {
+                "cut-paste"
+            } else {
+                "copy-paste"
+            },
+            &clipboard.paths,
+            &destination,
+            policy,
+            clipboard.cut,
+        );
+        // Буфер сдвигается не здесь, а когда задача кончится (`drain_jobs`):
+        // вставка теперь идёт в очереди, и «уже прошло» в этот момент ещё неправда.
+        outcome
+    }
+
+    pub fn last_op(&self) -> Option<&LastOp> {
+        self.last_op.as_ref()
+    }
+
+    pub fn copy_selection(&mut self, policy: ConflictPolicy) -> Outcome {
+        let side = self.active;
+        let sources = self.selection(side);
+        let destination = self.destination_dir(side);
+        self.transfer("copy", &sources, &destination, policy, false)
+    }
+
+    pub fn move_selection(&mut self, policy: ConflictPolicy) -> Outcome {
+        let side = self.active;
+        let sources = self.selection(side);
+        let destination = self.destination_dir(side);
+        self.transfer("move", &sources, &destination, policy, true)
+    }
+
+    pub fn delete_selection(&mut self, mode: DeleteMode) -> Outcome {
+        let side = self.active;
+        let sources = self.selection(side);
+        if sources.is_empty() {
+            return Outcome::Error("nothing-selected".to_string());
+        }
+        self.finish_with_trash(
+            "delete",
+            sources.len(),
+            mode == DeleteMode::Trash,
+            |cancel| ops::remove(&sources, mode, cancel),
+        )
+    }
+
+    pub fn create_dir_here(&mut self, name: &str) -> Outcome {
+        let side = self.active;
+        let dir = self.pane(side).location().to_path_buf();
+        let result = ops::create_dir(&dir, name);
+        self.after_change(
+            "mkdir",
+            result.map(|path| {
+                let report = OpReport {
+                    dirs: 1,
+                    created: vec![path.clone()],
+                    ..OpReport::default()
+                };
+                (path, report)
+            }),
+        )
+    }
+
+    pub fn create_file_here(&mut self, name: &str) -> Outcome {
+        let side = self.active;
+        let dir = self.pane(side).location().to_path_buf();
+        let result = ops::create_file(&dir, name);
+        self.after_change(
+            "touch",
+            result.map(|path| {
+                let report = OpReport {
+                    files: 1,
+                    created: vec![path.clone()],
+                    ..OpReport::default()
+                };
+                (path, report)
+            }),
+        )
+    }
+
+    pub fn rename_cursor(&mut self, new_name: &str) -> Outcome {
+        let side = self.active;
+        if self
+            .pane(side)
+            .cursor_entry()
+            .is_some_and(|entry| entry.kind() == EntryKind::Parent)
+        {
+            return Outcome::Error("nothing-selected".to_string());
+        }
+        let Some(path) = self.pane(side).cursor_path().map(Path::to_path_buf) else {
+            return Outcome::Error("empty-pane".to_string());
+        };
+        let result = ops::rename_in_place(&path, new_name);
+        let from = path.clone();
+        self.after_change(
+            "rename",
+            result.map(|path| {
+                let report = OpReport {
+                    files: 1,
+                    moved: vec![(from.clone(), path.clone())],
+                    ..OpReport::default()
+                };
+                (path, report)
+            }),
+        )
+    }
+
+    // ---- Диалоги --------------------------------------------------------
+}

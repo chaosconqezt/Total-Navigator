@@ -1,0 +1,390 @@
+//! Меню, палитра, клавиши, формы и переименование — тесты оболочки, вынесенные из `lib.rs`.
+//!
+//! Проверяют поведение через двери `Shell` (то же, чем ходит окно и протокол), а не
+//! устройство кода: красный тест здесь — факт о поведении.
+
+use super::*;
+
+#[test]
+fn a_menu_item_without_a_function_cannot_be_chosen() {
+    // В меню есть подписи плана с `✗` (`menu::MenuEntry::Missing`). Выбрать
+    // такую нельзя: `menu_items` — единственный список того, что придёт в
+    // `Enter`, и в нём обязаны быть ровно выбираемые строки раздела.
+    for (index, section) in menu::SECTIONS.iter().enumerate() {
+        let lines: Vec<menu::MenuLine> =
+            menu::render_view(&KeyMap::default_map(), index, usize::MAX)
+                .into_iter()
+                .filter(|line| !line.header)
+                .collect();
+        let selectable = lines
+            .iter()
+            .filter(|line| line.selectable && !line.title.is_empty())
+            .count();
+        assert_eq!(
+            menu_items(index).len(),
+            selectable,
+            "раздел «{}»: выбираемых строк и пунктов разное число",
+            section.title
+        );
+        for line in lines.iter().filter(|line| line.missing) {
+            assert!(
+                !menu_items(index)
+                    .iter()
+                    .any(|item| menu::title(item.command()) == line.title.as_str()),
+                "пункт с крестиком попал в выбор: {}",
+                line.title
+            );
+        }
+    }
+}
+
+/// Выделение по имени и по имени+расширению — команды меню «Выделение».
+#[test]
+fn marking_by_name_from_the_menu_takes_the_right_files() {
+    let dir = work_dir("mark-name");
+    for name in ["readme.txt", "readme.md", "other.txt"] {
+        std::fs::write(dir.join(name), b"x").expect("файл");
+    }
+    std::fs::create_dir_all(dir.join("readme")).expect("каталог");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    shell
+        .pane_mut(Side::Left)
+        .set_cursor_to_path(&dir.join("readme.txt"));
+
+    assert_eq!(shell.dispatch(Command::MarkSameName), Outcome::Done);
+    let mut names: Vec<String> = shell
+        .pane(Side::Left)
+        .marked()
+        .iter()
+        .map(|entry| entry.display().to_string())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["readme.md", "readme.txt"], "каталог не в счёте");
+
+    assert_eq!(shell.dispatch(Command::UnmarkSameName), Outcome::Done);
+    assert_eq!(shell.pane(Side::Left).marked_count(), 0);
+
+    assert_eq!(shell.dispatch(Command::MarkSameNameExt), Outcome::Done);
+    assert_eq!(shell.pane(Side::Left).marked_count(), 1, "только .txt");
+    assert_eq!(shell.dispatch(Command::UnmarkSameNameExt), Outcome::Done);
+    assert_eq!(shell.pane(Side::Left).marked_count(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_bad_hex_is_refused_and_an_empty_palette_answers_honestly() {
+    let dir = work_dir("palette-bad");
+    let path = dir.join("style.css");
+    std::fs::write(&path, b"a { color: #FF0000; }\n").expect("файл");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    assert_eq!(shell.open_edit_path(&path), Outcome::Done);
+    assert_eq!(
+        shell.editor_replace_color("#FF0000", "red"),
+        Outcome::Error("not-a-hex-color".to_string())
+    );
+    assert_eq!(
+        shell.editor_replace_color("#123456", "#00FF00"),
+        Outcome::Error("no-such-color".to_string())
+    );
+    assert_eq!(
+        shell.editor_pick_color(9),
+        Outcome::Error("no-such-color".to_string())
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mass_rename_applies_the_plan_and_undo_returns_the_names() {
+    // `Ctrl+M` целиком: форма, превью по модели, применение пар, `Ctrl+Z`.
+    let dir = work_dir("mass-rename");
+    for name in ["one.txt", "two.txt"] {
+        std::fs::write(dir.join(name), b"x").expect("файл");
+    }
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    shell.press("down");
+    shell.press("down");
+    assert!(
+        matches!(shell.press("ctrl-m"), Outcome::Question(_)),
+        "Ctrl+M открывает форму"
+    );
+    assert_eq!(shell.dialog().map(|dialog| dialog.active_field()), Some(0));
+    assert!(matches!(shell.dialog_type("pre-"), Outcome::Done));
+    // Превью считается моделью, а не вьюхой: имя и статус видны до `Enter`.
+    let prompt = shell
+        .dialog()
+        .map(|dialog| dialog.prompt.clone())
+        .unwrap_or_default();
+    assert!(prompt.contains("two.txt → pre-two.txt"), "{prompt}");
+    assert_eq!(shell.dialog_accept(), Outcome::Done);
+    assert!(dir.join("pre-two.txt").is_file(), "файл переименован");
+    assert!(!dir.join("two.txt").exists(), "старого имени нет");
+
+    // Отмена — обычный `Ctrl+Z`: пара «источник → назначение» уже в журнале.
+    // Отмена идёт очередью, как и любая операция: ждём её, а не гадаем.
+    let undone = shell.press("ctrl-z");
+    assert!(
+        matches!(undone, Outcome::Done | Outcome::Queued(_)),
+        "{undone:?}"
+    );
+    shell.wait_jobs(std::time::Duration::from_secs(5));
+    shell.settle_scans();
+    assert!(dir.join("two.txt").is_file(), "Ctrl+Z вернул имя");
+    assert!(!dir.join("pre-two.txt").exists(), "нового имени нет");
+}
+
+#[test]
+fn mass_rename_form_moves_between_fields_with_tab_and_keeps_what_was_typed() {
+    // `Tab` идёт по полям правила (а не по кнопкам), и набранное не теряется:
+    // иначе «префикс + суффикс» пришлось бы вводить в два захода.
+    use tn_core::dialog::Dialog;
+    let mut dialog = Dialog::mass_rename(2);
+    assert!(dialog.is_form());
+    dialog.insert("pre-");
+    dialog.step_field(1);
+    assert_eq!(dialog.fields()[0], "pre-", "первое поле сохранилось");
+    dialog.insert("-done");
+    dialog.step_field(-1);
+    assert_eq!(dialog.active_field(), 0);
+    assert_eq!(dialog.fields()[1], "-done", "второе поле сохранилось");
+    assert_eq!(dialog.text, "pre-", "вернулись в первое поле");
+    dialog.step_field(-1);
+    assert_eq!(
+        dialog.active_field(),
+        4,
+        "с нулевого поля назад — на последнее"
+    );
+}
+
+#[test]
+fn a_renamed_file_is_a_miss_because_the_path_is_in_the_key() {
+    let dir = work_dir("viewer-cache-rename");
+    let file = dir.join("note.txt");
+    std::fs::write(&file, b"same bytes\n").expect("файл");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    assert_eq!(shell.open_view_path(&file), Outcome::Done);
+    assert_eq!(shell.viewer_close(), Outcome::Done);
+
+    let renamed = dir.join("note-2.txt");
+    std::fs::rename(&file, &renamed).expect("переименование");
+    assert_eq!(shell.open_view_path(&renamed), Outcome::Done);
+    let stats = shell.preview_stats();
+    assert_eq!((stats.hits, stats.misses, stats.entries), (0, 2, 1));
+    assert_eq!(
+        shell.viewer().map(|viewer| viewer.path().to_path_buf()),
+        Some(renamed),
+        "показ идёт с нового пути"
+    );
+}
+
+#[test]
+fn the_menu_highlight_follows_the_item_that_enter_runs() {
+    // Скриншот: меню открыто, ни один пункт не подсвечен, а `Enter` выполнял
+    // «Просмотр». Проверяем связку целиком: строка с `selected` — это тот
+    // пункт, который `menu_run` возьмёт.
+    let left = work_dir("menu-left");
+    let right = work_dir("menu-right");
+    let mut shell = Shell::with_scans(&left, &right, ScanPool::default()).expect("оболочка");
+    shell.settle_scans();
+    let _ = shell.dispatch(Command::MenuOpen);
+
+    for step in 0..4 {
+        if step > 0 {
+            let _ = shell.menu_move(1);
+        }
+        let view = shell.menu_view();
+        assert!(
+            view[0].header,
+            "первая строка — заголовок раздела: {view:?}"
+        );
+        let selected: Vec<&menu::MenuLine> = view.iter().filter(|line| line.selected).collect();
+        assert_eq!(selected.len(), 1, "выбран ровно один пункт: {view:?}");
+        let command = shell
+            .menu_selected_command()
+            .expect("пункт под выбором")
+            .command();
+        assert!(
+            selected[0].text.contains(menu::title(command)),
+            "подсвечено {:?}, а Enter выполнит {}",
+            selected[0].text,
+            command.id()
+        );
+    }
+}
+
+#[test]
+fn a_rename_dialog_replaces_the_name_instead_of_appending_to_it() {
+    // Поле переименования открывается с готовым именем и выделением, поэтому
+    // набор заменяет имя. Раньше `insert` дописывал, и `renamed` давало
+    // `banana.txtrenamed` — файл с таким именем, а не переименование.
+    let dir = work_dir("rename");
+    std::fs::write(dir.join("banana.txt"), b"x").expect("файл");
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    shell.settle_scans();
+    let _ = shell.set_cursor_row(2);
+    let rows = shell.pane(Side::Left).rows();
+    assert_eq!(
+        rows.get(shell.pane(Side::Left).cursor())
+            .map(|entry| entry.display().to_string()),
+        Some("banana.txt".to_string())
+    );
+
+    match shell.dispatch(Command::Rename) {
+        Outcome::Question(title) => assert_eq!(title, "Переименовать"),
+        other => panic!("ожидался диалог имени, пришло {other:?}"),
+    }
+    assert_eq!(
+        shell.dialog().map(|dialog| dialog.text.clone()),
+        Some("banana.txt".to_string()),
+        "имя подставлено"
+    );
+    assert!(
+        shell.dialog().map(Dialog::has_selection).unwrap_or(false),
+        "и выделено целиком"
+    );
+
+    shell.dialog_type("renamed");
+    let _ = shell.dialog_accept();
+    shell.settle_scans();
+
+    assert!(dir.join("renamed.txt").exists(), "файл переименован");
+    assert!(!dir.join("banana.txt").exists(), "старого имени нет");
+    assert!(
+        !dir.join("banana.txtrenamed").exists(),
+        "и склейки имён тоже нет"
+    );
+}
+
+#[test]
+fn arrows_in_a_dialog_edit_the_field_not_the_pane() {
+    // Открытый диалог забирает ввод целиком (I20): `Left`/`Right` в поле имени
+    // двигают каретку, а не курсор панели. Раньше они проваливались в биндинги
+    // панели — курсор уезжал под диалогом.
+    let dir = work_dir("caret");
+    for name in ["one.txt", "two.txt"] {
+        std::fs::write(dir.join(name), b"x").expect("файл");
+    }
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    shell.settle_scans();
+    let _ = shell.set_cursor_row(2);
+    let before = shell.pane(Side::Left).cursor();
+
+    let _ = shell.dispatch(Command::Rename);
+    let _ = shell.press("left");
+    let _ = shell.press("left");
+    assert_eq!(
+        shell.pane(Side::Left).cursor(),
+        before,
+        "курсор панели не двинулся"
+    );
+    // Переименование открылось с выделенной основой и кареткой на её конце (`one|.txt`),
+    // два `Left` уводят каретку на две буквы назад.
+    assert_eq!(
+        shell.dialog().map(Dialog::caret),
+        Some(1),
+        "каретка в имени"
+    );
+    shell.dialog_type("X");
+    assert_eq!(
+        shell.dialog().map(|dialog| dialog.text.clone()),
+        Some("oXne.txt".to_string()),
+        "буква встала в каретку, а не в конец"
+    );
+}
+
+#[test]
+fn split_and_join_run_from_the_dialog_and_restore_the_bytes() {
+    // «Разбить файл…» — диалог размера; «Собрать файлы…» — часть под
+    // курсором. Итог проверяется по байтам, а не по числу частей.
+    let dir = work_dir("split");
+    let payload: Vec<u8> = (0..1000u32).map(|index| (index % 251) as u8).collect();
+    std::fs::write(dir.join("source.bin"), &payload).expect("файл");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    cursor_to(&mut shell, "source.bin");
+    assert!(matches!(
+        shell.dispatch(Command::SplitFile),
+        Outcome::Question(_)
+    ));
+    let dialog = shell.dialog().expect("диалог размера");
+    assert_eq!(
+        dialog.kind,
+        tn_core::dialog::DialogKind::Split,
+        "диалог узнаётся по виду"
+    );
+    shell.dialog_select_all();
+    shell.dialog_type("300");
+    assert_eq!(shell.dialog_accept(), Outcome::Done);
+    shell.settle_scans();
+    assert_eq!(
+        shell
+            .pane(Side::Left)
+            .rows()
+            .iter()
+            .filter(|entry| entry.name().to_string_lossy().starts_with("source.bin."))
+            .count(),
+        4
+    );
+    // Собираем обратно в другой каталог.
+    let back = work_dir("split-back");
+    std::fs::remove_file(dir.join("source.bin")).expect("убрать оригинал");
+    for part in std::fs::read_dir(&dir).expect("каталог").flatten() {
+        let name = part.file_name().to_string_lossy().to_string();
+        if name.starts_with("source.bin.") {
+            std::fs::rename(part.path(), back.join(&name)).expect("часть");
+        }
+    }
+    let mut shell = Shell::new(&back).expect("оболочка");
+    shell.settle_scans();
+    cursor_to(&mut shell, "source.bin.001");
+    assert_eq!(shell.dispatch(Command::JoinFiles), Outcome::Done);
+    let joined = std::fs::read(back.join("source.bin")).expect("собранный файл");
+    assert_eq!(joined, payload, "байты совпали");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&back);
+}
+
+#[test]
+fn alt_mnemonics_open_the_named_section_not_the_numbered_one() {
+    // Мнемоника — про имя раздела: разделы переставлялись (round 53–56), и
+    // клавиша не должна открывать «то, что теперь на этом месте».
+    let dir = work_dir("mnemonics");
+    std::fs::write(dir.join("a.txt"), b"x").expect("файл");
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+
+    let expected = [
+        (Command::MenuFiles, "files"),
+        (Command::MenuMark, "mark"),
+        (Command::MenuGo, "go"),
+        (Command::MenuShow, "show"),
+        (Command::MenuTabs, "tabs"),
+        (Command::MenuConfig, "tools"),
+        (Command::MenuTools, "tools_menu"),
+        (Command::MenuOwn, "own"),
+        (Command::MenuHelp, "help"),
+    ];
+    for (command, id) in expected {
+        assert!(
+            matches!(shell.dispatch(command), Outcome::Done),
+            "{command:?}"
+        );
+        let state = shell.menu().expect("меню открыто");
+        assert_eq!(
+            menu::SECTIONS[state.section].id,
+            id,
+            "{command:?} открыл не тот раздел"
+        );
+        // Мнемоника открывает меню с первого пункта — как `F9`.
+        assert_eq!(state.item, 0, "{command:?}");
+        shell.menu_close();
+    }
+
+    // Неизвестное имя — ошибка, а не «открыл первое, что нашлось».
+    assert!(matches!(
+        shell.menu_open_section("nosuch"),
+        Outcome::Error(ref code) if code.starts_with("no-section")
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}

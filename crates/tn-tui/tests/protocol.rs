@@ -564,8 +564,9 @@ fn marks_survive_sort_but_not_deletion_and_are_visible_on_screen() {
         .map(|line| line[8..].trim())
         .collect();
     assert_eq!(marked_rows, vec!["a10.txt", "a9.txt", "b.txt"], "{screen}");
-    // Три файла по одному байту каждый — размер показывает именно это.
-    assert!(screen.contains("marks 3 (3 B)"), "{screen}");
+    // Три файла по одному байту каждый — размер показывает именно это. Единица
+    // подписи одна на всё приложение (`tn_core::units`): `3 Б`, а не `3 B`.
+    assert!(screen.contains("marks 3 (3 Б)"), "{screen}");
 
     // Сортировка не сдвигает отметки: они принадлежат путям.
     assert!(answers[3].contains("\"marks\":{\"count\":3"), "{}", answers[3]);
@@ -1316,8 +1317,8 @@ fn bottom_bar_is_data_with_keys_from_the_map() {
 
 #[test]
 fn alt_enter_shows_properties_and_escape_closes_them() {
-    // `Alt+Enter` — окно свойств из первой версии: читает метаданные и ничего
-    // не меняет. Строки приходят из `tn_fs::properties`, диалог отдаёт их как есть.
+    // `Alt+Enter` — карточка свойств: таблица `свойство / значение` из двух групп.
+    // Строки собирает оболочка из `tn_fs::properties`, диалог отдаёт их как есть.
     let dir = fixture();
     let file = dir.join("b.txt");
     std::fs::write(&file, b"12345").unwrap();
@@ -1349,6 +1350,198 @@ fn alt_enter_shows_properties_and_escape_closes_them() {
         answers[4].contains("\"dialog\":null"),
         "свойства закрылись: {}",
         answers[4]
+    );
+}
+
+#[test]
+fn the_frame_holds_its_width_and_keeps_the_buttons_on_the_last_body_line() {
+    // Рама — про геометрию, а не про содержимое: «кнопки уехали или нет» видно
+    // числом. Ни одна строка не вылезает за ширину, полоса кнопок — последняя
+    // строка тела (перед футером), значения сведения — с одного столбца.
+    let dir = fixture();
+    let answers = run(
+        &[
+            "cursor 6",
+            "key alt-enter",
+            "frame 60",
+            "frame 80",
+            "frame 120",
+            "quit",
+        ],
+        &dir,
+    );
+    for (answer, width) in [(2, 60usize), (3, 80), (4, 120)] {
+        let frame = &answers[answer];
+        let lines: Vec<&str> = frame.lines().collect();
+        assert!(lines.len() > 6, "рама не пустая: {frame}");
+        for line in &lines {
+            assert_eq!(
+                line.chars().count(),
+                width,
+                "строка не той ширины ({width}): {line:?}\n{frame}"
+            );
+            assert!(
+                line.starts_with('┌') || line.starts_with('├') || line.starts_with('│')
+                    || line.starts_with('└'),
+                "строка без границы рамы: {line:?}"
+            );
+        }
+        let bottom = lines
+            .iter()
+            .position(|line| line.starts_with('└'))
+            .expect("нижняя граница");
+        assert_eq!(bottom, lines.len() - 1, "ниже нижней границы ничего нет");
+        // Рама: … готовое тело, `├─┤`, строка состояния, `└` (HEADLESS.md §4а, картинка
+        // с полосой кнопок). Значит кнопки — последняя строка **тела**: на две
+        // строки выше нижней границы, а не на одну.
+        let buttons = lines[bottom - 3];
+        assert!(
+            buttons.contains("Применить") && buttons.contains("Отмена"),
+            "полоса кнопок — последняя строка тела: {buttons:?}\n{frame}"
+        );
+        // Столбец значения один на все строки сведения: «тип», «размер», «путь».
+        let mut columns: Vec<usize> = Vec::new();
+        for line in &lines {
+            let Some(rest) = line.strip_prefix("│ ") else {
+                continue;
+            };
+            for label in ["тип:", "размер:", "путь:", "отмечен:"] {
+                if let Some(at) = rest.find(label) {
+                    if at > 4 {
+                        continue; // не наша строка: подпись встречается в тексте
+                    }
+                    let tail = &rest[at + label.len()..];
+                    let lead = tail.chars().take_while(|c| *c == ' ').count();
+                    // Считаем в знаках, а не в байтах: подписи русские, и байтовый
+                    // индекс у них вдвое больше — столбец «уехал» бы сам собой.
+                    let head = rest[..at].chars().count() + label.chars().count();
+                    columns.push(head + lead);
+                }
+            }
+        }
+        assert!(columns.len() >= 3, "строки сведения не нашлись: {frame}");
+        assert!(
+            columns.windows(2).all(|pair| pair[0] == pair[1]),
+            "значения начинаются с разных столбцов: {columns:?}\n{frame}"
+        );
+    }
+}
+
+#[test]
+fn the_frame_shows_a_disabled_apply_in_round_brackets() {
+    // Недоступную кнопку видно и в тексте: без изменений — круглые скобки,
+    // после галочки — квадратные. Так «Применить» проверяется глазами агента.
+    let dir = fixture();
+    let answers = run(
+        &[
+            "cursor 6",
+            "key alt-enter",
+            "frame 80",
+            "key down",
+            "key space",
+            "frame 80",
+            "quit",
+        ],
+        &dir,
+    );
+    assert!(
+        answers[2].contains("( Применить )"),
+        "без изменений кнопка недоступна: {}",
+        answers[2]
+    );
+    assert!(
+        answers[5].contains("[ Применить ]"),
+        "тронутая галочка включает кнопку: {}",
+        answers[5]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_property_card_toggles_a_bit_applies_it_and_stays_open() {
+    // Свойства — одно окно на показ и на правку: `Space` ставит галочку,
+    // `Применить` пишет права и перечитывает окно, `Esc` закрывает. На Unix
+    // галочки — девять бит `rwx`, поэтому проверяем бит владельца.
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = fixture();
+    let file = dir.join("b.txt");
+    std::fs::write(&file, b"x").unwrap();
+    // Права выставляются явно: тест не должен зависеть от umask машины.
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let answers = run(
+        &[
+            // Строки: 1 `..`, 2 alpha/, 3 nested/, 4 a10.txt, 5 a9.txt, 6 b.txt.
+            "cursor 6",
+            "key alt-enter",
+            "dialog",
+            // Курсор открылся на первой галочке — «владелец читает»; вниз — «пишет».
+            "key down",
+            "key space",
+            "state",
+            "answer apply",
+            "dialog",
+            "key escape",
+            "state",
+            "quit",
+        ],
+        &dir,
+    );
+    let card = &answers[2];
+    assert!(card.contains("система") && card.contains("менеджер"), "{card}");
+    assert!(card.contains("владелец пишет"), "галочки прав видны: {card}");
+    assert!(card.contains("dirty: false"), "открылось — применять нечего: {card}");
+    assert!(
+        card.contains("choices: [apply] cancel"),
+        "«Применить» стоит первой: {card}"
+    );
+    assert!(
+        answers[5].contains("\"dirty\":true"),
+        "галочка сделала окно грязным: {}",
+        answers[5]
+    );
+    assert!(
+        answers[6].starts_with("question: Свойства: b.txt"),
+        "окно перечиталось, а не закрылось: {}",
+        answers[6]
+    );
+    assert!(
+        answers[7].contains("[ ] w владелец пишет"),
+        "бит снят и виден: {}",
+        answers[7]
+    );
+    assert!(
+        answers[7].contains("dirty: false"),
+        "после записи применять снова нечего: {}",
+        answers[7]
+    );
+    assert_eq!(answers[8], "ok", "Esc закрывает: {}", answers[8]);
+    assert!(answers[9].contains("\"dialog\":null"), "{}", answers[9]);
+    // Запись дошла до файла: `0644` без бита записи владельца.
+    let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o444, "права записаны: {mode:o}");
+}
+
+#[test]
+fn the_property_card_does_not_apply_when_nothing_changed() {
+    // «Применить» недоступна без изменений: нажатие отвечает кодом, а не молчанием,
+    // и окно остаётся открытым — иначе человек не понял бы, почему ничего не стало.
+    let dir = fixture();
+    let answers = run(
+        &[
+            "cursor 6",
+            "key alt-enter",
+            "answer apply",
+            "state",
+            "key escape",
+            "quit",
+        ],
+        &dir,
+    );
+    assert_eq!(answers[2], "error: nothing-to-apply", "{}", answers[2]);
+    assert!(
+        answers[3].contains("\"kind\":\"properties\""),
+        "окно осталось открытым: {}",
+        answers[3]
     );
 }
 

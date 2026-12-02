@@ -15,7 +15,7 @@
 
 ```text
 tn-core  →  tn-fs  →  tn-shell  →  { tn-tui, tn-ui → tn-app }
-                  tn-platform ↗ (терминал; буфер — под фичей `system`)
+                  tn-platform ↗ (терминал, свободное место; буфер — под фичей `system`)
                                              tn-view, tn-edit  (отдельные бинарники)
 ```
 
@@ -25,7 +25,7 @@ tn-core  →  tn-fs  →  tn-shell  →  { tn-tui, tn-ui → tn-app }
 |---|---|---|
 | `tn-core` | модели и правила: `Entry`, панель, курсор, отметки, сортировка, фильтр, маски, переименование, реестр `Command`, карта клавиш, дерево меню | IO, GPUI, время, потоки |
 | `tn-fs` | адаптеры: партийный скан, watcher, движок операций, размеры, поиск (`search.rs`), превью, песочница, таксономия ошибок | GPUI, знание о вьюхах |
-| `tn-platform` | система и только система: терминал (`terminal.rs`), системный буфер под фичей `system` (`arboard`) | модель и вид: их место в `tn-core`/`tn-shell` |
+| `tn-platform` | система и только система: терминал (`terminal.rs`), свободное место тома (`disk.rs`: `statvfs`/`GetDiskFreeSpaceExW`), пояс машины (`time.rs`: смещение местного времени от UTC, тоже `unsafe`, I26), системный буфер под фичей `system` (`arboard`) | модель и вид: их место в `tn-core`/`tn-shell` |
 | `tn-shell` | **всё поведение**: панели и вкладки, диспетчер `Command`, очередь задач, применение результатов, диалоги как данные, текстовый рендер | GPUI, `std::fs`, `unwrap` |
 | `tn-ui` | GPUI-вьюхи, диалоги, меню-бар, боттом-бар, ввод; цвета и плотность — из семейной темы `gpui-kit-theme`; читает состояние shell, посылает команды | своя бизнес-логика, второй источник истины, вторая палитра |
 | `tn-tui` | разбор строки протокола, вызов shell, печать блока (`HEADLESS.md`) | любая логика, кроме разбора и печати |
@@ -53,7 +53,13 @@ tn-core  →  tn-fs  →  tn-shell  →  { tn-tui, tn-ui → tn-app }
 | Операции, корзина, undo-отчёт, размеры | `tn-fs/src/ops.rs` (`copy`/`move`/`remove`/`measure`) |
 | Поиск файлов и содержимого | `tn-fs/src/search.rs` |
 | Разбор и показ Markdown (маркеры, куски, тон) | `tn-core/src/markdown.rs` (`parse`, `render`, `line_class`) |
+| Оглавление разметки (заголовки и их строки) | `tn-core/src/markdown.rs` (`Heading`, `outline`, `outline_from`) |
+| Статистика документа (строки, слова, знаки) | `tn-core/src/stats.rs::TextStats` |
+| Встроенные справки (шпаргалка по Markdown) | `tn-core/src/help.rs` (`Sheet`, `markdown_sheet`); клавиши окон — `tn-shell/src/viewer.rs::keys_sheet` |
+| Меню окна `F3`/`F4` как данные | `tn-core/src/winmenu.rs`, показ и нажатие — `tn-shell/src/windowmenu.rs` |
 | Диспетчер команд, панели, вкладки, очередь задач | `tn-shell/src/lib.rs::Shell` |
+| Просмотр `F3`: окно, прокрутка, поиск, ANSI, разметка | `tn-shell/src/viewer.rs::Viewer` |
+| Правка `F4`: окно, набор, сохранение, кодировка, проверка | `tn-shell/src/editor.rs::Editor` |
 | Снимок панели для вьюх | `tn_shell::Shell::snapshot` → `PaneSnapshot` |
 | Роль строки (без цветов) | `tn-ui/src/roles.rs::row_style` |
 | Вью-модель, знак отметки, счётчики | `tn-ui/src/view.rs` |

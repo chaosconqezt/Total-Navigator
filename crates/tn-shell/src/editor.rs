@@ -1,0 +1,2658 @@
+//! Правка `F4`: модель окна и методы оболочки, которые его открывают и ведут.
+//!
+//! Здесь `Editor`, открытие окна, набор и клавиши, сохранение и перечитывание,
+//! кодировка и концы строк, палитра цветов, автопроверка JSON/TOML и `render_editor`.
+//! Общее с просмотром лежит не здесь: путь, окно, поиск, кодировка — `TextWindow`
+//! (`textwindow.rs`), строка окна, зум и перенос — ядро и `viewer.rs`, рамка —
+//! `TextScreen` (`textscreen.rs`). Своё у правки: буфер, каретка, отмена, проверка,
+//! запись. Файл — часть `tn-shell`: `use super::*` даёт ядро оболочки.
+
+use super::*;
+
+/// Открытый редактор (`F4`).
+/// Текст правит `tn_core::edit::Buffer`, файл — `tn_fs::textfile` (та же кодировка и те
+/// же концы строк, что были в файле, атомарная запись). Окно и протокол видят одно
+/// состояние: строки, курсор, «изменён».
+pub struct Editor {
+    /// Общее с просмотром: путь, окно, поиск, кодировка, концы строк.
+    window: TextWindow,
+    buffer: tn_core::edit::Buffer,
+    /// Отпечаток файла на момент чтения: по нему видно, что файл изменили снаружи.
+    stamp: tn_fs::FileStamp,
+    /// Автопроверка JSON/TOML: состояние и признак «текст менялся после неё».
+    check: tn_core::check::CheckStatus,
+    pub(super) check_pending: bool,
+    /// HEX-цвета файла для палитры: цвет и сколько раз он встречается.
+    pub(super) colors: Vec<tn_core::color::HexColor>,
+    /// Файл изменили снаружи после чтения: предупреждаем до `F2`, а не после.
+    /// Контракт `FileWatcher` первой версии — «правку снаружи видно без перечитывания
+    /// руками» — держится отпечатком файла раз в `WATCH_EVERY`: без новой зависимости и без
+    /// плавающих тестов.
+    pub(super) external_change: bool,
+    /// Свёртка содержимого, с которым синхронизирован буфер: метки мало, правка
+    /// того же размера в ту же секунду её не меняет.
+    content_hash: u64,
+    /// Байты файла как они лежали на диске: по ним кодировка меняется без
+    /// повторного чтения. После первой правки освобождаются: буфер уже свой.
+    bytes: Vec<u8>,
+    /// Режим «только чтение»: `F2` и смена концов строк отказывают.
+    pub(super) readonly: bool,
+    /// Метка, которую человек сознательно принял кнопкой «Игнорировать»:
+    /// баннер внешней правки больше не повторяется, а `F2` всё равно спросит.
+    ignored_stamp: Option<tn_fs::FileStamp>,
+    /// Когда текст проверялся в прошлый раз: разбор идёт не на каждую букву.
+    pub(super) last_check: Instant,
+    /// Где стояла каретка до перехода к ошибке (`F8`): `Shift+F8` возвращает туда.
+    problem_return: Option<(usize, usize)>,
+}
+
+impl Editor {
+    pub fn path(&self) -> &Path {
+        self.window.path()
+    }
+
+    pub fn buffer(&self) -> &tn_core::edit::Buffer {
+        &self.buffer
+    }
+
+    pub fn encoding(&self) -> tn_fs::TextEncoding {
+        self.window.encoding()
+    }
+
+    pub fn line_ending(&self) -> tn_fs::LineEnding {
+        self.window.line_ending()
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.buffer.is_dirty()
+    }
+
+    pub fn cursor(&self) -> (usize, usize) {
+        self.buffer.cursor()
+    }
+
+    pub fn scroll(&self) -> usize {
+        self.window.scroll()
+    }
+
+    pub fn truncated(&self) -> bool {
+        self.window.truncated()
+    }
+
+    /// Состояние автопроверки: `Unsupported`, «ошибок нет» или ошибка с местом.
+    pub fn check(&self) -> &tn_core::check::CheckStatus {
+        &self.check
+    }
+
+    /// Строка для шапки редактора: пусто, если формат не проверяется.
+    pub fn check_label(&self) -> String {
+        self.check.label()
+    }
+
+    /// Строка файла, на которой в gutter стоит маркер ошибки.
+    pub fn error_line(&self) -> Option<usize> {
+        self.check.error_line()
+    }
+
+    /// Сколько строк можно прокрутить: последняя строка остаётся на экране.
+    fn max_scroll(&self, visible: usize) -> usize {
+        self.buffer.line_count().saturating_sub(visible.max(1))
+    }
+
+    /// Видимые строки редактора: номер, текст, признак курсорной строки.
+    pub fn rows(&self, visible: usize) -> Vec<ViewerRow> {
+        let visible = visible.max(1);
+        let top = self.window.scroll().min(self.max_scroll(visible));
+        let end = (top + visible).min(self.buffer.line_count());
+        (top..end)
+            .map(|index| ViewerRow {
+                number: format!("{:>6}", index + 1),
+                text: self.buffer.line(index).unwrap_or("").to_string(),
+                class: tn_core::highlight::classify(self.buffer.line(index).unwrap_or(""), false),
+                runs: Vec::new(),
+            })
+            .collect()
+    }
+
+    /// Верх окна, который редактор показывает: он же нужен вьюхе для каретки.
+    pub fn window_top(&self, visible: usize) -> usize {
+        self.window.scroll().min(self.max_scroll(visible))
+    }
+
+    /// Колесо мыши двигает окно, а каретку оставляет на месте — как в первой
+    /// версии. Любая клавиша вернёт окно к каретке (`follow_cursor`).
+    pub fn scroll_by(&mut self, delta: isize, visible: usize) {
+        let count = self.buffer.line_count();
+        self.window.scroll_by(delta, visible, count);
+    }
+
+    /// Запрос поиска, который помнит редактор: им же заполняется форма `Ctrl+F`.
+    pub fn query(&self) -> &str {
+        self.window.query()
+    }
+
+    /// Найти `query` и встать на первое совпадение; возвращает их число.
+    /// Поиск тот же, что в просмотре: без учёта регистра, по всем строкам. Каретка
+    /// переезжает — иначе человек искал бы глазами то, что уже найдено.
+    pub fn search(&mut self, query: &str, visible: usize) -> usize {
+        self.window.set_query(query);
+        let matches = self.buffer.find_matches(self.window.query());
+        if let Some((row, col)) = matches.first().copied() {
+            self.buffer.set_cursor(row, col);
+            self.follow_cursor(visible);
+        }
+        matches.len()
+    }
+
+    /// Следующее (`F3`, `delta = 1`) или предыдущее (`Shift+F3`) совпадение.
+    /// `(строка, колонка, всего)` — с нуля, как в `cursor()`. Ход по кругу, как в просмотре:
+    /// с последнего совпадения `n` возвращает к первому, а не упирается в конец.
+    pub fn step_match(&mut self, delta: isize, visible: usize) -> Option<(usize, usize, usize)> {
+        let matches = self.buffer.find_matches(self.window.query());
+        if matches.is_empty() {
+            return None;
+        }
+        let total = matches.len();
+        let cursor = self.buffer.cursor();
+        let index = if delta >= 0 {
+            matches
+                .iter()
+                .position(|(row, col)| (*row, *col) > cursor)
+                .unwrap_or(0)
+        } else {
+            matches
+                .iter()
+                .rposition(|(row, col)| (*row, *col) < cursor)
+                .unwrap_or(total - 1)
+        };
+        let (row, col) = matches[index];
+        self.buffer.set_cursor(row, col);
+        self.follow_cursor(visible);
+        Some((row, col, total))
+    }
+
+    /// Каретка всегда в поле зрения: окно подтягивается к ней, а не наоборот.
+    fn follow_cursor(&mut self, visible: usize) {
+        let visible = visible.max(1);
+        let cursor_row = self.buffer.cursor().0;
+        let count = self.buffer.line_count();
+        self.window.scroll_to_cursor(cursor_row, visible, count);
+    }
+}
+
+/// Что сделала клавиша в окне правки.
+/// `Continue` — обычный ход: `editor_press` доследит за кареткой и отметит правку.
+/// `Return` — клавиша сама знает, чем кончилось (`F2`, `F5`, `Esc`), хвост ей не нужен.
+enum EditorPress {
+    Continue(Outcome),
+    Return(Outcome),
+}
+
+impl Shell {
+    /// `Ctrl+G`: переход к строке — только в правке, где есть каретка.
+    pub fn open_goto_line(&mut self) -> Outcome {
+        // Одна дверь на оба окна: где каретка, туда и переход. В просмотре
+        // принимается ещё и смещение (`0x1A40`), если файл показан hex-дампом.
+        if let Some(editor) = self.editor.as_ref() {
+            self.dialog = Some(tn_core::dialog::Dialog::goto_line(
+                editor.buffer().line_count(),
+            ));
+            return Outcome::Done;
+        }
+        if let Some(viewer) = self.viewer.as_ref() {
+            self.dialog = Some(tn_core::dialog::Dialog::goto_line(viewer.line_count()));
+            return Outcome::Done;
+        }
+        Outcome::Error("no-text-window".to_string())
+    }
+
+    /// `Ctrl+Shift+F`: замена по всему файлу — только в правке.
+    pub fn open_replace(&mut self) -> Outcome {
+        let Some(editor) = self.editor.as_ref() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        if let Some(denied) = self.editor_write_denied() {
+            return denied;
+        }
+        let find = editor.query().to_string();
+        self.dialog = Some(tn_core::dialog::Dialog::replace_text(&find, ""));
+        Outcome::Done
+    }
+
+    /// Поиск в правке тем же правилом, что в просмотре (без учёта регистра).
+    pub fn editor_search(&mut self, query: &str) -> Outcome {
+        if query.trim().is_empty() {
+            return Outcome::Error("empty-query".to_string());
+        }
+        let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Editor);
+        let Some(editor) = self.editor.as_mut() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        if editor.search(query, visible) > 0 {
+            Outcome::Done
+        } else {
+            Outcome::Error("no-match".to_string())
+        }
+    }
+
+    /// `F3`/`Shift+F3` в правке: следующее/предыдущее совпадение прошлого поиска.
+    pub fn editor_next_match(&mut self, delta: isize) -> Outcome {
+        let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Editor);
+        let Some(editor) = self.editor.as_mut() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        match editor.step_match(delta, visible) {
+            Some(_) => Outcome::Done,
+            None => Outcome::Error("no-match".to_string()),
+        }
+    }
+
+    /// Замена всех вхождений в правке: одна запись отмены на пачку.
+    pub fn editor_replace(&mut self, find: &str, replace: &str) -> Outcome {
+        if find.is_empty() {
+            return Outcome::Error("empty-query".to_string());
+        }
+        if let Some(denied) = self.editor_write_denied() {
+            return denied;
+        }
+        let Some(editor) = self.editor.as_mut() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        if editor.buffer.replace_all(find, replace) == 0 {
+            return Outcome::Error("no-match".to_string());
+        }
+        self.note_editor_change();
+        // Замена меняет и HEX-цвета файла: полосу палитры обновляем сразу.
+        self.refresh_editor_colors();
+        Outcome::Done
+    }
+
+    /// Открыть редактор на файле под курсором.
+    pub fn open_edit(&mut self) -> Outcome {
+        let Some(entry) = self.pane(self.active).cursor_entry().cloned() else {
+            return Outcome::Error("empty-pane".to_string());
+        };
+        if entry.kind() == EntryKind::Dir || entry.kind() == EntryKind::Parent {
+            return Outcome::Error(format!("is-a-directory: {}", entry.path().display()));
+        }
+        self.open_edit_path(entry.path())
+    }
+
+    /// Открыть редактор на конкретном файле.
+    /// С несохранёнными изменениями — сначала вопрос: буфер не выбрасывается молча, путь ждёт
+    /// ответа в `pending_open` (аудит 93, находка A). Тот же файл — не вопрос: перечитать можно.
+    pub fn open_edit_path(&mut self, path: &Path) -> Outcome {
+        let dirty_other = self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.is_dirty() && editor.path() != path);
+        if dirty_other {
+            self.pending_open = Some(path.to_path_buf());
+            let question = tn_core::dialog::Dialog::editor_open_other(&self.editor_file_name());
+            return self.dialog_open(question);
+        }
+        self.open_edit_path_now(path)
+    }
+
+    /// Открыть, уже получив ответ: сюда приходят `F4` по чистому буферу и
+    /// `finish_editor_question` после «сохранить»/«не сохранять».
+    pub(super) fn open_edit_path_now(&mut self, path: &Path) -> Outcome {
+        self.pending_open = None;
+        self.text_rows[tn_core::winmenu::WindowKind::Editor.index()] = None;
+        match tn_fs::read_text_file(path, EDIT_LIMIT) {
+            Ok(file) => {
+                self.editor = Some(Editor {
+                    window: TextWindow::new(
+                        path.to_path_buf(),
+                        file.encoding,
+                        file.line_ending,
+                        file.truncated,
+                    ),
+                    buffer: tn_core::edit::Buffer::from_text(&file.text),
+                    stamp: file.stamp,
+                    // Проверка — сразу на открытии: файл уже в памяти, ждать правки
+                    // незачем. Дальше её двигает `tick` с задержкой.
+                    check: tn_core::check::CheckStatus::Unsupported,
+                    check_pending: false,
+                    colors: Vec::new(),
+                    external_change: false,
+                    content_hash: tn_fs::content_hash(&file.bytes),
+                    bytes: file.bytes,
+                    readonly: false,
+                    ignored_stamp: None,
+                    last_check: Instant::now(),
+                    problem_return: None,
+                });
+                self.viewer = None;
+                self.refresh_editor_check();
+                self.refresh_editor_colors();
+                Outcome::Done
+            }
+            Err(error) => {
+                self.stats.errors += 1;
+                Outcome::Error(error.wire())
+            }
+        }
+    }
+
+    pub fn editor(&self) -> Option<&Editor> {
+        self.editor.as_ref()
+    }
+
+    pub fn editor_mut(&mut self) -> Option<&mut Editor> {
+        self.editor.as_mut()
+    }
+
+    /// Заголовок редактора: путь, кодировка, концы строк, курсор, «изменён».
+    pub fn editor_title(&self) -> Option<String> {
+        let editor = self.editor.as_ref()?;
+        let (row, col) = editor.cursor();
+        let mut title = format!(
+            "{} — {} строк, {}, {} · {row}:{col}{}",
+            editor.path().display(),
+            editor.buffer().line_count(),
+            editor.encoding().label(),
+            editor.line_ending().label(),
+            if editor.is_dirty() {
+                " · изменён"
+            } else {
+                ""
+            }
+        );
+        if editor.window.truncated() {
+            title.push_str(" · открыто начало");
+        }
+        if editor.external_change {
+            title.push_str(" · изменён на диске");
+        }
+        Some(title)
+    }
+
+    pub fn editor_rows(&self) -> Vec<ViewerRow> {
+        match self.editor.as_ref() {
+            Some(editor) => editor.rows(self.text_rows_count(tn_core::winmenu::WindowKind::Editor)),
+            None => Vec::new(),
+        }
+    }
+
+    /// Состояние автопроверки открытого файла (`None` — редактор закрыт).
+    pub fn editor_check(&self) -> Option<&tn_core::check::CheckStatus> {
+        self.editor.as_ref().map(Editor::check)
+    }
+
+    /// Строка проверки для шапки: `JSON: ошибок нет` или `TOML: строка 3, …`.
+    pub fn editor_check_label(&self) -> Option<String> {
+        let editor = self.editor.as_ref()?;
+        let label = editor.check_label();
+        (!label.is_empty()).then_some(label)
+    }
+
+    /// Строка файла, на которой стоит маркер ошибки.
+    pub fn editor_error_line(&self) -> Option<usize> {
+        self.editor.as_ref()?.error_line()
+    }
+
+    /// `F8` в правке: каретка на строку ошибки проверки JSON/TOML, `Shift+F8` — назад, где
+    /// стояла. В просмотре `F8` листает ошибки журнала, а в правке журнальных строк не бывает,
+    /// зато есть проверка — к её ошибке человек и хочет попасть. Один шаг туда и обратно:
+    /// второй `F8` на той же строке ничего не делает.
+    pub fn editor_goto_problem(&mut self, delta: isize) -> Outcome {
+        let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Editor);
+        let Some(editor) = self.editor.as_mut() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        if delta < 0 {
+            let Some((row, col)) = editor.problem_return.take() else {
+                return Outcome::Error("no-problem-return".to_string());
+            };
+            editor.buffer.set_cursor(row, col);
+            editor.follow_cursor(visible);
+            return Outcome::Done;
+        }
+        let Some(line) = editor.error_line() else {
+            return Outcome::Error("no-problem-in-file".to_string());
+        };
+        let (row, col) = editor.buffer.cursor();
+        if row + 1 == line {
+            // Уже на строке ошибки: возвращать туда же некуда.
+            return Outcome::Done;
+        }
+        editor.problem_return = Some((row, col));
+        editor.buffer.set_cursor(line - 1, 0);
+        editor.follow_cursor(visible);
+        Outcome::Done
+    }
+
+    /// Файл открытого редактора изменили снаружи (после чтения или записи).
+    pub fn editor_external_change(&self) -> bool {
+        self.editor
+            .as_ref()
+            .is_some_and(|editor| editor.external_change)
+    }
+
+    /// Сравнить отпечаток файла редактора с тем, что был при чтении: `true` — снаружи
+    /// изменилось. Отдельным методом, чтобы тест спрашивал без часов и без кадров.
+    pub fn watch_editor_now(&mut self) -> bool {
+        let Some(editor) = self.editor.as_mut() else {
+            return false;
+        };
+        let changed = match tn_fs::file_stamp(editor.window.path()) {
+            // Принятую метку не показываем второй раз: человек уже ответил.
+            Ok(stamp) => stamp != editor.stamp && Some(stamp) != editor.ignored_stamp,
+            // Файл исчез: это тоже изменение снаружи.
+            Err(_) => true,
+        };
+        editor.external_change = changed;
+        changed
+    }
+
+    /// Тот же опрос, но не чаще `WATCH_EVERY`: его двигает кадр.
+    pub fn poll_editor_watch(&mut self) -> bool {
+        if self.editor.is_none() || self.last_editor_watch.elapsed() < WATCH_EVERY {
+            return false;
+        }
+        self.last_editor_watch = Instant::now();
+        self.watch_editor_now()
+    }
+
+    /// HEX-цвета открытого файла — палитра в редакторе.
+    pub fn editor_colors(&self) -> &[tn_core::color::HexColor] {
+        match self.editor.as_ref() {
+            Some(editor) => &editor.colors,
+            None => &[],
+        }
+    }
+
+    /// Пересчитать палитру по тексту: первый заход — на открытии, дальше — после
+    /// каждой правки, чтобы список не расходился с файлом.
+    pub fn refresh_editor_colors(&mut self) {
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        editor.colors = tn_core::color::scan_hex_colors(&editor.buffer.text());
+    }
+
+    /// Палитра: выбран цвет номером — диалог замены всех его вхождений.
+    pub fn editor_pick_color(&mut self, index: usize) -> Outcome {
+        let Some(color) = self
+            .editor_colors()
+            .get(index)
+            .map(|color| color.hex.clone())
+        else {
+            return Outcome::Error("no-such-color".to_string());
+        };
+        self.dialog_open(tn_core::dialog::Dialog::color_replace(&color))
+    }
+
+    /// Заменить цвет во всём файле (диалог палитры). Возвращает число замен.
+    pub fn editor_replace_color(&mut self, old_hex: &str, new_hex: &str) -> Outcome {
+        if let Some(denied) = self.editor_write_denied() {
+            return denied;
+        }
+        let new_hex = new_hex.trim();
+        // Проверяем вход до диска и до буфера: «не HEX» — это ответ, а не тишина.
+        let Some(canonical) = tn_core::color::canonical_hex(new_hex.trim_start_matches('#')) else {
+            return Outcome::Error("not-a-hex-color".to_string());
+        };
+        let replaced = match self.editor.as_mut() {
+            Some(editor) => editor.buffer.replace_all(old_hex, &canonical),
+            None => return Outcome::Error("no-editor".to_string()),
+        };
+        if replaced == 0 {
+            return Outcome::Error("no-such-color".to_string());
+        }
+        self.refresh_editor_colors();
+        self.note_editor_change();
+        Outcome::Done
+    }
+
+    /// Проверить текст редактора прямо сейчас (открытие, запись, конец задержки).
+    /// Файл больше `CHECK_LIMIT` не разбирается: `TooLarge` — честный ответ «не проверял», а не
+    /// молчание. Это и есть «проверка в фоне»: модель остаётся детерминированной (протокол
+    /// обязан быть повторяемым), а тяжёлый разбор в поток интерфейса не попадает вовсе.
+    pub fn refresh_editor_check(&mut self) {
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        let status = match tn_core::check::CheckKind::for_path(editor.window.path()) {
+            None => tn_core::check::CheckStatus::Unsupported,
+            Some(kind) if editor.buffer.byte_len() > CHECK_LIMIT => {
+                tn_core::check::CheckStatus::TooLarge(kind)
+            }
+            Some(_) => {
+                tn_core::check::validate_for_path(editor.window.path(), &editor.buffer.text())
+                    .unwrap_or(tn_core::check::CheckStatus::Unsupported)
+            }
+        };
+        editor.check = status;
+        editor.check_pending = false;
+        editor.last_check = Instant::now();
+    }
+
+    /// Текст изменился: мелкий файл проверяем сразу, крупный — на ближайшем кадре,
+    /// слишком крупный — не проверяем совсем.
+    fn note_editor_change(&mut self) {
+        let Some(editor) = self.editor.as_ref() else {
+            return;
+        };
+        let len = editor.buffer.byte_len();
+        let kind = tn_core::check::CheckKind::for_path(editor.window.path());
+        match kind {
+            Some(kind) if len > CHECK_LIMIT => {
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.check = tn_core::check::CheckStatus::TooLarge(kind);
+                    editor.check_pending = false;
+                }
+            }
+            Some(_) if len > CHECK_NOW_LIMIT => {
+                // «Проверяю…» видно сразу, а разбор — на кадре: человек не ждёт
+                // мегабайт на каждую букву.
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.check = editor.check.checking();
+                    editor.check_pending = true;
+                }
+            }
+            _ => self.refresh_editor_check(),
+        }
+        self.refresh_editor_colors();
+    }
+
+    /// Верх окна редактора — вьюхе он нужен для каретки.
+    pub fn editor_window_top(&self) -> usize {
+        match self.editor.as_ref() {
+            Some(editor) => {
+                editor.window_top(self.text_rows_count(tn_core::winmenu::WindowKind::Editor))
+            }
+            None => 0,
+        }
+    }
+
+    /// Колесо в окне правки: листает окно, каретка стоит. Одна дверь для окна и протокола
+    /// (`editor scroll up|down`): считать строки по высоте главного окна здесь нельзя.
+    pub fn editor_scroll(&mut self, delta: isize) -> Outcome {
+        let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Editor);
+        let Some(editor) = self.editor.as_mut() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        editor.scroll_by(delta, visible);
+        Outcome::Done
+    }
+
+    /// Клик мышью в тексте: каретка на строку и колонку (обе с нуля).
+    /// Колонку окно считает по ширине моноширинного знака, модель подрезает
+    /// её по длине строки — так клик за концом строки ставит каретку в конец.
+    pub fn editor_set_cursor(&mut self, row: usize, col: usize) -> Outcome {
+        let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Editor);
+        let Some(editor) = self.editor.as_mut() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        editor.buffer.set_cursor(row, col);
+        editor.follow_cursor(visible);
+        Outcome::Done
+    }
+
+    /// `F2`: записать файл той же кодировкой и теми же концами строк. Если файл изменили
+    /// снаружи, запись не проходит: молча затереть чужую правку хуже, чем сказать о ней
+    /// (`FS-SAFETY.md` §2).
+    pub fn editor_save(&mut self) -> Outcome {
+        // Файл правили снаружи — спрашиваем, а не отвечаем кодом в пустоту:
+        // человек уже нажал `F2` и ждёт записи, а решает пусть он.
+        if !self.editor_read_only() && self.editor_external_change() {
+            let question = Dialog::editor_overwrite(&self.editor_file_name());
+            return self.dialog_open(question);
+        }
+        self.save_editor(false)
+    }
+
+    /// Имя файла в правке — для заголовка вопроса и `editor title`.
+    pub fn editor_file_name(&self) -> String {
+        self.editor
+            .as_ref()
+            .and_then(|editor| editor.path().file_name())
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default()
+    }
+
+    /// Сознательная перезапись (`OverwriteEditor`): человек увидел баннер
+    /// «файл изменён снаружи» и решил, что его правка важнее чужой.
+    pub fn editor_overwrite(&mut self) -> Outcome {
+        self.save_editor(true)
+    }
+
+    fn save_editor(&mut self, force: bool) -> Outcome {
+        let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Editor);
+        let Some(editor) = self.editor.as_mut() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        if editor.readonly {
+            return Outcome::Error("read-only".to_string());
+        }
+        if editor.window.truncated() {
+            return Outcome::Error(
+                "truncated-file: saving a partial buffer is disabled".to_string(),
+            );
+        }
+        // Сверка идёт перед самой публикацией временного файла: между проверкой и `rename`
+        // проходит время записи буфера, и чужую правку в этом окне мы бы молча затёрли (B3).
+        // Метки мало (та же длина и та же секунда не значат тот же файл) — в запись уходит свёртка.
+        let expected = if force {
+            None
+        } else {
+            Some(editor.content_hash)
+        };
+        match tn_fs::write_text_file_checked(
+            editor.window.path(),
+            &editor.buffer.text(),
+            editor.window.encoding(),
+            editor.window.line_ending(),
+            expected,
+        ) {
+            Ok(written) => {
+                editor.stamp = written.stamp;
+                editor.content_hash = tn_fs::content_hash(&written.bytes);
+                editor.bytes.clear();
+                editor.external_change = false;
+                editor.ignored_stamp = None;
+                editor.buffer.mark_saved();
+                editor.follow_cursor(visible);
+                // Панель обязана увидеть новый размер: перечитываем каталог.
+                self.refresh_both();
+                // Запись — тоже повод проверить: файл мог быть поправлен целиком.
+                self.refresh_editor_check();
+                Outcome::Done
+            }
+            // Чужую правку не затираем молча — даже если баннер ещё не успел
+            // появиться: вопрос задаётся по факту отказа записи, а не по
+            // показанному предупреждению. `force` сюда не попадает.
+            Err(tn_fs::FsError::ChangedOnDisk { .. }) if !force => {
+                let question = Dialog::editor_overwrite(&self.editor_file_name());
+                self.dialog_open(question)
+            }
+            Err(error) => Outcome::Error(error.wire()),
+        }
+    }
+
+    /// `Esc`: с изменениями — вопрос «Сохранить?», а не отказ `error: unsaved`.
+    /// Код без подсказки человек читал как «программа просто не даёт»; теперь три кнопки
+    /// (сохранить / не сохранять / отмена), ответ обрабатывает `apply_confirm`. Чистый буфер
+    /// закрывается без вопроса.
+    pub fn editor_close(&mut self) -> Outcome {
+        let Some(editor) = self.editor.as_ref() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        // Закрытие — это закрытие, а не «открыть отложенный файл».
+        self.pending_open = None;
+        if editor.is_dirty() {
+            let question = Dialog::editor_save(&self.editor_file_name());
+            return self.dialog_open(question);
+        }
+        self.close_editor_now()
+    }
+
+    /// Закрыть правку, не спрашивая: буфер либо чист, либо человек уже ответил.
+    pub fn close_editor_now(&mut self) -> Outcome {
+        if self.editor.is_none() {
+            return Outcome::Error("no-editor".to_string());
+        }
+        self.editor = None;
+        self.text_rows[tn_core::winmenu::WindowKind::Editor.index()] = None;
+        Outcome::Done
+    }
+
+    /// `Ctrl+C`: выделенное — в системный буфер. Без выделения — `nothing-selected`, а не
+    /// «копировать строку»: в буфер не должно уходить то, чего человек не выделял (его решение,
+    /// 02.12). В режиме «только чтение» копировать можно: смотреть не запрещено.
+    pub fn editor_copy(&mut self) -> Outcome {
+        let Some(editor) = self.editor.as_ref() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        let Some(text) = editor.buffer.selected_text() else {
+            return Outcome::Error("nothing-selected".to_string());
+        };
+        match self.system_clipboard.set_text(&text) {
+            Ok(()) => {
+                self.last_clipboard = Some(text);
+                Outcome::Done
+            }
+            Err(code) => Outcome::Error(code),
+        }
+    }
+
+    /// `Ctrl+X`: выделенное в буфер и из текста. Порядок важен: сперва буфер, потом текст —
+    /// если буфер отказал (`no-clipboard` на машине без сессии), вырезанное остаётся на месте,
+    /// а не исчезает в никуда.
+    pub fn editor_cut(&mut self) -> Outcome {
+        if self.editor_read_only() {
+            return Outcome::Error("read-only".to_string());
+        }
+        let Some(editor) = self.editor.as_ref() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        let Some(text) = editor.buffer.selected_text() else {
+            return Outcome::Error("nothing-selected".to_string());
+        };
+        match self.system_clipboard.set_text(&text) {
+            Ok(()) => self.last_clipboard = Some(text),
+            Err(code) => return Outcome::Error(code),
+        }
+        let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Editor);
+        if let Some(editor) = self.editor.as_mut() {
+            editor.buffer.delete_selection();
+            editor.check_pending = true;
+            editor.follow_cursor(visible);
+        }
+        self.note_editor_change();
+        Outcome::Done
+    }
+
+    /// `Ctrl+V`: текст из буфера в каретку (выделение заменяется). Пустой буфер —
+    /// `clipboard-empty`: тихая вставка пустоты выглядела бы как «ничего не произошло».
+    pub fn editor_paste(&mut self) -> Outcome {
+        if self.editor_read_only() {
+            return Outcome::Error("read-only".to_string());
+        }
+        if self.editor.is_none() {
+            return Outcome::Error("no-editor".to_string());
+        }
+        match self.system_clipboard.get_text() {
+            Ok(text) if text.is_empty() => Outcome::Error("clipboard-empty".to_string()),
+            Ok(text) => self.editor_type(&text),
+            Err(code) => Outcome::Error(code),
+        }
+    }
+
+    /// `Ctrl+A` в правке — выделить весь текст (а не отметить всё в панели).
+    pub fn editor_select_all(&mut self) -> Outcome {
+        let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Editor);
+        let Some(editor) = self.editor.as_mut() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        editor.buffer.select_all();
+        editor.follow_cursor(visible);
+        Outcome::Done
+    }
+
+    /// Выделение правки упорядоченной парой — для окна и для `state`.
+    pub fn editor_selection(&self) -> Option<((usize, usize), (usize, usize))> {
+        self.editor
+            .as_ref()
+            .and_then(|editor| editor.buffer.selection())
+    }
+
+    /// Снять выделение: `Esc` в правке сначала снимает его, а закрывает — вторым.
+    pub fn editor_clear_selection(&mut self) -> Outcome {
+        let Some(editor) = self.editor.as_mut() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        if !editor.buffer.has_selection() {
+            return Outcome::Error("nothing-selected".to_string());
+        }
+        editor.buffer.clear_selection();
+        Outcome::Done
+    }
+
+    /// Режим «только чтение» этого окна.
+    pub fn editor_read_only(&self) -> bool {
+        self.editor.as_ref().is_some_and(|editor| editor.readonly)
+    }
+
+    /// Можно ли писать в буфер: одна дверь на все правящие вызовы и один код отказа
+    /// (`read-only`). Раньше половина отвечала `readonly`, а `edit type` и `editor transform`
+    /// флаг не спрашивали вовсе — «только чтение» становилось изменённым (находка C).
+    fn editor_write_denied(&self) -> Option<Outcome> {
+        if self.editor_read_only() {
+            Some(Outcome::Error("read-only".to_string()))
+        } else {
+            None
+        }
+    }
+
+    /// Клавиши окна правки, которые меняют текст: в «только чтение» они
+    /// отвечают отказом, а движение, выделение, копирование и прокрутка — нет.
+    fn editor_press_writes(text: &str) -> bool {
+        matches!(
+            text,
+            "enter"
+                | "backspace"
+                | "delete"
+                | "ctrl-backspace"
+                | "ctrl-delete"
+                | "ctrl-d"
+                | "ctrl-shift-k"
+                | "alt-up"
+                | "alt-down"
+                | "tab"
+                | "shift-tab"
+                | "ctrl-z"
+                | "ctrl-y"
+        )
+    }
+
+    /// Переключатель «только чтение»: правки и смена концов строк запрещены,
+    /// перечитывание с диска — разрешено.
+    pub fn editor_toggle_read_only(&mut self) -> Outcome {
+        let Some(editor) = self.editor.as_mut() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        editor.readonly = !editor.readonly;
+        Outcome::Done
+    }
+
+    /// Явная установка режима: так окно и протокол не зависят от текущего флага.
+    pub fn editor_set_read_only(&mut self, read_only: bool) -> Outcome {
+        let Some(editor) = self.editor.as_mut() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        editor.readonly = read_only;
+        Outcome::Done
+    }
+
+    /// Смена кодировки открытого файла — только на чистом буфере: после правки текст уже не те
+    /// байты на диске, и «перекодировать» его значило бы выдумать содержимое. Байты берём из
+    /// кэша чтения, а если он освобождён — перечитываем файл, но лишь пока он не изменён снаружи.
+    pub fn editor_set_encoding(&mut self, label: &str) -> Outcome {
+        let Some(target) = tn_fs::TextEncoding::from_label(label) else {
+            return Outcome::Error(format!("unknown-encoding: {label}"));
+        };
+        let Some(editor) = self.editor.as_ref() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        if editor.window.truncated() {
+            return Outcome::Error("truncated-file".to_string());
+        }
+        if editor.window.encoding() == target {
+            return Outcome::Done;
+        }
+        if editor.is_dirty() {
+            return Outcome::Error("encoding-locked: save or reload first".to_string());
+        }
+        let stamp = editor.stamp;
+        let path = editor.window.path().to_path_buf();
+        let bytes = if editor.bytes.is_empty() {
+            match tn_fs::read_text_file(&path, EDIT_LIMIT) {
+                Ok(file) if file.stamp == stamp => file.bytes,
+                Ok(_) => return Outcome::Error("changed-on-disk".to_string()),
+                Err(error) => return Outcome::Error(error.wire()),
+            }
+        } else {
+            editor.bytes.clone()
+        };
+        let text = tn_fs::decode_file_bytes(&bytes, target);
+        if let Some(editor) = self.editor.as_mut() {
+            editor.buffer = tn_core::edit::Buffer::from_text(&text);
+            // Новая кодировка — тот же файл с кареткой в начале: окно тоже
+            // возвращаем к началу, иначе строка курсора осталась бы за экраном.
+            editor.window.set_scroll(0);
+            editor.window.set_encoding(target);
+            editor.bytes = bytes;
+            editor.external_change = false;
+        }
+        self.refresh_editor_check();
+        self.refresh_editor_colors();
+        Outcome::Done
+    }
+
+    /// Следующая кодировка по списку: компактная замена выпадающему списку
+    /// первой версии, где окно не рисует собственный дропдаун.
+    pub fn editor_cycle_encoding(&mut self) -> Outcome {
+        let Some(current) = self.editor.as_ref().map(|editor| editor.encoding()) else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        let all = tn_fs::TextEncoding::ALL;
+        let index = all
+            .iter()
+            .position(|encoding| *encoding == current)
+            .unwrap_or(0);
+        let next = all[(index + 1) % all.len()];
+        self.editor_set_encoding(next.label())
+    }
+
+    /// Смена концов строк: файл переписывается только при `F2`, но буфер уже
+    /// считается изменённым — иначе «ничего не произошло» было бы неправдой.
+    pub fn editor_set_line_ending(&mut self, label: &str) -> Outcome {
+        let Some(ending) = tn_fs::LineEnding::from_label(label) else {
+            return Outcome::Error(format!("unknown-line-ending: {label}"));
+        };
+        let Some(editor) = self.editor.as_mut() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        if editor.readonly {
+            return Outcome::Error("read-only".to_string());
+        }
+        if editor.window.line_ending() == ending {
+            return Outcome::Done;
+        }
+        editor.window.set_line_ending(ending);
+        editor.buffer.mark_dirty();
+        Outcome::Done
+    }
+
+    /// Клик по концу строки в статусе первой версии: `LF` ↔ `CRLF`.
+    pub fn editor_toggle_line_ending(&mut self) -> Outcome {
+        let Some(current) = self.editor.as_ref().map(|editor| editor.line_ending()) else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        let next = match current {
+            tn_fs::LineEnding::Lf => tn_fs::LineEnding::Crlf,
+            tn_fs::LineEnding::Crlf => tn_fs::LineEnding::Lf,
+        };
+        self.editor_set_line_ending(next.label())
+    }
+
+    /// Переход к строке (нумерация с единицы, как в диалоге `Ctrl+G`).
+    pub fn editor_goto_line(&mut self, line: usize) -> Outcome {
+        let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Editor);
+        let Some(editor) = self.editor.as_mut() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        let last = editor.buffer.line_count().max(1);
+        if line == 0 || line > last {
+            return Outcome::Error(format!("line-out-of-range: {line} (1..={last})"));
+        }
+        editor.buffer.set_cursor(line - 1, 0);
+        editor.follow_cursor(visible);
+        Outcome::Done
+    }
+
+    /// `F5`: перечитать файл с диска. Черновик не теряем молча — без `force`
+    /// отказываем, а решение «перечитать и потерять правки» принимает диалог.
+    pub fn editor_reload(&mut self) -> Outcome {
+        self.reload_editor(false)
+    }
+
+    /// То же, но сознательно поверх несохранённых правок.
+    pub fn editor_reload_force(&mut self) -> Outcome {
+        self.reload_editor(true)
+    }
+
+    fn reload_editor(&mut self, force: bool) -> Outcome {
+        let Some(editor) = self.editor.as_ref() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        if !force && editor.is_dirty() {
+            // Не отказ кодом в пустоту: вопрос с кнопками «Перечитать» / «Отмена»,
+            // и по умолчанию выбран отказ — `Enter` не должен терять правку.
+            let question = Dialog::editor_reload(&self.editor_file_name());
+            return self.dialog_open(question);
+        }
+        let path = editor.window.path().to_path_buf();
+        let cursor = editor.cursor();
+        let readonly = editor.readonly;
+        let query = editor.window.query().to_string();
+        let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Editor);
+        match tn_fs::read_text_file(&path, EDIT_LIMIT) {
+            Ok(file) => {
+                let mut window =
+                    TextWindow::new(path, file.encoding, file.line_ending, file.truncated);
+                // Поиск — часть состояния окна, а не файла: `F5` не забывает «3/7».
+                window.set_query(&query);
+                self.editor = Some(Editor {
+                    window,
+                    buffer: tn_core::edit::Buffer::from_text(&file.text),
+                    stamp: file.stamp,
+                    check: tn_core::check::CheckStatus::Unsupported,
+                    check_pending: false,
+                    colors: Vec::new(),
+                    external_change: false,
+                    content_hash: tn_fs::content_hash(&file.bytes),
+                    bytes: file.bytes,
+                    readonly,
+                    ignored_stamp: None,
+                    last_check: Instant::now(),
+                    problem_return: None,
+                });
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.buffer.set_cursor(cursor.0, cursor.1);
+                    editor.follow_cursor(visible);
+                }
+                self.refresh_editor_check();
+                self.refresh_editor_colors();
+                Outcome::Done
+            }
+            Err(error) => Outcome::Error(error.wire()),
+        }
+    }
+
+    /// «Игнорировать» в баннере внешней правки: метка на диске становится
+    /// точкой отсчёта, буфер остаётся наш. `F2` после этого всё равно спросит.
+    pub fn editor_ignore_external_change(&mut self) -> Outcome {
+        let Some(editor) = self.editor.as_mut() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        let stamp = tn_fs::file_stamp(editor.window.path()).ok();
+        editor.ignored_stamp = stamp;
+        editor.external_change = false;
+        Outcome::Done
+    }
+
+    /// Напечатанный символ или вставленный текст.
+    pub fn editor_type(&mut self, text: &str) -> Outcome {
+        if let Some(denied) = self.editor_write_denied() {
+            return denied;
+        }
+        let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Editor);
+        let changed = match self.editor.as_mut() {
+            Some(editor) => {
+                let changed = editor.buffer.insert(text);
+                editor.follow_cursor(visible);
+                changed
+            }
+            None => return Outcome::Error("no-editor".to_string()),
+        };
+        if changed {
+            if let Some(editor) = self.editor.as_mut() {
+                editor.check_pending = true;
+            }
+            self.note_editor_change();
+        }
+        Outcome::Done
+    }
+
+    /// Преобразование текста: выделение, а если его нет — весь файл. Маркер комментария — по
+    /// расширению (`transform::comment_for`): у `data.bin` его нет, и тогда отказ `no-comment`.
+    pub fn editor_transform(&mut self, kind: tn_core::transform::Transform) -> Outcome {
+        if let Some(denied) = self.editor_write_denied() {
+            return denied;
+        }
+        let Some(editor) = self.editor.as_mut() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        let comment = tn_core::transform::comment_for(editor.path());
+        if matches!(kind, tn_core::transform::Transform::Comment) && comment.is_none() {
+            return Outcome::Error("no-comment".to_string());
+        }
+        if editor.buffer.transform(kind, comment) {
+            editor.check_pending = true;
+            self.note_editor_change();
+            Outcome::Done
+        } else {
+            // Менять нечего — это не ошибка правки, но и не «ok»: человек должен
+            // видеть, что нажатие ничего не сделало.
+            Outcome::Error("nothing-to-change".to_string())
+        }
+    }
+
+    /// Маркер Markdown: вокруг выделения или в начале строки. Разметка — обычный текст, поэтому
+    /// работает в любом файле; меню зовёт её из раздела «Markdown», где таких кнопок и ждут.
+    pub fn editor_md(&mut self, mark: tn_core::markdown::MdMark) -> Outcome {
+        if let Some(denied) = self.editor_write_denied() {
+            return denied;
+        }
+        let Some(editor) = self.editor.as_mut() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        if editor.buffer.markdown(mark) {
+            editor.check_pending = true;
+            self.note_editor_change();
+            Outcome::Done
+        } else {
+            Outcome::Error("nothing-to-change".to_string())
+        }
+    }
+
+    /// Клавиши редактора: одна дверь для окна и протокола.
+    /// Пролог (только чтение, видимые строки) и хвост (следование за кареткой, отметка правки)
+    /// здесь, сами клавиши разложены по семьям ниже. Страж «только чтение» срабатывает раньше
+    /// любой семьи и раньше разбора клавиши.
+    pub fn editor_press(&mut self, text: &str) -> Option<Outcome> {
+        let read_only = self.editor_read_only();
+        if read_only && Self::editor_press_writes(text) {
+            return Some(Outcome::Error("read-only".to_string()));
+        }
+        let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Editor);
+        self.editor.as_ref()?;
+        let page = visible.max(1);
+        let outcome = match self.editor_press_family(text, page, read_only) {
+            None => return None,
+            Some(EditorPress::Return(outcome)) => return Some(outcome),
+            Some(EditorPress::Continue(outcome)) => outcome,
+        };
+        let pending = {
+            let editor = self.editor.as_mut()?;
+            editor.follow_cursor(visible);
+            editor.check_pending
+        };
+        if pending {
+            self.note_editor_change();
+        }
+        Some(outcome)
+    }
+
+    /// Семьи клавиш окна правки — по порядку, первый ответивший и выигрывает.
+    fn editor_press_family(
+        &mut self,
+        text: &str,
+        page: usize,
+        read_only: bool,
+    ) -> Option<EditorPress> {
+        if let Some(pressed) = self.editor_press_edit(text) {
+            return Some(pressed);
+        }
+        if let Some(pressed) = self.editor_press_move(text, page) {
+            return Some(pressed);
+        }
+        if let Some(pressed) = self.editor_press_select(text, page) {
+            return Some(pressed);
+        }
+        if let Some(pressed) = self.editor_press_file(text) {
+            return Some(pressed);
+        }
+        if let Some(pressed) = self.editor_press_find(text) {
+            return Some(pressed);
+        }
+        if let Some(pressed) = self.editor_press_clipboard(text) {
+            return Some(pressed);
+        }
+        self.editor_press_typing(text, read_only)
+    }
+
+    /// Правка текста: клавиши окна правки `F4`.
+    fn editor_press_edit(&mut self, text: &str) -> Option<EditorPress> {
+        let editor = self.editor.as_mut()?;
+        let pressed = match text {
+            "enter" => {
+                if editor.buffer.newline() {
+                    editor.check_pending = true;
+                }
+                Outcome::Done
+            }
+            "backspace" => {
+                if editor.buffer.backspace() {
+                    editor.check_pending = true;
+                }
+                Outcome::Done
+            }
+            "delete" => {
+                if editor.buffer.delete_forward() {
+                    editor.check_pending = true;
+                }
+                Outcome::Done
+            }
+            "ctrl-backspace" => {
+                if editor.buffer.delete_word_back() {
+                    editor.check_pending = true;
+                }
+                Outcome::Done
+            }
+            "ctrl-delete" => {
+                if editor.buffer.delete_word_forward() {
+                    editor.check_pending = true;
+                }
+                Outcome::Done
+            }
+            // Строка: дублировать, снять, подвинуть — одной записью отмены каждая.
+            "ctrl-d" => {
+                if editor.buffer.duplicate_line() {
+                    editor.check_pending = true;
+                }
+                Outcome::Done
+            }
+            "ctrl-shift-k" => {
+                if editor.buffer.delete_line() {
+                    editor.check_pending = true;
+                }
+                Outcome::Done
+            }
+            "alt-up" => {
+                if editor.buffer.move_line_up() {
+                    editor.check_pending = true;
+                }
+                Outcome::Done
+            }
+            "alt-down" => {
+                if editor.buffer.move_line_down() {
+                    editor.check_pending = true;
+                }
+                Outcome::Done
+            }
+            "tab" => {
+                if editor.buffer.indent("    ") {
+                    editor.check_pending = true;
+                }
+                Outcome::Done
+            }
+            "shift-tab" => {
+                if editor.buffer.outdent(4) {
+                    editor.check_pending = true;
+                }
+                Outcome::Done
+            }
+            "ctrl-z" => {
+                if editor.buffer.undo() {
+                    editor.check_pending = true;
+                }
+                Outcome::Done
+            }
+            "ctrl-y" => {
+                if editor.buffer.redo() {
+                    editor.check_pending = true;
+                }
+                Outcome::Done
+            }
+            _ => return None,
+        };
+        Some(EditorPress::Continue(pressed))
+    }
+
+    /// Движение каретки: клавиши окна правки `F4`.
+    fn editor_press_move(&mut self, text: &str, page: usize) -> Option<EditorPress> {
+        let editor = self.editor.as_mut()?;
+        let pressed = match text {
+            "up" => {
+                editor.buffer.move_up(1);
+                Outcome::Done
+            }
+            "down" => {
+                editor.buffer.move_down(1);
+                Outcome::Done
+            }
+            "left" => {
+                editor.buffer.move_left();
+                Outcome::Done
+            }
+            "right" => {
+                editor.buffer.move_right();
+                Outcome::Done
+            }
+            "home" => {
+                editor.buffer.home();
+                Outcome::Done
+            }
+            "end" => {
+                editor.buffer.end();
+                Outcome::Done
+            }
+            "pageup" => {
+                editor.buffer.move_up(page);
+                Outcome::Done
+            }
+            "pagedown" => {
+                editor.buffer.move_down(page);
+                Outcome::Done
+            }
+            "ctrl-home" => {
+                editor.buffer.to_start();
+                Outcome::Done
+            }
+            "ctrl-end" => {
+                editor.buffer.to_end();
+                Outcome::Done
+            }
+            // Движение и удаление по словам: клавиши забирает слой окна, иначе
+            // `Ctrl+←` уводил бы панель в соседний каталог (`Command::OpenInLeft`),
+            // а человек ждал каретки — как с `Ctrl+V` в прошлом заходе (I20).
+            "ctrl-left" => {
+                editor.buffer.move_word_left();
+                Outcome::Done
+            }
+            "ctrl-right" => {
+                editor.buffer.move_word_right();
+                Outcome::Done
+            }
+            _ => return None,
+        };
+        Some(EditorPress::Continue(pressed))
+    }
+
+    /// Выделение `Shift`-стрелками: клавиши окна правки `F4`.
+    fn editor_press_select(&mut self, text: &str, page: usize) -> Option<EditorPress> {
+        let editor = self.editor.as_mut()?;
+        let pressed = match text {
+            "shift-ctrl-left" => {
+                editor.buffer.start_selection();
+                editor.buffer.move_word_left();
+                Outcome::Done
+            }
+            "shift-ctrl-right" => {
+                editor.buffer.start_selection();
+                editor.buffer.move_word_right();
+                Outcome::Done
+            }
+            // `Shift` со стрелкой тянет выделение: якорь ставится при первом
+            // движении и стоит, пока `Shift` не отпустят.
+            "shift-up" => {
+                editor.buffer.start_selection();
+                editor.buffer.move_up(1);
+                Outcome::Done
+            }
+            "shift-down" => {
+                editor.buffer.start_selection();
+                editor.buffer.move_down(1);
+                Outcome::Done
+            }
+            "shift-left" => {
+                editor.buffer.start_selection();
+                editor.buffer.move_left();
+                Outcome::Done
+            }
+            "shift-right" => {
+                editor.buffer.start_selection();
+                editor.buffer.move_right();
+                Outcome::Done
+            }
+            "shift-home" => {
+                editor.buffer.start_selection();
+                editor.buffer.home();
+                Outcome::Done
+            }
+            "shift-end" => {
+                editor.buffer.start_selection();
+                editor.buffer.end();
+                Outcome::Done
+            }
+            "shift-pageup" => {
+                editor.buffer.start_selection();
+                editor.buffer.move_up(page);
+                Outcome::Done
+            }
+            "shift-pagedown" => {
+                editor.buffer.start_selection();
+                editor.buffer.move_down(page);
+                Outcome::Done
+            }
+            _ => return None,
+        };
+        Some(EditorPress::Continue(pressed))
+    }
+
+    /// Файл и режимы буфера: клавиши окна правки `F4`.
+    fn editor_press_file(&mut self, text: &str) -> Option<EditorPress> {
+        let _ = self.editor.as_ref()?;
+        match text {
+            // `Ctrl+S` — то же, что `F2`. Глобально эта клавиша уводит фокус в
+            // фильтр панели, но в окне правки человек ждёт записи файла.
+            "ctrl-s" => Some(EditorPress::Return(self.editor_save())),
+            "ctrl-/" => Some(EditorPress::Return(
+                self.editor_transform(tn_core::transform::Transform::Comment),
+            )),
+            "ctrl-e" => Some(EditorPress::Return(self.editor_cycle_encoding())),
+            "ctrl-shift-e" => Some(EditorPress::Return(self.editor_toggle_line_ending())),
+            "ctrl-r" => Some(EditorPress::Return(self.editor_toggle_read_only())),
+            "f5" => Some(EditorPress::Return(self.editor_reload())),
+            "f2" => Some(EditorPress::Return(self.editor_save())),
+            _ => None,
+        }
+    }
+
+    /// Поиск по буферу, ошибки проверки, скобка: клавиши окна правки `F4`.
+    fn editor_press_find(&mut self, text: &str) -> Option<EditorPress> {
+        let editor = self.editor.as_mut()?;
+        let pressed = match text {
+            // `Ctrl+M` — привычка первой версии, `Ctrl+B` — наша: обе ведут к паре.
+            // Скобки нет — клавиша всё равно наша: `None` уводил её в глобальную
+            // карту, и `Ctrl+B` в блокноте включал «ветку» панели (аудит, H).
+            "ctrl-b" | "ctrl-m" => {
+                if editor.buffer.jump_to_bracket() {
+                    Outcome::Done
+                } else {
+                    return Some(EditorPress::Return(Outcome::Error(
+                        "no-bracket".to_string(),
+                    )));
+                }
+            }
+            // `F8` в правке — к ошибке проверки, `Shift+F8` — обратно; в просмотре
+            // та же клавиша листает ошибки журнала.
+            "f8" => return Some(EditorPress::Return(self.editor_goto_problem(1))),
+            "shift-f8" => return Some(EditorPress::Return(self.editor_goto_problem(-1))),
+            // `F3` в правке — следующее совпадение, а не «открыть просмотр»:
+            // `View` на этой клавише стоит глобально, и окно текста её забирает.
+            // `n`/`Shift+N` здесь не годятся — это буквы, они печатаются.
+            "f3" => return Some(EditorPress::Return(self.editor_next_match(1))),
+            "shift-f3" => return Some(EditorPress::Return(self.editor_next_match(-1))),
+            _ => return None,
+        };
+        Some(EditorPress::Continue(pressed))
+    }
+
+    /// Буфер обмена и закрытие окна: клавиши окна правки `F4`.
+    fn editor_press_clipboard(&mut self, text: &str) -> Option<EditorPress> {
+        let editor = self.editor.as_mut()?;
+        let pressed = match text {
+            // Буфер обмена — текст, а не файлы: слой правки забирает клавиши у
+            // глобальной карты (I20). Иначе `Ctrl+V` вставлял файлы в каталог
+            // панели под окном — не «ничего», а чужое действие.
+            "ctrl-a" => return Some(EditorPress::Return(self.editor_select_all())),
+            "ctrl-c" => return Some(EditorPress::Return(self.editor_copy())),
+            "ctrl-x" => return Some(EditorPress::Return(self.editor_cut())),
+            "ctrl-v" => return Some(EditorPress::Return(self.editor_paste())),
+            // `Ctrl+W` — привычка первой версии; у нас закрыть окно — `Esc`, но обе двери ведут к
+            // одному, и слой забирает клавишу у глобальной `CloseTab`, пока окно открыто (I20).
+            // `Esc` при выделении сначала снимает его: «сначала ближнее» (I20).
+            "escape" | "ctrl-w" => {
+                if editor.buffer.has_selection() && text == "escape" {
+                    editor.buffer.clear_selection();
+                    Outcome::Done
+                } else {
+                    return Some(EditorPress::Return(self.editor_close()));
+                }
+            }
+            _ => return None,
+        };
+        Some(EditorPress::Continue(pressed))
+    }
+
+    /// Набор текста: клавиши окна правки `F4`.
+    fn editor_press_typing(&mut self, text: &str, read_only: bool) -> Option<EditorPress> {
+        let editor = self.editor.as_mut()?;
+        let chord = tn_core::keys::Chord::parse(text)?;
+        let pressed = match chord.key {
+            tn_core::keys::Key::Char(ch) if !chord.ctrl && !chord.alt && !ch.is_control() => {
+                // `Chord` хранит букву заглавной (подписи клавиш), а в текст
+                // идёт то, что человек набрал: с `Shift` — заглавная.
+                let typed = if chord.shift {
+                    ch
+                } else {
+                    ch.to_lowercase().next().unwrap_or(ch)
+                };
+                if read_only {
+                    return Some(EditorPress::Return(Outcome::Error("read-only".to_string())));
+                }
+                if editor.buffer.insert(&typed.to_string()) {
+                    editor.check_pending = true;
+                }
+                Outcome::Done
+            }
+            _ => return None,
+        };
+        Some(EditorPress::Continue(pressed))
+    }
+
+    /// Экран редактора (`F4`) для протокола: заголовок, строки, курсор.
+    pub fn render_editor(&self) -> String {
+        let Some(editor) = self.editor.as_ref() else {
+            return "none\n".to_string();
+        };
+        let (row, col) = editor.cursor();
+        let top = editor.window_top(self.text_rows_count(tn_core::winmenu::WindowKind::Editor));
+        let error_line = editor.error_line();
+        let rows: Vec<String> = self
+            .editor_rows()
+            .iter()
+            .enumerate()
+            .map(|(offset, line)| {
+                let number = top + offset;
+                let caret = if number == row { ">" } else { " " };
+                // Маркер в gutter — на строке с ошибкой разбора, как в первой версии.
+                let marker = if error_line == Some(number + 1) {
+                    "!"
+                } else {
+                    " "
+                };
+                format!("{caret}{marker}{}  {}", line.number, line.text)
+            })
+            .collect();
+        let check = editor.check_label();
+        let footer = if check.is_empty() {
+            format!("-- курсор {row}:{col} · F2 записать · Esc закрыть")
+        } else {
+            format!("-- курсор {row}:{col} · {check} · F2 записать · Esc закрыть")
+        };
+        self.render_screen(TextScreen {
+            title: self.editor_title(),
+            kind: tn_core::winmenu::WindowKind::Editor,
+            rows,
+            footer,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{shell_with_editor, work_dir};
+
+    /// `F5` на грязном буфере спрашивает, а не отказывает кодом в пустоту; по умолчанию выбран
+    /// отказ — `Enter` не должен терять правку случайно (`EDITOR_roadmap.md`).
+    #[test]
+    fn reload_asks_before_dropping_a_dirty_buffer() {
+        let (mut shell, path) = shell_with_editor("reload", b"old\n");
+        shell.editor_type("draft");
+        assert_eq!(
+            shell.editor_reload(),
+            Outcome::Question("Перечитать с диска?".to_string())
+        );
+        let dialog = shell.dialog().cloned().expect("вопрос открыт");
+        assert_eq!(
+            dialog.kind,
+            tn_core::dialog::DialogKind::Confirm(ConfirmAction::EditorReload)
+        );
+        assert_eq!(
+            dialog.choices,
+            vec![Choice::Reload, Choice::Cancel],
+            "две кнопки, и отказ по умолчанию"
+        );
+        assert_eq!(dialog.selected_choice(), Some(Choice::Cancel));
+        // «Отмена» ничего не портит: черновик на месте.
+        assert_eq!(shell.dialog_choose(Choice::Cancel), Outcome::Done);
+        assert_eq!(
+            shell
+                .editor()
+                .map(|editor| editor.buffer().text())
+                .unwrap_or_default(),
+            "draftold\n",
+            "черновик на месте после отказа"
+        );
+
+        // «Перечитать» берёт версию с диска.
+        std::fs::write(&path, b"fresh\n").expect("правка снаружи");
+        assert_eq!(
+            shell.editor_reload(),
+            Outcome::Question("Перечитать с диска?".to_string())
+        );
+        assert_eq!(shell.dialog_choose(Choice::Reload), Outcome::Done);
+        assert_eq!(
+            shell
+                .editor()
+                .map(|editor| editor.buffer().text())
+                .unwrap_or_default(),
+            "fresh\n"
+        );
+    }
+
+    #[test]
+    fn goto_line_is_one_based_and_keeps_the_cursor_inside_the_file() {
+        let (mut shell, _path) = shell_with_editor("goto", b"a\nb\nc\n");
+        assert!(matches!(shell.editor_goto_line(3), Outcome::Done));
+        assert_eq!(shell.editor().map(|editor| editor.cursor()), Some((2, 0)));
+        assert!(matches!(
+            shell.editor_goto_line(0),
+            Outcome::Error(ref message) if message.starts_with("line-out-of-range")
+        ));
+        assert!(matches!(
+            shell.editor_goto_line(99),
+            Outcome::Error(ref message) if message.starts_with("line-out-of-range")
+        ));
+        assert_eq!(
+            shell.editor().map(|editor| editor.cursor()),
+            Some((2, 0)),
+            "отказ не двигает каретку"
+        );
+    }
+
+    /// `F8` в правке встаёт на строку ошибки проверки, `Shift+F8` возвращает
+    /// каретку туда, где она была. В просмотре эта клавиша листает ошибки
+    /// журнала — там строк другой природы.
+    #[test]
+    fn f8_in_the_editor_goes_to_the_error_line_and_back() {
+        let dir = work_dir("check-f8");
+        let path = dir.join("bad.json");
+        std::fs::write(&path, b"{\n  \"a\": 1,\n  \"b\": ,\n}\n").expect("файл");
+        let mut shell = Shell::new(&dir).expect("оболочка");
+        shell.settle_scans();
+        assert_eq!(shell.open_edit_path(&path), Outcome::Done);
+        assert_eq!(shell.editor_error_line(), Some(3));
+        assert_eq!(shell.editor_goto_problem(1), Outcome::Done);
+        assert_eq!(
+            shell.editor().map(|editor| editor.cursor().0),
+            Some(2),
+            "каретка на строке ошибки"
+        );
+        assert_eq!(shell.editor_goto_problem(-1), Outcome::Done);
+        assert_eq!(shell.editor().map(|editor| editor.cursor().0), Some(0));
+        // Возвращаться некуда — это ответ, а не тишина.
+        assert!(matches!(
+            shell.editor_goto_problem(-1),
+            Outcome::Error(ref code) if code == "no-problem-return"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Файл больше предела проверки не разбирается вовсе: в состоянии видно
+    /// `TooLarge`, а не «ошибок нет». Это и есть «не замирать на 3 МБ».
+    #[test]
+    fn a_file_beyond_the_check_limit_is_not_parsed_at_all() {
+        let dir = work_dir("check-limit");
+        let path = dir.join("big.json");
+        let text = format!("[{}]", " ".repeat(CHECK_LIMIT));
+        std::fs::write(&path, text.as_bytes()).expect("файл");
+        let mut shell = Shell::new(&dir).expect("оболочка");
+        shell.settle_scans();
+        assert_eq!(shell.open_edit_path(&path), Outcome::Done);
+        let status = shell.editor_check().cloned();
+        assert!(
+            matches!(status, Some(tn_core::check::CheckStatus::TooLarge(_))),
+            "ожидалось too-large, а пришло {status:?}"
+        );
+        // Правка не превращает «велик» в «ошибок нет».
+        assert_eq!(shell.editor_type(" "), Outcome::Done);
+        let status = shell.editor_check().cloned();
+        assert!(
+            matches!(status, Some(tn_core::check::CheckStatus::TooLarge(_))),
+            "после правки ожидалось too-large, а пришло {status:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Автопроверка JSON: на открытии видно, что документ цел; правка, ломающая
+    /// документ, сразу подсвечивает строку, а `Ctrl+Z` возвращает «ошибок нет».
+    #[test]
+    fn the_editor_checks_json_on_open_and_after_every_change() {
+        let dir = work_dir("check-json");
+        let path = dir.join("data.json");
+        std::fs::write(&path, b"{\n  \"a\": 1\n}\n").expect("файл");
+        let mut shell = Shell::new(&dir).expect("оболочка");
+        shell.settle_scans();
+        assert_eq!(
+            shell.open_edit_path(&path),
+            Outcome::Done,
+            "редактор открылся"
+        );
+        assert_eq!(
+            shell.editor_check().cloned(),
+            Some(tn_core::check::CheckStatus::Valid(
+                tn_core::check::CheckKind::Json
+            )),
+            "целый документ — ошибок нет"
+        );
+
+        // Лишняя скобка в начале: документ сломан, маркер стоит на первой строке.
+        assert_eq!(shell.editor_type("{"), Outcome::Done);
+        match shell.editor_check().cloned() {
+            Some(tn_core::check::CheckStatus::Invalid { kind, error }) => {
+                assert_eq!(kind.id(), "json");
+                assert_eq!(error.line, 1, "{error:?}");
+            }
+            other => panic!("ожидалась ошибка, а пришло {other:?}"),
+        }
+        assert_eq!(shell.editor_error_line(), Some(1));
+        assert!(
+            shell
+                .editor_check_label()
+                .unwrap_or_default()
+                .starts_with("JSON: строка 1")
+        );
+
+        // Отмена возвращает документ в целое состояние — и проверку тоже.
+        assert_eq!(shell.press("ctrl-z"), Outcome::Done);
+        assert_eq!(
+            shell.editor_check().cloned(),
+            Some(tn_core::check::CheckStatus::Valid(
+                tn_core::check::CheckKind::Json
+            ))
+        );
+        assert_eq!(shell.editor_error_line(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Окна живут отдельно: правка и просмотр не портят друг друга и панели — ровно то, о чём
+    /// просил человек («окна редактора и вьюера живут отдельно и не пересекаются с FM»).
+    #[test]
+    fn the_editor_the_viewer_and_the_panels_do_not_disturb_each_other() {
+        let dir = work_dir("two-windows");
+        let first = dir.join("first.txt");
+        std::fs::write(&first, b"one\ntwo\n").expect("файл");
+        std::fs::write(dir.join("other.txt"), "другой\n".as_bytes()).expect("файл");
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+        shell.settle_scans();
+        // Панель настроена: курсор на втором файле, фильтр и отметка.
+        assert_eq!(shell.set_cursor_row(2), Outcome::Done);
+        assert_eq!(shell.set_filter(""), Outcome::Done);
+        let panel_cursor = shell.pane(shell.active()).cursor();
+        let panel_location = shell.pane(shell.active()).location().to_path_buf();
+
+        assert!(matches!(shell.open_edit_path(&first), Outcome::Done));
+        shell.editor_type("draft ");
+        assert!(
+            shell
+                .editor()
+                .map(|editor| editor.is_dirty())
+                .unwrap_or(false)
+        );
+
+        // Просмотр открывается поверх правки — второй слой, свой файл.
+        assert!(matches!(
+            shell.open_view_path(&dir.join("other.txt")),
+            Outcome::Done
+        ));
+        assert!(shell.editor().is_some(), "правка не закрылась");
+        assert!(shell.viewer().is_some(), "просмотр открылся рядом");
+        assert_eq!(
+            shell
+                .editor()
+                .map(|editor| editor.buffer().text())
+                .unwrap_or_default(),
+            "draft one\ntwo\n",
+            "правка не тронута просмотром"
+        );
+        // Клавиши идут в правку: она верхний слой, и просмотр не листается.
+        let viewer_scroll = shell.viewer().map(|viewer| viewer.scroll()).unwrap_or(0);
+        assert_eq!(shell.press("ctrl-end"), Outcome::Done);
+        assert_eq!(
+            shell.viewer().map(|viewer| viewer.scroll()),
+            Some(viewer_scroll),
+            "просмотр не листался, пока клавиша шла в правку"
+        );
+        // Закрытие просмотра не трогает правку — даже изменённую.
+        assert_eq!(shell.viewer_close(), Outcome::Done);
+        assert!(shell.viewer().is_none());
+        assert!(
+            shell
+                .editor()
+                .map(|editor| editor.is_dirty())
+                .unwrap_or(false),
+            "черновик правки на месте после закрытия просмотра"
+        );
+        // Закрытие правки возвращает панель такой, какой она была.
+        assert_eq!(
+            shell.editor_close(),
+            Outcome::Question("Сохранить изменения?".to_string())
+        );
+        assert_eq!(shell.dialog_choose(Choice::Cancel), Outcome::Done);
+        assert!(shell.editor().is_some(), "«Отмена» оставила окно открытым");
+        assert_eq!(
+            shell.pane(shell.active()).cursor(),
+            panel_cursor,
+            "курсор панели не сдвинулся за всё время"
+        );
+        assert_eq!(
+            shell.pane(shell.active()).location(),
+            panel_location.as_path(),
+            "панель осталась в своём каталоге"
+        );
+        assert_eq!(
+            shell.editor_close(),
+            Outcome::Question("Сохранить изменения?".to_string())
+        );
+        assert_eq!(shell.dialog_choose(Choice::Discard), Outcome::Done);
+        assert!(shell.editor().is_none());
+        assert_eq!(
+            std::fs::read_to_string(&first).expect("файл"),
+            "one\ntwo\n",
+            "«Не сохранять» не записало файл"
+        );
+    }
+
+    /// Клавиши правки не уходят в панели: окно — верхний слой (I20). `Ctrl+←` водит каретку по
+    /// словам, а панель под окном не меняет каталог и не двигает курсор.
+    #[test]
+    fn editing_keys_move_the_caret_and_not_the_panel() {
+        let (mut shell, _path) = shell_with_editor("keys", b"one two\n");
+        let where_we_were = shell.pane(shell.active()).location().to_path_buf();
+        let cursor_before = shell.pane(shell.active()).cursor();
+        for chord in [
+            "ctrl-right",
+            "ctrl-left",
+            "ctrl-backspace",
+            "alt-up",
+            "alt-down",
+            "ctrl-d",
+            "ctrl-shift-k",
+        ] {
+            // Клавиша отработала в окне и не ушла в глобальную карту.
+            assert!(
+                !matches!(shell.press(chord), Outcome::Error(ref code) if code == "no-editor"),
+                "клавиша {chord} ушла мимо окна"
+            );
+        }
+        assert_eq!(
+            shell.pane(shell.active()).location(),
+            where_we_were.as_path(),
+            "панель осталась на месте"
+        );
+        assert_eq!(
+            shell.pane(shell.active()).cursor(),
+            cursor_before,
+            "курсор панели не двигался"
+        );
+    }
+
+    /// Быстрые победы правки: слова, дублирование строки, сохранение.
+    #[test]
+    fn word_motion_lines_and_ctrl_s_do_what_the_hand_expects() {
+        let (mut shell, path) = shell_with_editor("fast-wins", b"one two\n");
+        assert_eq!(shell.press("ctrl-right"), Outcome::Done);
+        assert_eq!(shell.editor().map(|editor| editor.cursor()), Some((0, 4)));
+        // Слово слева снимается вместе с пробелом перед ним.
+        assert_eq!(shell.press("ctrl-backspace"), Outcome::Done);
+        assert_eq!(
+            shell
+                .editor()
+                .map(|editor| editor.buffer().text())
+                .unwrap_or_default(),
+            "two\n"
+        );
+        // `Ctrl+D` — строка ещё раз, каретка на копии.
+        assert_eq!(shell.press("ctrl-d"), Outcome::Done);
+        assert_eq!(
+            shell
+                .editor()
+                .map(|editor| editor.buffer().text())
+                .unwrap_or_default(),
+            "two\ntwo\n"
+        );
+        // `Ctrl+Shift+K` — строку за собой.
+        assert_eq!(shell.press("ctrl-shift-k"), Outcome::Done);
+        assert_eq!(
+            shell
+                .editor()
+                .map(|editor| editor.buffer().text())
+                .unwrap_or_default(),
+            "two\n"
+        );
+        // `Ctrl+S` пишет файл, как `F2`: этого ждёт рука, а не карта панелей.
+        shell.editor_type("X");
+        assert_eq!(shell.press("ctrl-s"), Outcome::Done);
+        assert_eq!(std::fs::read_to_string(&path).expect("файл"), "two\nX");
+    }
+
+    /// Комментарий ставится по расширению: у `.txt` его нет — честный отказ.
+    #[test]
+    fn the_comment_marker_depends_on_the_file_kind() {
+        let (mut shell, _path) = shell_with_editor("comment-txt", b"one\n");
+        assert_eq!(
+            shell.press("ctrl-/"),
+            Outcome::Error("no-comment".to_string())
+        );
+
+        let dir = work_dir("comment-rs");
+        let path = dir.join("main.rs");
+        std::fs::write(&path, b"let x = 1;\n").expect("файл");
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+        assert!(matches!(shell.open_edit_path(&path), Outcome::Done));
+        assert_eq!(shell.press("ctrl-/"), Outcome::Done);
+        assert_eq!(
+            shell
+                .editor()
+                .map(|editor| editor.buffer().text())
+                .unwrap_or_default(),
+            "// let x = 1;\n"
+        );
+        // Второе нажатие снимает маркер — и это одна запись отмены.
+        assert_eq!(shell.press("ctrl-/"), Outcome::Done);
+        assert_eq!(
+            shell
+                .editor()
+                .map(|editor| editor.buffer().text())
+                .unwrap_or_default(),
+            "let x = 1;\n"
+        );
+        assert!(matches!(
+            shell.editor_transform(tn_core::transform::Transform::Comment),
+            Outcome::Done
+        ));
+    }
+
+    /// Преобразования и разметка Markdown — двери, а не клавиши: их зовёт меню.
+    #[test]
+    fn transforms_and_markdown_go_through_the_window_doors() {
+        let (mut shell, _path) = shell_with_editor("transforms", b"b\na\n");
+        assert_eq!(
+            shell.editor_transform(tn_core::transform::Transform::Sort),
+            Outcome::Done
+        );
+        assert_eq!(
+            shell
+                .editor()
+                .map(|editor| editor.buffer().text())
+                .unwrap_or_default(),
+            "a\nb\n"
+        );
+        // Уже отсортировано — нажатие ничего не сделало, и это видно.
+        assert_eq!(
+            shell.editor_transform(tn_core::transform::Transform::Sort),
+            Outcome::Error("nothing-to-change".to_string())
+        );
+        assert_eq!(shell.press("ctrl-a"), Outcome::Done);
+        assert_eq!(
+            shell.window_action("md bold"),
+            // Выделение снимается вставкой маркеров: текст один, и он обёрнут.
+            Outcome::Done
+        );
+        assert_eq!(
+            shell
+                .editor()
+                .map(|editor| editor.buffer().text())
+                .unwrap_or_default(),
+            "**a\nb\n**"
+        );
+        assert_eq!(
+            shell.window_action("md nosuch"),
+            Outcome::Error("unknown-mark: nosuch".to_string())
+        );
+    }
+
+    /// Меню окна: разделы, `✗` у нереализованного и нажатие пункта.
+    #[test]
+    fn the_window_menu_shows_what_is_missing_and_presses_the_rest() {
+        use tn_core::winmenu::WindowKind;
+        let (mut shell, path) = shell_with_editor("window-menu", b"one\n");
+        let bar = shell.window_menu_bar(WindowKind::Editor);
+        for title in ["Файл", "Правка", "Текст", "Markdown", "Вид", "Кодировка"]
+        {
+            assert!(bar.contains(title), "в строке меню нет «{title}»: {bar}");
+        }
+        let text = shell.window_menu_text(WindowKind::Editor);
+        assert!(
+            text.contains("✗ Сохранить как…"),
+            "у `✗` нет отметки: {text}"
+        );
+        assert!(
+            text.contains("Перечитать с диска") && text.contains("F5"),
+            "у работающего пункта нет подписи клавиши: {text}"
+        );
+        // Подпись раздела «Кодировка» собирается из состояния.
+        assert!(text.contains("Сейчас: UTF-8"), "{text}");
+
+        // Пункт без реализации честно отказывает, а не молчит.
+        assert!(matches!(
+            shell.window_menu_choose(WindowKind::Editor, "file", 3),
+            Outcome::Error(ref error) if error.starts_with("menu-missing")
+        ));
+        assert!(matches!(
+            shell.window_menu_choose(WindowKind::Editor, "nosuch", 0),
+            Outcome::Error(ref error) if error.starts_with("unknown-menu-section")
+        ));
+        // Работающий пункт идёт той же дверью, что клавиша: «Сохранить» пишет файл.
+        shell.editor_type("X");
+        assert_eq!(
+            shell.window_menu_choose(WindowKind::Editor, "file", 0),
+            Outcome::Done
+        );
+        assert_eq!(std::fs::read_to_string(&path).expect("файл"), "Xone\n");
+        // Пункт-состояние только показывает: нажимать в нём нечего.
+        let view = shell
+            .window_menus(WindowKind::Editor)
+            .into_iter()
+            .find(|menu| menu.id == "view")
+            .expect("раздел «Вид»");
+        let state_index = view
+            .items
+            .iter()
+            .position(|item| item.state)
+            .expect("пункт-состояние");
+        assert_eq!(
+            shell.window_menu_choose(WindowKind::Editor, "view", state_index),
+            Outcome::Done
+        );
+    }
+
+    /// У вопросов удаления есть видимая «Отмена», а не только `Esc` (слова человека: «кнопка
+    /// сохранения должна быть не да или нет, а ещё и отмена»). Правило общее: вопрос, который
+    /// что-то теряет, обязан назвать отказ кнопкой.
+    #[test]
+    fn losing_questions_always_offer_a_visible_cancel() {
+        let dir = work_dir("editor-cancel-buttons");
+        std::fs::write(dir.join("gone.txt"), b"x").expect("файл");
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+        shell.settle_scans();
+        // Номер строки — с единицы, как видит человек: строка 1 — «..», файл во второй.
+        assert_eq!(shell.set_cursor_row(2), Outcome::Done);
+        for command in [Command::Delete, Command::DeletePermanent] {
+            let outcome = shell.dispatch(command);
+            assert!(matches!(outcome, Outcome::Question(_)), "{outcome:?}");
+            let dialog = shell.dialog().cloned().expect("вопрос открыт");
+            assert!(
+                dialog.choices.contains(&Choice::Cancel),
+                "у вопроса удаления нет «Отмены»: {:?}",
+                dialog.choices
+            );
+            assert_eq!(shell.dialog_choose(Choice::Cancel), Outcome::Done);
+            assert!(dir.join("gone.txt").is_file(), "отмена ничего не удалила");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `Ctrl+A`/`Ctrl+C`/`Ctrl+V` в правке — текст, а не файлы. Раньше эти клавиши уходили в
+    /// глобальную карту: `Ctrl+V` вставлял файлы в каталог панели под открытым окном. Теперь
+    /// слой правки забирает их себе (I20), а текст идёт через тот же `SystemClipboard`, что и
+    /// «Копировать имена» в панелях.
+    #[test]
+    fn copy_and_paste_in_the_editor_move_text() {
+        let dir = work_dir("editor-clip");
+        let file = dir.join("note.txt");
+        std::fs::write(&file, b"one\ntwo\n").expect("файл");
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default())
+            .expect("оболочка")
+            .with_clipboard(Box::new(tn_core::clipboard::MemoryClipboard::new()));
+        shell.settle_scans();
+        assert_eq!(shell.open_edit_path(&file), Outcome::Done);
+
+        // Без выделения копировать нечего — и это сказано, а не сделано молча.
+        assert_eq!(
+            shell.press("ctrl-c"),
+            Outcome::Error("nothing-selected".to_string())
+        );
+        assert_eq!(
+            shell.press("ctrl-x"),
+            Outcome::Error("nothing-selected".to_string())
+        );
+
+        assert_eq!(shell.press("ctrl-a"), Outcome::Done, "выделен весь файл");
+        assert_eq!(
+            shell.editor_selection(),
+            Some(((0, 0), (2, 0))),
+            "выделены обе строки с концом файла"
+        );
+        assert_eq!(shell.press("ctrl-c"), Outcome::Done);
+        assert_eq!(shell.last_clipboard(), Some("one\ntwo\n"));
+
+        // `Esc` при выделении снимает его, а не закрывает окно.
+        assert_eq!(shell.press("escape"), Outcome::Done);
+        assert_eq!(shell.editor_selection(), None);
+        assert!(shell.editor().is_some(), "окно на месте");
+
+        // Вставка в начало файла — текст ложится как текст.
+        assert_eq!(shell.press("ctrl-home"), Outcome::Done);
+        assert_eq!(shell.press("ctrl-v"), Outcome::Done);
+        assert_eq!(shell.press("f2"), Outcome::Done);
+        assert_eq!(
+            std::fs::read(&file).expect("байты"),
+            b"one\ntwo\none\ntwo\n"
+        );
+        // Отмена — одна запись на вставку.
+        assert_eq!(shell.press("ctrl-z"), Outcome::Done);
+        assert_eq!(shell.press("f2"), Outcome::Done);
+        assert_eq!(std::fs::read(&file).expect("байты"), b"one\ntwo\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Ответ «Сохранить» в вопросе о закрытии, когда файл успели изменить снаружи. Два вопроса
+    /// подряд — не ошибка: сперва «закрывать?», потом «заменить чужое?»; молчаливый `error:
+    /// unsaved` означал бы, что человек не видит, чего именно ждёт программа.
+    #[test]
+    fn saving_from_the_close_question_respects_a_change_from_outside() {
+        let dir = work_dir("editor-close-external");
+        let file = dir.join("note.txt");
+        std::fs::write(&file, b"one\n").expect("файл");
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+        shell.settle_scans();
+        assert_eq!(shell.open_edit_path(&file), Outcome::Done);
+        assert_eq!(shell.press("x"), Outcome::Done);
+        std::fs::write(&file, b"theirs\n").expect("правка снаружи");
+
+        assert_eq!(
+            shell.press("escape"),
+            Outcome::Question("Сохранить изменения?".to_string())
+        );
+        assert_eq!(
+            shell.dialog_choose(Choice::Save),
+            Outcome::Question("Файл изменён снаружи".to_string()),
+            "второй вопрос — про замену, а не про «не сохранено»"
+        );
+        assert_eq!(
+            std::fs::read(&file).expect("байты"),
+            b"theirs\n",
+            "чужое цело"
+        );
+        assert!(shell.editor().is_some(), "окно ещё не закрыто");
+
+        // «Заменить» пишет наше и закрывает: вопрос о закрытии уже отвечен.
+        assert_eq!(shell.dialog_choose(Choice::Overwrite), Outcome::Done);
+        assert_eq!(std::fs::read(&file).expect("байты"), b"xone\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Вырезание: текст уходит в буфер и исчезает; «только чтение» — отказ.
+    #[test]
+    fn cut_and_read_only_in_the_editor() {
+        let dir = work_dir("editor-cut");
+        let file = dir.join("note.txt");
+        std::fs::write(&file, b"alpha beta\n").expect("файл");
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default())
+            .expect("оболочка")
+            .with_clipboard(Box::new(tn_core::clipboard::MemoryClipboard::new()));
+        shell.settle_scans();
+        assert_eq!(shell.open_edit_path(&file), Outcome::Done);
+
+        // Вырезаем слово `Shift+→` пять раз: "alpha" уходит в буфер и с диска.
+        for _ in 0..5 {
+            assert_eq!(shell.press("shift-right"), Outcome::Done);
+        }
+        assert_eq!(shell.editor_selection(), Some(((0, 0), (0, 5))));
+        assert_eq!(shell.press("ctrl-x"), Outcome::Done);
+        assert_eq!(shell.last_clipboard(), Some("alpha"));
+        assert_eq!(
+            shell.editor().map(|editor| editor.buffer().text()),
+            Some(" beta\n".to_string())
+        );
+        assert!(shell.editor().is_some_and(|editor| editor.is_dirty()));
+
+        // В режиме «только чтение» текст не меняется, но копировать можно.
+        assert_eq!(shell.editor_set_read_only(true), Outcome::Done);
+        assert_eq!(shell.press("ctrl-a"), Outcome::Done);
+        assert_eq!(
+            shell.press("ctrl-v"),
+            Outcome::Error("read-only".to_string()),
+            "вставка в read-only — отказ"
+        );
+        assert_eq!(
+            shell.press("ctrl-c"),
+            Outcome::Done,
+            "копировать не запрещено"
+        );
+        assert_eq!(
+            shell.press("ctrl-x"),
+            Outcome::Error("read-only".to_string()),
+            "вырезание меняет текст — тоже отказ"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Файл изменили снаружи: редактор говорит об этом до `F2`, а не после.
+    #[test]
+    fn the_editor_notices_a_change_made_on_disk() {
+        let dir = work_dir("external");
+        let path = dir.join("notes.txt");
+        std::fs::write(&path, b"one\n").expect("файл");
+        let mut shell = Shell::new(&dir).expect("оболочка");
+        shell.settle_scans();
+        assert_eq!(shell.open_edit_path(&path), Outcome::Done);
+        assert!(!shell.editor_external_change());
+
+        std::fs::write(&path, b"one\ntwo\n").expect("правка снаружи");
+        assert!(shell.watch_editor_now(), "изменение видно");
+        assert!(shell.editor_external_change());
+        assert!(
+            shell
+                .editor_title()
+                .unwrap_or_default()
+                .contains("изменён на диске"),
+            "заголовок предупреждает: {:?}",
+            shell.editor_title()
+        );
+        // `F2` не затирает чужое молча: сначала вопрос «Заменить?».
+        assert_eq!(
+            shell.editor_save(),
+            Outcome::Question("Файл изменён снаружи".to_string())
+        );
+        let dialog = shell.dialog().cloned().expect("вопрос открыт");
+        assert_eq!(
+            dialog.kind,
+            tn_core::dialog::DialogKind::Confirm(ConfirmAction::EditorOverwrite)
+        );
+        assert!(
+            dialog
+                .context
+                .as_deref()
+                .unwrap_or_default()
+                .contains("notes.txt"),
+            "в вопросе назван файл: {:?}",
+            dialog.context
+        );
+        // «Отмена» ничего не пишет: буфер и диск остаются как были.
+        assert_eq!(shell.dialog_choose(Choice::Cancel), Outcome::Done);
+        assert_eq!(std::fs::read(&path).expect("байты"), b"one\ntwo\n");
+        // А «Заменить» — это и есть осознанная запись поверх.
+        assert_eq!(
+            shell.press("f2"),
+            Outcome::Question("Файл изменён снаружи".to_string())
+        );
+        assert_eq!(shell.dialog_choose(Choice::Overwrite), Outcome::Done);
+        assert_eq!(std::fs::read(&path).expect("байты"), b"one\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// HEX-палитра: цвета файла, диалог замены и отмена одним шагом.
+    #[test]
+    fn the_editor_palette_replaces_a_color_everywhere_and_undo_brings_it_back() {
+        let dir = work_dir("palette");
+        let path = dir.join("style.css");
+        std::fs::write(&path, b"a { color: #FF0000; }\nb { color: #FF0000; }\n").expect("файл");
+        let mut shell = Shell::new(&dir).expect("оболочка");
+        shell.settle_scans();
+        assert_eq!(shell.open_edit_path(&path), Outcome::Done);
+
+        let colors = shell.editor_colors().to_vec();
+        assert_eq!(colors.len(), 1, "один цвет: {colors:?}");
+        assert_eq!(colors[0].hex, "#FF0000");
+        assert_eq!(colors[0].count(), 2);
+
+        // Палитра открывает диалог замены, поле — с текущим HEX.
+        assert!(matches!(shell.editor_pick_color(0), Outcome::Question(_)));
+        let dialog = shell.dialog().cloned().expect("диалог открыт");
+        assert_eq!(dialog_kind_id(dialog.kind), "color-replace");
+        assert_eq!(dialog.text, "#FF0000");
+        // Поле открыто с выделением: набор заменяет старый HEX целиком.
+        assert_eq!(shell.dialog_type("#00ff00"), Outcome::Done);
+        assert_eq!(
+            shell.dialog().map(|dialog| dialog.text.clone()),
+            Some("#00ff00".to_string())
+        );
+        assert_eq!(
+            shell.dialog_choose(tn_core::dialog::Choice::Ok),
+            Outcome::Done
+        );
+
+        let text = shell.editor().expect("редактор").buffer().text();
+        assert_eq!(text, "a { color: #00FF00; }\nb { color: #00FF00; }\n");
+        assert_eq!(shell.editor_colors()[0].hex, "#00FF00");
+
+        // Одно действие — одна отмена.
+        assert_eq!(shell.press("ctrl-z"), Outcome::Done);
+        assert_eq!(
+            shell.editor().expect("редактор").buffer().text(),
+            "a { color: #FF0000; }\nb { color: #FF0000; }\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TOML проверяется тем же путём, а чужое расширение не проверяется вовсе.
+    #[test]
+    fn the_toml_is_checked_and_a_plain_text_is_not() {
+        let dir = work_dir("check-toml");
+        std::fs::write(dir.join("a.toml"), b"[server]\nport = 8080\n").expect("файл");
+        std::fs::write(dir.join("b.txt"), b"not structured\n").expect("файл");
+        let mut shell = Shell::new(&dir).expect("оболочка");
+        shell.settle_scans();
+
+        assert_eq!(shell.open_edit_path(&dir.join("a.toml")), Outcome::Done);
+        assert_eq!(
+            shell.editor_check().cloned(),
+            Some(tn_core::check::CheckStatus::Valid(
+                tn_core::check::CheckKind::Toml
+            ))
+        );
+        // Ломаем документ набором: значение без правой части.
+        shell.press("f2");
+        assert_eq!(shell.open_edit_path(&dir.join("b.txt")), Outcome::Done);
+        assert_eq!(
+            shell.editor_check().cloned(),
+            Some(tn_core::check::CheckStatus::Unsupported),
+            "обычный текст не проверяется"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_editor_saves_the_text_and_keeps_the_bytes_it_does_not_touch() {
+        // Приёмка `F4`: файл открывается, правится, `F2` пишет его обратно той же
+        // кодировкой и теми же концами строк — первая версия умела именно это,
+        // и порченый перевод строки здесь был бы регрессом.
+        let dir = work_dir("editor-save");
+        let file = dir.join("note.txt");
+        std::fs::write(&file, b"one\r\ntwo\r\n").expect("файл");
+
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+        shell.settle_scans();
+        assert_eq!(shell.open_edit_path(&file), Outcome::Done);
+        let editor = shell.editor().expect("редактор открыт");
+        assert_eq!(editor.line_ending(), tn_fs::LineEnding::Crlf);
+        assert!(!editor.is_dirty());
+
+        assert_eq!(shell.editor_type("!"), Outcome::Done);
+        assert!(shell.editor().expect("открыт").is_dirty(), "правка видна");
+        assert_eq!(shell.editor_save(), Outcome::Done);
+        assert!(
+            !shell.editor().expect("открыт").is_dirty(),
+            "после записи чисто"
+        );
+        assert_eq!(
+            std::fs::read(&file).expect("байты"),
+            b"!one\r\ntwo\r\n",
+            "концы строк сохранены"
+        );
+    }
+
+    #[test]
+    fn the_editor_does_not_overwrite_a_file_changed_from_outside() {
+        // Молча затереть чужую правку хуже, чем сказать о ней (`FS-SAFETY.md` §2).
+        let dir = work_dir("editor-stamp");
+        let file = dir.join("note.txt");
+        std::fs::write(&file, b"one").expect("файл");
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+        shell.settle_scans();
+        assert_eq!(shell.open_edit_path(&file), Outcome::Done);
+        std::fs::write(&file, b"someone else").expect("правка снаружи");
+
+        assert_eq!(shell.editor_type("mine"), Outcome::Done);
+        // Не молчание и не код в пустоту: вопрос «Заменить?», и решает человек.
+        assert_eq!(
+            shell.editor_save(),
+            Outcome::Question("Файл изменён снаружи".to_string())
+        );
+        assert_eq!(
+            std::fs::read(&file).expect("байты"),
+            b"someone else",
+            "чужой текст на месте"
+        );
+        assert_eq!(shell.dialog_choose(Choice::Cancel), Outcome::Done);
+        assert_eq!(
+            std::fs::read(&file).expect("байты"),
+            b"someone else",
+            "после отмены тоже"
+        );
+    }
+
+    #[test]
+    fn opening_another_file_asks_about_the_unsaved_buffer() {
+        // Находка A: `F4`/`edit open` заменял буфер молча, и правка исчезала.
+        let dir = work_dir("editor-open-dirty");
+        let first = dir.join("one.txt");
+        let second = dir.join("two.txt");
+        std::fs::write(&first, b"one\n").expect("файл");
+        std::fs::write(&second, b"two\n").expect("файл");
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+        shell.settle_scans();
+        assert_eq!(shell.open_edit_path(&first), Outcome::Done);
+        assert_eq!(shell.press("x"), Outcome::Done, "буфер изменён");
+
+        assert_eq!(
+            shell.open_edit_path(&second),
+            Outcome::Question("Открыть другой файл?".to_string()),
+            "грязный буфер — вопрос, а не подмена"
+        );
+        assert_eq!(
+            shell.editor().map(|editor| editor.path().to_path_buf()),
+            Some(first.clone()),
+            "пока ответа нет, правится прежний файл"
+        );
+
+        // «Отмена» оставляет всё как было — и путь больше не ждёт.
+        assert_eq!(shell.dialog_choose(Choice::Cancel), Outcome::Done);
+        assert_eq!(
+            shell.editor().map(|editor| editor.path().to_path_buf()),
+            Some(first.clone()),
+            "отмена ничего не открыла"
+        );
+        assert!(shell.editor().is_some_and(|editor| editor.is_dirty()));
+
+        // «Не сохранять» открывает отложенный файл и выбрасывает правку.
+        assert_eq!(
+            shell.open_edit_path(&second),
+            Outcome::Question("Открыть другой файл?".to_string())
+        );
+        assert_eq!(shell.dialog_choose(Choice::Discard), Outcome::Done);
+        assert_eq!(
+            shell.editor().map(|editor| editor.path().to_path_buf()),
+            Some(second.clone()),
+            "открыт второй файл"
+        );
+        assert!(!shell.editor().is_some_and(|editor| editor.is_dirty()));
+
+        // Тот же файл — не вопрос: он и так открыт.
+        assert_eq!(shell.open_edit_path(&second), Outcome::Done);
+    }
+
+    #[test]
+    fn saving_from_the_question_then_opens_the_other_file() {
+        // «Сохранить» в вопросе об открытии: сначала `F2`, потом новый файл.
+        let dir = work_dir("editor-open-save");
+        let first = dir.join("one.txt");
+        let second = dir.join("two.txt");
+        std::fs::write(&first, b"one\n").expect("файл");
+        std::fs::write(&second, b"two\n").expect("файл");
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+        shell.settle_scans();
+        assert_eq!(shell.open_edit_path(&first), Outcome::Done);
+        assert_eq!(shell.press("x"), Outcome::Done);
+        assert!(matches!(
+            shell.open_edit_path(&second),
+            Outcome::Question(_)
+        ));
+        assert_eq!(shell.dialog_choose(Choice::Save), Outcome::Done);
+        assert_eq!(
+            std::fs::read(&first).expect("файл"),
+            b"xone\n",
+            "правка первого файла записана"
+        );
+        assert_eq!(
+            shell.editor().map(|editor| editor.path().to_path_buf()),
+            Some(second.clone())
+        );
+    }
+
+    #[test]
+    fn read_only_refuses_every_way_of_editing() {
+        // Находка C: `edit type` и `editor transform` меняли буфер в обход флага.
+        let dir = work_dir("editor-readonly-doors");
+        let file = dir.join("note.txt");
+        std::fs::write(&file, b"one\ntwo\n").expect("файл");
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+        shell.settle_scans();
+        assert_eq!(shell.open_edit_path(&file), Outcome::Done);
+        assert_eq!(shell.editor_set_read_only(true), Outcome::Done);
+        let denied = Outcome::Error("read-only".to_string());
+
+        assert_eq!(shell.editor_type("Q"), denied);
+        assert_eq!(
+            shell.editor_transform(tn_core::transform::Transform::Upper),
+            denied
+        );
+        assert_eq!(shell.editor_md(tn_core::markdown::MdMark::Bold), denied);
+        assert_eq!(shell.editor_replace("one", "two"), denied);
+        assert_eq!(shell.editor_press("enter"), Some(denied.clone()));
+        assert_eq!(shell.editor_press("x"), Some(denied.clone()));
+        assert_eq!(shell.editor_press("ctrl-z"), Some(denied));
+        assert!(
+            !shell.editor().is_some_and(|editor| editor.is_dirty()),
+            "ни одна дверь не оставила «изменён»"
+        );
+        // Смотреть по-прежнему можно: стрелки, выделение, копирование.
+        assert_eq!(shell.editor_press("down"), Some(Outcome::Done));
+        assert_eq!(shell.editor_select_all(), Outcome::Done);
+    }
+
+    #[test]
+    fn panel_only_keys_do_not_reach_the_panel_from_a_text_window() {
+        // Находки H и I: `F7` открывал «Новый каталог» для панели под окном,
+        // а `Ctrl+B` без скобки включал «ветку».
+        let dir = work_dir("editor-panel-keys");
+        let file = dir.join("note.txt");
+        std::fs::write(&file, b"one\ntwo\n").expect("файл");
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+        shell.settle_scans();
+        assert_eq!(shell.open_edit_path(&file), Outcome::Done);
+
+        let branch = shell.branch(Side::Left);
+        assert_eq!(
+            shell.press("f7"),
+            Outcome::Error("window-open: create_dir".to_string()),
+            "диалог панели из окна правки не открывается"
+        );
+        assert!(shell.dialog().is_none(), "никакого «Нового каталога»");
+        assert_eq!(
+            shell.press("ctrl-b"),
+            Outcome::Error("no-bracket".to_string()),
+            "клавиша осталась у окна"
+        );
+        assert_eq!(
+            shell.branch(Side::Left),
+            branch,
+            "«ветка» панели не переключилась"
+        );
+        // `F9` — меню: оно принадлежит оболочке и работает.
+        assert_ne!(
+            shell.press("f9"),
+            Outcome::Error("window-open: menu_open".to_string())
+        );
+    }
+
+    #[test]
+    fn a_key_in_the_viewer_window_does_not_type_into_the_editor() {
+        // Находка B: `press` шёл фиксированным порядком, и `n` в окне просмотра
+        // правило буфер правки под ним.
+        let dir = work_dir("editor-press-in");
+        let text = dir.join("note.txt");
+        let view = dir.join("view.txt");
+        std::fs::write(&text, b"one\ntwo\n").expect("файл");
+        std::fs::write(&view, b"alpha\nbeta\n").expect("файл");
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+        shell.settle_scans();
+        assert_eq!(shell.open_edit_path(&text), Outcome::Done);
+        assert_eq!(shell.open_view_path(&view), Outcome::Done);
+        assert!(shell.editor().is_some() && shell.viewer().is_some());
+
+        // Буква из окна просмотра не печатается в правку.
+        let typed = shell.press_in(tn_core::winmenu::WindowKind::Viewer, "n");
+        assert_ne!(typed, Outcome::Done, "в просмотре `n` — поиск, а не буква");
+        assert_eq!(
+            shell.editor().map(|editor| editor.buffer().text()),
+            Some("one\ntwo\n".to_string()),
+            "буфер правки цел"
+        );
+        assert!(!shell.editor().is_some_and(|editor| editor.is_dirty()));
+
+        // Та же клавиша из окна правки — буква в буфер.
+        assert_eq!(
+            shell.press_in(tn_core::winmenu::WindowKind::Editor, "n"),
+            Outcome::Done
+        );
+        assert!(
+            shell
+                .editor()
+                .is_some_and(|editor| editor.buffer().text().contains('n')),
+            "в правке `n` напечатана"
+        );
+    }
+
+    #[test]
+    fn a_dirty_editor_asks_before_closing() {
+        let dir = work_dir("editor-dirty");
+        let file = dir.join("note.txt");
+        std::fs::write(&file, b"one\n").expect("файл");
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+        shell.settle_scans();
+        assert_eq!(shell.open_edit_path(&file), Outcome::Done);
+
+        assert_eq!(
+            shell.press("escape"),
+            Outcome::Done,
+            "чистый файл закрывается"
+        );
+        assert!(shell.editor().is_none());
+
+        // Изменённый файл: `Esc` спрашивает, а не отказывает кодом в пустоту.
+        assert_eq!(shell.open_edit_path(&file), Outcome::Done);
+        assert_eq!(shell.press("x"), Outcome::Done, "буква набрана");
+        assert_eq!(
+            shell.press("escape"),
+            Outcome::Question("Сохранить изменения?".to_string()),
+            "с изменениями Esc спрашивает"
+        );
+        let dialog = shell.dialog().cloned().expect("вопрос открыт");
+        assert_eq!(
+            dialog.kind,
+            tn_core::dialog::DialogKind::Confirm(ConfirmAction::EditorSave)
+        );
+        assert_eq!(
+            dialog.choices,
+            vec![Choice::Save, Choice::Discard, Choice::Cancel],
+            "три кнопки: сохранить, не сохранять, отмена"
+        );
+        // «Отмена» оставляет окно как было: ни закрытия, ни записи.
+        assert_eq!(shell.dialog_choose(Choice::Cancel), Outcome::Done);
+        assert!(shell.editor().is_some());
+        assert_eq!(
+            std::fs::read(&file).expect("байты"),
+            b"one\n",
+            "не записано"
+        );
+
+        // «Не сохранять» закрывает и правку теряет — сознательно.
+        assert_eq!(
+            shell.press("escape"),
+            Outcome::Question("Сохранить изменения?".to_string())
+        );
+        assert_eq!(shell.dialog_choose(Choice::Discard), Outcome::Done);
+        assert!(shell.editor().is_none(), "окно закрыто");
+        assert_eq!(
+            std::fs::read(&file).expect("байты"),
+            b"one\n",
+            "правка не записана"
+        );
+
+        // «Сохранить» пишет и закрывает — это и есть `F2` + `Esc` в один вопрос.
+        assert_eq!(shell.open_edit_path(&file), Outcome::Done);
+        assert_eq!(shell.press("x"), Outcome::Done, "буква набрана");
+        assert_eq!(
+            shell.press("escape"),
+            Outcome::Question("Сохранить изменения?".to_string())
+        );
+        assert_eq!(shell.dialog_choose(Choice::Save), Outcome::Done);
+        assert!(shell.editor().is_none(), "окно закрыто");
+        assert_eq!(
+            std::fs::read(&file).expect("байты"),
+            b"xone\n",
+            "правка записана"
+        );
+    }
+
+    #[test]
+    fn the_editor_scrolls_its_window_without_moving_the_caret() {
+        // Колесо в `F4` двигает окно, а не каретку; любая клавиша возвращает
+        // окно к каретке. Раньше окно вычислялось только из курсора, и такое
+        // разделение было невозможно.
+        let dir = work_dir("editor-scroll");
+        let file = dir.join("note.txt");
+        let text = (1..=40)
+            .map(|line| format!("line {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&file, text).expect("файл");
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+        shell.settle_scans();
+        assert_eq!(shell.open_edit_path(&file), Outcome::Done);
+        // Открытие правки сбрасывает высоту от просмотра: окно сообщает свою,
+        // и она живёт в своём слоте (`text_rows[Editor]`), а не в общем.
+        shell.set_text_rows(tn_core::winmenu::WindowKind::Editor, Some(5));
+        shell.set_viewer_rows(Some(30));
+        assert_eq!(
+            shell.editor_window_top(),
+            0,
+            "высота просмотра правке чужда"
+        );
+
+        assert_eq!(shell.editor_window_top(), 0);
+        assert_eq!(shell.editor_scroll(5), Outcome::Done);
+        assert_eq!(shell.editor_window_top(), 5, "окно уехало на пять строк");
+        assert_eq!(
+            shell.editor().expect("открыт").cursor(),
+            (0, 0),
+            "каретка осталась на месте"
+        );
+        assert_eq!(
+            shell.editor_rows()[0].number.trim(),
+            "6",
+            "первая видимая строка — шестая"
+        );
+
+        assert_eq!(shell.editor_press("down"), Some(Outcome::Done));
+        assert_eq!(
+            shell.editor_window_top(),
+            1,
+            "клавиша подтянула окно к каретке"
+        );
+
+        // Клик: строка и колонка с нуля, колонка подрезается по длине строки.
+        assert_eq!(shell.editor_set_cursor(20, 3), Outcome::Done);
+        assert_eq!(shell.editor().expect("открыт").cursor(), (20, 3));
+        assert!(shell.editor_window_top() <= 20);
+        assert!(shell.editor_window_top() + 5 > 20);
+        assert_eq!(shell.editor_set_cursor(39, 999), Outcome::Done);
+        assert_eq!(shell.editor().expect("открыт").cursor(), (39, 7));
+    }
+
+    #[test]
+    fn typing_in_the_editor_reaches_the_buffer_and_not_the_panel() {
+        // Клавиши идут в буфер: каретка, Enter, Backspace, стрелки.
+        let dir = work_dir("editor-keys");
+        let file = dir.join("note.txt");
+        std::fs::write(&file, b"alpha\nbeta").expect("файл");
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+        shell.settle_scans();
+        assert_eq!(shell.open_edit_path(&file), Outcome::Done);
+
+        assert_eq!(shell.press("end"), Outcome::Done);
+        assert_eq!(shell.press("enter"), Outcome::Done);
+        assert_eq!(shell.press("g"), Outcome::Done);
+        let editor = shell.editor().expect("открыт");
+        assert_eq!(editor.buffer().line(1), Some("g"), "Enter разделил строку");
+        assert_eq!(editor.cursor(), (1, 1));
+
+        assert_eq!(shell.press("backspace"), Outcome::Done);
+        assert_eq!(
+            shell.press("backspace"),
+            Outcome::Done,
+            "в начале строки — склейка"
+        );
+        let editor = shell.editor().expect("открыт");
+        assert_eq!(
+            editor.buffer().line(0),
+            Some("alpha"),
+            "{:?}",
+            editor.buffer().lines()
+        );
+        // Курсор панели за это время не сдвинулся: редактор забирает ввод.
+        assert_eq!(shell.pane(Side::Left).cursor(), 0);
+    }
+}

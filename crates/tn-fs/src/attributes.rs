@@ -1,9 +1,7 @@
 //! Атрибуты файла: на Windows — четыре бита Total Commander, на Unix — права.
-//!
-//! Источник формы — первая версия (`fm-core/src/attributes.rs`): маски совпадают с
-//! `FILE_ATTRIBUTE_*`, порядок строк в диалоге — «только чтение, скрытый, системный,
-//! архивный». Логика записи переписана под наши `FsError`: на Unix атрибутов, кроме
-//! «только чтение», нет, и это **сказано ошибкой**, а не молчанием.
+//! Маски совпадают с `FILE_ATTRIBUTE_*`, порядок строк в диалоге — «только чтение, скрытый, системный,
+//! архивный». Запись под наши `FsError`: на Unix атрибутов, кроме «только чтение», нет, и это
+//! **сказано ошибкой**, а не молчанием.
 
 use std::path::Path;
 
@@ -59,10 +57,8 @@ impl Attributes {
         mask
     }
 
-    /// Строка диалога: четыре позиции, выключенный атрибут — `-` (`r--a`).
-    ///
-    /// Позиции фиксированы: человек правит строку как таблицу, а не как набор букв,
-    /// поэтому `rhsa` и `-h--` читаются с одного места.
+    /// Строка диалога: четыре позиции, выключенный атрибут — `-` (`r--a`). Позиции фиксированы:
+    /// человек правит строку как таблицу, поэтому `rhsa` и `-h--` читаются с одного места.
     pub fn label(&self) -> String {
         let flags = [self.readonly, self.hidden, self.system, self.archive];
         Self::LETTERS
@@ -73,9 +69,7 @@ impl Attributes {
     }
 
     /// Разбор строки диалога: буквы `r/h/s/a` в любом порядке, `-` и пробелы — «выключено».
-    ///
-    /// Неизвестная буква — `None`: молча проигнорированная опечатка означала бы, что
-    /// человек нажал «ОК» и получил не то, что написал.
+    /// Неизвестная буква — `None`: молча проигнорированная опечатка значила бы «нажал ОК и получил не то».
     pub fn parse(text: &str) -> Option<Self> {
         let mut attributes = Self::default();
         for ch in text.chars() {
@@ -90,6 +84,129 @@ impl Attributes {
         }
         Some(attributes)
     }
+}
+
+/// Что человек изменил в карточке свойств: биты атрибутов и/или права. Патч, а не готовое
+/// состояние: `None` — «эту часть не трогали»; пустой патч — «Применить» недоступна, записи нет.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AttributePatch {
+    /// Четыре бита Windows. На Unix несёт только «только чтение».
+    pub attributes: Option<Attributes>,
+    /// Права `*nix`: девять бит `rwx`. На Windows всегда `None`.
+    pub permissions: Option<u32>,
+    /// Даты: то, что человек вписал в строку окна свойств.
+    pub times: Option<TimePatch>,
+}
+
+/// Правка даты: тронутая строка и её новое значение.
+/// Здесь только «изменён»: его ставит `std::fs::File::set_times` — без нового крейта и без `unsafe`.
+/// Дату создания `std` не меняет вовсе (на Windows это ручка файла и `SetFileTime`), а на *nix её не
+/// правит и система, поэтому «создан» в окне остаётся показом.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TimePatch {
+    pub modified: Option<std::time::SystemTime>,
+}
+
+impl AttributePatch {
+    /// Пустой патч: ни одного изменения.
+    pub fn is_empty(&self) -> bool {
+        self.attributes.is_none()
+            && self.permissions.is_none()
+            && self
+                .times
+                .map(|times| times.modified.is_none())
+                .unwrap_or(true)
+    }
+}
+
+/// Текущие атрибуты элемента: на Windows четыре бита, на Unix «только чтение». Отдельная дверь
+/// от `current_text`: окну нужны биты (по ним строятся галочки), текстовому диалогу — строка.
+pub fn read(path: &Path) -> Result<Attributes, FsError> {
+    #[cfg(windows)]
+    {
+        return read_windows(path);
+    }
+    #[cfg(unix)]
+    {
+        // На Unix из четырёх битов Windows есть только «только чтение»: его и
+        // показываем, остальные — выключены и не притворяются доступными.
+        let perms = crate::link::permissions(path).ok_or_else(|| FsError::NotFound {
+            path: path.to_path_buf(),
+        })?;
+        return Ok(Attributes {
+            readonly: perms.mode & 0o222 == 0,
+            ..Attributes::default()
+        });
+    }
+    #[allow(unreachable_code)]
+    Err(FsError::Unsupported { what: "атрибуты" })
+}
+
+/// Записать патч карточки свойств: то, что тронули, и только его.
+///
+/// Сперва проверка, потом запись: патч пустой — не ошибка, а «нечего делать».
+pub fn apply_patch(path: &Path, patch: &AttributePatch) -> Result<(), FsError> {
+    if patch.is_empty() {
+        return Ok(());
+    }
+    // Даты — до битов: «только чтение», поставленное первым, закрыло бы запись
+    // времени на том же файле, и окно соврало бы про порядок.
+    if let Some(times) = &patch.times
+        && let Some(modified) = times.modified
+    {
+        set_modified(path, modified)?;
+    }
+    #[cfg(windows)]
+    {
+        if let Some(attributes) = patch.attributes {
+            return write_windows(path, attributes);
+        }
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        // Права на Unix — это и есть галочки (три тройки `rwx`): пишем их одним
+        // `set_permissions`, а бит «только чтение» отдельно не трогаем — он уже
+        // входит в `u-w`.
+        if let Some(mode) = patch.permissions {
+            return crate::link::set_permissions(
+                path,
+                crate::Perms {
+                    mode: mode & 0o777,
+                },
+            );
+        }
+        if let Some(attributes) = patch.attributes {
+            let perms = crate::link::permissions(path).ok_or_else(|| FsError::NotFound {
+                path: path.to_path_buf(),
+            })?;
+            let mut mode = perms.mode & 0o777;
+            if attributes.readonly {
+                mode &= !0o222;
+            } else {
+                mode |= 0o200;
+            }
+            return crate::link::set_permissions(path, crate::Perms { mode });
+        }
+        return Ok(());
+    }
+    #[allow(unreachable_code)]
+    Err(FsError::Unsupported { what: "атрибуты" })
+}
+
+/// Поставить «изменён»: одна дверь на обе платформы.
+/// `set_times` есть с 1.75 и не требует ни крейта, ни `unsafe`. Ручка нужна с правом записи (Windows
+/// иначе отказывает по правам), а каталог на Unix открывается только на чтение — поэтому пробуем оба
+/// вида и говорим ошибкой, лишь когда не вышло ни одного.
+fn set_modified(path: &Path, when: std::time::SystemTime) -> Result<(), FsError> {
+    let times = std::fs::FileTimes::new().set_modified(when);
+    let writable = std::fs::OpenOptions::new().write(true).open(path);
+    let file = match writable {
+        Ok(file) => file,
+        Err(_) => std::fs::File::open(path).map_err(|error| FsError::from_io(&error, path))?,
+    };
+    file.set_times(times)
+        .map_err(|error| FsError::from_io(&error, path))
 }
 
 /// Что диалог показывает сейчас: на Windows — буквы атрибутов, на Unix — права.
@@ -163,11 +280,9 @@ fn read_windows(path: &Path) -> Result<Attributes, FsError> {
 
 #[cfg(windows)]
 fn write_windows(path: &Path, attributes: Attributes) -> Result<(), FsError> {
-    // «Только чтение» ставит `std` (без своих `unsafe` — рабочее пространство
-    // запрещает его линтом). Скрытый, системный и архивный `std` ставить не умеет,
-    // а Win32 `SetFileAttributesW` требует `unsafe`, поэтому три бита едут через
-    // штатный `attrib`. Вызов идёт по действию человека, а не в кадре — цена процесса
-    // здесь не важна, важнее отсутствие своего `unsafe` в файловом слое.
+    // «Только чтение» ставит `std` (свой `unsafe` рабочее пространство запрещает линтом). Скрытый,
+    // системный и архивный `std` ставить не умеет, а `SetFileAttributesW` требует `unsafe` — поэтому
+    // три бита едут через штатный `attrib`. Вызов идёт по действию человека, а не в кадре.
     let current = read_windows(path)?;
     if current.readonly != attributes.readonly {
         let metadata = std::fs::metadata(path).map_err(|error| FsError::from_io(&error, path))?;
@@ -274,6 +389,119 @@ mod tests {
             "на Unix диалог показывает права, а не буквы"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod patch_tests {
+    use super::*;
+
+    /// Свой каталог на тест: `cargo test` идёт параллельно в одном процессе.
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("tn-patch-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("каталог");
+        dir
+    }
+
+    #[test]
+    fn an_empty_patch_writes_nothing() {
+        // Пустой патч — это «применять нечего»: ни ошибки, ни записи.
+        let patch = AttributePatch::default();
+        assert!(patch.is_empty());
+        let dir = scratch("empty");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, b"x").expect("файл");
+        assert!(apply_patch(&file, &patch).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_patch_names_only_the_part_that_was_touched() {
+        // Патч говорит только про тронутое: `permissions: None` — права не наши.
+        let patch = AttributePatch {
+            attributes: Some(Attributes {
+                readonly: true,
+                ..Attributes::default()
+            }),
+            permissions: None,
+            times: None,
+        };
+        assert!(!patch.is_empty(), "тронутый бит делает патч непустым");
+        assert!(patch.permissions.is_none(), "права не тронуты — и не пишутся");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_nine_bits_reach_the_file() {
+        let dir = scratch("mode");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, b"x").expect("файл");
+        // Три тройки из карточки: `rw-r-----`.
+        let mode = 0o640;
+        apply_patch(
+            &file,
+            &AttributePatch {
+                attributes: None,
+                permissions: Some(mode),
+                times: None,
+            },
+        )
+        .expect("права ставятся");
+        assert_eq!(
+            crate::permissions(&file).expect("права").octal(),
+            "640",
+            "маска дошла до файла целиком"
+        );
+        // `read` отдаёт «только чтение» тем же правилом, что и диалог: биты
+        // записи у владельца нет — файл только для чтения.
+        assert!(!read(&file).expect("атрибуты").readonly);
+        apply_patch(
+            &file,
+            &AttributePatch {
+                attributes: None,
+                permissions: Some(0o440),
+                times: None,
+            },
+        )
+        .expect("права ставятся");
+        assert!(read(&file).expect("атрибуты").readonly);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_touched_date_reaches_the_file_and_an_untouched_one_does_not() {
+        // Даты — часть патча: тронутая уходит в файл, нетронутая не пишется.
+        let dir = scratch("times");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, b"x").expect("файл");
+        let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        let patch = AttributePatch {
+            attributes: None,
+            permissions: None,
+            times: Some(TimePatch {
+                modified: Some(when),
+            }),
+        };
+        assert!(!patch.is_empty(), "тронутая дата делает патч непустым");
+        apply_patch(&file, &patch).expect("дата ставится");
+        let after = std::fs::metadata(&file)
+            .expect("метаданные")
+            .modified()
+            .expect("изменён");
+        let seconds = after
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("после эпохи")
+            .as_secs();
+        assert_eq!(seconds, 1_000_000_000, "дата дошла до файла");
+        // Патч с пустыми датами — «нечего делать»: `is_empty` не врёт.
+        let empty = AttributePatch {
+            attributes: None,
+            permissions: None,
+            times: Some(TimePatch::default()),
+        };
+        assert!(empty.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

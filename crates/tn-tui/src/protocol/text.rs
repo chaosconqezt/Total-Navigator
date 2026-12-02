@@ -1,0 +1,377 @@
+//! Окна текста — семья дверей протокола (`docs/HEADLESS.md` §3).
+//!
+//! `edit` (правка `F4`), `editor` (её двери), `view` (просмотр `F3`), `quick` (быстрый
+//! просмотр), `thumbs` (эскизы): слои, которые забирают клавиши себе. Поведение здесь
+//! не живёт — только разбор строки и вызов двери модели.
+
+use super::*;
+
+/// Двери семьи «Окна текста».
+pub(super) fn handle(
+    shell: &mut Shell,
+    mut out: &mut impl Write,
+    command: &str,
+    rest: &str,
+) -> Option<Control> {
+    match command {
+        "quick" => match rest {
+            "" => match shell.quick_view() {
+                Some(view) => {
+                    let _ = writeln!(out, "kind: {}", view.kind);
+                    let _ = writeln!(out, "path: {}", view.path.display());
+                    let _ = writeln!(out, "note: {}", view.note);
+                    for (index, line) in view.lines.iter().enumerate() {
+                        let _ = writeln!(out, "{:>2}\t{line}", index + 1);
+                    }
+                }
+                None => {
+                    let _ = writeln!(out, "none");
+                }
+            },
+            "on" => report(&mut out, shell.quick_set(true)),
+            "off" => report(&mut out, shell.quick_set(false)),
+            "toggle" => report(&mut out, shell.quick_toggle()),
+            // Дождаться чтения: содержимое готовит очередь задач.
+            "wait" => {
+                shell.settle_scans();
+                report(
+                    &mut out,
+                    shell.wait_jobs(std::time::Duration::from_secs(30)),
+                );
+                match shell.quick_view() {
+                    Some(view) => {
+                        let _ = writeln!(out, "kind: {}", view.kind);
+                        let _ = writeln!(out, "note: {}", view.note);
+                        for line in view.lines.iter().take(4) {
+                            let _ = writeln!(out, "{line}");
+                        }
+                    }
+                    None => {
+                        let _ = writeln!(out, "none");
+                    }
+                }
+            }
+            _ => {
+                let _ = writeln!(out, "error: usage: quick [on|off|toggle|wait]");
+            }
+        },
+        // Эскизы: режим вида панели и то, что уже посчитано.
+        "thumbs" => match rest {
+            "" => {
+                let labels = shell.thumbs_labels();
+                if labels.is_empty() {
+                    let _ = writeln!(out, "none");
+                }
+                for (path, label) in labels {
+                    let _ = writeln!(out, "{path}\t{label}");
+                }
+                for (path, why) in shell.thumbs_failures() {
+                    let _ = writeln!(out, "error\t{path}\t{why}");
+                }
+            }
+            "refresh" => report(&mut out, shell.dispatch(Command::ThumbsRefresh)),
+            "wait" => {
+                // Миниатюры считает очередь задач: ждём её, потом показываем.
+                report(&mut out, shell.wait_jobs(std::time::Duration::from_secs(30)));
+                for (path, label) in shell.thumbs_labels() {
+                    let _ = writeln!(out, "{path}\t{label}");
+                }
+            }
+            _ => {
+                let _ = writeln!(out, "error: usage: thumbs [refresh|wait]");
+            }
+        },
+        "editor" => {
+            let (sub, arg) = match rest.split_once(' ') {
+                Some((sub, arg)) => (sub, arg.trim()),
+                None => (rest, ""),
+            };
+            let outcome = match sub {
+                "reload" => shell.editor_reload(),
+                "reload-force" => shell.editor_reload_force(),
+                "save" => shell.editor_save(),
+                "overwrite" => shell.editor_overwrite(),
+                "goto" => match arg.parse::<usize>() {
+                    Ok(line) => shell.editor_goto_line(line),
+                    Err(_) => Outcome::Error(format!("bad-line: {arg}")),
+                },
+                "encoding" => shell.editor_set_encoding(arg),
+                // Следующая кодировка по списку: то, что делает клик в шапке.
+                "encoding-next" => shell.editor_cycle_encoding(),
+                "eol" => shell.editor_set_line_ending(arg),
+                "toggle-eol" => shell.editor_toggle_line_ending(),
+                // Колесо в окне правки: окно едет, каретка стоит. Число
+                // строк — как у `wheel`: по умолчанию три.
+                "scroll" => {
+                    let mut parts = arg.split_whitespace();
+                    let direction = parts.next().unwrap_or("");
+                    let count = parts
+                        .next()
+                        .and_then(|count| count.parse::<isize>().ok())
+                        .map_or(3, |count| count.abs().max(1));
+                    match direction {
+                        "up" => shell.editor_scroll(-count),
+                        "down" => shell.editor_scroll(count),
+                        other => Outcome::Error(format!("bad-scroll: {other}")),
+                    }
+                }
+                // Буфер обмена в правке: текст, а не файлы. `copy` без
+                // выделения отвечает `nothing-selected` — так решено.
+                "copy" => shell.editor_copy(),
+                "cut" => shell.editor_cut(),
+                "paste" => shell.editor_paste(),
+                "select" => match arg {
+                    "all" | "" => shell.editor_select_all(),
+                    "clear" => shell.editor_clear_selection(),
+                    other => Outcome::Error(format!("bad-select: {other}")),
+                },
+                "readonly" => match arg {
+                    "on" => shell.editor_set_read_only(true),
+                    "off" => shell.editor_set_read_only(false),
+                    "toggle" | "" => shell.editor_toggle_read_only(),
+                    other => Outcome::Error(format!("bad-readonly: {other}")),
+                },
+                "ignore-change" => shell.editor_ignore_external_change(),
+                // Преобразования текста и разметка Markdown — те же двери, что
+                // у пунктов меню окна.
+                "transform" => match tn_core::transform::Transform::parse(arg) {
+                    Some(kind) => shell.editor_transform(kind),
+                    None => Outcome::Error(format!("bad-transform: {arg}")),
+                },
+                "md" => match tn_core::markdown::MdMark::parse(arg) {
+                    Some(mark) => shell.editor_md(mark),
+                    None => Outcome::Error(format!("bad-mark: {arg}")),
+                },
+                "menu" => {
+                    let mut parts = arg.split_whitespace();
+                    let section = parts.next().unwrap_or("");
+                    let index = parts.next().and_then(|index| index.parse::<usize>().ok());
+                    match (section, index) {
+                        // Без аргументов — всё меню текстом: разделы, пункты, `✗`.
+                        ("", _) => {
+                            let _ = write!(
+                                out,
+                                "{}",
+                                shell.window_menu_text(tn_core::winmenu::WindowKind::Editor)
+                            );
+                            Outcome::Done
+                        }
+                        // `menu open <номер>` — открыть раздел, как клик по названию.
+                        ("open", Some(number)) => shell
+                            .window_menu_open_section(
+                                tn_core::winmenu::WindowKind::Editor,
+                                number,
+                            ),
+                        ("open", None) => {
+                            Outcome::Error("usage: editor menu open <номер>".to_string())
+                        }
+                        (section, Some(index)) => shell.window_menu_choose(
+                            tn_core::winmenu::WindowKind::Editor,
+                            section,
+                            index,
+                        ),
+                        _ => Outcome::Error(
+                            "usage: editor menu [open <номер>|«раздел» <номер>]".to_string(),
+                        ),
+                    }
+                }
+                // Явный опрос отпечатка: тест и агент не ждут `WATCH_EVERY`.
+                "watch" => {
+                    shell.watch_editor_now();
+                    Outcome::Done
+                }
+                // Отказ — той же формы, что у `view`: агент видит, что можно.
+                _ => Outcome::Error(
+                    "usage: editor [reload|reload-force|save|overwrite|goto <строка>|scroll up|down [строк]|encoding <метка>|encoding-next|eol <метка>|toggle-eol|copy|cut|paste|select all|clear|readonly on|off|toggle|ignore-change|watch]"
+                        .to_string(),
+                ),
+            };
+            report(&mut out, outcome);
+        }
+        "edit" => match rest {
+            "" => {
+                let _ = write!(out, "{}", shell.render_editor());
+            }
+            "save" => report(&mut out, shell.editor_save()),
+            "close" => report(&mut out, shell.editor_close()),
+            // Буфер обмена правки: те же двери, что `Ctrl+C`/`Ctrl+X`/`Ctrl+V`
+            // и `Ctrl+A` в окне. Без выделения — `error: nothing-selected`.
+            "copy" => report(&mut out, shell.editor_copy()),
+            "cut" => report(&mut out, shell.editor_cut()),
+            "paste" => report(&mut out, shell.editor_paste()),
+            "select all" => report(&mut out, shell.editor_select_all()),
+            "select clear" => report(&mut out, shell.editor_clear_selection()),
+            // Поиск и замена — те же двери, что у `Ctrl+F`/`F3`/`Ctrl+Shift+F`.
+            "next" => report(&mut out, shell.editor_next_match(1)),
+            "prev" => report(&mut out, shell.editor_next_match(-1)),
+            other => match other.strip_prefix("open ") {
+                Some(path) => report(&mut out, shell.open_edit_path(Path::new(path.trim()))),
+                None => match other.strip_prefix("type ") {
+                    Some(text) => report(&mut out, shell.editor_type(text)),
+                    None => match other.strip_prefix("search ") {
+                        Some(query) => report(&mut out, shell.editor_search(query.trim())),
+                        None => match other.strip_prefix("replace ") {
+                            // `найти<пробел>на что` — разделитель один: оба куска
+                            // с пробелами агент передаёт как есть.
+                            Some(rest) => match rest.split_once(' ') {
+                                Some((find, replace)) => report(
+                                    &mut out,
+                                    shell.editor_replace(find.trim(), replace.trim()),
+                                ),
+                                None => {
+                                    let _ = writeln!(
+                                        out,
+                                        "error: usage: edit replace <найти> <на что>"
+                                    );
+                                }
+                            },
+                            None => {
+                                let _ = writeln!(
+                                    out,
+                                    "error: usage: edit [open <путь>|type <текст>|search <текст>|next|prev|replace <найти> <на что>|save|close|copy|cut|paste|select all|select clear]"
+                                );
+                            }
+                        },
+                    }
+                },
+            },
+        },
+        // Просмотр (`F3`): экран печатается отдельной командой, потому что
+        // панели под ним остаются на месте — как в окне, где просмотр — слой.
+        "view" => {
+            let (sub, arg) = match rest.split_once(' ') {
+                Some((sub, arg)) => (sub, arg.trim()),
+                None => (rest, ""),
+            };
+            match sub {
+                "" => {
+                    let _ = write!(out, "{}", shell.render_viewer());
+                }
+                "close" => report(&mut out, shell.viewer_close()),
+                "next" => report(&mut out, shell.viewer_next_match(1)),
+                "prev" => report(&mut out, shell.viewer_next_match(-1)),
+                "problem" => report(&mut out, shell.viewer_next_problem(1)),
+                "problem-prev" => report(&mut out, shell.viewer_next_problem(-1)),
+                // Возможности окна `F3` из первой версии.
+                "reload" => report(&mut out, shell.viewer_reload()),
+                // Явный опрос отпечатка: тест и агент не ждут `WATCH_EVERY`.
+                "watch" => {
+                    shell.watch_viewer_now();
+                    report(&mut out, Outcome::Done);
+                }
+                // Строка или смещение: в hex-виде поле принимает `0x1A40`.
+                "goto" => report(&mut out, shell.viewer_goto(arg)),
+                // К заголовку разметки: номер из `view outline` или часть
+                // названия. Оглавление без аргумента печатается выше.
+                "heading" => report(&mut out, shell.viewer_goto_heading(arg)),
+                // Оглавление и статистика: то же, что `Ctrl+J` и подпись
+                // «Вид → Статистика» в окне.
+                "outline" => {
+                    let _ = write!(out, "{}", shell.viewer_outline_text());
+                    report(&mut out, Outcome::Done);
+                }
+                "stats" => {
+                    let _ = writeln!(out, "{}", shell.viewer_stats_text());
+                    report(&mut out, Outcome::Done);
+                }
+                // Справка окна: шпаргалка по Markdown или клавиши окон.
+                // Открывается в этом же окне, `Esc` возвращает файл.
+                "help" => {
+                    let id = if arg.is_empty() { "markdown" } else { arg };
+                    match tn_core::help::Sheet::parse(id) {
+                        Some(sheet) => report(&mut out, shell.open_sheet(sheet)),
+                        None => {
+                            report(&mut out, Outcome::Error(format!("unknown-sheet: {id}")))
+                        }
+                    }
+                }
+                // Соседи по каталогу: `Ctrl+N`/`Ctrl+P` в окне.
+                "next-file" => report(&mut out, shell.viewer_step_file(1)),
+                "prev-file" => report(&mut out, shell.viewer_step_file(-1)),
+                // `tail -f`: дочитывать хвост растущего файла. `tick` — один
+                // шаг без ожидания кадра, чтобы это проверялось тестом.
+                "follow" => match arg {
+                    "on" => report(&mut out, shell.viewer_set_follow(true)),
+                    "off" => report(&mut out, shell.viewer_set_follow(false)),
+                    "toggle" | "" => report(&mut out, shell.viewer_toggle_follow()),
+                    "tick" => report(
+                        &mut out,
+                        if shell.viewer_follow_tick() {
+                            Outcome::Done
+                        } else {
+                            Outcome::Error("nothing-new".to_string())
+                        },
+                    ),
+                    other => {
+                        let _ = writeln!(out, "error: bad-follow: {other}");
+                    }
+                },
+                // Пункт меню окна: раздел по имени и номер пункта в разделе.
+                "menu" => {
+                    let mut parts = arg.split_whitespace();
+                    let section = parts.next().unwrap_or("");
+                    let index = parts.next().and_then(|index| index.parse::<usize>().ok());
+                    let outcome = match (section, index) {
+                        ("", _) => {
+                            let _ = write!(
+                                out,
+                                "{}",
+                                shell.window_menu_text(tn_core::winmenu::WindowKind::Viewer)
+                            );
+                            Outcome::Done
+                        }
+                        ("open", Some(number)) => shell
+                            .window_menu_open_section(
+                                tn_core::winmenu::WindowKind::Viewer,
+                                number,
+                            ),
+                        ("open", None) => {
+                            Outcome::Error("usage: view menu open <номер>".to_string())
+                        }
+                        (section, Some(index)) => shell.window_menu_choose(
+                            tn_core::winmenu::WindowKind::Viewer,
+                            section,
+                            index,
+                        ),
+                        _ => Outcome::Error(
+                            "usage: view menu [open <номер>|«раздел» <номер>]".to_string(),
+                        ),
+                    };
+                    report(&mut out, outcome);
+                }
+                "ansi" => match arg {
+                    "on" => report(&mut out, shell.viewer_set_ansi(true)),
+                    "off" => report(&mut out, shell.viewer_set_ansi(false)),
+                    "toggle" | "" => report(&mut out, shell.viewer_toggle_ansi()),
+                    other => {
+                        let _ = writeln!(out, "error: bad-ansi: {other}");
+                    }
+                },
+                // Разметка Markdown ↔ исходник; у обычного текста переключать нечего.
+                "raw" => match arg {
+                    "on" => report(&mut out, shell.viewer_set_raw(true)),
+                    "off" => report(&mut out, shell.viewer_set_raw(false)),
+                    "toggle" | "" => report(&mut out, shell.viewer_toggle_raw()),
+                    other => {
+                        let _ = writeln!(out, "error: bad-raw: {other}");
+                    }
+                },
+                // Путь и запрос берутся из `arg`: в них бывают пробелы.
+                "open" if !arg.is_empty() => {
+                    report(&mut out, shell.open_view_path(Path::new(arg)))
+                }
+                "search" if !arg.is_empty() => report(&mut out, shell.viewer_search(arg)),
+                _ => report(
+                    &mut out,
+                    Outcome::Error(
+                        "usage: view [open <путь>|search <текст>|goto <строка>|heading <номер|текст>|outline|stats|help [markdown|keys]|ansi on|off|toggle|raw on|off|toggle|reload|watch|close]"
+                            .to_string(),
+                    ),
+                ),
+            }
+        }
+
+        _ => return None,
+    }
+    Some(Control::Continue)
+}

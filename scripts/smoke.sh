@@ -376,6 +376,245 @@ quit
 expect 'правка открывается и пишется' 'ok' "$out"
 expect 'набранное на диске' 'Zстрока один' "$(cat "$LEFT/edit.txt")"
 
+# Выделение и буфер обмена в правке: текст, а не файлы. Буфер — в памяти, чтобы
+# проверка не трогала системный (то же, что делает агент в `tn-tui`).
+printf 'alpha beta\n' >"$LEFT/clip.txt"
+out=$(TN_CLIPBOARD=memory tn 'edit open '$LEFT'/clip.txt
+edit copy
+key ctrl-a
+state
+edit copy
+key escape
+state
+key ctrl-home
+edit paste
+edit save
+quit
+')
+expect 'без выделения копировать нечего' 'error: nothing-selected' "$out"
+# Пока не выделено — `selection: null`; после `Ctrl+A` — весь файл.
+expect 'до выделения пусто' '"selection":null' "$out"
+expect 'Ctrl+A выделяет весь текст' '"selection":{"start":[0,0],"end":[1,0],"chars":11,"lines":2,"words":2}' "$out"
+expect 'вставка в начало файла' 'alpha beta' "$(head -1 "$LEFT/clip.txt")"
+expect 'текст удвоился' 'alpha betaalpha beta' "$(tr -d '\n' <"$LEFT/clip.txt")"
+
+# Закрытие изменённой правки — вопрос, а не отказ в пустоту.
+printf 'keep\n' >"$LEFT/ask.txt"
+out=$(tn 'edit open '$LEFT'/ask.txt
+edit type X
+key escape
+state
+answer discard
+state
+quit
+')
+expect 'закрытие спрашивает' 'question: Сохранить изменения?' "$out"
+expect 'вид диалога — вопрос правки' '"kind":"confirm-editor-save"' "$out"
+expect 'три кнопки у вопроса' '"choices":["save","discard","cancel"]' "$out"
+expect 'после «не сохранять» окно закрыто' '"editor":null' "$out"
+expect 'правка не записана' 'keep' "$(cat "$LEFT/ask.txt")"
+
+# `F5` в изменённой правке — тоже вопрос, с видимым отказом и отказом по умолчанию.
+out=$(tn 'edit open '$LEFT'/ask.txt
+edit type Y
+key f5
+state
+answer cancel
+state
+quit
+')
+expect 'перечитывание спрашивает' 'question: Перечитать с диска?' "$out"
+expect 'вид диалога — вопрос перечитывания' '"kind":"confirm-editor-reload"' "$out"
+expect 'по умолчанию выбран отказ' '"selected":"cancel"' "$out"
+expect 'после «Отмены» буфер цел' '"dirty":true' "$out"
+
+# Удаление: у вопроса есть третья кнопка, «Отмена» ничего не удаляет.
+printf 'stay\n' >"$LEFT/stay.txt"
+out=$(tn 'filter stay.txt
+cursor 2
+key f8
+state
+answer cancel
+quit
+')
+expect 'удаление спрашивает с «Отменой»' '"choices":["yes","no","cancel"]' "$out"
+expect 'отмена не удалила файл' 'stay' "$(cat "$LEFT/stay.txt" 2>/dev/null)"
+
+# Меню под заголовком окна правки: разделы, пункты, `✗` у нереализованного.
+printf 'b\n' >"$LEFT/mark.txt"
+out=$(tn 'edit open '$LEFT'/mark.txt
+editor menu
+quit
+')
+expect 'меню правки: раздел «Markdown»' 'Markdown' "$out"
+expect 'меню правки: нереализованное помечено' '✗ Сохранить как…' "$out"
+expect 'меню правки: подпись клавиши по-человечески' 'Ctrl+Shift+K' "$out"
+expect 'меню правки: состояние в подписи' 'Сейчас: UTF-8' "$out"
+expect 'меню правки: пункт без клавиши не подписан' 'Сортировать строки' "$out"
+
+# Пункт меню жмёт ту же дверь, что клавиша: «Сохранить» пишет файл.
+printf 'b\n' >"$LEFT/mark.txt"
+out=$(tn 'edit open '$LEFT'/mark.txt
+type X
+editor menu file 0
+quit
+')
+expect 'пункт меню «Сохранить» сработал' 'ok' "$out"
+expect 'файл записан пунктом меню' 'Xb' "$(head -1 "$LEFT/mark.txt")"
+# Пункт-`✗` виден и честно отказывает.
+out=$(tn 'edit open '$LEFT'/mark.txt
+editor menu file 3
+quit
+')
+expect 'нереализованный пункт отказывает' 'error: menu-missing:' "$out"
+# Открытый раздел — состояние модели, а не память окна.
+out=$(tn 'edit open '$LEFT'/mark.txt
+editor menu open 3
+edit
+quit
+')
+expect 'раздел меню открыт по номеру' '[Markdown]' "$out"
+
+# Преобразования текста и разметка — двери меню (пишутся `editor save`).
+printf 'b\na\n' >"$LEFT/sort.txt"
+out=$(tn 'edit open '$LEFT'/sort.txt
+editor transform sort
+editor save
+quit
+')
+expect 'сортировка строк' 'a' "$(head -1 "$LEFT/sort.txt")"
+printf 'let x = 1;\n' >"$LEFT/main.rs"
+out=$(tn 'edit open '$LEFT'/main.rs
+key ctrl-/
+editor save
+quit
+')
+expect 'комментарий у .rs — `//`' '// let x = 1;' "$(head -1 "$LEFT/main.rs")"
+printf 'нет маркера\n' >"$LEFT/plain.txt"
+out=$(tn 'edit open '$LEFT'/plain.txt
+editor transform comment
+quit
+')
+expect 'у .txt маркера комментария нет' 'error: no-comment' "$out"
+printf 'текст\n' >"$LEFT/doc.md"
+out=$(tn 'edit open '$LEFT'/doc.md
+key ctrl-a
+editor md bold
+editor save
+quit
+')
+expect 'жирный вокруг выделения' '**текст' "$(head -1 "$LEFT/doc.md")"
+printf 'Заголовок\n' >"$LEFT/head.md"
+out=$(tn 'edit open '$LEFT'/head.md
+editor md heading
+editor save
+quit
+')
+expect 'заголовок — префикс строки' '# Заголовок' "$(head -1 "$LEFT/head.md")"
+
+# Строка: дублировать, подвинуть; `Ctrl+S` пишет файл, как `F2`.
+printf 'one\n' >"$LEFT/lines.txt"
+out=$(tn 'edit open '$LEFT'/lines.txt
+key ctrl-d
+key ctrl-s
+quit
+')
+expect 'строка продублирована' 'one' "$(head -1 "$LEFT/lines.txt")"
+expect '`Ctrl+S` записал файл' 'one' "$(sed -n 2p "$LEFT/lines.txt")"
+
+# Меню окна просмотра и соседи по каталогу.
+printf 'one\n' >"$LEFT/f1.txt"
+printf 'two\n' >"$LEFT/f2.txt"
+out=$(tn 'view open '$LEFT'/f1.txt
+view menu
+quit
+')
+expect 'меню просмотра: раздел «Переход»' 'Переход' "$out"
+expect 'меню просмотра: нереализованное помечено' '✗ Сменить кодировку…' "$out"
+out=$(tn 'view open '$LEFT'/f1.txt
+view next-file
+state
+quit
+')
+expect 'соседний файл каталога' 'f2.txt' "$out"
+# Дочитывание хвоста: файл вырос — окно перечитало.
+printf 'one\n' >"$LEFT/tail.log"
+out=$(tn 'view open '$LEFT'/tail.log
+view follow on
+quit
+')
+expect 'follow включается' 'ok' "$out"
+
+# Заход 91: статистика документа, оглавление и справка в том же окне.
+printf '# Начало\n\nтекст текст\n\n## Второй раздел\n' >"$LEFT/note.md"
+out=$(tn 'view open '$LEFT'/note.md
+view stats
+quit
+')
+expect 'статистика документа: строки, слова, знаки' 'строк: 5 · слов: ' "$out"
+out=$(tn 'view open '$LEFT'/note.md
+view outline
+quit
+')
+expect 'оглавление: заголовок с номером строки файла' '1. Начало — строка 1' "$out"
+expect 'оглавление: вложенность отступом' '   Второй раздел — строка 5' "$out"
+out=$(tn 'view open '$LEFT'/note.md
+view heading второй
+quit
+')
+expect 'переход к заголовку по части названия' 'ok' "$out"
+out=$(tn 'view open '$LEFT'/note.md
+state
+quit
+')
+expect 'в состоянии: сколько заголовков' '"headings":2' "$out"
+expect 'в состоянии: статистика словами' '"words":7' "$out"
+out=$(tn 'view open '$LEFT'/f1.txt
+view outline
+quit
+')
+expect 'у файла без заголовков — none, а не пустой список' 'none' "$out"
+out=$(tn 'view help markdown
+view
+quit
+')
+expect 'шпаргалка по Markdown — в окне просмотра' 'Шпаргалка по Markdown' "$out"
+expect 'в шпаргалке названы маркеры панели' 'Жирный' "$out"
+expect 'шпаргалка честна о том, чего нет' 'HTML' "$out"
+expect 'футер справки говорит, чем закрыть' 'Esc — назад' "$out"
+out=$(tn 'view help keys
+view
+quit
+')
+expect 'шпаргалка клавиш собирается из меню окон' 'Клавиши окон' "$out"
+out=$(tn 'view open '$LEFT'/note.md
+key f1
+state
+quit
+')
+expect 'F1 открывает справку' '"builtin":"markdown"' "$out"
+out=$(tn 'view open '$LEFT'/note.md
+key f1
+key escape
+state
+quit
+')
+expect 'Esc из справки возвращает файл' '"builtin":null' "$out"
+expect 'и это тот же файл' 'note.md' "$out"
+out=$(tn 'view help nonsense
+quit
+')
+expect 'незнакомая справка — честный отказ' 'error: unknown-sheet: nonsense' "$out"
+out=$(tn 'view open '$LEFT'/note.md
+view menu features 0
+quit
+')
+expect 'пункт раздела «Фичи» не нажимается' 'error: menu-missing' "$out"
+out=$(tn 'view menu
+quit
+')
+expect 'раздел «Фичи» виден в меню просмотра' '✗ Сплит: исходник и разметка' "$out"
+
 printf '\nменю, палитра, низ окна\n'
 out=$(tn 'menu
 quit
@@ -408,7 +647,9 @@ quit
 ')
 # Подсказка диалога разная на Unix (права) и Windows (буквы атрибутов), поэтому
 # проверяется сам диалог и то, что поле заполнено текущим значением.
-expect 'диалог атрибутов открывается' '"kind":"attributes"' "$out"
+# Вид окна — `properties`: с захода 88 «Атрибуты» открывают то же окно, что и
+# «Свойства» (`docs/UI.md` §6), отдельного `attributes` в протоколе больше нет.
+expect 'диалог атрибутов открывается' '"kind":"properties"' "$out"
 expect 'в поле — текущее значение' '"text":"' "$out"
 # Применение прав проверяется в `tn-shell` (там курсор точно на файле): здесь
 # курсор стоит на `..`, и `640` на каталоге снял бы обход у всей фикстуры.
@@ -597,7 +838,7 @@ quit
 ")
 # Права на Windows — те же атрибуты (`---a`), а не отказ: диалог открывается
 # на обеих платформах, отличается только смысл букв.
-expect 'права: диалог с текущими правами' 'Атрибуты: ' "$out"
+expect 'права: диалог с текущими правами' 'Свойства: ' "$out"
 out=$(tn "filter one.bin
 cursor 2
 cmd shortcut
@@ -883,7 +1124,7 @@ columns copy
 state
 quit
 ')
-expect 'все колонки: имя, размер, дата через табуляцию' 'apple.txt\t0 B\t' "$out"
+expect 'все колонки: имя, размер, дата через табуляцию' 'apple.txt\t0 Б\t' "$out"
 out=$(tnm 'mark *.txt
 columns copy-paths
 state
@@ -1050,6 +1291,68 @@ state
 quit
 ')
 expect 'картинка в F3 видна в состоянии' '"image":"PNG 200×100"' "$out"
+
+# Аудит захода 93: правка не теряет буфер при открытии другого файла (A),
+# «только чтение» закрыто на всех дверях (C), переход к строке не съезжает (E),
+# клавиши окна не командуют панелью под ним (H, I).
+printf 'one\n' >"$LEFT/first.txt"
+printf 'two\n' >"$LEFT/second.txt"
+out=$(tn 'edit open '$LEFT'/first.txt
+edit type X
+edit open '$LEFT'/second.txt
+state
+answer cancel
+state
+quit
+')
+expect 'открытие другого файла спрашивает' 'question: Открыть другой файл?' "$out"
+expect 'вопрос об открытии — тот же вид, что у закрытия' '"kind":"confirm-editor-save"' "$out"
+expect 'после «Отмены» правится прежний файл' '"path":"'$LEFT'/first.txt"' "$out"
+expect 'правка не потеряна' '"dirty":true' "$out"
+expect 'второй файл не тронут' 'two' "$(cat "$LEFT/second.txt")"
+out=$(tn 'edit open '$LEFT'/first.txt
+edit type X
+edit open '$LEFT'/second.txt
+answer discard
+state
+quit
+')
+expect 'после «Не сохранять» открыт новый файл' '"path":"'$LEFT'/second.txt"' "$out"
+expect 'первый файл остался на диске прежним' 'one' "$(cat "$LEFT/first.txt")"
+
+printf 'ro\n' >"$LEFT/ro.txt"
+out=$(tn 'edit open '$LEFT'/ro.txt
+editor readonly on
+edit type Q
+editor transform upper
+key enter
+key ctrl-z
+state
+quit
+')
+expect 'набор в «только чтение» — отказ' 'error: read-only' "$out"
+expect '«только чтение» не оставляет «изменён»' '"dirty":false' "$out"
+
+# Строки с единицы: 40 коротких строк, переход к 30-й не должен встать на 29-ю.
+for number in $(seq 1 40); do printf 'line %s\n' "$number"; done >"$LEFT/numbered.txt"
+out=$(tn 'view open '$LEFT'/numbered.txt
+view goto 30
+view
+quit
+')
+expect 'переход ставит ту строку, что просили' '30  line 30' "$out"
+
+out=$(tn 'edit open '$LEFT'/ro.txt
+key f7
+state
+key ctrl-b
+state
+quit
+')
+expect 'диалог панели из окна правки не открывается' 'error: window-open: create_dir' "$out"
+expect 'никакого «Нового каталога» нет' '"dialog":null' "$out"
+expect 'Ctrl+B без скобки остаётся у окна' 'error: no-bracket' "$out"
+expect '«ветка» панели не включилась' '"branch":false' "$out"
 
 printf '\nитог: %s ок, %s провалов\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

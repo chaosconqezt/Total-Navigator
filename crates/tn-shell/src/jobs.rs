@@ -1,32 +1,25 @@
 //! Очередь задач: операция идёт в своём потоке, а панель остаётся живой.
 //!
-//! Зачем поток, а не синхронный вызов. Меню, курсор и ответ агента не должны ждать
-//! многогигабайтную копию; отмена должна приходить из интерфейса, пока работа ещё идёт;
-//! прогресс должен двигаться, а не появляться готовым. Всё это невозможно, если
-//! `copy` вызывается прямо из обработчика клавиши. Поэтому движок `tn-fs` работает
-//! в рабочем потоке, а очередь хранит три вещи: что ждёт, что идёт и чем кончилось.
-//!
-//! Один поток и одна задача за раз — намеренно. Параллельные копии на одном диске
-//! делят головку и не ускоряют ничего, а «сколько потоков» — вопрос, который лучше
-//! решать позже и по измерению, а не по вкусу.
-//!
-//! Отмена и прогресс — один объект (`Progress`), потому что оба нужны в одном месте:
-//! внутри блока записи. Он же реализует `tn_fs::ops::Control`, поэтому движок не знает
-//! ни про очередь, ни про потоки: он просто спрашивает «не пора ли встать» и говорит
-//! «столько сделано».
+//! Синхронный вызов из обработчика клавиши не годится: меню, курсор и ответ агента
+//! ждали бы многогигабайтную копию, отмена не могла бы прийти из интерфейса, прогресс
+//! появлялся бы готовым. Поэтому движок работает в рабочем потоке, а очередь хранит три
+//! вещи: что ждёт, что идёт и чем кончилось. Один поток и одна задача за раз —
+//! намеренно: параллельные копии на одном диске делят головку. Отмена и прогресс — один
+//! объект (`Progress`, он же `tn_fs::ops::Control`), поэтому движок не знает ни про
+//! очередь, ни про потоки: спрашивает «не пора ли встать» и говорит «столько сделано».
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
+use tn_fs::FsError;
 use tn_fs::ops::{self, CancelToken, ConflictPolicy, Control, OpReport, UndoPlan, UndoReport};
 use tn_fs::quick::QuickView;
-use tn_fs::thumb::Thumb;
 use tn_fs::search::{SearchQuery, SearchReport};
 use tn_fs::thumb::THUMB_MAX;
-use tn_fs::FsError;
+use tn_fs::thumb::Thumb;
 
 /// Сколько законченных задач помнить для `state`. Агенту нужен итог, а не архив.
 const KEEP_FINISHED: usize = 16;
@@ -213,7 +206,8 @@ pub struct Current {
 
 /// Как движок исполняется. По умолчанию — настоящий `tn-fs`; тест подставляет
 /// свою функцию, чтобы увидеть очередь в середине работы, а не только в конце.
-pub type Runner = Box<dyn Fn(&Work) -> Result<(OpReport, Option<UndoReport>), FsError> + Send + 'static>;
+pub type Runner =
+    Box<dyn Fn(&Work) -> Result<(OpReport, Option<UndoReport>), FsError> + Send + 'static>;
 
 fn real_runner(work: &Work) -> Result<(OpReport, Option<UndoReport>), FsError> {
     let control: &dyn Control = work.progress.as_ref();
@@ -277,6 +271,225 @@ impl Default for Jobs {
     }
 }
 
+/// Рабочий поток очереди: берёт задачи по одной, пока жив отправитель.
+///
+/// `false` из `run_work` — «отправлять больше некому», пора выходить.
+fn worker_loop(requests: Receiver<Work>, results: Sender<Event>, runner: Runner) {
+    while let Ok(work) = requests.recv() {
+        if !run_work(work, &runner, &results) {
+            break;
+        }
+    }
+}
+
+/// Одна задача целиком: оценка объёма, ветки «маленькой» работы и движок.
+///
+/// `false` — получатель результатов закрылся: дальше работать не для кого.
+fn run_work(work: Work, runner: &Runner, results: &Sender<Event>) -> bool {
+    // Оценка объёма — здесь же, в рабочем потоке: обход дерева
+    // в потоке интерфейса был бы вводом-выводом не на своём месте (I24).
+    let (files, bytes) = tn_fs::measure(&work.sources);
+    if results
+        .send(Event::Measured {
+            id: work.id,
+            files,
+            bytes,
+        })
+        .is_err()
+    {
+        return false;
+    }
+    // «Маленькие» работы: каждая сама собирает `Finished` и уходит.
+    if let Some(path) = work.quick.as_ref() {
+        let finished = run_quick(&work, path);
+        return results.send(Event::Done(Box::new(finished))).is_ok();
+    }
+    if let Some(paths) = work.thumbs.as_ref() {
+        let finished = run_thumbs(&work, paths);
+        return results.send(Event::Done(Box::new(finished))).is_ok();
+    }
+    if let Some(query) = work.search.as_ref() {
+        let finished = run_search(&work, query);
+        return results.send(Event::Done(Box::new(finished))).is_ok();
+    }
+    // Суммы — отдельная работа: файлы уже известны, и передавать их движку незачем.
+    let (result, undo, digest) = run_engine(&work, runner);
+    let measure = work.measure.clone().map(|path| {
+        let (files, bytes) = match &result {
+            Ok(report) => (report.files, report.bytes),
+            Err(_) => (0, 0),
+        };
+        SizeReport { path, files, bytes }
+    });
+    let finished = Finished {
+        id: work.id,
+        kind: work.kind,
+        moving: work.moving,
+        sources: work.sources,
+        destination: work.destination,
+        trash: work.trash,
+        result,
+        undo,
+        measure,
+        digest,
+        search: None,
+        quick: None,
+        thumbs: Vec::new(),
+    };
+    results.send(Event::Done(Box::new(finished))).is_ok()
+}
+
+/// Быстрый просмотр: первое чтение маленького куска файла.
+fn run_quick(work: &Work, path: &std::path::Path) -> Finished {
+    let view = tn_fs::quick::quick_view(path);
+    let failed = view.is_err();
+    Finished {
+        id: work.id,
+        kind: work.kind,
+        moving: false,
+        sources: vec![path.to_path_buf()],
+        destination: PathBuf::new(),
+        trash: false,
+        result: if failed {
+            Err(match &view {
+                Err(error) => error.clone(),
+                Ok(_) => FsError::Canceled,
+            })
+        } else {
+            Ok(OpReport {
+                files: 1,
+                ..OpReport::default()
+            })
+        },
+        undo: None,
+        measure: None,
+        digest: None,
+        search: None,
+        quick: Some(view),
+        thumbs: Vec::new(),
+    }
+}
+
+/// Эскизы: декодирование картинок — самая тяжёлая работа из «небольших»,
+/// поэтому только здесь, в рабочем потоке.
+fn run_thumbs(work: &Work, paths: &[(PathBuf, u64, Option<std::time::SystemTime>)]) -> Finished {
+    let mut made = Vec::with_capacity(paths.len());
+    let mut cancelled = false;
+    for (path, size, modified) in paths {
+        if work.progress.is_cancelled() {
+            cancelled = true;
+            break;
+        }
+        let thumb = tn_fs::thumb::thumbnail(path, THUMB_MAX);
+        made.push((path.clone(), *size, *modified, thumb));
+    }
+    Finished {
+        id: work.id,
+        kind: work.kind,
+        moving: false,
+        sources: paths.iter().map(|(path, _, _)| path.clone()).collect(),
+        destination: PathBuf::new(),
+        trash: false,
+        result: if cancelled {
+            Err(FsError::Canceled)
+        } else {
+            Ok(OpReport {
+                files: made.len(),
+                ..OpReport::default()
+            })
+        },
+        undo: None,
+        measure: None,
+        digest: None,
+        search: None,
+        quick: None,
+        thumbs: made,
+    }
+}
+
+/// Поиск: обход дерева целиком в рабочем потоке. Отмена — тот же `Progress`,
+/// что у операций: «стоп» в очереди останавливает и его.
+fn run_search(work: &Work, query: &SearchQuery) -> Finished {
+    let control: &dyn Control = work.progress.as_ref();
+    let report = tn_fs::search::search(query, control);
+    let canceled = report.cancelled;
+    let result = if canceled {
+        Err(FsError::Canceled)
+    } else {
+        Ok(OpReport {
+            files: report.hits.len(),
+            ..OpReport::default()
+        })
+    };
+    Finished {
+        id: work.id,
+        kind: work.kind,
+        moving: false,
+        sources: work.sources.clone(),
+        destination: PathBuf::new(),
+        trash: false,
+        result,
+        undo: None,
+        measure: None,
+        digest: None,
+        search: Some(report),
+        quick: None,
+        thumbs: Vec::new(),
+    }
+}
+
+/// Движок: контрольные суммы в своём цикле, остальное — через `runner`.
+fn run_engine(
+    work: &Work,
+    runner: &Runner,
+) -> (
+    Result<OpReport, FsError>,
+    Option<UndoReport>,
+    Option<DigestReport>,
+) {
+    match work.digest.as_ref() {
+        Some(files) => {
+            let control: &dyn Control = work.progress.as_ref();
+            let mut report = DigestReport::default();
+            let mut bytes = 0u64;
+            let mut canceled = false;
+            for path in files {
+                if control.is_cancelled() {
+                    canceled = true;
+                    break;
+                }
+                match tn_fs::checksums(path) {
+                    Ok(checksums) => {
+                        bytes += checksums.size;
+                        report.entries.push(DigestEntry {
+                            path: path.clone(),
+                            checksums,
+                        });
+                    }
+                    Err(error) => report.failed.push((path.clone(), format!("{error}"))),
+                }
+            }
+            let outcome = if canceled {
+                Err(FsError::Canceled)
+            } else {
+                Ok(OpReport {
+                    files: report.entries.len(),
+                    bytes,
+                    ..OpReport::default()
+                })
+            };
+            (outcome, None, Some(report))
+        }
+        None => {
+            let (result, undo) = match runner(work) {
+                Ok((report, undo)) => (Ok(report), undo),
+                Err(error) => (Err(error), None),
+            };
+            (result, undo, None)
+        }
+    }
+}
+
 impl Jobs {
     pub fn new(runner: Runner) -> Self {
         let (to_worker, requests) = channel::<Work>();
@@ -284,202 +497,7 @@ impl Jobs {
         #[allow(clippy::expect_used)] // отказ на старте обязан быть громким
         std::thread::Builder::new()
             .name("tn-jobs".to_string())
-            .spawn(move || {
-                // Поток живёт, пока жива очередь: закроется отправитель — закроется и он.
-                while let Ok(work) = requests.recv() {
-                    // Оценка объёма — здесь же, в рабочем потоке: обход дерева
-                    // в потоке интерфейса был бы вводом-выводом не на своём месте (I24).
-                    let (files, bytes) = tn_fs::measure(&work.sources);
-                    if results
-                        .send(Event::Measured {
-                            id: work.id,
-                            files,
-                            bytes,
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                    // Суммы — отдельная работа: файлы уже известны, и передавать
-                    // их движку незачем.
-                    // Быстрый просмотр: первое чтение маленького куска файла.
-                    if let Some(path) = work.quick.as_ref() {
-                        let view = tn_fs::quick::quick_view(path);
-                        let failed = view.is_err();
-                        let finished = Finished {
-                            id: work.id,
-                            kind: work.kind,
-                            moving: false,
-                            sources: vec![path.clone()],
-                            destination: PathBuf::new(),
-                            trash: false,
-                            result: if failed {
-                                Err(match &view {
-                                    Err(error) => error.clone(),
-                                    Ok(_) => FsError::Canceled,
-                                })
-                            } else {
-                                Ok(OpReport {
-                                    files: 1,
-                                    ..OpReport::default()
-                                })
-                            },
-                            undo: None,
-                            measure: None,
-                            digest: None,
-                            search: None,
-                            quick: Some(view),
-                            thumbs: Vec::new(),
-                        };
-                        if results.send(Event::Done(Box::new(finished))).is_err() {
-                            break;
-                        }
-                        continue;
-                    }
-                    // Эскизы: декодирование картинок — самая тяжёлая работа из
-                    // «небольших», поэтому только здесь, в рабочем потоке.
-                    if let Some(paths) = work.thumbs.as_ref() {
-                        let mut made = Vec::with_capacity(paths.len());
-                        let mut cancelled = false;
-                        for (path, size, modified) in paths {
-                            if work.progress.is_cancelled() {
-                                cancelled = true;
-                                break;
-                            }
-                            let thumb = tn_fs::thumb::thumbnail(path, THUMB_MAX);
-                            made.push((path.clone(), *size, *modified, thumb));
-                        }
-                        let finished = Finished {
-                            id: work.id,
-                            kind: work.kind,
-                            moving: false,
-                            sources: paths.iter().map(|(path, _, _)| path.clone()).collect(),
-                            destination: PathBuf::new(),
-                            trash: false,
-                            result: if cancelled {
-                                Err(FsError::Canceled)
-                            } else {
-                                Ok(OpReport {
-                                    files: made.len(),
-                                    ..OpReport::default()
-                                })
-                            },
-                            undo: None,
-                            measure: None,
-                            digest: None,
-                            search: None,
-                            quick: None,
-                            thumbs: made,
-                        };
-                        if results.send(Event::Done(Box::new(finished))).is_err() {
-                            break;
-                        }
-                        continue;
-                    }
-                    // Поиск: обход дерева целиком в рабочем потоке. Отмена — тот же
-                    // `Progress`, что у операций: «стоп» в очереди останавливает и его.
-                    if let Some(query) = work.search.as_ref() {
-                        let control: &dyn Control = work.progress.as_ref();
-                        let report = tn_fs::search::search(query, control);
-                        let canceled = report.cancelled;
-                        let result = if canceled {
-                            Err(FsError::Canceled)
-                        } else {
-                            Ok(OpReport {
-                                files: report.hits.len(),
-                                ..OpReport::default()
-                            })
-                        };
-                        let finished = Finished {
-                            id: work.id,
-                            kind: work.kind,
-                            moving: false,
-                            sources: work.sources,
-                            destination: PathBuf::new(),
-                            trash: false,
-                            result,
-                            undo: None,
-                            measure: None,
-                            digest: None,
-                            search: Some(report),
-                            quick: None,
-                            thumbs: Vec::new(),
-                        };
-                        if results.send(Event::Done(Box::new(finished))).is_err() {
-                            break;
-                        }
-                        continue;
-                    }
-                    let (result, undo, digest) = match work.digest.as_ref() {
-                        Some(files) => {
-                            let control: &dyn Control = work.progress.as_ref();
-                            let mut report = DigestReport::default();
-                            let mut bytes = 0u64;
-                            let mut canceled = false;
-                            for path in files {
-                                if control.is_cancelled() {
-                                    canceled = true;
-                                    break;
-                                }
-                                match tn_fs::checksums(path) {
-                                    Ok(checksums) => {
-                                        bytes += checksums.size;
-                                        report.entries.push(DigestEntry {
-                                            path: path.clone(),
-                                            checksums,
-                                        });
-                                    }
-                                    Err(error) => report
-                                        .failed
-                                        .push((path.clone(), format!("{error}"))),
-                                }
-                            }
-                            let outcome = if canceled {
-                                Err(FsError::Canceled)
-                            } else {
-                                Ok(OpReport {
-                                    files: report.entries.len(),
-                                    bytes,
-                                    ..OpReport::default()
-                                })
-                            };
-                            (outcome, None, Some(report))
-                        }
-                        None => {
-                            let (result, undo) = match runner(&work) {
-                                Ok((report, undo)) => (Ok(report), undo),
-                                Err(error) => (Err(error), None),
-                            };
-                            (result, undo, None)
-                        }
-                    };
-                    let measure = work.measure.clone().map(|path| {
-                        let (files, bytes) = match &result {
-                            Ok(report) => (report.files, report.bytes),
-                            Err(_) => (0, 0),
-                        };
-                        SizeReport { path, files, bytes }
-                    });
-                    let finished = Finished {
-                        id: work.id,
-                        kind: work.kind,
-                        moving: work.moving,
-                        sources: work.sources,
-                        destination: work.destination,
-                        trash: work.trash,
-                        result,
-                        undo,
-                        measure,
-                        digest,
-                        search: None,
-                        quick: None,
-                        thumbs: Vec::new(),
-                    };
-                    if results.send(Event::Done(Box::new(finished))).is_err() {
-                        break;
-                    }
-                }
-            })
+            .spawn(move || worker_loop(requests, results, runner))
             // Очередь без рабочего потока — это менеджер, который молча ничего не
             // делает; лучше упасть на старте, чем потерять операцию в тишине.
             .expect("рабочий поток очереди");
@@ -802,7 +820,7 @@ impl Jobs {
                 id: work.id,
                 kind: work.kind,
                 moving: work.moving,
-                sources: work.sources,
+                sources: work.sources.clone(),
                 destination: work.destination,
                 trash: work.trash,
                 result: Ok(OpReport {
@@ -921,7 +939,13 @@ mod tests {
         let dir = work_dir("running");
         let source = dir.join("one.bin");
         std::fs::write(&source, vec![0u8; 4096]).expect("источник");
-        let id = queue.enqueue("copy", false, vec![source], dir.join("out"), ConflictPolicy::Ask);
+        let id = queue.enqueue(
+            "copy",
+            false,
+            vec![source],
+            dir.join("out"),
+            ConflictPolicy::Ask,
+        );
         assert_eq!(id, 1);
 
         // Прогресс виден снаружи, пока задача ещё не кончилась.
@@ -936,12 +960,21 @@ mod tests {
             {
                 break current;
             }
-            assert!(start.elapsed() < Duration::from_secs(5), "движок не начал работу");
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "движок не начал работу"
+            );
             std::thread::sleep(Duration::from_millis(1));
         };
         assert_eq!(current.files_done, 1);
-        assert_eq!(current.bytes_done, 1024, "счётчик байт двигается во время работы");
-        assert_eq!(current.bytes_total, 4096, "всего байт посчитал рабочий поток");
+        assert_eq!(
+            current.bytes_done, 1024,
+            "счётчик байт двигается во время работы"
+        );
+        assert_eq!(
+            current.bytes_total, 4096,
+            "всего байт посчитал рабочий поток"
+        );
         assert_eq!(queue.open(), 1, "задача ещё открыта");
         assert_eq!(queue.finished_count(), 0);
 
@@ -977,7 +1010,10 @@ mod tests {
             Cancel::NeverStarted(finished) => {
                 let report = finished.result.expect("итог известен сразу");
                 assert!(report.canceled);
-                assert!(report.parts_left.is_empty(), "не начатая задача не оставляет остатков");
+                assert!(
+                    report.parts_left.is_empty(),
+                    "не начатая задача не оставляет остатков"
+                );
             }
             other => panic!("ожидали снятие из очереди, получили {other:?}"),
         }
@@ -1015,8 +1051,16 @@ mod tests {
         assert!(matches!(queue.cancel(id), Cancel::Stopping));
         wait_idle(&mut queue, Duration::from_secs(5));
         let last = queue.last_finished().expect("итог отмены");
-        assert!(last.result.as_ref().expect("отмена — не ошибка движка").canceled);
-        assert!(matches!(queue.cancel(999), Cancel::Unknown), "чужой номер честно неизвестен");
+        assert!(
+            last.result
+                .as_ref()
+                .expect("отмена — не ошибка движка")
+                .canceled
+        );
+        assert!(
+            matches!(queue.cancel(999), Cancel::Unknown),
+            "чужой номер честно неизвестен"
+        );
     }
 
     #[test]

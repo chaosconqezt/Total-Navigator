@@ -306,3 +306,113 @@ fn device(path: &Path) -> u64 {
     use std::os::unix::fs::MetadataExt;
     fs::metadata(path).unwrap().dev()
 }
+
+#[cfg(unix)]
+#[test]
+fn a_read_only_tree_is_copied_whole_and_stays_read_only() {
+    // Каталог 0555 — это диск, чужой архив, корень из чужой системы. Копия
+    // получала права источника **до** копирования детей и не могла записать в
+    // себя ни одного: F5 падал `permission-denied` на ровном месте.
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = TempDir::new("readonly-tree");
+    let target = dir.join("dst");
+    fs::create_dir_all(&target).expect("каталог назначения");
+    let source = dir.join("src");
+    fs::create_dir_all(source.join("inner")).expect("источник");
+    fs::write(source.join("note.txt"), b"hello").expect("файл");
+    fs::write(source.join("inner/deep.txt"), b"deep").expect("файл");
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o555)).expect("права источника");
+
+    let report = ops::copy(
+        std::slice::from_ref(&source),
+        &target,
+        ConflictPolicy::Ask,
+        &CancelToken::new(),
+    );
+    // Вернуть права до проверок: без них не убрать каталог за собой.
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o755)).expect("права обратно");
+    let copy = target.join("src");
+    // Права копии — как у источника (0555): вернём запись, иначе не убрать за собой.
+    if let Ok(meta) = fs::symlink_metadata(&copy) {
+        let mode = meta.permissions().mode() & 0o777;
+        let _ = fs::set_permissions(&copy, fs::Permissions::from_mode(mode | 0o700));
+    }
+    let report = report.expect("копия read-only дерева обязана получиться");
+    assert_eq!(report.files, 2, "оба файла на месте");
+    assert_eq!(report.dirs, 2, "оба каталога на месте");
+    assert!(copy.join("note.txt").is_file());
+    assert!(copy.join("inner/deep.txt").is_file(), "вложенный каталог скопирован");
+}
+
+#[cfg(unix)]
+#[test]
+fn merging_into_a_ready_directory_keeps_its_own_permissions() {
+    // Права источника ставятся только на каталог, который копия **создала**.
+    // Уже существующий каталог — чужой: в нём лежит и другое, и его права
+    // (0755 у рабочей папки) не должны превращаться в 0700 от источника.
+    // Основание: мутация «ставить права и существующему» проходила незамеченной.
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = TempDir::new("merge-mode");
+    let source = dir.join("src");
+    let target = dir.join("dst");
+    fs::create_dir_all(&source).expect("источник");
+    fs::create_dir_all(target.join("src")).expect("готовый каталог в назначении");
+    fs::write(source.join("new.txt"), b"new").expect("файл источника");
+    fs::write(target.join("src/old.txt"), b"old").expect("файл назначения");
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o700)).expect("права источника");
+
+    let report = ops::copy(
+        std::slice::from_ref(&source),
+        &target,
+        ConflictPolicy::Merge,
+        &CancelToken::new(),
+    )
+    .expect("объединение");
+    assert!(report.error.is_none(), "{report:?}");
+
+    let merged = target.join("src");
+    let mode = fs::symlink_metadata(&merged).expect("каталог").permissions().mode() & 0o777;
+    assert_eq!(mode, 0o755, "права готового каталога не тронуты: {mode:o}");
+    assert!(merged.join("new.txt").is_file(), "новый файл на месте");
+    assert!(merged.join("old.txt").is_file(), "старый файл не потерян");
+}
+
+#[cfg(unix)]
+#[test]
+fn keeping_both_files_gives_a_name_that_can_be_created() {
+    // 255 байт — предел имени компонента. « (2).txt» длиннее исходного имени, и
+    // раньше `unique_path` отдавал имя, которое файловая система не принимает:
+    // «оставить оба» падало `file-name-too-long` вместо копии.
+    use std::ffi::OsStr;
+    let dir = TempDir::new("unique-long");
+    let name = format!("{}.txt", "a".repeat(251));
+    assert_eq!(name.len(), 255, "имя ровно на пределе");
+    fs::write(dir.join(&name), b"one").expect("занятое имя");
+
+    let unique = ops::unique_path(&dir.path, OsStr::new(&name)).expect("свободное имя");
+    let freed = unique
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    assert!(freed.contains(" (2)"), "суффикс на месте: {freed}");
+    fs::write(&unique, b"two").expect("имя из unique_path обязано создаваться");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_directory_we_cannot_look_into_is_an_error_not_a_free_name() {
+    // «Нет прав» — не «свободно»: раньше любая ошибка `symlink_metadata` считалась
+    // свободным именем, и копия шла в каталог, который не читается.
+    use std::ffi::OsStr;
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = TempDir::new("unique-denied");
+    let locked = dir.join("locked");
+    fs::create_dir_all(&locked).expect("каталог");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("права");
+    let result = ops::unique_path(&locked, OsStr::new("name.txt"));
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("права обратно");
+    assert!(
+        result.is_err(),
+        "закрытый каталог — отказ, а не «имя свободно»: {result:?}"
+    );
+}

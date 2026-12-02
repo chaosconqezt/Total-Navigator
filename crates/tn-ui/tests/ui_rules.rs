@@ -106,6 +106,77 @@ fn one_size_and_one_family_for_the_whole_window() {
     );
 }
 
+/// Семейный язык и семейная палитра: английских подписей кнопок и литералов цвета
+/// в интерфейсе нет.
+///
+/// Правило из `docs/UI.md` §1 (цвета — из темы, I15) и §12 (подписи русские).
+/// Проверка механическая: подпись `Ok`/`Apply` — это английская кнопка, а `"#1e1e2e"`
+/// — вторая палитра, которая переживёт смену темы и останется чужой.
+#[test]
+fn the_family_language_and_the_family_palette_are_the_only_ones() {
+    const ENGLISH_LABELS: &[&str] = &[
+        "\"Ok\"",
+        "\"OK\"",
+        "\"Apply\"",
+        "\"Cancel\"",
+        "\"Close\"",
+        "\"Save\"",
+        "\"Help\"",
+    ];
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut violations: Vec<String> = Vec::new();
+    for path in sources() {
+        let name = path
+            .strip_prefix(&root)
+            .unwrap_or(&path)
+            .display()
+            .to_string();
+        let source = fs::read_to_string(&path).expect("исходник читается");
+        for (index, line) in source.lines().enumerate() {
+            // Комментарий — объяснение правила, а не его нарушение.
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            let at = format!("{name}:{}", index + 1);
+            for label in ENGLISH_LABELS {
+                if line.contains(label) {
+                    violations.push(format!("{at}: английская подпись {label} — UI.md §12"));
+                }
+            }
+            if looks_like_hex_colour(line) {
+                violations.push(format!(
+                    "{at}: литерал цвета в строке — палитра берётся из темы (I15, UI.md §1)"
+                ));
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "Нарушения языка и палитры (docs/UI.md §1, §12):\n{}",
+        violations.join("\n")
+    );
+}
+
+/// Есть ли в строке строковый литерал вида `"#1e1e2e"` (3, 4, 6 или 8 hex-цифр
+/// после решётки) — то есть цвет, заданный литералом, а не палитрой темы.
+fn looks_like_hex_colour(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut index = 0;
+    while index + 4 < bytes.len() {
+        if bytes[index] == b'"' && bytes[index + 1] == b'#' {
+            let digits = bytes[index + 2..]
+                .iter()
+                .take_while(|byte| byte.is_ascii_hexdigit())
+                .count();
+            if matches!(digits, 3 | 4 | 6 | 8) {
+                return true;
+            }
+        }
+        index += 1;
+    }
+    false
+}
+
 #[test]
 fn the_offscreen_window_keeps_the_monospaced_family() {
     // Окна просмотра и правки обязаны быть моноширинными: иначе колонки номеров
@@ -205,4 +276,19 @@ fn the_menu_lives_on_the_panel_grid() {
         bar.contains(".h(px(MENU_BAR_HEIGHT))"),
         "полоса меню — фиксированной высоты `MENU_BAR_HEIGHT`"
     );
+}
+
+#[test]
+fn the_pointer_stays_an_arrow() {
+    // Решение человека (02.12): «только стрелка, палец только на ссылках, а у нас
+    // не браузер». Рука обещает переход, которого не будет; в окнах менеджера
+    // файлов ссылок нет вовсе, поэтому `cursor_pointer` не ставится нигде.
+    for file in ["gui.rs", "windows.rs", "view.rs", "roles.rs"] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(file);
+        let source = fs::read_to_string(&path).expect("исходник окна читается");
+        assert!(
+            !source.contains("cursor_pointer"),
+            "в `{file}` снова курсор-рука: у нас стрелка, рука — только на ссылках"
+        );
+    }
 }

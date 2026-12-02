@@ -1,0 +1,431 @@
+//! Создание оболочки, каталоги панелей и порции скана. — методы `Shell` по темам:
+//! правила видимости и поля те же, что в `lib.rs`, меняется только адрес.
+
+use super::*;
+
+impl Shell {
+    pub fn new_at(left: &Path, right: &Path) -> Result<Self, FsError> {
+        Self::with_scans(left, right, ScanPool::default())
+    }
+
+    /// То же, но с явным путём настроек: так тест не трогает настоящий конфиг.
+    pub fn new_at_with_keys(
+        left: &Path,
+        right: &Path,
+        keys_path: PathBuf,
+    ) -> Result<Self, FsError> {
+        let mut shell = Self::with_scans(left, right, ScanPool::default())?;
+        shell.keys_path = keys_path;
+        shell.load_keys();
+        Ok(shell)
+    }
+
+    /// Та же оболочка, но с подставленным чтением каталогов: тест так проверяет
+    /// поколения, не полагаясь на скорость диска.
+    pub(crate) fn with_scans(left: &Path, right: &Path, scans: ScanPool) -> Result<Self, FsError> {
+        let mut shell = Self {
+            branch: [false; 2],
+            branch_failed: [Vec::new(), Vec::new()],
+            saved_selection: Vec::new(),
+            last_checksums: None,
+            layout: LayoutState::default(),
+            sync_dirs: false,
+            watching: false,
+            watch_stamps: [None, None],
+            favorites: Vec::new(),
+            pending_pick: None,
+            search: SearchState::default(),
+            exclude_list: false,
+            branch_selected: false,
+            command_line: String::new(),
+            command_history: Vec::new(),
+            command_history_index: None,
+            command_output: None,
+            left: TabbedPane::new(left),
+            right: TabbedPane::new(right),
+            active: Side::Left,
+            map: KeyMap::default_map(),
+            stats: Stats::default(),
+            quit: false,
+            last_op: None,
+            clipboard: None,
+            system_clipboard: Box::new(NullClipboard),
+            last_clipboard: None,
+            properties_targets: Vec::new(),
+            terminal_program: None,
+            quick: QuickState::default(),
+            free_cache: HashMap::new(),
+            free_paths: HashMap::new(),
+            free_probe: None,
+            thumbs: ThumbCache::new(thumbs::CACHE_CAPACITY),
+            thumbs_pending: std::collections::HashSet::new(),
+            thumbs_failed: HashMap::new(),
+            menu: None,
+            palette: None,
+            dialog: None,
+            keys: None,
+            pending_op: None,
+            jobs: Jobs::default(),
+            scans,
+            scan_epoch: [0, 0],
+            pending_scans: Vec::new(),
+            staged_entries: [Vec::new(), Vec::new()],
+            staged_cursor: [None, None],
+            finished_scans: Vec::new(),
+            keys_path: tn_fs::config::keys_path(),
+            keys_note: None,
+            last_job: None,
+            views: HashMap::new(),
+            undo_log: Vec::new(),
+            pending_undo: None,
+            queued_undo: Vec::new(),
+            undo_gap: None,
+            viewer: None,
+            preview_cache: tn_core::preview::PreviewCache::new(),
+            editor: None,
+            mass_rename: None,
+            window_rows: RENDER_WINDOW,
+            text_rows: [None, None],
+            text_zoom: TEXT_ZOOM_DEFAULT,
+            text_wrap: false,
+            viewer_follow: false,
+            help_back: None,
+            window_menu_open: [0, 0],
+            measured: HashMap::new(),
+            measuring: None,
+            watch: None,
+            probe: WatchProbe::spawn(),
+            watch_in_flight: false,
+            last_watch: Instant::now(),
+            last_editor_watch: Instant::now(),
+            pending_open: None,
+            last_viewer_watch: Instant::now(),
+        };
+        shell.load(Side::Left, left, false)?;
+        shell.load(Side::Right, right, false)?;
+        shell.load_keys();
+        Ok(shell)
+    }
+
+    pub fn new(start: &Path) -> Result<Self, FsError> {
+        Self::new_at(start, start)
+    }
+
+    /// Прочитать каталог и показать его на панели. Сам `read_dir` делает поток чтения (`scans`), а не
+    /// поток интерфейса (I24); этот вызов только ждёт ответ: команде `cd` нужен итог — ошибка «нет
+    /// такого каталога» обязана прозвучать здесь, а не когда-нибудь потом.
+    pub(crate) fn load(&mut self, side: Side, path: &Path, record: bool) -> Result<(), FsError> {
+        let epoch = self.request_scan(side, path, record, true);
+        let start = Instant::now();
+        loop {
+            self.apply_scans();
+            if let Some(index) = self
+                .finished_scans
+                .iter()
+                .position(|(answered, _)| *answered == epoch)
+            {
+                let (_, result) = self.finished_scans.remove(index);
+                return result;
+            }
+            if start.elapsed() >= SCAN_TIMEOUT {
+                return Err(FsError::Io {
+                    path: Some(path.to_path_buf()),
+                    message: "скан не ответил".to_string(),
+                });
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Попросить прочитать каталог под новым поколением панели. Ответ придёт
+    /// в `apply_scans`; никто не обязан его ждать — обновление панелей после
+    /// операции как раз этого не делает.
+    pub(crate) fn request_scan(
+        &mut self,
+        side: Side,
+        path: &Path,
+        record: bool,
+        waiter: bool,
+    ) -> u64 {
+        let epoch = self.scan_epoch[side.index()] + 1;
+        self.scan_epoch[side.index()] = epoch;
+        self.pending_scans.push(PendingScan {
+            side,
+            path: path.to_path_buf(),
+            epoch,
+            record,
+            waiter,
+            // Переезд виден по пути: панель уедет только когда ответ применится,
+            // поэтому «тот же каталог» проверять нечего — проверять надо только
+            // перечитывание, где панель уже стоит на месте.
+            moving: self.pane(side).location() != path,
+            applied: false,
+            cursor_before_scan: self.pane(side).cursor_path().map(Path::to_path_buf),
+        });
+        self.scans
+            .request_mode(path.to_path_buf(), epoch, self.branch[side.index()]);
+        epoch
+    }
+
+    /// Забрать готовые сканы. Ответ применяется, только если поколение то же, под которым его просили,
+    /// и (для перечитывания) панель всё ещё в том же каталоге (I3). Партии одного чтения применяются
+    /// по мере прихода: первая сразу делает панель живой, следующие дополняют список, а не заменяют.
+    pub fn apply_scans(&mut self) {
+        while let Some(answer) = self.scans.poll_one() {
+            self.apply_answer(answer, true);
+        }
+        self.flush_staged();
+    }
+
+    /// Показать панели накопленные партии: одна пересборка списка на все.
+    pub(crate) fn flush_staged(&mut self) {
+        for side in [Side::Left, Side::Right] {
+            let entries = std::mem::take(&mut self.staged_entries[side.index()]);
+            if entries.is_empty() {
+                continue;
+            }
+            self.pane_mut(side).append_entries(entries);
+            // Курсор возвращается на тот же файл, а не на ту же строку (I22).
+            if let Some(path) = self.staged_cursor[side.index()].take()
+                && self.pane(side).cursor() == 0
+            {
+                self.pane_mut(side).set_cursor_to_path(&path);
+            }
+        }
+    }
+
+    /// Применить один ответ чтения.
+    /// Отдельная функция, чтобы «партия или конец», «первая ли это партия» и «кто ждёт» проверялись
+    /// тестом без диска и без гонок. `defer` — копить партии до конца кадра вместо пересборки на
+    /// каждую; ответ, применённый сам по себе, виден панели сразу.
+    pub(crate) fn apply_answer(&mut self, answer: scans::Answer, defer: bool) {
+        let Some(index) = self
+            .pending_scans
+            .iter()
+            .position(|pending| pending.epoch == answer.epoch && pending.path == answer.path)
+        else {
+            // Запрос из прошлой жизни: ответ никому не нужен.
+            return;
+        };
+        let side = self.pending_scans[index].side;
+        let epoch = self.pending_scans[index].epoch;
+        let record = self.pending_scans[index].record;
+        let waiter = self.pending_scans[index].waiter;
+        let moving = self.pending_scans[index].moving;
+        let applied = self.pending_scans[index].applied;
+        let current = self.scan_epoch[side.index()];
+        // Переход применяет новый путь сам, поэтому «тот же каталог» требуется
+        // только от перечитывания: там панель уже стоит на месте.
+        let same_place = self.pane(side).location() == answer.path;
+        let fresh = scans::accepts(epoch, current) && (moving || same_place);
+        if !fresh {
+            self.stats.stale += 1;
+        }
+
+        match answer.result {
+            Ok(batch) => {
+                // Ожидающий получает ответ на первой же партии: ошибку «нет
+                // такого каталога» уже нельзя получить, а ждать конца каталога
+                // в 50 тыс. файлов незачем — панель уже можно показывать.
+                if waiter && !applied {
+                    self.finished_scans.push((epoch, Ok(())));
+                    self.pending_scans[index].applied = true;
+                }
+                if fresh {
+                    self.stats.entries_seen += batch.entries.len() as u64;
+                    self.stats.batches += 1;
+                    // «Не прочитано» — свойство показанного списка: полное чтение
+                    // стирает прошлые жалобы, ветка приносит свои.
+                    self.branch_failed[side.index()] = batch.failed.clone();
+                    let spec = self.views.get(&answer.path).copied().unwrap_or_default();
+                    let pane = self.pane_mut(side);
+                    if !applied {
+                        if record {
+                            pane.navigate_to(answer.path.clone());
+                        } else if moving {
+                            pane.reset_location(answer.path.clone());
+                        }
+                        pane.set_sort(spec);
+                        pane.set_entries_partial(batch.entries);
+                        self.pending_scans[index].applied = true;
+                    } else if defer {
+                        // Не пересобираем список на каждую партию: копим до конца
+                        // кадра (`flush_staged`), иначе 500 партий по 200 имён
+                        // дают 500 полных пересборок — секунды на пустом месте.
+                        self.staged_entries[side.index()].extend(batch.entries);
+                        if !moving && self.staged_cursor[side.index()].is_none() {
+                            self.staged_cursor[side.index()] =
+                                self.pending_scans[index].cursor_before_scan.clone();
+                        }
+                    } else {
+                        pane.append_entries(batch.entries);
+                        if !moving {
+                            let previous = self.pending_scans[index].cursor_before_scan.clone();
+                            if let Some(path) = previous
+                                && self.pane(side).cursor() == 0
+                            {
+                                self.pane_mut(side).set_cursor_to_path(&path);
+                            }
+                        }
+                    }
+                    if batch.last {
+                        // Конец чтения — показываем всё накопленное сразу: список
+                        // обязан быть полным к тому моменту, как пропадёт «читаю».
+                        self.flush_staged();
+                        self.pane_mut(side).prune_missing_marks();
+                    }
+                }
+                if batch.last {
+                    if fresh {
+                        self.stats.scans += 1;
+                    }
+                    self.pending_scans.remove(index);
+                }
+            }
+            Err(error) => {
+                if waiter && !applied {
+                    self.finished_scans.push((epoch, Err(error)));
+                } else {
+                    self.stats.errors += 1;
+                }
+                self.pending_scans.remove(index);
+            }
+        }
+    }
+
+    /// Дождаться, пока все запрошенные сканы ответят. Так `screen`, `state` и
+    /// `status` показывают то же, что показали бы при синхронном чтении, но
+    /// файловые вызовы делает поток чтения.
+    pub fn settle_scans(&mut self) {
+        // Режим эскизов: пока панель ждёт каталог, заказываем миниатюры того,
+        // что видно. Это очередь задач, а не работа в этом потоке (I24).
+        self.sync_thumbs();
+        self.sync_quick();
+        let start = Instant::now();
+        loop {
+            self.apply_scans();
+            if self.pending_scans.is_empty() {
+                return;
+            }
+            if start.elapsed() >= SCAN_TIMEOUT {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Запомнить вид текущей папки перед уходом: сортировка, равная умолчанию, не хранится.
+    pub(crate) fn remember_view(&mut self, side: Side) {
+        let pane = self.pane(side);
+        let path = pane.location().to_path_buf();
+        let spec = pane.sort();
+        if spec == SortSpec::default() {
+            self.views.remove(&path);
+        } else {
+            self.views.insert(path, spec);
+        }
+    }
+
+    pub fn pane(&self, side: Side) -> &Pane {
+        self.tabs(side).active()
+    }
+
+    pub fn pane_mut(&mut self, side: Side) -> &mut Pane {
+        self.tabs_mut(side).active_mut()
+    }
+
+    /// Сколько вкладок у панели: это видят и человек, и протокол.
+    pub fn tabs_count(&self, side: Side) -> usize {
+        self.tabs(side).tabs.len()
+    }
+
+    pub fn tabs(&self, side: Side) -> &TabbedPane {
+        match side {
+            Side::Left => &self.left,
+            Side::Right => &self.right,
+        }
+    }
+
+    pub fn tabs_mut(&mut self, side: Side) -> &mut TabbedPane {
+        match side {
+            Side::Left => &mut self.left,
+            Side::Right => &mut self.right,
+        }
+    }
+
+    pub fn active(&self) -> Side {
+        self.active
+    }
+
+    pub fn stats(&self) -> Stats {
+        self.stats
+    }
+
+    pub fn has_quit(&self) -> bool {
+        self.quit
+    }
+
+    pub fn navigate(&mut self, side: Side, path: &Path) -> Outcome {
+        // Полная блокировка вкладки: панель не двигается с места.
+        if self.tabs(side).active_lock() == 1 {
+            return Outcome::Error("locked-tab".to_string());
+        }
+        self.remember_view(side);
+        match self.load(side, path, true) {
+            Ok(()) => {
+                self.stats.navigations += 1;
+                // «Синхронная смена каталогов»: вторая панель идёт следом.
+                // Себя же не трогаем — иначе бесконечный обмен.
+                if self.sync_dirs {
+                    let other = side.other();
+                    if self.pane(other).location() != path {
+                        let target = path.to_path_buf();
+                        let _ = self.load(other, &target, false);
+                    }
+                }
+                Outcome::Done
+            }
+            Err(error) => {
+                self.stats.errors += 1;
+                Outcome::Error(error.wire())
+            }
+        }
+    }
+
+    /// Выход на уровень выше (`Backspace` / `Enter` на `..`): курсор остаётся на
+    /// каталоге, из которого вышли, а не прыгает на первую строку `..`.
+    pub(crate) fn leave_dir(&mut self, side: Side) -> Outcome {
+        let leaving = self.pane(side).location().to_path_buf();
+        let Some(parent) = parent_of(&leaving) else {
+            return Outcome::Done;
+        };
+        let outcome = self.navigate(side, &parent);
+        if matches!(outcome, Outcome::Done) {
+            self.pane_mut(side).set_cursor_to_path(&leaving);
+        }
+        outcome
+    }
+
+    /// Нажатие клавиши по строке привязки: `f5`, `ctrl-f3`, `num+`. Открытые меню и палитра забирают
+    /// клавиши первыми (I20): стрелка в открытом меню двигает пункт, а не курсор в панели.
+    pub fn press(&mut self, text: &str) -> Outcome {
+        if let Some(outcome) = self.press_over_windows(text) {
+            return outcome;
+        }
+        // Редактор — самый верхний слой: он забирает и буквы, и `Esc`,
+        // иначе набор уходил бы в панель под ним (I20).
+        if self.editor.is_some()
+            && let Some(outcome) = self.editor_press(text)
+        {
+            return outcome;
+        }
+        // Просмотр — следующий слой после диалогов и меню: `Esc` закрывает его,
+        // а не снимает фильтр панели под ним (I20, порядок `Esc`).
+        if self.viewer.is_some()
+            && let Some(outcome) = self.press_in_viewer(text)
+        {
+            return outcome;
+        }
+        self.press_global(text)
+    }
+}

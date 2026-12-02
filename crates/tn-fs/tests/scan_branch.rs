@@ -26,6 +26,7 @@ fn the_branch_lists_nested_files_with_their_path_from_the_root() {
     let root = tree("names");
     let mut names: Vec<String> = scan_branch(&root)
         .unwrap()
+        .entries
         .iter()
         .map(|entry| entry.display().to_string())
         .collect();
@@ -41,7 +42,7 @@ fn the_branch_lists_nested_files_with_their_path_from_the_root() {
 #[test]
 fn the_branch_keeps_the_real_paths_so_rows_can_be_opened() {
     let root = tree("paths");
-    let entries = scan_branch(&root).unwrap();
+    let entries = scan_branch(&root).unwrap().entries;
     let bottom = entries
         .iter()
         .find(|entry| entry.display() == "sub/deep/bottom.txt")
@@ -58,7 +59,9 @@ fn the_branch_does_not_follow_directory_links() {
     let root = tree("links");
     // Ссылка на собственный родитель: без защиты обход замкнулся бы навсегда.
     std::os::unix::fs::symlink(&root, root.join("sub/loop")).unwrap();
-    let entries = scan_branch(&root).unwrap();
+    let scan = scan_branch(&root).unwrap();
+    assert!(scan.is_complete(), "ссылка не делает список неполным");
+    let entries = scan.entries;
     assert!(
         !entries.iter().any(|entry| entry.display().contains("loop/")),
         "по ссылке на каталог обход не идёт"
@@ -70,5 +73,72 @@ fn the_branch_does_not_follow_directory_links() {
 fn a_file_is_not_a_branch() {
     let root = tree("notdir");
     assert!(scan_branch(&root.join("top.txt")).is_err());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_branch_deeper_than_the_limit_says_so_instead_of_hiding_it() {
+    // Предел вложенности — не повод промолчать: каталог, в который обход не
+    // пошёл, назван в `failed`, иначе список читался бы как полный.
+    let root = tree("depth");
+    let mut deep = root.clone();
+    for step in 0..(tn_fs::MAX_BRANCH_DEPTH + 2) {
+        deep = deep.join(format!("d{step}"));
+    }
+    fs::create_dir_all(&deep).unwrap();
+    fs::write(deep.join("bottom.txt"), b"bottom").unwrap();
+    let scan = scan_branch(&root).unwrap();
+    assert!(!scan.is_complete(), "глубже предела — список неполон");
+    assert!(
+        scan.failed.iter().any(|(_, why)| why.contains("уровней")),
+        "причина названа: {:?}",
+        scan.failed
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_directory_is_named_and_the_rest_of_the_branch_is_kept() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = tree("locked");
+    let locked = root.join("sub");
+    // Корень читается, а вложенный каталог — нет: так выглядит чужой каталог
+    // внутри своей папки. Под root права не мешают — тогда тест ничего не
+    // утверждает про отказ, и это честно сказано вслух.
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = fs::read_dir(&locked).is_ok();
+    let scan = scan_branch(&root).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    if readable {
+        eprintln!("под root права 000 не мешают чтению — проверка отказа пропущена");
+    } else {
+        assert!(!scan.is_complete(), "непрочитанный каталог виден в отчёте");
+        assert!(
+            scan.failed.iter().any(|(path, _)| path == Path::new("sub")),
+            "назван путём от корня: {:?}",
+            scan.failed
+        );
+        assert!(
+            scan.entries.iter().any(|entry| entry.display() == "top.txt"),
+            "остальное дерево на месте"
+        );
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_root_that_cannot_be_read_is_an_error_not_an_empty_branch() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = tree("locked-root");
+    let scan_root = root.join("sub");
+    fs::set_permissions(&scan_root, fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = fs::read_dir(&scan_root).is_ok();
+    let result = scan_branch(&scan_root);
+    fs::set_permissions(&scan_root, fs::Permissions::from_mode(0o755)).unwrap();
+    if !readable {
+        assert!(result.is_err(), "нечитаемый корень — ошибка, а не пустая ветка");
+    }
     let _ = fs::remove_dir_all(&root);
 }

@@ -116,6 +116,48 @@ fn a_move_is_undone_by_putting_things_back_where_they_were() {
     assert!(!destination.join("a.txt").exists(), "на новом месте пусто");
 }
 
+/// Отмена переноса не трогает каталог, в который успели положить чужое.
+///
+/// `UndoPlan` запоминает снимок каждого каталога-результата (`guards`), и отмена
+/// сверяет его с диском — иначе возврат «поверх» чужой работы унёс бы её с собой.
+/// Основание: мутация «проверку снимка выключить» на переносе проходила незамеченной
+/// (для созданного каталога тест был, для перенесённого — нет).
+#[test]
+fn undoing_a_move_refuses_a_destination_that_gained_foreign_content() {
+    let temp = TempDir::new("move-guard");
+    let source = temp.dir("source");
+    let destination = temp.dir("destination");
+    temp.file("source/sub/a.txt", "aaa");
+    let from = source.join("sub");
+
+    let report = ops::move_entries(
+        std::slice::from_ref(&from),
+        &destination,
+        ConflictPolicy::Ask,
+        &idle(),
+    )
+    .expect("перенос");
+    assert_eq!(report.moved.len(), 1, "{:?}", report.moved);
+    let moved_to = destination.join("sub");
+
+    // План снимается сразу после операции — так делает и приложение.
+    let plan = UndoPlan::from_report("move", &report, false);
+
+    // Кто-то положил в перенесённый каталог свой файл уже после этого.
+    temp.file("destination/sub/foreign.txt", "чужое");
+
+    let undone = ops::undo(&plan, &idle()).expect("отмена не падает");
+    assert!(
+        !undone.is_clean(),
+        "отмена обязана назвать причину, а не вернуть вслепую: {undone:?}"
+    );
+    assert!(
+        moved_to.join("foreign.txt").exists(),
+        "чужой файл на месте — его не унесли"
+    );
+    assert!(!from.exists(), "и обратно перенесённое не вернулось");
+}
+
 #[test]
 fn a_trashed_file_comes_back_from_the_trash() {
     let temp = TempDir::new("trash");
@@ -228,4 +270,29 @@ fn a_cancelled_undo_stops_where_it_is_and_says_nothing_about_the_rest() {
     let undone = ops::undo(&plan, &cancelled).expect("отмена");
     assert_eq!(undone.removed, 0, "до первого шага дело не дошло");
     assert!(!destination.join("f0.txt").exists() || undone.removed == 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_move_of_a_broken_symlink_is_undone_like_any_other_move() {
+    // `Path::exists` идёт по ссылке: у битой символической ссылки он отвечает
+    // «нет». Отмена переноса такой ссылки объявляла «уже нет на новом месте» и
+    // оставляла её на новом месте навсегда — при живом файле на диске.
+    let temp = TempDir::new("broken-link");
+    let from = temp.dir("a");
+    let to = temp.dir("b");
+    let link = from.join("link");
+    std::os::unix::fs::symlink(temp.path.join("nowhere"), &link).expect("ссылка в никуда");
+
+    let report = ops::move_entries(std::slice::from_ref(&link), &to, ConflictPolicy::Ask, &idle())
+        .expect("перенос");
+    let plan = UndoPlan::from_report("move", &report, false);
+    let undone = ops::undo(&plan, &idle()).expect("отмена");
+
+    assert_eq!(undone.restored, 1, "ссылка вернулась: {:?}", undone.failed);
+    assert!(from.join("link").symlink_metadata().is_ok(), "ссылка в a");
+    assert!(
+        to.join("link").symlink_metadata().is_err(),
+        "в b её больше нет"
+    );
 }

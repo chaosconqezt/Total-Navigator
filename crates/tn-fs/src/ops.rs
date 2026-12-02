@@ -1,15 +1,11 @@
 //! Операции, меняющие диск: копирование, перенос, удаление, создание, переименование.
 //!
-//! Порядок шагов и гарантии — `docs/FS-SAFETY.md`. Коротко о том, что здесь
-//! важно и что легко потерять при правке:
-//!
-//! - копия публикуется только целиком: `.tn-part-*` → `sync_all` → `rename`;
-//! - существующее назначение не затирается молча: сначала резерв, потом подмена;
-//! - перенос — это `rename`, копия начинается только на `EXDEV`, и источник
-//!   снимается лишь после того, как копия сброшена и снова измерена;
-//! - элементы сверяются по идентичности (`dev+ino` на Unix, время рождения и
-//!   размер на остальных), а не только по имени;
-//! - отмена останавливает остаток, но не откатывает завершённое.
+//! Порядок шагов и гарантии — `docs/FS-SAFETY.md`. Что легко потерять при правке:
+//! копия публикуется только целиком (`.tn-part-*` → `sync_all` → `rename`); занятое
+//! назначение не затирается молча (сначала резерв, потом подмена); перенос — `rename`,
+//! копия только на `EXDEV`, источник снимается после того, как копия сброшена и снова
+//! измерена; элементы сверяются по идентичности (`dev+ino`, иначе время рождения и
+//! размер), а не только по имени; отмена останавливает остаток, но не откатывает сделанное.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -46,12 +42,9 @@ impl Control for CancelToken {
 }
 
 /// Куда операция докладывает о ходе: «пора остановиться» и «столько сделано».
-///
-/// Один объект на две нужды намеренно: и отмена, и прогресс нужны в одном и том же
-/// месте — внутри блока записи. Раздельные параметры пришлось бы протаскивать
-/// через все вызовы по отдельности, и рано или поздно кто-то забыл бы один из них.
-/// `CancelToken` — рабочая реализация; тесты подставляют свой счётчик, чтобы
-/// отмена пришлась ровно на N-й байт, а не «когда успеется».
+/// Один объект на две нужды намеренно: отмена и прогресс нужны в одном месте — внутри блока записи;
+/// раздельные параметры пришлось бы протаскивать через все вызовы, и один рано или поздно забыли бы.
+/// `CancelToken` — рабочая реализация, тесты подставляют счётчик, чтобы отмена пришлась ровно на N-й байт.
 pub trait Control: Send + Sync {
     fn is_cancelled(&self) -> bool;
 
@@ -295,10 +288,8 @@ fn run_copy(
 }
 
 /// Отказ, если хоть один элемент держит другая программа.
-///
-/// Проверка идёт **до** операции: FS-SAFETY §6 требует «не выполняется», а не
-/// «сделали половину и остановились». На Unix проверка всегда молчит — там
-/// занятость не видна (см. `tn_fs::busy`).
+/// Проверка идёт **до** операции: `FS-SAFETY.md` §6 требует «не выполняется», а не «сделали
+/// половину и остановились». На Unix она всегда молчит — занятость там не видна (`tn_fs::busy`).
 pub fn refuse_busy(paths: &[PathBuf]) -> Result<(), FsError> {
     for path in paths {
         if let Some(note) = crate::busy::busy_note(path) {
@@ -371,10 +362,9 @@ fn one_entry(
         candidate
     };
 
-    // `canonicalize` на Windows возвращает `\\?\C:\...`; без него сравнение не
-    // видит, что копия идёт внутрь себя, и обход уходит в рекурсию до
-    // переполнения стека. Цель может ещё не существовать — тогда канонизируем
-    // её родителя (каталог назначения уже проверен).
+    // `canonicalize` на Windows возвращает `\\?\C:\...`; без него сравнение не видит, что копия
+    // идёт внутрь себя, и обход уходит в рекурсию. Цель может ещё не существовать — тогда
+    // канонизируем её родителя (каталог назначения уже проверен).
     let source_root = std::fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
     if source.is_dir() && canonical_target(&target).starts_with(&source_root) {
         return Err(FsError::Io {
@@ -385,8 +375,8 @@ fn one_entry(
 
     // 3–5. Перенос внутри тома — это rename, копия только на EXDEV.
     if moving && !target.exists() {
-        match std::fs::rename(source, &target) {
-            Ok(()) => {
+        match rename_without_overwrite(source, &target, shot.is_dir)? {
+            RenameAttempt::Renamed => {
                 if shot.is_dir {
                     out.dirs += 1;
                 } else {
@@ -396,8 +386,28 @@ fn one_entry(
                 out.moved.push((source.to_path_buf(), target));
                 return Ok(out);
             }
-            Err(error) if is_cross_device(&error) => {}
-            Err(error) => return Err(FsError::from_io(&error, source)),
+            // Имя заняли, пока мы сверяли: перезапись по умолчанию запрещена
+            // (I17), поэтому решает не наша скорость, а выбор человека.
+            RenameAttempt::Occupied => match policy {
+                ConflictPolicy::Ask => {
+                    out.pending = Some(PendingConflict {
+                        source: source.to_path_buf(),
+                        destination: target,
+                        both_dirs: shot.is_dir,
+                    });
+                    return Ok(out);
+                }
+                ConflictPolicy::Skip => {
+                    out.skipped.push(source.to_path_buf());
+                    return Ok(out);
+                }
+                // «Заменить» и «объединить» — сознательное решение: копия ниже
+                // сама разберётся с существующим именем так же, как разбиралась
+                // бы, если бы имя было занято с самого начала.
+                ConflictPolicy::Overwrite | ConflictPolicy::Merge | ConflictPolicy::KeepBoth => {}
+            },
+            // Другой том или файловая система без жёстких ссылок: копируем.
+            RenameAttempt::NeedsCopy => {}
         }
     }
 
@@ -508,6 +518,55 @@ fn same_size(shot: &Snapshot, target: &Path) -> bool {
     }
 }
 
+/// Чем кончился быстрый путь переноса внутри тома.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RenameAttempt {
+    /// Перенесли.
+    Renamed,
+    /// Имя назначения занято: перезаписывать нельзя.
+    Occupied,
+    /// Быстрый путь не годится (другой том, нет поддержки ссылок) — копировать.
+    NeedsCopy,
+}
+
+/// Перенос внутри тома без перезаписи.
+///
+/// `std::fs::rename` заменяет существующее имя **молча** — ровно то, что запрещает I17
+/// («не перезаписать пришедшее конкурентно»). Поэтому имя занимается атомарно: файл —
+/// через `hard_link` (он падает, если имя занято), и только потом источник снимается;
+/// та же гарантия, что у публикации копии (`copy_file`). Каталог жёсткой ссылкой не
+/// занять (`RENAME_NOREPLACE` в `std` нет, `libc` проект не тянет) — для него остаётся
+/// сверка до `rename`: окно уже, но не закрыто, и это записано здесь, чтобы никто не
+/// считал его закрытым. Файловая система без жёстких ссылок (FAT, часть сетевых)
+/// отвечает не `AlreadyExists`, а `EPERM`/`ENOTSUP` — тогда честно копируем, а не
+/// подменяем имя: «работает, но иногда перезаписывает» хуже отказа.
+fn rename_without_overwrite(
+    source: &Path,
+    target: &Path,
+    is_dir: bool,
+) -> Result<RenameAttempt, FsError> {
+    if is_dir {
+        if std::fs::symlink_metadata(target).is_ok() {
+            return Ok(RenameAttempt::Occupied);
+        }
+        return match std::fs::rename(source, target) {
+            Ok(()) => Ok(RenameAttempt::Renamed),
+            Err(error) if is_cross_device(&error) => Ok(RenameAttempt::NeedsCopy),
+            Err(error) => Err(FsError::from_io(&error, source)),
+        };
+    }
+    match std::fs::hard_link(source, target) {
+        Ok(()) => {
+            std::fs::remove_file(source).map_err(|error| FsError::from_io(&error, source))?;
+            Ok(RenameAttempt::Renamed)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Ok(RenameAttempt::Occupied)
+        }
+        Err(_) => Ok(RenameAttempt::NeedsCopy),
+    }
+}
+
 fn is_cross_device(error: &std::io::Error) -> bool {
     error.raw_os_error() == Some(18) // EXDEV
         || error.kind() == std::io::ErrorKind::CrossesDevices
@@ -528,9 +587,14 @@ fn copy_tree(
     let shot = snapshot(source)?;
 
     if shot.is_symlink {
-        // Внутрь ссылки не идём: копируем саму ссылку (`FS-SAFETY.md` §7).
+        // Внутрь ссылки не идём: копируем саму ссылку (`FS-SAFETY.md` §7). Прежде здесь стоял
+        // `unreachable!`, а паника — потерянная операция (I26): инвариант может нарушить чужой диск
+        // (ссылка, исчезнувшая между `snapshot` и разбором), и честный ответ лучше падения.
         let FileId::Symlink { target: link } = shot.id else {
-            unreachable!("символическая ссылка обязана иметь цель");
+            return Err(FsError::Io {
+                path: Some(source.to_path_buf()),
+                message: "ссылка без цели: не удалось прочитать, куда она ведёт".to_string(),
+            });
         };
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent).map_err(|error| FsError::from_io(&error, parent))?;
@@ -550,10 +614,6 @@ fn copy_tree(
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
             Err(e) => return Err(FsError::from_io(&e, target)),
         };
-        if created {
-            let permissions = std::fs::metadata(source).map_err(|e| FsError::from_io(&e, source))?.permissions();
-            std::fs::set_permissions(target, permissions).map_err(|e| FsError::from_io(&e, target))?;
-        }
         report.dirs += 1;
         let reader = std::fs::read_dir(source).map_err(|error| FsError::from_io(&error, source))?;
         for child in reader {
@@ -561,6 +621,16 @@ fn copy_tree(
             if !copy_tree(&child.path(), &target.join(child.file_name()), control, report, allow_overwrite)? {
                 return Ok(false);
             }
+        }
+        // Права каталога — **после** детей, а не до них: у каталога, доступного только на чтение
+        // (0555 — диск, чужой архив), копия получила бы права источника сразу и не дала бы записать
+        // в себя ни одного ребёнка. У существующего каталога права не трогаем: там лежит и чужое.
+        if created {
+            let permissions = std::fs::metadata(source)
+                .map_err(|e| FsError::from_io(&e, source))?
+                .permissions();
+            std::fs::set_permissions(target, permissions)
+                .map_err(|e| FsError::from_io(&e, target))?;
         }
         return Ok(true);
     }
@@ -574,11 +644,8 @@ fn copy_tree(
     Ok(true)
 }
 
-/// Копия файла: `.tn-part-*` → `sync_all` → публикация через rename.
-///
-/// Отмена посреди записи оставляет временное имя на месте и **называет** его в
-/// отчёте (`parts_left`): недописанный файл виден человеку, и решает он, а не
-/// двигатель (`FS-SAFETY.md` §1.5).
+/// Копия файла: `.tn-part-*` → `sync_all` → публикация через rename. Отмена посреди записи
+/// оставляет временное имя на месте и **называет** его в отчёте (`parts_left`, `FS-SAFETY.md` §1.5).
 fn copy_file(
     source: &Path,
     target: &Path,
@@ -613,11 +680,9 @@ fn copy_file(
     Ok(true)
 }
 
-/// Запись источника во временное имя.
-///
-/// `cancelled` — проверка отмены перед каждым блоком. Она вынесена параметром,
-/// чтобы её можно было вызвать детерминированно в тесте: гонка «поток отменил
-/// ровно посередине» иначе делала бы тест плавающим.
+/// Запись источника во временное имя. `cancelled` — проверка отмены перед каждым блоком, вынесена
+/// параметром, чтобы звать её детерминированно: иначе гонка «отменил ровно посередине» делала бы
+/// тест плавающим.
 fn write_part(
     source: &Path,
     part: PathBuf,
@@ -740,10 +805,32 @@ fn part_path(parent: &Path) -> PathBuf {
     }
 }
 
-/// Свободное имя по правилам «оставить оба»: `report (2).txt`.
+/// Что сказал диск про имя: свободно, занято или не влезает в предел платформы.
+enum Slot {
+    Free,
+    Busy,
+    /// `ENAMETOOLONG`: имя длиннее, чем файловая система принимает.
+    TooLong,
+}
+
+/// Спросить диск про конкретное имя. Отличать «нет такого» от прочих отказов обязательно:
+/// `symlink_metadata(..).is_err()` читал как «имя свободно» **любую** ошибку. На пределе длины (255 байт)
+/// это давало имя, которое нельзя создать, и «оставить оба» падало `file-name-too-long`; нет прав на
+/// каталог — тоже не «свободно».
+fn probe(path: &Path) -> Result<Slot, FsError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(Slot::Busy),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Slot::Free),
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidFilename => Ok(Slot::TooLong),
+        Err(error) => Err(FsError::from_io(&error, path)),
+    }
+}
+
+/// Свободное имя по правилам «оставить оба»: `report (2).txt`. Если к имени нечего добавить,
+/// стебель укорачивается: имя обязано быть таким, чтобы его можно было создать.
 pub fn unique_path(dir: &Path, name: &std::ffi::OsStr) -> Result<PathBuf, FsError> {
     let candidate = dir.join(name);
-    if std::fs::symlink_metadata(&candidate).is_err() {
+    if let Slot::Free = probe(&candidate)? {
         return Ok(candidate);
     }
     let name = name.to_string_lossy();
@@ -753,13 +840,27 @@ pub fn unique_path(dir: &Path, name: &std::ffi::OsStr) -> Result<PathBuf, FsErro
         }
         _ => (name.into_owned(), None),
     };
+    let build = |stem: &str, suffix: u32| match &extension {
+        Some(extension) => dir.join(format!("{stem} ({suffix}).{extension}")),
+        None => dir.join(format!("{stem} ({suffix})")),
+    };
     for suffix in 2..10_000u32 {
-        let candidate = match &extension {
-            Some(extension) => dir.join(format!("{stem} ({suffix}).{extension}")),
-            None => dir.join(format!("{stem} ({suffix})")),
-        };
-        if std::fs::symlink_metadata(&candidate).is_err() {
-            return Ok(candidate);
+        // Стебель укорачивается только под этот суффикс: « (2).txt» длиннее
+        // исходного имени, и без запаса имя не создалось бы.
+        let mut stem = stem.clone();
+        loop {
+            match probe(&build(&stem, suffix))? {
+                Slot::Free => return Ok(build(&stem, suffix)),
+                Slot::Busy => break,
+                Slot::TooLong => {
+                    if stem.pop().is_none() {
+                        break;
+                    }
+                }
+            }
+        }
+        if stem.is_empty() {
+            break;
         }
     }
     Err(FsError::Io {
@@ -870,10 +971,8 @@ pub fn create_file_with(dir: &Path, name: &str, rules: NameRules) -> Result<Path
 }
 
 /// Переименование в пределах одного каталога.
-///
-/// Отдельный случай — смена только регистра (`README` → `readme`): на
-/// регистронезависимой ФС это одна и та же запись, поэтому rename идёт через
-/// промежуточное имя, иначе система ответит «уже существует».
+/// Отдельный случай — смена только регистра (`README` → `readme`): на регистронезависимой ФС это
+/// одна и та же запись, поэтому rename идёт через промежуточное имя, иначе «уже существует».
 pub fn rename_in_place(path: &Path, new_name: &str) -> Result<PathBuf, FsError> {
     names::check_name(new_name).map_err(|problem| FsError::BadName {
         name: new_name.to_string(),
@@ -914,10 +1013,8 @@ pub fn rename_in_place(path: &Path, new_name: &str) -> Result<PathBuf, FsError> 
 }
 
 /// Сколько файлов и байт предстоит перенести: оценка объёма для прогресса.
-///
-/// Считается до старта и в том же потоке, что и операция: очередь не имеет права
-/// обходить дерево в потоке интерфейса (I24). Символические ссылки не разворачиваются —
-/// мы копируем ссылку, а не то, на что она указывает.
+/// Считается до старта и в том же потоке, что операция: обходить дерево в потоке интерфейса
+/// нельзя (I24). Символические ссылки не разворачиваются — копируем ссылку, а не её цель.
 pub fn measure(paths: &[PathBuf]) -> (usize, u64) {
     fn walk(path: &Path, files: &mut usize, bytes: &mut u64) {
         let Ok(metadata) = std::fs::symlink_metadata(path) else {
@@ -1153,11 +1250,8 @@ mod tests {
 
 // ------------------------------------------------------------------ отмена
 
-/// Что нужно, чтобы вернуть операцию назад.
-///
-/// Собирается **из отчёта**, а не из намерения: отчёт — это запись о том, что
-/// операция действительно сделала. Поэтому отменить можно ровно то, что было
-/// сделано, и ровно в тех местах, где это произошло.
+/// Что нужно, чтобы вернуть операцию назад. Собирается **из отчёта**, а не из намерения: отчёт —
+/// запись о том, что операция действительно сделала, поэтому отменить можно ровно сделанное.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UndoPlan {
     /// Имя операции, чтобы человек видел, что отменяет (`copy`, `move`, `delete`).
@@ -1311,14 +1405,15 @@ impl UndoReport {
     }
 }
 
-/// Отменяет операцию: возвращает перенесённое, убирает созданное, достаёт из
-/// корзины удалённое. Порядок важен — сначала возврат (`moved`), потом удаление
-/// созданного: иначе можно снести каталог, в который уже что-то вернули.
-///
-/// Что вернуть нельзя (окончательное удаление, «объединить», перезапись) — не
-/// выдумка и не ошибка отмены: это названные причины, и они попадают в `failed`.
+/// Отменяет операцию: возвращает перенесённое, убирает созданное, достаёт из корзины удалённое.
+/// Порядок важен — сначала возврат (`moved`), потом удаление созданного: иначе можно снести каталог, в
+/// который уже что-то вернули. Что вернуть нельзя (окончательное удаление, «объединить», перезапись) —
+/// названные причины в `failed`, а не выдумка и не ошибка отмены.
 pub fn undo(plan: &UndoPlan, control: &dyn Control) -> Result<UndoReport, FsError> {
     let mut report = UndoReport::default();
+    // `Path::exists` идёт **по ссылке**: у битой символической ссылки он отвечает «нет», хотя запись
+    // на диске есть. Спрашиваем про саму запись — иначе отмена переноса оставляла бы её навсегда.
+    let present = |path: &Path| std::fs::symlink_metadata(path).is_ok();
 
     for (from, to) in plan.moved.iter().rev() {
         if control.is_cancelled() {
@@ -1329,11 +1424,11 @@ pub fn undo(plan: &UndoPlan, control: &dyn Control) -> Result<UndoReport, FsErro
             report.failed.push((to.clone(), "output changed or уже нет; not touched".to_string()));
             continue;
         }
-        if !to.exists() {
+        if !present(to) {
             report.failed.push((to.clone(), "уже нет на новом месте".to_string()));
             continue;
         }
-        if from.exists() {
+        if present(from) {
             report.failed.push((from.clone(), "исходное место занято".to_string()));
             continue;
         }

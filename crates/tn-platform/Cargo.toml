@@ -15,6 +15,13 @@ tn-core = { path = "../tn-core", optional = true }
 # и обычный прогон (`cargo test` в корне) остаётся без графических зависимостей.
 arboard = { version = "3", optional = true }
 
+# Свободное место тома (`src/disk.rs`): на unix это `statvfs`, и объявлять
+# структуру `statvfs` руками по платформам — ровно та работа, которую `libc`
+# уже сделал. На Windows своей зависимости не нужно: там один вызов `kernel32`,
+# объявленный в самом модуле. Крейт уже есть в `Cargo.lock` (тянется буфером).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [features]
 # `system` включает системный буфер. Окно (`tn-app`) включает его вместе с `gui`.
 system = ["dep:arboard", "dep:tn-core"]

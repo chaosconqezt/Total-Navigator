@@ -1,11 +1,9 @@
 //! Чтение каталога: плоский список без сортировки — порядок задаёт панель.
-//!
-//! Каталог читается **партиями**. Панель на 50 000 файлов не должна быть пустой,
-//! пока не прочитан последний: первая партия отдаётся сразу, остальные — по мере
-//! обхода, и панель дополняется на ходу. Кому нужен весь список сразу (протокол,
-//! `screen`), тот ждёт последнюю партию.
+//! Каталог читается **партиями**: панель на 50 000 файлов не должна быть пустой, пока не прочитан
+//! последний — первая партия отдаётся сразу, остальные по мере обхода, и панель дополняется на
+//! ходу. Кому нужен весь список сразу (протокол, `screen`), тот ждёт последнюю партию.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tn_core::entry::{EntryKind, FileEntry};
 
@@ -30,11 +28,9 @@ pub fn scan_dir(path: &Path) -> Result<Vec<FileEntry>, FsError> {
 }
 
 /// Читает каталог партиями: `emit(партия, последняя)`.
-///
-/// `emit` возвращает `false`, если партию принимать больше некуда (панель ушла,
-/// окно закрылось) — тогда обход прекращается на середине и работа не тратится
-/// зря. Последняя партия приходит всегда, даже пустая: по ней потребитель узнаёт,
-/// что чтение закончилось.
+/// `emit` возвращает `false`, если партию принимать больше некуда (панель ушла, окно закрылось) —
+/// тогда обход прекращается на середине и работа не тратится зря. Последняя партия приходит
+/// всегда, даже пустая: по ней потребитель узнаёт, что чтение закончилось.
 pub fn scan_dir_batched<F>(path: &Path, mut emit: F) -> Result<(), FsError>
 where
     F: FnMut(Vec<FileEntry>, bool) -> bool,
@@ -81,35 +77,73 @@ fn entry_of(item: &std::fs::DirEntry) -> Option<FileEntry> {
     ))
 }
 
-/// Предел вложенности обхода ветки: глубже — пропуск, а не тишина.
+/// Предел вложенности обхода ветки: глубже — пропуск, но **сказанный** вслух:
+/// каталог попадает в `BranchScan::failed`, а не исчезает из списка молча.
 pub const MAX_BRANCH_DEPTH: usize = 32;
 
-/// Ветка: все файлы вложенных каталогов плоским списком (перенос из первой
-/// версии, `fm-fs/src/scanner.rs::scan_branch`).
+/// Что прочиталось при обходе ветки и что нет.
+/// Список неполон ровно тогда, когда `failed` не пуст, и человек вправе это знать: молча выпавший
+/// каталог — это «файлов нет», хотя они есть. Так же устроен поиск (`SearchReport::failed`), а TC
+/// рисует псевдо-строку `<Read error!>`, Far показывает ошибку.
+#[derive(Clone, Debug, Default)]
+pub struct BranchScan {
+    /// Файлы вложенных каталогов, подпись — путь от корня (`sub/dir/file.txt`).
+    pub entries: Vec<FileEntry>,
+    /// Каталоги, которые не удалось прочитать: путь от корня и причина.
+    pub failed: Vec<(PathBuf, String)>,
+}
+
+impl BranchScan {
+    /// Всё ли прочитано: пустой `failed` — да.
+    pub fn is_complete(&self) -> bool {
+        self.failed.is_empty()
+    }
+}
+
+/// Ветка: все файлы вложенных каталогов плоским списком.
 ///
-/// В имени стоит путь от корня (`sub/dir/file.txt`) — панель показывает его как
-/// имя, поэтому строка сама говорит, откуда файл. Разделитель — `/` на любой
-/// платформе: это подпись, а не путь, и она не должна меняться между ОС. Каталоги
-/// в список не попадают: это контейнеры, а не элементы. Ссылки на каталоги не
-/// раскрываются — иначе обход зациклился бы на `a -> ..`.
-pub fn scan_branch(path: &Path) -> Result<Vec<FileEntry>, FsError> {
+/// В имени стоит путь от корня (`sub/dir/file.txt`) — панель показывает его как имя,
+/// поэтому строка сама говорит, откуда файл. Разделитель — `/` на любой платформе: это
+/// подпись, а не путь. Каталоги в список не попадают (контейнеры, а не элементы),
+/// ссылки на каталоги не раскрываются — иначе обход зациклился бы на `a -> ..`.
+/// Корень, который не читается, — `Err`; некорректный вложенный каталог ошибкой не
+/// считается: он попадает в `BranchScan::failed`, а остальное дерево остаётся видно.
+pub fn scan_branch(path: &Path) -> Result<BranchScan, FsError> {
     if !path.is_dir() {
         return Err(FsError::from_io(
             &std::io::Error::new(std::io::ErrorKind::NotADirectory, "not a directory"),
             path,
         ));
     }
-    let mut entries = Vec::new();
-    walk_branch(path, Path::new(""), 0, &mut entries);
-    Ok(entries)
+    let mut scan = BranchScan::default();
+    walk_branch(path, Path::new(""), 0, &mut scan, true)?;
+    Ok(scan)
 }
 
-fn walk_branch(root: &Path, relative: &Path, depth: usize, out: &mut Vec<FileEntry>) {
+/// Обход ветки. `is_root` — отказ чтения корня уходит наверх ошибкой, отказ
+/// вложенного каталога записывается в `failed` и обход идёт дальше.
+fn walk_branch(
+    root: &Path,
+    relative: &Path,
+    depth: usize,
+    out: &mut BranchScan,
+    is_root: bool,
+) -> Result<(), FsError> {
     if depth > MAX_BRANCH_DEPTH {
-        return;
+        out.failed.push((
+            branch_path(relative),
+            format!("глубже {MAX_BRANCH_DEPTH} уровней"),
+        ));
+        return Ok(());
     }
-    let Ok(read) = std::fs::read_dir(root) else {
-        return;
+    let read = match std::fs::read_dir(root) {
+        Ok(read) => read,
+        Err(error) if is_root => return Err(FsError::from_io(&error, root)),
+        Err(error) => {
+            out.failed
+                .push((branch_path(relative), FsError::from_io(&error, root).to_string()));
+            return Ok(());
+        }
     };
     for item in read.flatten() {
         let Some(entry) = entry_of(&item) else {
@@ -121,17 +155,27 @@ fn walk_branch(root: &Path, relative: &Path, depth: usize, out: &mut Vec<FileEnt
             // Ссылка на каталог — не контейнер для обхода: она может вести наружу
             // и обратно. Так же решено в первой версии.
             if item.file_type().is_ok_and(|kind| kind.is_dir()) {
-                walk_branch(&item.path(), &child, depth + 1, out);
+                walk_branch(&item.path(), &child, depth + 1, out, false)?;
             }
             continue;
         }
-        out.push(FileEntry::with_display_name(
+        out.entries.push(FileEntry::with_display_name(
             item.path(),
             branch_name(&child),
             entry.kind(),
             entry.size(),
             entry.modified(),
         ));
+    }
+    Ok(())
+}
+
+/// Подпись непрочитанного каталога: путь от корня, корень — точкой.
+fn branch_path(relative: &Path) -> PathBuf {
+    if relative.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        relative.to_path_buf()
     }
 }
 

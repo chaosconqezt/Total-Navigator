@@ -1,11 +1,8 @@
-//! Сортировка по доктрине (`docs/ARCHITECTURE.md` §4a).
-//!
-//! Правила, которые легко потерять и трудно восстановить:
-//! - «папки первыми» — группировка по виду строки, а не поле сортировки;
-//! - «без сортировки» — порядок обнаружения каталога, сравнение не участвует;
-//! - расширение — по последнему суффиксу, точечные файлы расширения не имеют;
-//! - отсутствующие значения (времена) уходят в конец при любом направлении;
-//! - натуральный порядок сравнивает числовые куски по величине.
+//! Сортировка по доктрине (`docs/ARCHITECTURE.md` §4a): правила, которые легко
+//! потерять — «папки первыми» есть группировка по виду строки, а не поле сортировки;
+//! «без сортировки» — порядок обнаружения каталога; расширение — по последнему
+//! суффиксу (точечные файлы расширения не имеют); отсутствующие времена уходят в
+//! конец при любом направлении; натуральный порядок сравнивает числовые куски по величине.
 
 use std::cmp::Ordering;
 
@@ -250,6 +247,17 @@ mod tests {
 
     fn entry(name: &str, size: u64) -> FileEntry {
         FileEntry::new(PathBuf::from(name), EntryKind::File, size, None, None)
+    }
+
+    #[test]
+    fn alphabetic_order_ignores_case_and_keeps_the_alphabet() {
+        let spec = SortSpec { name_order: NameOrder::Alphabetic, ..SortSpec::default() };
+        assert_eq!(cmp_text("Бета", "альфа", &spec), Ordering::Greater, "регистр не мешает");
+        assert_eq!(cmp_text("alpha", "Beta", &spec), Ordering::Less);
+        assert_eq!(cmp_text("имя", "имя", &spec), Ordering::Equal);
+        assert_eq!(cmp_text("Ёлка", "ёлка", &spec), Ordering::Equal, "ё и Ё — одно имя");
+        let strict = SortSpec { case_sensitive: true, ..spec };
+        assert_eq!(cmp_text("Бета", "альфа", &strict), Ordering::Less, "с регистром — по кодам");
     }
 
     #[test]

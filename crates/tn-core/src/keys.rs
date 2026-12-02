@@ -1,15 +1,13 @@
-//! Клавиши: разбор, подпись и совпадение с учётом раскладок.
+//! Клавиши: разбор, подпись и совпадение с учётом раскладок (`KEYS.md` §1, I19).
 //!
-//! Три роли модуля (`docs/KEYS.md` §1, инвариант I19):
-//! 1. **разбор** строки конфига (`ctrl-shift-f1`, `num+`) в `Chord`;
-//! 2. **подпись** для меню, тултипа и палитры — единственная во всём приложении;
-//! 3. **совпадение**: какой `Chord` соответствует нажатию в активной раскладке.
+//! Три роли: разбор строки конфига (`ctrl-shift-f1`, `num+`) в `Chord`; подпись для
+//! меню, тултипа и палитры — единственная во всём приложении; совпадение — какой
+//! `Chord` соответствует нажатию в активной раскладке.
 //!
-//! Правило совпадения: буквы — по метке клавиши; нелатинская раскладка откатывается
-//! к латинскому символу той же физической клавиши (с русской раскладкой `с` — это
-//! `Ctrl+C`); цифры верхнего ряда — по позиции; клавиши цифрового блока равны
-//! основным; `Caps Lock` и `Num Lock` на привязку не влияют; мёртвые клавиши не
-//! совпадают ни с чем (сюда они не доходят — символ не печатается).
+//! Совпадение: буквы — по метке клавиши, нелатинская раскладка откатывается к
+//! латинскому символу той же физической клавиши (с русской `с` — это `Ctrl+C`); цифры
+//! верхнего ряда — по позиции; цифровой блок равен основным; `Caps`/`Num Lock` не
+//! влияют; мёртвые клавиши не совпадают ни с чем (сюда они не доходят).
 
 use std::collections::HashMap;
 
@@ -376,12 +374,9 @@ impl KeyMap {
     }
 
     /// Привязать клавишу к команде (`KEYS.md` §8, экран настроек клавиш).
-    ///
-    /// Прежние привязки команды снимаются целиком, новая встаёт на место первой:
-    /// primary не размножается. Клавиша, занятая другой командой, у той
-    /// отбирается — иначе на одном нажатии висели бы две команды, и какая
-    /// сработает, решал бы порядок в `HashMap`. Отобранная команда названа в итоге,
-    /// чтобы экран мог сказать человеку, что он только что сломал.
+    /// Прежние привязки команды снимаются целиком, новая встаёт на место первой: primary не
+    /// размножается. Клавиша, занятая другой командой, у той отбирается — иначе на одном нажатии
+    /// висели бы две команды и решал бы порядок в `HashMap`. Отобранная команда названа в итоге.
     pub fn rebind(&mut self, command: Command, chord: Chord) -> Rebind {
         let slot = self
             .bindings
@@ -409,40 +404,43 @@ impl KeyMap {
         }
     }
 
-    /// Вернуть команде дефолтные привязки: пользовательские снимаются,
-    /// а если дефолтная клавиша успела уйти другой команде — забирается назад.
+    /// Вернуть команде дефолтные привязки: пользовательские снимаются, а дефолтная клавиша, ушедшая
+    /// другой команде, забирается назад. Ставятся **все** дефолтные клавиши разом, в порядке таблицы
+    /// (первая — primary): поштучно `rebind` снимал бы предыдущие, и от пары `enter` + `ctrl-pagedown`
+    /// остался бы только последний.
     pub fn reset(&mut self, command: Command) -> Vec<Rebind> {
-        self.bindings.retain(|(_, owner)| *owner != command);
-        self.map.retain(|_, owner| *owner != command);
         let defaults: Vec<Chord> = default_bindings()
             .into_iter()
             .filter(|(_, bound)| *bound == command)
             .map(|(chord, _)| chord)
             .collect();
+        // Кого сдвигаем — считаем до правки карты, иначе владельцы пропадут.
+        let displaced: Vec<Option<Command>> = defaults
+            .iter()
+            .map(|chord| {
+                self.map
+                    .get(chord)
+                    .copied()
+                    .filter(|owner| *owner != command)
+            })
+            .collect();
+        self.bindings
+            .retain(|(bound, owner)| *owner != command && !defaults.contains(bound));
+        self.map
+            .retain(|bound, owner| *owner != command && !defaults.contains(bound));
         defaults
             .into_iter()
-            .map(|chord| self.rebind_last(command, chord))
+            .zip(displaced)
+            .map(|(chord, displaced)| {
+                self.bindings.push((chord, command));
+                self.map.insert(chord, command);
+                Rebind {
+                    command,
+                    chord,
+                    displaced,
+                }
+            })
             .collect()
-    }
-
-    /// Внутренний вариант для `reset`: порядок дефолтов сохраняется как в таблице.
-    fn rebind_last(&mut self, command: Command, chord: Chord) -> Rebind {
-        let displaced = self
-            .map
-            .get(&chord)
-            .copied()
-            .filter(|owner| *owner != command);
-        self.bindings
-            .retain(|(bound, owner)| *owner != command && *bound != chord);
-        self.map
-            .retain(|bound, owner| *owner != command && *bound != chord);
-        self.bindings.push((chord, command));
-        self.map.insert(chord, command);
-        Rebind {
-            command,
-            chord,
-            displaced,
-        }
     }
 
     /// Совпадают ли привязки команды с дефолтными (порядок тоже важен: он задаёт primary).
@@ -579,6 +577,17 @@ pub fn default_bindings() -> Vec<(Chord, Command)> {
     bind("f8", Command::Delete);
     // В просмотре та же дверь, что у кнопки: переключатель разметки/исходника.
     bind("ctrl-shift-m", Command::ToggleViewerRaw);
+    // Текст в окнах `F3`/`F4`: поиск, замена, переход к строке и кегль. Клавиши
+    // одни на окно и на протокол — окно пересылает их модели, а не решает само
+    // (иначе мышь крупнее, а клавиша нет — то, из-за чего кегль расходился).
+    bind("ctrl-f", Command::FindText);
+    bind("ctrl-shift-f", Command::ReplaceText);
+    bind("ctrl-g", Command::GotoLine);
+    bind("ctrl-=", Command::ZoomIn);
+    bind("ctrl-shift-=", Command::ZoomIn);
+    bind("ctrl--", Command::ZoomOut);
+    bind("ctrl-0", Command::ZoomReset);
+    bind("alt-z", Command::ToggleWrap);
     bind("shift-delete", Command::DeletePermanent);
     bind("ctrl-c", Command::ClipboardCopy);
     bind("ctrl-x", Command::ClipboardCut);
@@ -779,5 +788,52 @@ mod tests {
         );
         assert!(map.is_default(Command::Copy));
         assert!(!map.is_default(Command::View));
+    }
+
+    #[test]
+    fn reset_brings_back_every_default_chord_not_only_the_last() {
+        // У `Activate` две дефолтные клавиши: `Enter` и `Ctrl+PgDn`. Поштучный сброс снимал привязки
+        // команды на каждой итерации и оставлял только последнюю — `Enter` переставал открывать каталог,
+        // а испорченный набор ещё и уезжал в файл настроек.
+        let mut map = KeyMap::default_map();
+        let f7 = Chord::parse("f7").unwrap();
+        map.rebind(Command::Activate, f7);
+        assert!(!map.is_default(Command::Activate));
+
+        map.reset(Command::Activate);
+        assert_eq!(
+            map.chords_for(Command::Activate),
+            vec![
+                Chord::parse("enter").unwrap(),
+                Chord::parse("ctrl-pagedown").unwrap()
+            ],
+            "обе дефолтные клавиши на месте, порядок — как в таблице"
+        );
+        assert!(map.is_default(Command::Activate), "команда снова дефолтная");
+        assert_eq!(
+            map.command_for(&Chord::parse("enter").unwrap()),
+            Some(Command::Activate)
+        );
+        assert_eq!(map.command_for(&f7), None, "занятая f7 освободилась");
+    }
+
+    #[test]
+    fn reset_takes_back_a_default_key_that_was_given_away() {
+        // `F2` отобрали у переименования: сброс возвращает и её, и `Shift+F6`.
+        let mut map = KeyMap::default_map();
+        let f2 = Chord::parse("f2").unwrap();
+        map.rebind(Command::View, f2);
+        assert_eq!(map.command_for(&f2), Some(Command::View));
+
+        map.reset(Command::Rename);
+        assert_eq!(
+            map.chords_for(Command::Rename),
+            vec![
+                Chord::parse("f2").unwrap(),
+                Chord::parse("shift-f6").unwrap()
+            ]
+        );
+        assert_eq!(map.command_for(&f2), Some(Command::Rename));
+        assert!(!map.is_default(Command::View), "у `View` клавиша отобрана");
     }
 }

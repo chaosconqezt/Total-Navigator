@@ -1,15 +1,8 @@
-//! Отдельные окна просмотра (`F3`) и правки (`F4`) — перенос первой версии.
-//!
-//! В первой версии (`Copirust/crates/fm-ui/src/views/viewer.rs` и
-//! `views/editor/mod.rs`) это были **свои окна**: своя шапка с названием файла,
-//! размером и кнопками, моноширинный текст, зум `Ctrl+=`/`Ctrl+-`/`Ctrl+0`,
-//! перенос строк `Alt+Z`, нижняя строка с позицией. Здесь то же самое, но данные
-//! берутся из нашей модели: содержимое и клавиши решает `tn-shell`, окно только
-//! рисует и пересылает нажатия.
-//!
-//! Почему отдельные окна, а не слои: слой внутри главного окна спорит за место с
-//! панелями и закрывает их; в TC `F3`/`F4` открывают окно, которое можно
-//! отодвинуть и смотреть рядом с панелями.
+//! Отдельные окна просмотра (`F3`) и правки (`F4`).
+//! В первой версии это были свои окна со своей шапкой, моноширинным текстом, зумом
+//! `Ctrl+=`/`Ctrl+-`/`Ctrl+0`, переносом `Alt+Z` и футером с позицией. Здесь то же, но данные из
+//! модели: содержимое и клавиши решает `tn-shell`. Окна, а не слои: слой спорит за место с панелями
+//! и закрывает их, а окно можно отодвинуть и смотреть рядом, как в TC.
 
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::text::TextView;
@@ -21,9 +14,97 @@ use gpui_kit::{
 };
 
 use crate::gui::{NavigatorRoot, Palette, ansi_color, class_color, fade, hex_color, wheel_rows};
-use crate::input::{Press, chord_text};
+use crate::input::{Press, chord_text, typed_char};
 use crate::roles::DIM_OPACITY;
 use tn_core::command::Command;
+
+/// Размер файла для футера: `512 Б`, `12,4 Кб`, `2,4 Мб` — коротко, как в панели. Своя копия, а не
+/// `tn_fs::quick::size_text`: та живёт внутри быстрого просмотра, и тянуть её через крейты незачем.
+fn size_text(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    let value = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} Б")
+    } else if value < KIB * KIB {
+        format!("{:.0} Кб", value / KIB)
+    } else if value < KIB * KIB * KIB {
+        format!("{:.1} Мб", value / (KIB * KIB))
+    } else {
+        format!("{:.1} Гб", value / (KIB * KIB * KIB))
+    }
+}
+
+/// Сдвиг по горизонтали: начало строки срезается, когда перенос выключен. Знаки, а не байты: в UTF-8
+/// сдвиг по байтам разрезал бы букву — окно показывало бы мусор вместо кириллицы.
+fn shifted(text: &str, offset: usize, wrap: bool) -> String {
+    if wrap || offset == 0 {
+        return text.to_string();
+    }
+    text.chars().skip(offset).collect()
+}
+
+/// Строка поиска в окне просмотра: запрос, счётчик совпадений и подсказка. Своя полоса, а не диалог
+/// главного окна: диалог живёт в главном окне, и при открытом `F3` его пришлось бы искать за спиной.
+fn search_bar(
+    palette: Palette,
+    query: &str,
+    matches: usize,
+    current: Option<usize>,
+) -> gpui_kit::Div {
+    let counter = if query.trim().is_empty() {
+        "введите запрос".to_string()
+    } else if matches == 0 {
+        "ничего не найдено".to_string()
+    } else {
+        format!("{} из {}", current.map(|n| n + 1).unwrap_or(1), matches)
+    };
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .h(px(BAR_HEIGHT))
+        .flex_none()
+        .px_2()
+        .bg(palette.panel)
+        .border_b_1()
+        .border_color(palette.border)
+        // Кегль полосы — общий кегль окна (`CHROME_SIZE`), не свой: правило
+        // «один кегль» проверяет `tn-ui/tests/ui_rules.rs`.
+        .text_size(px(CHROME_SIZE))
+        .child(
+            div()
+                .flex_none()
+                .text_color(palette.text_muted)
+                .child("поиск:"),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_color(palette.text)
+                // Каретка — плашкой после запроса: так видно, что поле живое.
+                .child(format!("{query}▏")),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_color(if matches == 0 && !query.trim().is_empty() {
+                    palette.mark
+                } else {
+                    palette.text_muted
+                })
+                .child(counter),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_color(palette.text_muted)
+                .child("Enter — искать · F3 / Shift+F3 — по совпадениям · Esc — закрыть"),
+        )
+}
 
 /// Строка файла с ANSI-цветами: куски идут в один flex-ряд, поэтому цвета
 /// остаются на одной строке, а не встают столбиком. Длинный кусок переносится
@@ -102,18 +183,22 @@ const SCROLLBAR_WIDTH: f32 = 10.0;
 const MONO_ADVANCE: f32 = 0.6;
 /// Ховер кнопки шапки: слабее строки списка, чтобы не спорить с текстом.
 const CHROME_HOVER: f32 = 0.08;
-/// Шаги зума — как в первой версии (`theme::EDITOR_ZOOM_STEPS`).
-const ZOOM_STEPS: [u16; 5] = [90, 100, 110, 125, 150];
-/// Зум по умолчанию.
-const ZOOM_DEFAULT: u16 = 100;
+/// Пределы кегля: те же, что у таблицы шагов в модели (`tn-shell`,
+/// `TEXT_ZOOM_STEPS`). Окно их не выбирает — оно только не рисует за ними,
+/// если число пришло откуда-то ещё.
+const ZOOM_MIN: u16 = 50;
+const ZOOM_MAX: u16 = 200;
 
-/// Зум текста — состояние окна, а не файла. Одна арифметика на `F3` и `F4`:
-/// шаги, границы и множитель не должны разъезжаться между окнами.
+/// Кегль текста, каким его видит окно: процент из модели и множитель. Число живёт в `tn-shell`
+/// (`state` показывает его протоколу, I16), окно только переводит его в пиксели; шаги и границы —
+/// там же: разъехавшийся кегль `F3`/`F4` был ровно тем, что чинилось.
 #[derive(Clone, Copy)]
 struct Zoom(u16);
 
 impl Zoom {
-    const DEFAULT: Self = Self(ZOOM_DEFAULT);
+    fn new(percent: u16) -> Self {
+        Self(percent.clamp(ZOOM_MIN, ZOOM_MAX))
+    }
 
     fn percent(self) -> u16 {
         self.0
@@ -121,20 +206,6 @@ impl Zoom {
 
     fn scale(self) -> f32 {
         f32::from(self.0) / 100.0
-    }
-
-    /// Следующий шаг вверх (`1`) или вниз (`-1`); за границей стоит на месте.
-    fn step(&mut self, delta: isize) {
-        let index = ZOOM_STEPS
-            .iter()
-            .position(|step| *step == self.0)
-            .unwrap_or(1) as isize;
-        let next = (index + delta).clamp(0, ZOOM_STEPS.len() as isize - 1) as usize;
-        self.0 = ZOOM_STEPS[next];
-    }
-
-    fn reset(&mut self) {
-        self.0 = ZOOM_DEFAULT;
     }
 }
 
@@ -211,7 +282,6 @@ fn chrome_muted(palette: Palette, text: impl Into<SharedString>) -> gpui_kit::Di
 fn chrome_toggle(palette: Palette, text: &str, active: bool) -> gpui_kit::Div {
     div()
         .flex_none()
-        .cursor_pointer()
         .px_2()
         .text_color(if active {
             palette.folder
@@ -227,18 +297,9 @@ fn chrome_toggle(palette: Palette, text: &str, active: bool) -> gpui_kit::Div {
 fn chrome_action(palette: Palette, text: &str) -> gpui_kit::Div {
     div()
         .flex_none()
-        .cursor_pointer()
         .px_2()
         .hover(move |this| this.bg(fade(palette.text, CHROME_HOVER)))
         .child(text.to_string())
-}
-
-/// Бейдж кегля: `125 %`.
-fn zoom_badge(palette: Palette, zoom: Zoom) -> gpui_kit::Div {
-    div()
-        .flex_none()
-        .text_color(palette.text_muted)
-        .child(format!("{} %", zoom.percent()))
 }
 
 /// Баннер «файл изменён снаружи»: текст и три выхода добавляет окно.
@@ -276,30 +337,88 @@ fn status_bar(palette: Palette) -> gpui_kit::Div {
         .text_color(fade(palette.text_muted, DIM_OPACITY))
 }
 
-/// Строка текста с кареткой: знак под кареткой (или пробел в конце строки)
-/// рисуется плашкой. Вставленный в текст `▏` сдвигал бы всю строку на символ,
-/// а плашка двигает только фон.
-fn editor_line_text(palette: Palette, text: &str, caret: Option<usize>) -> gpui_kit::Div {
-    let Some(index) = caret else {
+/// Две полосы меню под заголовком окна: разделы и пункты открытого раздела.
+/// Кнопки собирает окно (им нужны слушатели), здесь только раскладка: две полосы в столбик, с
+/// рамкой снизу, как у шапки — так меню правки и меню просмотра выглядят одинаково.
+fn window_menu(bar: Vec<gpui_kit::Div>, items: Vec<gpui_kit::Div>) -> gpui_kit::Div {
+    div()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .h(px(BAR_HEIGHT * 0.8))
+                .px_2()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .children(bar),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .h(px(BAR_HEIGHT))
+                .px_2()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .children(items),
+        )
+        .border_b_1()
+}
+
+/// Строка текста с кареткой и выделением.
+/// Каретка — плашка под знаком (вставленный `▏` сдвигал бы всю строку, а плашка двигает только фон).
+/// Выделение — фон роли `framework_selection`: та же роль, что у списков, литеральных цветов нет
+/// (I15). Строка режется на куски по границам выделения и каретки, и каждый кусок несёт ровно один
+/// фон — иначе пришлось бы рисовать два слоя друг над другом.
+fn editor_line_text(
+    palette: Palette,
+    text: &str,
+    caret: Option<usize>,
+    selected: Option<(usize, usize)>,
+) -> gpui_kit::Div {
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len();
+    let selection = selected
+        .filter(|(start, end)| start < end)
+        .map(|(start, end)| (start.min(len), end.min(len)));
+    let caret = caret.map(|index| index.min(len));
+    if selection.is_none() && caret.is_none() {
         return div().child(text.to_string());
-    };
-    let mut chars = text.chars();
-    let head: String = chars.by_ref().take(index).collect();
-    let at = chars.next();
-    let tail: String = chars.collect();
-    let mut line = div().flex().flex_row();
-    if !head.is_empty() {
-        line = line.child(div().flex_none().child(head));
     }
-    line = line.child(
-        div()
-            .flex_none()
-            .bg(palette.accent)
-            .text_color(palette.content)
-            .child(at.map_or_else(|| " ".to_string(), |ch| ch.to_string())),
-    );
-    if !tail.is_empty() {
-        line = line.child(div().flex_none().child(tail));
+    // Курсор за концом строки рисуется пробелом — как было до выделения.
+    let total = if caret == Some(len) { len + 1 } else { len };
+    let selected_at = |index: usize| selection.is_some_and(|(start, end)| index >= start && index < end);
+    let mut line = div().flex().flex_row();
+    let mut index = 0;
+    while index < total {
+        let mut end = index + 1;
+        while end < total
+            && caret != Some(end)
+            && selected_at(end) == selected_at(index)
+        {
+            end += 1;
+        }
+        let mut chunk: String = chars[index.min(len)..end.min(len)].iter().collect();
+        if end > len {
+            chunk.push(' ');
+        }
+        let mut cell = div().flex_none().child(chunk);
+        if selected_at(index) {
+            cell = cell
+                .bg(palette.framework_selection.unwrap_or(palette.row_selected))
+                .text_color(palette.text);
+        }
+        if caret == Some(index) {
+            cell = cell.bg(palette.accent).text_color(palette.content);
+        }
+        line = line.child(cell);
+        index = end;
     }
     line
 }
@@ -327,12 +446,13 @@ fn open_options(width: f32, height: f32, title: &str, cx: &mut gpui_kit::App) ->
 pub struct ViewerWindow {
     root: gpui_kit::Entity<NavigatorRoot>,
     focus: FocusHandle,
-    /// Шаг зума и перенос строк — состояние окна, а не модели: это вид, а не файл.
-    zoom: Zoom,
-    wrap: bool,
     /// Смена модели (поиск, прокрутка из другого окна, вотчер) обязана дойти до
     /// этого окна: чтение `Entity` в `render` само подписки не создаёт.
     _root_changes: gpui_kit::Subscription,
+    /// Строка поиска в окне: `Ctrl+F` открывает, `Esc` закрывает, `Enter` ищет.
+    /// `Some` — полоса видна и забирает буквы себе, иначе они уходили бы в
+    /// привязки (`n` листало бы совпадения вместо того, чтобы печататься).
+    search: Option<String>,
 }
 
 impl ViewerWindow {
@@ -361,22 +481,50 @@ impl ViewerWindow {
         Self {
             root,
             focus,
-            zoom: Zoom::DEFAULT,
-            wrap: false,
             _root_changes: root_changes,
+            search: None,
         }
     }
 
-    /// Зум текста: только строки, шапка и статус остаются одного кегля.
-    fn zoom_by(&mut self, delta: isize, cx: &mut Context<Self>) {
-        self.zoom.step(delta);
+    /// Искать набранное: пустая строка — не ошибка, а «ещё ничего не ввели».
+    fn search_now(&mut self, cx: &mut Context<Self>) {
+        let query = self.search.clone().unwrap_or_default();
+        if query.trim().is_empty() {
+            cx.notify();
+            return;
+        }
+        self.root.update(cx, |root, cx| {
+            root.viewer_search(&query);
+            cx.notify();
+        });
         cx.notify();
     }
 
-    /// Перенос длинных строк: `Alt+Z` и клик по «перенос» в шапке делают одно
-    /// и то же — это состояние окна, модель о нём не знает.
+    /// `F3`/`Shift+F3` из строки поиска: следующее и предыдущее совпадение.
+    fn search_step(&mut self, delta: isize, cx: &mut Context<Self>) {
+        self.root.update(cx, |root, cx| {
+            root.viewer_next_match(delta);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    /// Зум текста: шаг считает модель (`tn-shell`), окно только просит. Так `Ctrl+колесо`, `Ctrl+=` и
+    /// `zoom_in` из протокола — одно число: раньше окно двигало кегль у себя, а `state` о нём не знал.
+    fn zoom_by(&mut self, delta: isize, cx: &mut Context<Self>) {
+        self.root.update(cx, |root, cx| {
+            root.zoom_by(delta);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    /// Перенос длинных строк: `Alt+Z`, кнопка «перенос» и протокол — одно действие.
     fn wrap_toggle(&mut self, cx: &mut Context<Self>) {
-        self.wrap = !self.wrap;
+        self.root.update(cx, |root, cx| {
+            root.wrap_toggle();
+            cx.notify();
+        });
         cx.notify();
     }
 
@@ -388,31 +536,61 @@ impl ViewerWindow {
             modifiers.alt,
             modifiers.shift,
         ));
-        match text.as_deref() {
-            Some("ctrl-=") | Some("ctrl-shift-=") | Some("ctrl-+") => self.zoom_by(1, cx),
-            Some("ctrl--") => self.zoom_by(-1, cx),
-            Some("ctrl-0") => {
-                self.zoom.reset();
-                cx.notify();
-            }
-            Some("alt-z") => self.wrap_toggle(cx),
-            _ => {
-                // Всё остальное — модели: там же, где протокол, живут стрелки,
-                // страницы, поиск, `F8` по ошибкам и `Esc`.
-                let Some(text) = text else { return };
-                let closed = self.root.update(cx, |root, cx| {
-                    root.send_key(&text);
-                    // Главное окно тоже должно узнать: иначе оно прорисует
-                    // панели со старым состоянием и не уберёт нашу ручку.
-                    cx.notify();
-                    root.shell().viewer().is_none()
-                });
-                if closed {
-                    window.remove_window();
-                } else {
+        // Всё — модели, включая кегль и перенос: там же, где протокол, живут
+        // стрелки, страницы, поиск, `F8` по ошибкам, `Ctrl+=` и `Alt+Z`. Окно
+        // ничего не решает само — иначе клавиша и протокол расходились бы.
+        let Some(text) = text else { return };
+        // Открытая строка поиска забирает клавиши себе: буква печатается, а не
+        // превращается в привязку. `Esc` закрывает полосу, а не просмотр.
+        if self.search.is_some() {
+            match text.as_str() {
+                "escape" | "ctrl-f" => {
+                    self.search = None;
                     cx.notify();
                 }
+                "enter" => self.search_now(cx),
+                "f3" => self.search_step(1, cx),
+                "shift-f3" => self.search_step(-1, cx),
+                "backspace" => {
+                    if let Some(query) = self.search.as_mut() {
+                        query.pop();
+                    }
+                    self.search_now(cx);
+                }
+                _ => {
+                    // `Ctrl`/`Alt` — не буква: сочетание уходит дальше по слоям,
+                    // а в поле попадает только чистый набор.
+                    if modifiers.control || modifiers.alt {
+                        return;
+                    }
+                    if let Some(ch) = typed_char(&event.keystroke.key, modifiers.shift) {
+                        if let Some(query) = self.search.as_mut() {
+                            query.push(ch);
+                        }
+                        self.search_now(cx);
+                    }
+                }
             }
+            return;
+        }
+        // `Ctrl+F` — поиск в самом окне, как `viewer.find` первой версии.
+        if text == "ctrl-f" {
+            self.search = Some(String::new());
+            cx.notify();
+            return;
+        }
+        let closed = self.root.update(cx, |root, cx| {
+            // Клавиша идёт в это окно: `press` увёл бы её в правку под ним.
+            root.send_key_in(tn_core::winmenu::WindowKind::Viewer, &text);
+            // Главное окно тоже должно узнать: иначе оно прорисует
+            // панели со старым состоянием и не уберёт нашу ручку.
+            cx.notify();
+            root.shell().viewer().is_none()
+        });
+        if closed {
+            window.remove_window();
+        } else {
+            cx.notify();
         }
     }
 }
@@ -429,9 +607,16 @@ impl Render for ViewerWindow {
         // Баннер внешней правки — третья полоса: без её вычета последняя
         // строка файла пряталась бы под баннером.
         let external = self.root.read(cx).shell().viewer_external_change();
-        let text_size = px(base * self.zoom.scale());
-        let row_height = px(line_height(self.zoom));
-        let rows_visible = text_rows(window, self.zoom, external);
+        // Кегль и перенос — состояние модели (`tn-shell`): окно их читает, а не
+        // держит у себя, иначе протокол и кнопка шапки жили бы в разных числах.
+        let (zoom, wrap) = {
+            let root = self.root.read(cx);
+            let shell = root.shell();
+            (Zoom::new(shell.zoom_percent()), shell.wrap_enabled())
+        };
+        let text_size = px(base * zoom.scale());
+        let row_height = px(line_height(zoom));
+        let rows_visible = text_rows(window, zoom, external);
         // `render` не обновляет модель: высоту окна отдаём отложенным эффектом.
         // Иначе `set_viewer_rows` входит в `NavigatorRoot` прямо из кадра.
         if self.root.read(cx).shell().viewer_capacity() != rows_visible {
@@ -445,16 +630,89 @@ impl Render for ViewerWindow {
                 });
             });
         }
+        // Меню под заголовком — до чтения модели: у его пунктов свои слушатели,
+        // а `root.read` ниже занимает `cx` до конца кадра.
+        let (menu_titles, open_section, menu_items, menu_section) = {
+            let root = self.root.read(cx);
+            let shell = root.shell();
+            let kind = tn_core::winmenu::WindowKind::Viewer;
+            let menus = shell.window_menus(kind);
+            let open = shell.window_menu_section(kind);
+            let current = menus.get(open);
+            (
+                menus.iter().map(|menu| menu.title.to_string()).collect::<Vec<_>>(),
+                open,
+                current.map(|menu| menu.items.clone()).unwrap_or_default(),
+                current.map(|menu| menu.id).unwrap_or("file"),
+            )
+        };
+        let bar = menu_titles
+            .iter()
+            .enumerate()
+            .map(|(index, title)| {
+                let active = index == open_section;
+                chrome_action(palette, title.as_str())
+                    .text_color(if active { palette.folder } else { palette.text_muted })
+                    .on_mouse_down(
+                        gpui_kit::MouseButton::Left,
+                        cx.listener(move |this, _: &gpui_kit::MouseDownEvent, _window, cx| {
+                            this.root.update(cx, |root, cx| {
+                                root.window_menu_open(tn_core::winmenu::WindowKind::Viewer, index);
+                                cx.notify();
+                            });
+                            cx.notify();
+                        }),
+                    )
+            })
+            .collect::<Vec<_>>();
+        let items = menu_items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                if item.separator {
+                    return div()
+                        .flex_none()
+                        .w(px(1.))
+                        .h(px(BAR_HEIGHT * 0.6))
+                        .bg(palette.border);
+                }
+                if item.missing {
+                    return chrome_muted(palette, format!("✗ {}", item.label));
+                }
+                if item.state {
+                    return chrome_muted(palette, item.label.clone());
+                }
+                chrome_action(palette, item.label.as_str()).on_mouse_down(
+                    gpui_kit::MouseButton::Left,
+                    cx.listener(move |this, _: &gpui_kit::MouseDownEvent, _window, cx| {
+                        this.root.update(cx, |root, cx| {
+                            root.window_menu_choose(
+                                tn_core::winmenu::WindowKind::Viewer,
+                                menu_section,
+                                index,
+                            );
+                            cx.notify();
+                        });
+                        cx.notify();
+                    }),
+                )
+            })
+            .collect::<Vec<_>>();
         let root = self.root.read(cx);
         let shell = root.shell();
-        let title = shell
-            .viewer_title()
-            .unwrap_or_else(|| "просмотр".to_string());
-        let file_name = shell
-            .viewer()
-            .and_then(|viewer| viewer.path().file_name())
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "просмотр".to_string());
+        // Шапка — только имя: строки, размер, кодировка и концы строк живут в футере, иначе одно и то же
+        // висело бы в двух местах и полосы окон `F3`/`F4` разошлись бы. У справки (`F1`) пути нет: в шапке
+        // её название, иначе «просмотр».
+        let file_name = match shell.viewer() {
+            Some(viewer) if viewer.builtin().is_some() => viewer.label(),
+            Some(viewer) => viewer
+                .path()
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "просмотр".to_string()),
+            None => "просмотр".to_string(),
+        };
+        let title = file_name.clone();
         window.set_window_title(&format!("{file_name} — Total Navigator — просмотр"));
         // Картинка: та же модель сообщает формат и размеры, а окно рисует файл
         // элементами `img` — так `F3` показывает изображение, а не hex-дамп.
@@ -475,10 +733,18 @@ impl Render for ViewerWindow {
         } else {
             shell.viewer_rows()
         };
+        // Сдвиг окна по горизонтали (`Alt+←`/`Alt+→`): модель помнит число, окно
+        // срезает его с начала строки. При переносе сдвига нет.
+        let width_shift = shell
+            .viewer()
+            .map(|viewer| viewer.hscroll())
+            .unwrap_or(0);
         let (position, mode, line_count, scroll) = match shell.viewer() {
             Some(viewer) => (
                 (viewer.scroll() + 1).min(viewer.line_count().max(1)),
-                if viewer.binary() {
+                if viewer.is_image() {
+                    "картинка"
+                } else if viewer.binary() {
                     "hex"
                 } else if markdown.is_some() {
                     "разметка"
@@ -499,13 +765,34 @@ impl Render for ViewerWindow {
         let raw_key = shell
             .shortcut_label(Command::ToggleViewerRaw)
             .unwrap_or_default();
-        let wrap = self.wrap;
-        let track_height = line_height(self.zoom) * rows_visible as f32;
+        let track_height = line_height(zoom) * rows_visible as f32;
         let markdown_mode = markdown.is_some();
         let position_text = if markdown_mode {
             format!("{line_count} строк · разметка")
         } else {
             format!("строка {position} из {line_count}")
+        };
+        // Футер — сведения о файле: размер, кодировка, концы строк, режим.
+        // У картинки вместо строк — формат и разрешение (`ImageInfo::label`).
+        let (file_size, encoding_label, eol_label, cut_short) = match shell.viewer() {
+            Some(viewer) => (
+                size_text(viewer.bytes()),
+                viewer.encoding().label(),
+                viewer.line_ending().label(),
+                viewer.truncated(),
+            ),
+            None => (String::new(), "", "", false),
+        };
+        let facts = if let Some((_, info)) = image.as_ref() {
+            format!("{} · {file_size}", info.label())
+        } else if shell.viewer().is_some_and(|viewer| viewer.binary()) {
+            format!("hex · {position_text} · {file_size}")
+        } else {
+            format!(
+                "{position_text} · {file_size} · {encoding_label} · {eol_label}{}{}",
+                if cut_short { " · показано начало" } else { "" },
+                if has_ansi && ansi { " · ANSI" } else { "" },
+            )
         };
         // Подпись клавиши — из эффективной карты, а не строкой: переназначение
         // `Ctrl+Shift+M` обязано дойти до этой подсказки.
@@ -515,7 +802,7 @@ impl Render for ViewerWindow {
             String::new()
         };
         let hint = format!(
-            "Ctrl+колесо / Ctrl+± — кегль · Alt+Z — перенос · {raw_hint}Ctrl+Shift+A — ANSI · F5 — перечитать · F8 — ошибка · Esc — закрыть"
+            "Ctrl+F — поиск · Alt+Z — перенос · {raw_hint}Ctrl+Shift+A — ANSI · F5 — перечитать · F8 — ошибка · Esc — закрыть"
         );
 
         div()
@@ -527,10 +814,9 @@ impl Render for ViewerWindow {
             .text_size(px(CHROME_SIZE))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
-            // Колесо листает файл так же, как `wheel down 3` в протоколе:
-            // строки считает модель, окно только пересылает. С `Ctrl` колесо
-            // делает то же, что `Ctrl+±`: кегль текста, а не прокрутка.
-            // В рендере Markdown листает сам `TextView`, модель не двигаем.
+            // Колесо листает файл так же, как `wheel down 3` в протоколе: строки считает модель, окно только
+            // пересылает. С `Ctrl` колесо делает то же, что `Ctrl+±`: кегль текста, а не прокрутка. В рендере
+            // Markdown листает сам `TextView`, модель не двигаем.
             .on_scroll(
                 cx.listener(|this, event: &gpui_kit::ScrollEvent, _window, cx| {
                     if let Some(delta) = wheel_zoom(event) {
@@ -560,8 +846,20 @@ impl Render for ViewerWindow {
             .child(
                 chrome_bar(palette)
                     .child(chrome_title(palette, title, false))
+                    // Чип режима: текст / hex / разметка / картинка — что именно
+                    // открыто, видно до чтения футера.
                     .child(chrome_muted(palette, mode))
-                    .child(zoom_badge(palette, self.zoom))
+                    // Поиск в самом окне: диалог главного окна остался бы за
+                    // спиной просмотра.
+                    .children((image.is_none()).then(|| {
+                        chrome_action(palette, "найти").on_mouse_down(
+                            gpui_kit::MouseButton::Left,
+                            cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
+                                this.search = Some(String::new());
+                                cx.notify();
+                            }),
+                        )
+                    }))
                     // Разметка ↔ исходник: только у `.md`, подпись — из общего
                     // реестра, цвет говорит, какой режим включён сейчас.
                     .children(has_markup.then(|| {
@@ -581,7 +879,7 @@ impl Render for ViewerWindow {
                             }),
                         )
                     }))
-                    .child(chrome_toggle(palette, "перенос", self.wrap).on_mouse_down(
+                    .child(chrome_toggle(palette, "перенос", wrap).on_mouse_down(
                         gpui_kit::MouseButton::Left,
                         cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
                             this.wrap_toggle(cx);
@@ -616,6 +914,8 @@ impl Render for ViewerWindow {
                         }),
                     )),
             )
+            // Меню под заголовком: разделы и пункты открытого раздела.
+            .child(window_menu(bar, items))
             // Файл изменили снаружи: показываем это до `F5`, а не после.
             .children(external.then(|| {
                 external_banner(palette).child(
@@ -680,6 +980,9 @@ impl Render for ViewerWindow {
                         if matched {
                             line = line.bg(fade(palette.accent, 0.7));
                         }
+                        // Сдвиг по горизонтали: окно показывает строку с
+                        // `width_shift`-го знака, когда перенос выключен.
+                        let visible_text = shifted(&row.text, width_shift, wrap);
                         let body = div()
                             .flex_1()
                             .min_w(px(0.))
@@ -690,7 +993,7 @@ impl Render for ViewerWindow {
                             // Цвета файла: модель отдаёт строку как есть, а куски
                             // и оттенки раскладывает окно. Без этого
                             // `Ctrl+Shift+A` показывал бы сырые `\x1b[31m`.
-                            .child(ansi_line(palette, &row.text, wrap));
+                            .child(ansi_line(palette, &visible_text, wrap));
                         line.child(
                             div()
                                 .w(px(GUTTER_WIDTH))
@@ -717,8 +1020,8 @@ impl Render for ViewerWindow {
                         .into_any_element()
                 }
             }))
-            // Картинка: файл целиком, вписанный в окно; подпись — формат и размеры
-            // (то же, что в заголовке окна, но перед глазами).
+            // Картинка: файл целиком, вписанный в окно. Формат и разрешение —
+            // в футере (`PNG 1920×1080 · 2,4 Мб`), подписи под картинкой нет.
             .children(image.map(|(path, info)| {
                 let caption = info.label();
                 div()
@@ -743,15 +1046,21 @@ impl Render for ViewerWindow {
                                     .into_any_element()
                             }),
                     )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(palette.text_muted)
-                            .child(caption),
-                    )
             }))
-            // Нижняя строка: где мы в файле.
-            .child(status_bar(palette).child(position_text).child(hint))
+            // Строка поиска — над футером, как в первой версии.
+            .children(self.search.as_ref().map(|query| {
+                let (matches, current) = shell
+                    .viewer()
+                    .map(|viewer| (viewer.matches(), viewer.current_match()))
+                    .unwrap_or((0, None));
+                search_bar(palette, query, matches, current)
+            }))
+            // Нижняя строка: сведения о файле слева, клавиши и кегль справа.
+            .child(
+                status_bar(palette)
+                    .child(facts)
+                    .child(format!("{} · {} %", hint, zoom.percent())),
+            )
     }
 }
 
@@ -761,7 +1070,6 @@ impl Render for ViewerWindow {
 pub struct EditorWindow {
     root: gpui_kit::Entity<NavigatorRoot>,
     focus: FocusHandle,
-    zoom: Zoom,
     /// Проверка, внешняя правка и курсор меняются в модели — окно обязано
     /// услышать это, а не ждать следующего нажатия.
     _root_changes: gpui_kit::Subscription,
@@ -779,14 +1087,21 @@ impl EditorWindow {
         // буфер — вето на закрытие, чистый закрывается сразу.
         let closing = root.clone();
         window.on_window_should_close(cx, move |_window, cx| {
-            // Грязный буфер — вето сейчас, без обновления модели. Чистый
-            // закрываем отложенно, как и просмотр.
+            // Грязный буфер — вето, но не молчаливое: отложенно просим модель закрыть правку, и она откроет
+            // вопрос «Сохранить изменения?». Ответ снимет редактор из модели, и `sync_windows` уберёт окно.
             if closing
                 .read(cx)
                 .shell()
                 .editor()
                 .is_some_and(|editor| editor.is_dirty())
             {
+                let asked = closing.clone();
+                cx.defer(move |cx| {
+                    asked.update(cx, |root, cx| {
+                        root.close_editor();
+                        cx.notify();
+                    });
+                });
                 return false;
             }
             let closing = closing.clone();
@@ -801,13 +1116,26 @@ impl EditorWindow {
         Self {
             root,
             focus,
-            zoom: Zoom::DEFAULT,
             _root_changes: root_changes,
         }
     }
 
+    /// Зум текста: шаг считает модель — тот же, что у просмотра и протокола.
     fn zoom_by(&mut self, delta: isize, cx: &mut Context<Self>) {
-        self.zoom.step(delta);
+        self.root.update(cx, |root, cx| {
+            root.zoom_by(delta);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    /// Перенос длинных строк в правке: `Alt+Z` и кнопка в шапке. У просмотра это было, у правки — нет:
+    /// длинная строка уезжала за край, и добраться до её конца можно было только горизонтальной прокруткой.
+    fn wrap_toggle(&mut self, cx: &mut Context<Self>) {
+        self.root.update(cx, |root, cx| {
+            root.wrap_toggle();
+            cx.notify();
+        });
         cx.notify();
     }
 
@@ -837,28 +1165,18 @@ impl EditorWindow {
             modifiers.alt,
             modifiers.shift,
         ));
-        match text.as_deref() {
-            Some("ctrl-=") | Some("ctrl-shift-=") | Some("ctrl-+") => self.zoom_by(1, cx),
-            Some("ctrl--") => self.zoom_by(-1, cx),
-            Some("ctrl-0") => {
-                self.zoom.reset();
-                cx.notify();
-            }
-            _ => {
-                let Some(text) = text else { return };
-                // Ввод и клавиши правки решает модель (`tn-shell`): здесь только
-                // пересылка — так окно и протокол не расходятся.
-                let closed = self.root.update(cx, |root, cx| {
-                    root.send_key(&text);
-                    cx.notify();
-                    root.shell().editor().is_none()
-                });
-                if closed {
-                    window.remove_window();
-                } else {
-                    cx.notify();
-                }
-            }
+        // Ввод, клавиши правки, кегль и перенос решает модель (`tn-shell`):
+        // здесь только пересылка — так окно и протокол не расходятся.
+        let Some(text) = text else { return };
+        let closed = self.root.update(cx, |root, cx| {
+            root.send_key_in(tn_core::winmenu::WindowKind::Editor, &text);
+            cx.notify();
+            root.shell().editor().is_none()
+        });
+        if closed {
+            window.remove_window();
+        } else {
+            cx.notify();
         }
     }
 }
@@ -873,36 +1191,124 @@ impl Render for EditorWindow {
         // Баннер — третья полоса, как в просмотре: строки считаются без него,
         // иначе последняя строка уезжала бы под баннер.
         let external = self.root.read(cx).shell().editor_external_change();
-        let text_size = px(base * self.zoom.scale());
-        let row_height = px(line_height(self.zoom));
-        let rows_visible = text_rows(window, self.zoom, external);
+        // Кегль и перенос — из модели: те же числа, что у просмотра и протокола.
+        let (zoom, wrap) = {
+            let root = self.root.read(cx);
+            let shell = root.shell();
+            (Zoom::new(shell.zoom_percent()), shell.wrap_enabled())
+        };
+        let text_size = px(base * zoom.scale());
+        let row_height = px(line_height(zoom));
+        let rows_visible = text_rows(window, zoom, external);
         // Как и в просмотре: высота окна применяется отложенно, а не из кадра.
-        if self.root.read(cx).shell().viewer_capacity() != rows_visible {
+        // Считается она по **своему** окну: у правки и просмотра высоты разные.
+        if self.root.read(cx).editor_capacity() != rows_visible {
             let root = self.root.clone();
             cx.defer(move |cx| {
                 root.update(cx, |root, cx| {
                     if root.shell().editor().is_some() {
-                        root.set_viewer_rows(rows_visible);
+                        root.set_editor_rows(rows_visible);
                         cx.notify();
                     }
                 });
             });
         }
 
+        // Меню под заголовком — до чтения модели: у его пунктов свои слушатели,
+        // а `root.read` ниже занимает `cx` до конца кадра. Данные приходят
+        // готовыми из модели: подписи, клавиши и отметки `✗` считает она.
+        let (menu_titles, open_section, menu_items, menu_section) = {
+            let root = self.root.read(cx);
+            let shell = root.shell();
+            let kind = tn_core::winmenu::WindowKind::Editor;
+            let menus = shell.window_menus(kind);
+            let open = shell.window_menu_section(kind);
+            let current = menus.get(open);
+            (
+                menus.iter().map(|menu| menu.title.to_string()).collect::<Vec<_>>(),
+                open,
+                current.map(|menu| menu.items.clone()).unwrap_or_default(),
+                current.map(|menu| menu.id).unwrap_or("file"),
+            )
+        };
+        let bar = menu_titles
+            .iter()
+            .enumerate()
+            .map(|(index, title)| {
+                let active = index == open_section;
+                chrome_action(palette, title.as_str())
+                    .text_color(if active { palette.folder } else { palette.text_muted })
+                    .on_mouse_down(
+                        gpui_kit::MouseButton::Left,
+                        cx.listener(move |this, _: &gpui_kit::MouseDownEvent, _window, cx| {
+                            this.root.update(cx, |root, cx| {
+                                root.window_menu_open(tn_core::winmenu::WindowKind::Editor, index);
+                                cx.notify();
+                            });
+                            cx.notify();
+                        }),
+                    )
+            })
+            .collect::<Vec<_>>();
+        let items = menu_items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                if item.separator {
+                    return div()
+                        .flex_none()
+                        .w(px(1.))
+                        .h(px(BAR_HEIGHT * 0.6))
+                        .bg(palette.border);
+                }
+                // Нереализованный пункт виден и помечен, но не нажимается.
+                if item.missing {
+                    return chrome_muted(palette, format!("✗ {}", item.label));
+                }
+                // Пункт-состояние (`Кодировка: UTF-8`) только показывает.
+                if item.state {
+                    return chrome_muted(palette, item.label.clone());
+                }
+                chrome_action(palette, item.label.as_str()).on_mouse_down(
+                    gpui_kit::MouseButton::Left,
+                    cx.listener(move |this, _: &gpui_kit::MouseDownEvent, _window, cx| {
+                        this.root.update(cx, |root, cx| {
+                            root.window_menu_choose(
+                                tn_core::winmenu::WindowKind::Editor,
+                                menu_section,
+                                index,
+                            );
+                            cx.notify();
+                        });
+                        cx.notify();
+                    }),
+                )
+            })
+            .collect::<Vec<_>>();
         // Палитру собираем до чтения модели: её элементы держат слушателей, а
         // `root.read` ниже занимает `cx` до конца кадра.
         let colors = color_strip(&self.root, palette, cx);
         let root = self.root.read(cx);
         let shell = root.shell();
-        let title = shell.editor_title().unwrap_or_else(|| "правка".to_string());
+        // Шапка — только имя и метка «изменён на диске»: позиция, строки,
+        // размер, кодировка, концы строк и итог проверки — в футере. Так у
+        // просмотра и правки одна раскладка полос.
         let file_name = shell
             .editor()
             .and_then(|editor| editor.path().file_name())
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "правка".to_string());
+        let title = if shell.editor_external_change() {
+            format!("{file_name} · изменён на диске")
+        } else {
+            file_name.clone()
+        };
         window.set_window_title(&format!("{file_name} — Total Navigator — правка"));
         let rows = shell.editor_rows();
         let top = shell.editor_window_top();
+        // Выделение — из модели: те же границы, что видит протокол
+        // (`state.editor.selection`), окно ничего не считает само.
+        let selection = shell.editor_selection();
         let check = shell.editor_check_label();
         let error_line = shell.editor_error_line();
         // Шапка первой версии показывала кодировку и концы строк: у нас это две
@@ -916,16 +1322,22 @@ impl Render for EditorWindow {
             .map(|editor| editor.line_ending().label())
             .unwrap_or("—");
         let read_only = shell.editor_read_only();
-        let (cursor_row, cursor_col, dirty, total) = match shell.editor() {
+        let (cursor_row, cursor_col, dirty, total, editor_size) = match shell.editor() {
             Some(editor) => {
                 let (row, col) = editor.cursor();
-                (row, col, editor.is_dirty(), editor.buffer().line_count())
+                (
+                    row,
+                    col,
+                    editor.is_dirty(),
+                    editor.buffer().line_count(),
+                    editor.buffer().byte_len() as u64,
+                )
             }
-            None => (0, 0, false, 0),
+            None => (0, 0, false, 0, 0),
         };
         // Горизонтальный сдвиг за кареткой: строки сдвигаются на одинаковое
         // число знаков, иначе конец длинной строки уходил бы за край вслепую.
-        let char_width = base * self.zoom.scale() * MONO_ADVANCE;
+        let char_width = base * zoom.scale() * MONO_ADVANCE;
         let strip = if shell.editor_colors().is_empty() {
             0.0
         } else {
@@ -934,8 +1346,14 @@ impl Render for EditorWindow {
         let text_area =
             f32::from(window.viewport_size().width) - GUTTER_WIDTH - 16.0 - SCROLLBAR_WIDTH - strip;
         let visible_cols = ((text_area / char_width).floor() as usize).max(1);
-        let h_offset = cursor_col.saturating_sub(visible_cols.saturating_sub(1));
-        let track_height = line_height(self.zoom) * rows_visible as f32;
+        // При переносе горизонтального сдвига нет: строка ломается по краю, и
+        // сдвиг срезал бы её начало, показывая середину вместо целого.
+        let h_offset = if wrap {
+            0
+        } else {
+            cursor_col.saturating_sub(visible_cols.saturating_sub(1))
+        };
+        let track_height = line_height(zoom) * rows_visible as f32;
 
         div()
             .flex()
@@ -967,52 +1385,14 @@ impl Render for EditorWindow {
             )
             .child(
                 chrome_bar(palette)
+                    // Шапка — только действия: сведения о файле (кодировка,
+                    // концы строк, размер, проверка) живут в футере. Так у
+                    // просмотра и правки одна и та же раскладка полос.
                     .child(chrome_title(palette, title, dirty))
-                    .children(check.map(|label| {
-                        div()
-                            .flex_none()
-                            .text_color(if error_line.is_some() {
-                                palette.mark
-                            } else {
-                                palette.text_muted
-                            })
-                            .child(label)
-                    }))
-                    // Кодировка: клик — следующая по списку (`editor_cycle_encoding`).
-                    .child(
-                        chrome_muted(palette, encoding)
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                gpui_kit::MouseButton::Left,
-                                cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
-                                    this.root.update(cx, |root, cx| {
-                                        root.editor_cycle_encoding();
-                                        cx.notify();
-                                    });
-                                    cx.notify();
-                                }),
-                            ),
-                    )
-                    // Концы строк: клик переключает LF и CRLF и метит буфер.
-                    .child(
-                        chrome_muted(palette, line_ending)
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                gpui_kit::MouseButton::Left,
-                                cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
-                                    this.root.update(cx, |root, cx| {
-                                        root.editor_toggle_line_ending();
-                                        cx.notify();
-                                    });
-                                    cx.notify();
-                                }),
-                            ),
-                    )
                     // Режим «только чтение»: красный `RO`, пока запись запрещена.
                     .child(
                         div()
                             .flex_none()
-                            .cursor_pointer()
                             .px_2()
                             .text_color(if read_only {
                                 palette.danger
@@ -1032,7 +1412,14 @@ impl Render for EditorWindow {
                                 }),
                             ),
                     )
-                    .child(zoom_badge(palette, self.zoom))
+                    // Перенос строк — та же кнопка, что в просмотре: `Alt+Z`
+                    // и клик делают одно и то же действие модели.
+                    .child(chrome_toggle(palette, "перенос", wrap).on_mouse_down(
+                        gpui_kit::MouseButton::Left,
+                        cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
+                            this.wrap_toggle(cx);
+                        }),
+                    ))
                     .child(
                         chrome_action(palette, "F2").on_mouse_down(
                             gpui_kit::MouseButton::Left,
@@ -1063,6 +1450,8 @@ impl Render for EditorWindow {
                         ),
                     ),
             )
+            // Меню под заголовком: разделы и пункты открытого раздела.
+            .child(window_menu(bar, items))
             // Баннер внешней правки: те же три выхода, что у окна первой версии.
             .children(external.then(|| {
                 external_banner(palette)
@@ -1121,7 +1510,10 @@ impl Render for EditorWindow {
                             .flex_1()
                             .min_w(px(0.))
                             .overflow_hidden()
-                            .children(rows.iter().enumerate().map(move |(offset, row)| {
+                            // `move` тут нельзя: `cx.listener` ниже берёт `cx` на время
+                            // вызова, и ленивый итератор утащил бы ссылку в замыкание — а
+                            // футер под телом снова берёт `cx`. Собираем строки сразу.
+                            .children(rows.iter().enumerate().map(|(offset, row)| {
                                 let number = top + offset;
                                 // Каретка — плашкой на знаке под ней, а не вставленным
                                 // символом: строка не сдвигается, а за концом строки
@@ -1177,11 +1569,27 @@ impl Render for EditorWindow {
                                     div()
                                         .flex_1()
                                         .overflow_hidden()
-                                        .whitespace_nowrap()
+                                        .when(wrap, |this| this.whitespace_normal())
+                                        .when(!wrap, |this| this.whitespace_nowrap())
                                         .text_color(color)
-                                        .child(editor_line_text(palette, &text, caret)),
+                                        .child(editor_line_text(
+                                    palette,
+                                    &text,
+                                    caret,
+                                    selection.and_then(|((start_row, start_col), (end_row, end_col))| {
+                                        (number >= start_row && number <= end_row).then(|| {
+                                            let start = if number == start_row { start_col } else { 0 };
+                                            let end = if number == end_row {
+                                                end_col
+                                            } else {
+                                                text.chars().count()
+                                            };
+                                            (start, end)
+                                        })
+                                    }),
+                                )),
                                 )
-                            })),
+                            }).collect::<Vec<_>>()),
                     )
                     .child(scroll_bar(
                         palette,
@@ -1192,21 +1600,65 @@ impl Render for EditorWindow {
                     ))
                     .children(colors),
             )
+            // Футер — единственное место сведений о файле, как у просмотра: позиция, размер, кодировка, концы
+            // строк, итог проверки. Кодировка и концы строк кликабельны — те же действия, что были кнопками в
+            // шапке, только там теперь место под действия.
             .child(
                 status_bar(palette)
                     .child(format!(
-                        "стр {} кол {} · строк {total} · {encoding} · {line_ending}{}",
+                        "стр {} кол {} · {total} строк · {}{}",
                         cursor_row + 1,
                         cursor_col + 1,
+                        size_text(editor_size),
                         if read_only { " · только чтение" } else { "" }
                     ))
-                    .child(if dirty {
-                        // Кегль и колесо — общие для F3 и F4; подпись не дублирует
-                        // `Ctrl+±` из нижней строки просмотра, а говорит о правке.
-                        "изменён · F2 — записать · F5 — перечитать · Ctrl+колесо — кегль · Esc — закрыть"
-                    } else {
-                        "сохранён · F2 — записать · F5 — перечитать · Ctrl+колесо — кегль · Esc — закрыть"
-                    }),
+                    .child(
+                        chrome_muted(palette, encoding)
+                            .on_mouse_down(
+                                gpui_kit::MouseButton::Left,
+                                cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
+                                    this.root.update(cx, |root, cx| {
+                                        root.editor_cycle_encoding();
+                                        cx.notify();
+                                    });
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                    .child(
+                        chrome_muted(palette, line_ending)
+                            .on_mouse_down(
+                                gpui_kit::MouseButton::Left,
+                                cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
+                                    this.root.update(cx, |root, cx| {
+                                        root.editor_toggle_line_ending();
+                                        cx.notify();
+                                    });
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                    .children(check.map(|label| {
+                        div()
+                            .text_color(if error_line.is_some() {
+                                palette.mark
+                            } else {
+                                palette.text_muted
+                            })
+                            .child(label)
+                    }))
+                    .child(format!(
+                        // Кегль и колесо — общие для F3 и F4; подпись говорит о
+                        // правке: запись, перечитывание, переход к ошибке.
+                        "{} · F2 — записать · F5 — перечитать · {} · {} % · Esc — закрыть",
+                        if dirty { "изменён" } else { "сохранён" },
+                        if error_line.is_some() {
+                            "F8 — к ошибке · Shift+F8 — назад"
+                        } else {
+                            "Ctrl+колесо — кегль"
+                        },
+                        zoom.percent()
+                    )),
             )
     }
 }
@@ -1237,7 +1689,6 @@ fn color_strip(
                 .gap_2()
                 .px_2()
                 .h(px(LINE_HEIGHT))
-                .cursor_pointer()
                 .hover(move |this| this.bg(fade(palette.accent, 0.35)))
                 .on_mouse_down(
                     gpui_kit::MouseButton::Left,
@@ -1282,12 +1733,10 @@ fn color_strip(
 
 // ---- Открытие окон из главного окна -------------------------------------
 
-/// Открыть окно просмотра. `None` — платформа не дала окно; тогда остаётся
-/// обычная панель, и это не повод падать.
-///
-/// Окно открывается через `gpui_kit::open_window`, а не сырым `cx.open_window`:
-/// тогда у него есть `Root` — тема, фокус и будущие диалоги/уведомления
-/// работают так же, как в главном окне (`Multi Window`, gpui-kit).
+/// Открыть окно просмотра. `None` — платформа не дала окно; тогда остаётся обычная панель, и это не
+/// повод падать. Окно открывается через `gpui_kit::open_window`, а не сырым `cx.open_window`: тогда
+/// у него есть `Root` — тема, фокус и будущие диалоги работают так же, как в главном окне
+/// (`Multi Window`, gpui-kit).
 pub fn open_viewer(
     cx: &mut gpui_kit::App,
     root: gpui_kit::Entity<NavigatorRoot>,

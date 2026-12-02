@@ -1,0 +1,117 @@
+//! Ввод — семья дверей протокола (`docs/HEADLESS.md` §3).
+//!
+//! `key`, `cmd`, `type`, `click`, `wheel`, `cmdline`: клавиша, команда, набор, мышь и
+//! колесо. Поведение здесь не живёт — только разбор строки и вызов двери модели.
+
+use super::*;
+
+/// Двери семьи «Ввод».
+pub(super) fn handle(
+    shell: &mut Shell,
+    mut out: &mut impl Write,
+    command: &str,
+    rest: &str,
+) -> Option<Control> {
+    match command {
+        "key" => {
+            let mut parts = rest.split_whitespace();
+            let code = parts.next().unwrap_or("");
+            // Повтор — до тысячи: `key down 100000000` крутил цикл до конца
+            // времен, а человеку больше тысячи нажатий за команду не нужно.
+            let repeat = parts
+                .next()
+                .and_then(|n| n.parse::<usize>().ok())
+                .unwrap_or(1)
+                .clamp(1, 1000);
+            if code.is_empty() {
+                let _ = writeln!(out, "error: usage: key <chord> [repeat]");
+            } else {
+                for _ in 0..repeat {
+                    report(&mut out, shell.press(code));
+                    if shell.has_quit() {
+                        break;
+                    }
+                }
+            }
+        }
+        "cmd" => match Command::from_id(rest) {
+            Some(command) => report(&mut out, shell.dispatch(command)),
+            None => {
+                let _ = writeln!(out, "error: unknown-command: {rest}");
+            }
+        },
+        "type" => {
+            if shell.editor().is_some() {
+                report(&mut out, shell.editor_type(rest));
+            } else if shell.dialog().is_some() {
+                report(&mut out, shell.dialog_type(rest));
+            } else if shell.keys_screen().is_some() {
+                report(&mut out, shell.keys_set_filter(rest));
+            } else if shell.palette().is_some() {
+                report(&mut out, shell.palette_type(rest));
+            } else {
+                let _ = writeln!(out, "error: no-input-field");
+            }
+        }
+        // Редактор: те же двери, что у окна F4 — по одной на возможность.
+        "wheel" => {
+            let mut parts = rest.split_whitespace();
+            let direction = parts.next().unwrap_or("").to_string();
+            // Знак задаёт слово (`up`/`down`), число — только сколько строк;
+            // предел тот же, что у повтора клавиши.
+            let count = parts
+                .next()
+                .and_then(|n| n.parse::<isize>().ok())
+                .unwrap_or(3)
+                .unsigned_abs()
+                .clamp(1, 1000) as isize;
+            let delta = match direction.as_str() {
+                "up" => -count,
+                "down" => count,
+                _ => {
+                    let _ = writeln!(out, "error: usage: wheel up|down [строк]");
+                    let _ = writeln!(out, ".");
+                    let _ = out.flush();
+                    return Some(Control::Continue);
+                }
+            };
+            report(&mut out, shell.scroll(delta));
+        }
+        "click" => match rest.split_once(' ') {
+            Some((side, row)) => {
+                let side = tn_shell::Side::from_id(side.trim());
+                match (side, row.trim().parse::<usize>()) {
+                    (Some(side), Ok(row)) => report(&mut out, shell.click_at(side, row)),
+                    _ => {
+                        let _ = writeln!(out, "error: usage: click left|right <row>");
+                    }
+                }
+            }
+            None => {
+                let _ = writeln!(out, "error: usage: click left|right <row>");
+            }
+        },
+        "cmdline" => {
+            // Командная строка: без аргумента — показать, `set` — задать,
+            // `run` — выполнить (вывод уходит в окно отчёта).
+            let mut parts = rest.splitn(2, ' ');
+            match parts.next().unwrap_or("") {
+                "" => {
+                    // Точку-разделитель ставит общий цикл: здесь только текст,
+                    // иначе ответ приезжает двумя кусками.
+                    let _ = writeln!(out, "{}", shell.command_line());
+                }
+                "set" => {
+                    let text = parts.next().unwrap_or("");
+                    report(&mut out, shell.command_line_set(text));
+                }
+                "run" => report(&mut out, shell.command_line_exec()),
+                other => {
+                    let _ = writeln!(out, "error: usage: cmdline [set <текст>|run] (было {other})");
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(Control::Continue)
+}

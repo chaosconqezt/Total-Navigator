@@ -1,0 +1,656 @@
+//! `dispatch_command`: одна дверь для команд окна и протокола. — методы `Shell` по темам:
+//! правила видимости и поля те же, что в `lib.rs`, меняется только адрес.
+
+use super::*;
+
+impl Shell {
+    /// Одна дверь для команд окна и протокола. Здесь только то, что стоит **до** команд: открытое
+    /// окно текста забирает навигацию (I20), — и выбор семьи; сами команды разложены по семьям ниже,
+    /// чтобы каждая читалась отдельно.
+    pub(crate) fn dispatch_command(&mut self, command: Command) -> Outcome {
+        let side = self.active;
+        // Открытый просмотр забирает навигацию: стрелки и страницы листают файл,
+        // а курсор панели стоит там, где его оставили (I20).
+        if self.editor.is_some() {
+            let key = match command {
+                Command::CursorUp => Some("up"),
+                Command::CursorDown => Some("down"),
+                Command::PageUp => Some("pageup"),
+                Command::PageDown => Some("pagedown"),
+                Command::CursorFirst => Some("home"),
+                Command::CursorLast => Some("end"),
+                _ => None,
+            };
+            if let Some(key) = key
+                && let Some(outcome) = self.editor_press(key)
+            {
+                return outcome;
+            }
+        }
+        if self.viewer.is_some() {
+            let page = self.text_rows_count(tn_core::winmenu::WindowKind::Viewer) as isize;
+            match command {
+                Command::CursorUp => return self.viewer_scroll(-1),
+                Command::CursorDown => return self.viewer_scroll(1),
+                Command::PageUp => return self.viewer_scroll(-page),
+                Command::PageDown => return self.viewer_scroll(page),
+                Command::CursorFirst => return self.viewer_scroll(isize::MIN / 4),
+                Command::CursorLast => return self.viewer_scroll(isize::MAX / 4),
+                _ => {}
+            }
+        }
+        if let Some(outcome) = self.dispatch_panes(command, side) {
+            return outcome;
+        }
+        if let Some(outcome) = self.dispatch_marks(command, side) {
+            return outcome;
+        }
+        if let Some(outcome) = self.dispatch_lists(command, side) {
+            return outcome;
+        }
+        if let Some(outcome) = self.dispatch_files(command, side) {
+            return outcome;
+        }
+        if let Some(outcome) = self.dispatch_windows(command, side) {
+            return outcome;
+        }
+        if let Some(outcome) = self.dispatch_system(command, side) {
+            return outcome;
+        }
+        // Сюда попасть нельзя: семьи покрывают весь `Command`. Если попало —
+        // значит, у новой команды нет руки, и это лучше видно, чем тихое «ok».
+        Outcome::Error("unknown-command".to_string())
+    }
+
+    /// Панель: курсор, вкладки, раскладка, вид и сортировка.
+    fn dispatch_panes(&mut self, command: Command, side: Side) -> Option<Outcome> {
+        let outcome = match command {
+            // Сетка эскизов: стрелки идут по ячейкам, а не по строкам списка
+            Command::CursorUp => self.cursor_step(side, 0, -1),
+            Command::CursorDown => self.cursor_step(side, 0, 1),
+            Command::PageUp => self.cursor_page(side, -1),
+            Command::PageDown => self.cursor_page(side, 1),
+            Command::CursorFirst => {
+                self.pane_mut(side).set_cursor(0);
+                Outcome::Done
+            }
+            Command::CursorLast => {
+                let last = self.pane(side).rows().len().saturating_sub(1);
+                self.pane_mut(side).set_cursor(last);
+                Outcome::Done
+            }
+            // В режиме списка горизонтальные стрелки курсор не двигают, в сетке —
+            // двигают на ячейку: иначе в сетке нельзя было бы пройти вправо.
+            Command::CursorLeft => self.cursor_step(side, -1, 0),
+            Command::CursorRight => self.cursor_step(side, 1, 0),
+            Command::Activate => {
+                let Some(entry) = self.pane(side).cursor_entry().cloned() else {
+                    return Some(Outcome::Done);
+                };
+                match entry.kind() {
+                    EntryKind::Parent => self.leave_dir(side),
+                    EntryKind::Dir => self.navigate(side, entry.path()),
+                    // `Enter` на файле — это `F3`, как в TC: просмотр, а не тишина.
+                    EntryKind::File => self.open_view(),
+                }
+            }
+            // Ветка — не каталог: первый `Backspace` из неё выходит, а не уезжает
+            // в родительский каталог (иначе список прыгал бы в непонятное место).
+            Command::BranchView => {
+                self.branch[side.index()] = !self.branch[side.index()];
+                let path = self.pane(side).location().to_path_buf();
+                self.request_scan(side, &path, false, true);
+                Outcome::Done
+            }
+            Command::Leave if self.branch[side.index()] => {
+                self.branch[side.index()] = false;
+                let path = self.pane(side).location().to_path_buf();
+                self.request_scan(side, &path, false, true);
+                Outcome::Done
+            }
+            Command::Leave => self.leave_dir(side),
+            Command::HistoryBack | Command::HistoryForward => {
+                self.remember_view(side);
+                let target = if command == Command::HistoryBack {
+                    self.pane_mut(side).history_back()
+                } else {
+                    self.pane_mut(side).history_forward()
+                };
+                match target {
+                    Some(path) => match self.load(side, &path, false) {
+                        Ok(()) => {
+                            self.stats.navigations += 1;
+                            Outcome::Done
+                        }
+                        Err(error) => {
+                            self.stats.errors += 1;
+                            Outcome::Error(error.wire())
+                        }
+                    },
+                    None => Outcome::Done,
+                }
+            }
+            Command::NewTab => {
+                let path = self.pane(side).location().to_path_buf();
+                self.tabs_mut(side).open(path.clone());
+                match self.load(side, &path, false) {
+                    Ok(()) => Outcome::Done,
+                    Err(error) => Outcome::Error(error.wire()),
+                }
+            }
+            Command::OpenTabHere => self.open_tab_on(self.active),
+            Command::OpenTabHereOther => self.open_tab_on(self.active.other()),
+            Command::CloseTab => {
+                if self.tabs_mut(side).close() {
+                    Outcome::Done
+                } else {
+                    Outcome::Error("last-tab".to_string())
+                }
+            }
+            Command::ReopenTab => match self.tabs_mut(side).reopen() {
+                // Возвращённая вкладка читается так же, как новая: путь мог исчезнуть,
+                // пока вкладка была закрыта, и об этом надо сказать.
+                Some(path) => match self.load(side, &path, false) {
+                    Ok(()) => Outcome::Done,
+                    Err(error) => Outcome::Error(error.wire()),
+                },
+                None => Outcome::Error("no-closed-tab".to_string()),
+            },
+            Command::NextTab => {
+                self.tabs_mut(side).next();
+                Outcome::Done
+            }
+            Command::PrevTab => {
+                self.tabs_mut(side).prev();
+                Outcome::Done
+            }
+            Command::Refresh => {
+                // Перечитывание не пишет в историю: путь тот же.
+                let path = self.pane(side).location().to_path_buf();
+                match self.load(side, &path, false) {
+                    Ok(()) => Outcome::Done,
+                    Err(error) => {
+                        self.stats.errors += 1;
+                        Outcome::Error(error.wire())
+                    }
+                }
+            }
+            Command::SwitchPane => {
+                self.active = side.other();
+                Outcome::Done
+            }
+            Command::SwapPanes => {
+                // Меняются местами активные вкладки, а не панели целиком:
+                // у каждой панели своя стопка вкладок, и «поменять панели»
+                // в TC не переставляет историю соседней.
+                std::mem::swap(self.left.active_mut(), self.right.active_mut());
+                Outcome::Done
+            }
+            Command::SwapPanesAll => {
+                std::mem::swap(&mut self.left, &mut self.right);
+                Outcome::Done
+            }
+            Command::TargetEqualsSource => {
+                let target = self.pane(self.active).location().to_path_buf();
+                self.navigate(self.active.other(), &target)
+            }
+            Command::ReverseSort => {
+                let mut spec = self.pane(side).sort();
+                spec.ascending = !spec.ascending;
+                self.pane_mut(side).set_sort(spec);
+                self.remember_view(side);
+                Outcome::Done
+            }
+            Command::OpenInLeft => self.open_cursor_dir_in(Side::Left),
+            Command::OpenInRight => self.open_cursor_dir_in(Side::Right),
+            Command::GoToOtherPane => {
+                let target = self.pane(side.other()).location().to_path_buf();
+                self.navigate(side, &target)
+            }
+            Command::GoToRoot => {
+                let root = self
+                    .pane(side)
+                    .location()
+                    .ancestors()
+                    .last()
+                    .map(Path::to_path_buf);
+                match root {
+                    Some(root) => self.navigate(side, &root),
+                    None => Outcome::Done,
+                }
+            }
+            Command::CloseAllTabs => {
+                // Все, кроме активной: панель без вкладки — не состояние.
+                let keep = self.pane(side).location().to_path_buf();
+                *self.tabs_mut(side) = TabbedPane::new(&keep);
+                match self.load(side, &keep, false) {
+                    Ok(()) => Outcome::Done,
+                    Err(error) => Outcome::Error(error.wire()),
+                }
+            }
+            Command::ToggleHidden => {
+                let show = !self.pane(side).show_hidden();
+                self.pane_mut(side).set_show_hidden(show);
+                Outcome::Done
+            }
+            Command::SortByName => self.sort(side, SortKey::Name),
+            Command::SortByType => self.sort(side, SortKey::Extension),
+            Command::SortByModified => self.sort(side, SortKey::Modified),
+            Command::SortBySize => self.sort(side, SortKey::Size),
+            Command::SortUnsorted => self.sort(side, SortKey::Unsorted),
+            Command::ViewBrief => {
+                self.pane_mut(side).set_view(tn_core::pane::ViewMode::Brief);
+                Outcome::Done
+            }
+            Command::ViewDetailed => {
+                self.pane_mut(side)
+                    .set_view(tn_core::pane::ViewMode::Detailed);
+                Outcome::Done
+            }
+            Command::ActivateLeft => {
+                self.activate_side(Side::Left);
+                Outcome::Done
+            }
+            Command::ActivateRight => {
+                self.activate_side(Side::Right);
+                Outcome::Done
+            }
+            Command::PanelsStacked => {
+                self.layout.stacked = !self.layout.stacked;
+                Outcome::Done
+            }
+            Command::PanelsEqualSize => {
+                self.layout.equal = true;
+                Outcome::Done
+            }
+            Command::HideInactivePane => {
+                self.layout.hide_inactive = !self.layout.hide_inactive;
+                Outcome::Done
+            }
+            Command::SyncDirs => {
+                self.sync_dirs = !self.sync_dirs;
+                Outcome::Done
+            }
+            Command::WatchDirs => {
+                self.watching = !self.watching;
+                if self.watching {
+                    for side in [Side::Left, Side::Right] {
+                        let path = self.pane(side).location().to_path_buf();
+                        self.watch_stamps[side.index()] = Some(DirStamp::take(&path));
+                    }
+                }
+                Outcome::Done
+            }
+            Command::EditPath => {
+                let current = self.pane(side).location().display().to_string();
+                self.dialog_open(Dialog::path(&current))
+            }
+            Command::LockTab => {
+                self.tabs_mut(side).toggle_lock(false);
+                Outcome::Done
+            }
+            Command::PartialLockTab => {
+                self.tabs_mut(side).toggle_lock(true);
+                Outcome::Done
+            }
+            Command::NewTabBackground => {
+                let path = self.pane(side).location().to_path_buf();
+                self.tabs_mut(side).open_background(path);
+                Outcome::Done
+            }
+            Command::BranchSelected => {
+                let show = !self.branch_selected;
+                self.branch_selected = show;
+                self.set_branch_selected(side, show)
+            }
+            Command::RestoreSelection => self.restore_selection(),
+            _ => return None,
+        };
+        Some(outcome)
+    }
+
+    /// Отметки: поставить, снять, инвертировать, перейти.
+    fn dispatch_marks(&mut self, command: Command, side: Side) -> Option<Outcome> {
+        let outcome = match command {
+            Command::ToggleMark => {
+                self.pane_mut(side).toggle_mark_at_cursor();
+                self.advance_after_mark(side);
+                Outcome::Done
+            }
+            Command::MarkAll => {
+                self.pane_mut(side).mark_all();
+                Outcome::Done
+            }
+            Command::ClearMarks => {
+                self.pane_mut(side).clear_marks();
+                Outcome::Done
+            }
+            Command::InvertMarks => {
+                self.pane_mut(side).invert_marks();
+                Outcome::Done
+            }
+            Command::MarkSameExtension => {
+                self.pane_mut(side).mark_same_extension_as_cursor();
+                Outcome::Done
+            }
+            Command::UnmarkSameExtension => {
+                self.pane_mut(side).unmark_same_extension_as_cursor();
+                Outcome::Done
+            }
+            Command::MarkSameName => {
+                self.pane_mut(side).mark_same_name_as_cursor();
+                Outcome::Done
+            }
+            Command::UnmarkSameName => {
+                self.pane_mut(side).unmark_same_name_as_cursor();
+                Outcome::Done
+            }
+            Command::MarkSameNameExt => {
+                self.pane_mut(side).mark_same_name_and_extension_as_cursor();
+                Outcome::Done
+            }
+            Command::UnmarkSameNameExt => {
+                self.pane_mut(side)
+                    .unmark_same_name_and_extension_as_cursor();
+                Outcome::Done
+            }
+            Command::MarkSamePath => {
+                self.pane_mut(side).mark_same_parent();
+                Outcome::Done
+            }
+            Command::UnmarkSamePath => {
+                self.pane_mut(side).unmark_same_parent();
+                Outcome::Done
+            }
+            Command::FilterMarked => {
+                let show = !self.pane(side).marked_only();
+                self.pane_mut(side).set_marked_only(show);
+                Outcome::Done
+            }
+            Command::MarkFiles => {
+                self.pane_mut(side).mark_files();
+                Outcome::Done
+            }
+            Command::UnmarkFiles => {
+                self.pane_mut(side).unmark_files();
+                Outcome::Done
+            }
+            Command::InvertFiles => {
+                self.pane_mut(side).invert_files();
+                Outcome::Done
+            }
+            Command::NextMarked => match self.pane_mut(side).next_marked() {
+                Some(_) => Outcome::Done,
+                None => Outcome::Error("nothing-marked".to_string()),
+            },
+            Command::PreviousMarked => match self.pane_mut(side).previous_marked() {
+                Some(_) => Outcome::Done,
+                None => Outcome::Error("nothing-marked".to_string()),
+            },
+            Command::MarkUpExtend => self.mark_extend(-1),
+            Command::MarkDownExtend => self.mark_extend(1),
+            Command::MarkMask => self.dialog_open(Dialog::mask(MaskAction::Mark)),
+            Command::UnmarkMask => self.dialog_open(Dialog::mask(MaskAction::Unmark)),
+            _ => return None,
+        };
+        Some(outcome)
+    }
+
+    /// Списки и переходы: история, диски, избранное, фильтры, поиск.
+    fn dispatch_lists(&mut self, command: Command, side: Side) -> Option<Outcome> {
+        let outcome = match command {
+            Command::HistoryList => self.open_history(false),
+            Command::HistoryListAll => self.open_history(true),
+            Command::Favorites => self.open_favorites(),
+            Command::DrivesLeft => self.open_drives(Side::Left),
+            Command::DrivesRight => self.open_drives(Side::Right),
+            Command::NextDrive => self.switch_drive(true),
+            Command::PrevDrive => self.switch_drive(false),
+            Command::NavChains => self.open_chains(),
+            Command::FilterAll => self.filter_preset(""),
+            Command::FilterPrograms => self.filter_preset(FILTER_PROGRAMS),
+            Command::FilterImages => self.filter_preset(FILTER_IMAGES),
+            Command::FilterDialog => self.dialog_open(Dialog::filter(self.pane(side).filter())),
+            Command::ExcludeList => {
+                let show = !self.exclude_list;
+                self.exclude_list = show;
+                let masks: Vec<String> = if show {
+                    EXCLUDE_MASKS.iter().map(|mask| mask.to_string()).collect()
+                } else {
+                    Vec::new()
+                };
+                self.left.active_mut().set_excludes(masks.clone());
+                self.right.active_mut().set_excludes(masks);
+                Outcome::Done
+            }
+            Command::OpenUnderCursor => {
+                let entry = self.pane(side).cursor_entry().cloned();
+                match entry {
+                    Some(entry) if entry.is_dir() => self.press("enter"),
+                    Some(entry) => Outcome::Error(format!("not-an-archive: {}", entry.display())),
+                    None => Outcome::Error("empty-pane".to_string()),
+                }
+            }
+            Command::SearchFiles => self.search_open(),
+            Command::ClearFilter => {
+                let had_filter = !self.pane(side).filter().is_empty();
+                self.pane_mut(side).set_filter(String::new());
+                // `Esc`, которому больше нечего снимать, останавливает поиск —
+                // так же прерывает обход Total Commander. Если фильтр был, первый
+                // `Esc` занят им: порядок «сначала ближнее» (I20).
+                if !had_filter && self.search.job.is_some() {
+                    let _ = self.search_cancel();
+                }
+                Outcome::Done
+            }
+            // Быстрый фильтр — диалог, а не отдельный режим ввода: тогда приоритет
+            // ввода и порядок `Esc` одни для всего (`INVARIANTS.md` I20).
+            Command::FocusFilter => {
+                let initial = self.pane(side).filter().to_string();
+                self.dialog_open(Dialog::filter(&initial))
+            }
+            _ => return None,
+        };
+        Some(outcome)
+    }
+
+    /// Файлы: операции, буфер обмена, колонки, суммы, свойства, командная строка.
+    fn dispatch_files(&mut self, command: Command, side: Side) -> Option<Outcome> {
+        let outcome = match command {
+            Command::DirSizesAll => self.enqueue_all_sizes(),
+            Command::CompareDirs => self.compare_directories(false, false),
+            Command::CompareDirsRecursive => self.compare_directories(true, false),
+            Command::CompareDirsHideSame => self.compare_directories(false, true),
+            Command::SaveSelectionFile => self.save_selection_file(false),
+            Command::SaveSelectionFileAnsi => self.save_selection_file(true),
+            // Системный буфер (`Инструменты`, десять пунктов TC). Внутренний
+            // буфер файловых операций не трогается — это разные вещи.
+            Command::ClipboardNames => self.clipboard_text(TextKind::Names),
+            Command::ClipboardNamesPaths => self.clipboard_text(TextKind::Paths),
+            Command::ClipboardNamesUnc => self.clipboard_text(TextKind::Unc),
+            Command::ClipboardSourcePath => self.clipboard_dir(true),
+            Command::ClipboardTargetPath => self.clipboard_dir(false),
+            Command::ColumnsSave => self.columns_save(false),
+            Command::ColumnsSaveAnsi => self.columns_save(true),
+            Command::ColumnsCopy => self.clipboard_columns(TextKind::Names),
+            Command::ColumnsCopyPaths => self.clipboard_columns(TextKind::Paths),
+            Command::ColumnsCopyUnc => self.clipboard_columns(TextKind::Unc),
+            Command::OpenTerminalHere => self.open_terminal_here(),
+            Command::LoadSelectionFile => self.load_selection_file(),
+            Command::LoadSelectionClipboard => self.load_selection_from_clipboard(),
+            Command::CommandLinePath => self.command_line_take_path(),
+            Command::CommandLinePrev => self.command_line_step(-1),
+            Command::CommandLineNext => self.command_line_step(1),
+            Command::CommandLineClear => {
+                self.command_line.clear();
+                Outcome::Done
+            }
+            Command::CommandLineRun | Command::CommandLineConsole => self.command_line_exec(),
+            Command::SaveSelection => self.save_selection(),
+            Command::CompareByContent => self.compare_by_content(),
+            Command::ChecksumsCount => self.checksums_count(),
+            Command::ChecksumsVerify => self.checksums_verify(),
+            Command::SplitFile => self.ask_split(),
+            Command::JoinFiles => self.join_parts_here(),
+            // «Атрибуты» и «Свойства» — одно окно: отдельного диалога правки
+            // атрибутов нет (`UI.md` §6). Дверь осталась ради меню и привычки TC.
+            Command::Attributes => self.show_properties(),
+            Command::Shortcut => self.create_shortcut_here(),
+            Command::CleanParts => self.clean_parts(),
+            Command::ClipboardCopy => self.clipboard_set(false),
+            Command::ClipboardCut => self.clipboard_set(true),
+            Command::Paste => self.paste(ConflictPolicy::Ask),
+            Command::CreateDir => self.dialog_open(Dialog::name(NameAction::CreateDir, "")),
+            Command::CreateFile => self.dialog_open(Dialog::name(NameAction::CreateFile, "")),
+            Command::Rename => {
+                let initial = self
+                    .pane(side)
+                    .cursor_entry()
+                    .filter(|entry| entry.kind() != EntryKind::Parent)
+                    .map(|entry| entry.display().to_string())
+                    .unwrap_or_default();
+                if initial.is_empty() {
+                    Outcome::Error("nothing-selected".to_string())
+                } else {
+                    self.dialog_open(Dialog::name(NameAction::Rename, &initial))
+                }
+            }
+            Command::Delete => {
+                let count = self.selection(side).len();
+                if count == 0 {
+                    Outcome::Error("nothing-selected".to_string())
+                } else {
+                    self.dialog_open(Dialog::confirm(ConfirmAction::TrashDelete, count))
+                }
+            }
+            Command::DeletePermanent => {
+                let count = self.selection(side).len();
+                if count == 0 {
+                    Outcome::Error("nothing-selected".to_string())
+                } else {
+                    self.dialog_open(Dialog::confirm(ConfirmAction::PermanentDelete, count))
+                }
+            }
+            Command::Undo => self.undo(),
+            Command::DirSize => self.dir_size(),
+            Command::Properties => self.show_properties(),
+            Command::MassRename => self.open_mass_rename(),
+            Command::Copy => self.copy_selection(ConflictPolicy::Ask),
+            Command::Move => self.move_selection(ConflictPolicy::Ask),
+            _ => return None,
+        };
+        Some(outcome)
+    }
+
+    /// Окна: меню, палитра, клавиши, просмотр `F3`, правка `F4`, масштаб.
+    fn dispatch_windows(&mut self, command: Command, _side: Side) -> Option<Outcome> {
+        let outcome = match command {
+            Command::ViewThumbnails => self.view_thumbnails(),
+            Command::ThumbsRefresh => self.thumbs_refresh(),
+            Command::QuickView => self.quick_toggle(),
+            Command::MenuOpen => self.menu_open(),
+            // Alt-мнемоники: раздел ищется по имени (`menu::SECTIONS`), поэтому
+            // перестановка разделов не ломает клавиши.
+            Command::MenuFiles => self.menu_open_section("files"),
+            Command::MenuMark => self.menu_open_section("mark"),
+            Command::MenuGo => self.menu_open_section("go"),
+            Command::MenuShow => self.menu_open_section("show"),
+            Command::MenuTabs => self.menu_open_section("tabs"),
+            Command::MenuConfig => self.menu_open_section("tools"),
+            Command::MenuTools => self.menu_open_section("tools_menu"),
+            Command::MenuOwn => self.menu_open_section("own"),
+            Command::MenuHelp => self.menu_open_section("help"),
+            Command::ContextMenu => self.menu_open_context(),
+            Command::KeySettings => self.keys_open(),
+            Command::MenuClose => self.menu_close(),
+            Command::CommandPalette => self.palette_open(),
+            Command::View => self.open_view(),
+            Command::ReloadViewer => self.viewer_reload(),
+            Command::ToggleViewerAnsi => self.viewer_toggle_ansi(),
+            Command::ToggleViewerRaw => self.viewer_toggle_raw(),
+            Command::Edit => self.open_edit(),
+            Command::ReloadEditor => self.editor_reload(),
+            Command::OverwriteEditor => self.editor_overwrite(),
+            Command::ToggleReadOnly => self.editor_toggle_read_only(),
+            Command::ToggleLineEnding => self.editor_toggle_line_ending(),
+            Command::IgnoreExternalChange => self.editor_ignore_external_change(),
+            // Текст в окнах `F3`/`F4`: поиск, замена, переход к строке, кегль и
+            // перенос. Одна дверь на клавишу, окно и протокол.
+            Command::FindText => self.open_find(),
+            Command::ReplaceText => self.open_replace(),
+            Command::GotoLine => self.open_goto_line(),
+            Command::ZoomIn => self.zoom_by(1),
+            Command::ZoomOut => self.zoom_by(-1),
+            Command::ZoomReset => self.zoom_reset(),
+            Command::ToggleWrap => self.wrap_toggle(),
+            _ => return None,
+        };
+        Some(outcome)
+    }
+
+    /// Системное: выход и то, что осталось вне семей.
+    fn dispatch_system(&mut self, command: Command, _side: Side) -> Option<Outcome> {
+        let outcome = match command {
+            Command::Quit => {
+                self.quit = true;
+                Outcome::Quit
+            }
+            _ => return None,
+        };
+        Some(outcome)
+    }
+
+    /// После `Insert` курсор уходит на строку ниже, как в TC: иначе отметку не видно. Движение **не**
+    /// сбрасывает якорь диапазона — связка `Insert` → `Shift+↓` отмечает от только что отмеченной.
+    pub(crate) fn advance_after_mark(&mut self, side: Side) {
+        self.pane_mut(side).move_cursor_keep_anchor(1);
+    }
+
+    /// `Shift+↑/↓`: отметить диапазон от прошлой отметки до новой строки.
+    pub(crate) fn mark_extend(&mut self, delta: isize) -> Outcome {
+        let side = self.active;
+        let added = self.pane_mut(side).extend_marks(delta);
+        let pane = self.pane(side);
+        if pane.marked_count() == 0 {
+            Outcome::Error("nothing-marked".to_string())
+        } else if added == 0 {
+            // Диапазон уже был отмечен целиком: это не ошибка, но и не новость.
+            Outcome::Done
+        } else {
+            Outcome::Done
+        }
+    }
+
+    /// `space`: сколько весит каталог под курсором. Считает поток задач (`I24`), а не интерфейс: обход
+    /// большого дерева — это секунды. У файла размер уже известен, спрашивать нечего.
+    pub fn dir_size(&mut self) -> Outcome {
+        let side = self.active;
+        let Some(entry) = self.pane(side).cursor_entry().cloned() else {
+            return Outcome::Error("empty-pane".to_string());
+        };
+        if entry.kind() == tn_core::entry::EntryKind::Parent {
+            return Outcome::Error("nothing-selected".to_string());
+        }
+        let path = entry.path().to_path_buf();
+        if !entry.is_dir() {
+            self.measured.insert(path, entry.size());
+            return Outcome::Done;
+        }
+        self.measuring = Some(path.clone());
+        let id = self.jobs.enqueue_measure(path);
+        Outcome::Queued(id)
+    }
+
+    /// Сколько строк панели помещается в окне. Фронтенд сообщает это числом
+    /// перед отрисовкой: модель не имеет права угадывать высоту окна.
+    pub fn set_window_rows(&mut self, rows: usize) {
+        let rows = rows.clamp(1, 500);
+        if rows == self.window_rows {
+            return;
+        }
+        self.window_rows = rows;
+        for side in [Side::Left, Side::Right] {
+            self.pane_mut(side).ensure_visible(rows);
+        }
+    }
+}

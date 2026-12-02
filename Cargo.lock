@@ -7260,6 +7260,7 @@ name = "tn-platform"
 version = "0.1.0"
 dependencies = [
  "arboard",
+ "libc",
  "tn-core",
 ]
 
@@ -7268,6 +7269,7 @@ name = "tn-shell"
 version = "0.1.0"
 dependencies = [
  "image",
+ "serde_json",
  "tn-core",
  "tn-fs",
  "tn-platform",

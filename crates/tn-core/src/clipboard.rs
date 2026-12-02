@@ -1,17 +1,12 @@
 //! Системный буфер обмена — шов, а не зависимость.
-//!
-//! Ядро не знает, чем буфер реализован: окно подставляет системный (крейт
-//! `tn-platform`), тесты — `MemoryClipboard`, а без реализации остаётся
-//! `NullClipboard`, который честно отказывает. Так `Ctrl+C`/`Ctrl+V` файлов
-//! (внутренний буфер операций) и «Копировать имена в буфер» (системный) не
-//! путаются: это разные вещи, и у второй есть явный отказ.
+//! Ядро не знает, чем буфер реализован: окно подставляет системный (`tn-platform`), тесты —
+//! `MemoryClipboard`, без реализации остаётся `NullClipboard`, который честно отказывает. Так
+//! `Ctrl+C`/`Ctrl+V` файлов (внутренний буфер операций) и «Копировать имена» (системный) не путаются.
 
 use std::path::Path;
 
-/// Системный буфер обмена: только текст, только ввод и вывод.
-///
-/// `&mut self`, потому что настоящий буфер ленив: X11/Wayland отдают данные
-/// по запросу, и соединение с сервером живёт внутри реализации.
+/// Системный буфер обмена: только текст, только ввод и вывод. `&mut self`, потому что настоящий
+/// буфер ленив: X11/Wayland отдают данные по запросу, и соединение живёт внутри реализации.
 pub trait SystemClipboard {
     /// Положить текст. `Err` — платформа не даёт буфера (нет сессии, нет прав).
     fn set_text(&mut self, text: &str) -> Result<(), String>;
@@ -73,30 +68,38 @@ impl SystemClipboard for MemoryClipboard {
     }
 }
 
-/// Путь в форме UNC: `\\?\C:\dir\file` на Windows, обычный путь в остальных
-/// системах (там у пути нет буквы диска и префикса не требуется).
-///
-/// Зачем вообще: «Копировать имена с UNC-путями» — отдельный пункт TC, потому
-/// что префикс `\\?\` снимает предел `MAX_PATH` и запрет на разбор `..`.
+/// Путь в форме UNC: `\\?\C:\dir\file` на Windows, обычный путь в остальных системах (там у
+/// пути нет буквы диска). «Копировать имена с UNC-путями» — отдельный пункт TC: префикс `\\?\`
+/// снимает предел `MAX_PATH` и запрет на разбор `..`.
 pub fn unc_text(path: &Path) -> String {
     let text = path.display().to_string();
     #[cfg(windows)]
     {
-        // Уже размеченный путь не размечаем второй раз.
-        if text.starts_with(r"\\") {
-            return text;
-        }
-        let text = text.replace('/', r"\");
-        // `\\?\` работает только с абсолютным путём; относительный оставляем как есть.
-        if text.starts_with(r"\\") || text.as_bytes().get(1) == Some(&b':') {
-            return format!(r"\\?\{text}");
-        }
-        text
+        win_unc(&text)
     }
     #[cfg(not(windows))]
     {
         text
     }
+}
+
+/// Префикс `\\?\` к пути Windows-стиля (`unc_text`; вне Windows — только тест).
+/// Диск: `\\?\C:\…`; сеть: `\\?\UNC\сервер\доля\…` (приписать `\\?\` к
+/// `\\сервер` нельзя — выйдет нечитаемый путь); относительный путь остаётся как
+/// есть, уже размеченный второй раз не размечается.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn win_unc(text: &str) -> String {
+    let text = text.replace('/', r"\");
+    if text.starts_with(r"\\?\") {
+        return text;
+    }
+    if let Some(rest) = text.strip_prefix(r"\\") {
+        return format!(r"\\?\UNC\{rest}");
+    }
+    if text.as_bytes().get(1) == Some(&b':') {
+        return format!(r"\\?\{text}");
+    }
+    text
 }
 
 #[cfg(test)]
@@ -135,6 +138,19 @@ mod tests {
             // отсутствие двойного префикса.
             assert!(!text.starts_with(r"\\?\\?\"));
         }
+    }
+
+    /// Сетевой путь — отдельный случай: `\\?\UNC\…`, а не `\\?\\…`.
+    #[test]
+    fn a_network_path_gets_the_unc_prefix_and_a_drive_letter_gets_the_plain_one() {
+        assert_eq!(win_unc(r"C:\dir\file.txt"), r"\\?\C:\dir\file.txt");
+        assert_eq!(
+            win_unc(r"\\server\share\file.txt"),
+            r"\\?\UNC\server\share\file.txt"
+        );
+        assert_eq!(win_unc("C:/dir/file.txt"), r"\\?\C:\dir\file.txt");
+        assert_eq!(win_unc(r"\\?\C:\dir"), r"\\?\C:\dir", "префикс один");
+        assert_eq!(win_unc(r"dir\file.txt"), r"dir\file.txt", "относительный не трогаем");
     }
 
     #[test]

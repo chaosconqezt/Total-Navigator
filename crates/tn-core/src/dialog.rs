@@ -1,11 +1,13 @@
 //! Диалоги как данные: имя, маска, подтверждение, конфликт.
-//!
-//! Модель здесь, отрисовка — в рендере. Пока диалог открыт, он забирает ввод
-//! (`INVARIANTS.md` I20): `type` идёт в поле, `Enter` — «Ок»/«Да», `Escape` — отмена.
-//! Никакой диалог не выполняет операцию сам: он возвращает выбор, исполняет оболочка.
+//! Модель здесь, отрисовка — в рендере. Пока диалог открыт, он забирает ввод (I20): `type`
+//! идёт в поле, `Enter` — «Ок»/«Да», `Escape` — отмена. Операцию диалог не выполняет сам:
+//! он возвращает выбор, исполняет оболочка.
 
 /// Поля формы массового переименования: подписи в порядке ввода.
 pub const RENAME_FIELD_LABELS: [&str; 5] = ["Префикс", "Суффикс", "Найти", "Заменить", "Счётчик"];
+
+/// Поля формы замены в правке (`Ctrl+Shift+F`): что ищем и на что меняем.
+pub const REPLACE_FIELD_LABELS: [&str; 2] = ["Найти", "Заменить на"];
 
 /// Поля формы поиска файлов (`Alt+F7`): маска, текст в содержимом, подкаталоги.
 pub const SEARCH_FIELD_LABELS: [&str; 3] = [
@@ -34,6 +36,12 @@ pub enum MaskAction {
 pub enum ConfirmAction {
     TrashDelete,
     PermanentDelete,
+    /// Закрытие правки `F4` с несохранёнными изменениями: «Сохранить?».
+    EditorSave,
+    /// Запись поверх файла, изменённого снаружи: «Заменить?».
+    EditorOverwrite,
+    /// `F5` при несохранённой правке: «Перечитать с диска и потерять правку?».
+    EditorReload,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,18 +52,12 @@ pub enum DialogKind {
     Conflict,
     /// Быстрый фильтр: текст применяется к списку сразу, как его набирают (`KEYS.md` §6).
     Filter,
-    /// Массовое переименование: форма из пяти полей и превью под ней.
-    ///
-    /// Перенос из первой версии (`fm-ui/views/mass_rename.rs`): та же форма —
-    /// префикс, суффикс, найти, заменить, счётчик, — и превью, которое
-    /// пересчитывается на каждый набор.
+    /// Массовое переименование: форма из пяти полей (префикс, суффикс, найти, заменить, счётчик)
+    /// и превью под ней, которое пересчитывается на каждый набор.
     MassRename,
     /// HEX-цвет в редакторе: замена всех вхождений одного цвета другим.
-    ///
-    /// Перенос из первой версии (`fm-ui/views/editor/colors.rs`): там цвет
-    /// выбирали пикером, у нас — строкой HEX в диалоге. Пикер gpui-kit живёт в
-    /// отдельном всплывающем окне, а его у нас нет; диалог делает то же действие
-    /// и проверяется протоколом.
+    /// В первой версии цвет выбирали пикером, но пикер gpui-kit живёт в отдельном всплывающем
+    /// окне, которого у нас нет; диалог делает то же действие и проверяется протоколом.
     ColorReplace,
     /// Отчёт: суммы, итог сравнения, проверка — только чтение, одна кнопка «Ок».
     Report,
@@ -66,18 +68,30 @@ pub enum DialogKind {
     /// Поиск файлов (`Alt+F7`): форма из трёх полей — маска, текст в содержимом,
     /// «с подкаталогами». Итог приходит отдельным списком (`Pick`).
     Search,
-    /// Список с выбором: история, избранное, диски, цепочки навигации.
-    ///
-    /// Пункты лежат в `fields` (строки), курсор — в `pick`. Поле ввода при этом
-    /// не активно: `has_input` для списка — ложь.
+    /// Список с выбором: история, избранное, диски, цепочки навигации. Пункты лежат в `fields`
+    /// (строки), курсор — в `pick`; поле ввода при этом не активно (`has_input` — ложь).
     Pick,
     /// Путь в заголовке панели: одна строка текста, `Enter` ведёт панель туда.
     Path,
-    /// Свойства элемента: только чтение, одна кнопка «Ок».
-    ///
-    /// Перенос из первой версии (`fm-fs::properties` + `fm-ui/views/properties.rs`):
-    /// строки собирает оболочка, диалог их показывает и ничего не меняет.
+    /// Свойства элемента: таблица `свойство / значение` и кнопка «Применить».
+    /// Строки собирает оболочка, диалог их держит и возвращает тронутые, а запись делает оболочка
+    /// через `tn-fs`: одно окно на показ и на правку атрибутов и дат
+    /// (`tasks/svoystva-fayla-pravka-atributov-i-dat-v.md`).
     Properties,
+    /// Поиск по открытому тексту (`Ctrl+F` в просмотре и правке): одно поле —
+    /// запрос. `Enter` находит первое совпадение; дальше по совпадениям ходят
+    /// `n`/`Shift+N` в просмотре и `F3`/`Shift+F3` в правке (там `n` печатается).
+    FindText,
+    /// Переход к строке (`Ctrl+G`): одно поле — номер строки с единицы.
+    GotoLine,
+    /// Замена в правке (`Ctrl+Shift+F`): форма из двух полей. `Enter` — заменить
+    /// все вхождения одной записью отмены, как в HEX-палитре.
+    ReplaceText,
+    /// Оглавление документа (`Ctrl+J` в просмотре): заголовки списком.
+    /// Не поле и не форма: пункты лежат в `fields`, стрелки ходят по строкам как у списка (`Pick`),
+    /// `Enter` ведёт окно к выбранному заголовку. Заголовки приходят из разбора (`markdown::outline`),
+    /// поэтому текст в списке — уже без решёток и маркеров.
+    Outline,
 }
 
 /// Кнопка диалога. Один и тот же набор для мыши, клавиши и протокола.
@@ -95,6 +109,17 @@ pub enum Choice {
     OverwriteAll,
     /// «Пропустить» с галочкой «применить ко всем».
     SkipAll,
+    /// «Применить» в свойствах: главное действие карточки, пока применять нечего —
+    /// недоступно (`UI.md` §4). Не `is_default`: `Enter` в этом окне нажимает его
+    /// только когда есть изменения, и это решает оболочка, а не выбор по умолчанию.
+    Apply,
+    /// «Сохранить» в вопросе о несохранённой правке: `Да`/`Нет` здесь читались бы
+    /// как «да, закрыть?», поэтому у кнопок свои слова.
+    Save,
+    /// «Не сохранять»: закрыть и потерять правку — сознательно, а не по ошибке.
+    Discard,
+    /// «Перечитать»: взять версию с диска, потеряв правку в буфере.
+    Reload,
 }
 
 impl Choice {
@@ -110,6 +135,10 @@ impl Choice {
             Choice::Merge => "merge",
             Choice::OverwriteAll => "overwrite-all",
             Choice::SkipAll => "skip-all",
+            Choice::Apply => "apply",
+            Choice::Save => "save",
+            Choice::Discard => "discard",
+            Choice::Reload => "reload",
         }
     }
 
@@ -125,6 +154,10 @@ impl Choice {
             Choice::Merge,
             Choice::OverwriteAll,
             Choice::SkipAll,
+            Choice::Apply,
+            Choice::Save,
+            Choice::Discard,
+            Choice::Reload,
         ]
         .into_iter()
         .find(|choice| choice.id() == id)
@@ -142,12 +175,217 @@ impl Choice {
             Choice::Merge => "Объединить",
             Choice::OverwriteAll => "Заменить все",
             Choice::SkipAll => "Пропустить все",
+            Choice::Apply => "Применить",
+            Choice::Save => "Сохранить",
+            Choice::Discard => "Не сохранять",
+            Choice::Reload => "Перечитать",
         }
     }
 
     /// Кнопка по умолчанию для `Enter`: у подтверждения — «Да», у остальных «Ок».
     pub fn is_default(self) -> bool {
-        matches!(self, Choice::Ok | Choice::Yes)
+        matches!(self, Choice::Ok | Choice::Yes | Choice::Save)
+    }
+}
+
+/// Галочка строки свойств: три возможности — как у пачки файлов.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckValue {
+    On,
+    Off,
+    /// У пачки файлов значения разные: галочка не стоит и не снята.
+    Mixed,
+}
+
+impl CheckValue {
+    pub fn id(self) -> &'static str {
+        match self {
+            CheckValue::On => "on",
+            CheckValue::Off => "off",
+            CheckValue::Mixed => "mixed",
+        }
+    }
+
+    /// Как значение выглядит в окне: отмечено, пусто или «у файлов по-разному».
+    pub fn glyph(self) -> &'static str {
+        match self {
+            CheckValue::On => "[x]",
+            CheckValue::Off => "[ ]",
+            CheckValue::Mixed => "[-]",
+        }
+    }
+
+    pub fn is_on(self) -> bool {
+        matches!(self, CheckValue::On)
+    }
+
+    /// Что делает нажатие: `On` снимается, `Off` и `Mixed` ставятся.
+    pub fn toggled(self) -> CheckValue {
+        match self {
+            CheckValue::On => CheckValue::Off,
+            CheckValue::Off | CheckValue::Mixed => CheckValue::On,
+        }
+    }
+}
+
+/// Чьё это свойство: системы (ОС) или менеджера (наше сведение).
+/// Разделение обязательно: `только чтение` и `скрытый` — то, что умеет Windows, `путь` и
+/// `размер` — то, что считаем мы. В одном списке они читаются как одно, и человек ищет в
+/// свойствах файла наши домыслы (`UI.md` §6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowGroup {
+    System,
+    Manager,
+}
+
+impl RowGroup {
+    pub fn id(self) -> &'static str {
+        match self {
+            RowGroup::System => "system",
+            RowGroup::Manager => "manager",
+        }
+    }
+
+    /// Подпись группы в окне. Русская, как и остальные подписи (`UI.md` §12).
+    pub fn title(self) -> &'static str {
+        match self {
+            RowGroup::System => "система",
+            RowGroup::Manager => "менеджер",
+        }
+    }
+}
+
+/// Значение строки: галочка (её меняют), дата (её вписывают) или сведение.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RowValue {
+    /// Галочка и то, что было до правки: пара и есть источник `dirty`.
+    Check { value: CheckValue, original: CheckValue },
+    /// Дата: текст, который человек видит и правит, и тот, что был при открытии.
+    /// В модели дата — строка, а не `SystemTime`: календарь и часовой пояс знает окно (и протокол),
+    /// а не правила карточки свойств — как и набор имён, где модель держит текст, а читает `tn-fs`.
+    Date { text: String, original: String },
+    /// Сведение: текст как есть. Менять его в этом окне нечем — и не предлагаем.
+    Text(String),
+}
+
+impl RowValue {
+    /// Вид значения для протокола: `check`, `date` или `text`.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            RowValue::Check { .. } => "check",
+            RowValue::Date { .. } => "date",
+            RowValue::Text(_) => "text",
+        }
+    }
+}
+
+/// Строка свойств: имя в протоколе, подпись, буква атрибута и значение.
+/// Таблица `свойство / значение`, как в свойствах Windows. Буква (`r`, `h`, `s`, `a`) — часть
+/// подписи, а не отдельный столбец: в TC она и есть подпись атрибута.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckRow {
+    pub id: String,
+    pub label: String,
+    pub letter: Option<char>,
+    pub value: RowValue,
+    pub group: RowGroup,
+}
+
+impl CheckRow {
+    /// Сведение: подпись и значение. Менять нечего — галочки нет.
+    pub fn text(id: &str, label: &str, value: impl Into<String>, group: RowGroup) -> Self {
+        Self {
+            id: id.to_string(),
+            label: label.to_string(),
+            letter: None,
+            value: RowValue::Text(value.into()),
+            group,
+        }
+    }
+
+    /// Галочка: подпись, буква атрибута и текущее значение.
+    pub fn check(
+        id: &str,
+        label: &str,
+        letter: Option<char>,
+        value: CheckValue,
+        group: RowGroup,
+    ) -> Self {
+        Self {
+            id: id.to_string(),
+            label: label.to_string(),
+            letter,
+            value: RowValue::Check {
+                value,
+                original: value,
+            },
+            group,
+        }
+    }
+
+    /// Дата: значение вписывают, а не переключают.
+    pub fn date(id: &str, label: &str, text: impl Into<String>, group: RowGroup) -> Self {
+        let text = text.into();
+        Self {
+            id: id.to_string(),
+            label: label.to_string(),
+            letter: None,
+            value: RowValue::Date {
+                original: text.clone(),
+                text,
+            },
+            group,
+        }
+    }
+
+    /// Можно ли менять строку: только у галочки.
+    pub fn is_check(&self) -> bool {
+        matches!(self.value, RowValue::Check { .. })
+    }
+
+    /// Строка даты: её текст правят набором.
+    pub fn is_date(&self) -> bool {
+        matches!(self.value, RowValue::Date { .. })
+    }
+
+    /// Что стоит в строке даты сейчас: `None` у остальных строк.
+    pub fn date_text(&self) -> Option<&str> {
+        match &self.value {
+            RowValue::Date { text, .. } => Some(text),
+            _ => None,
+        }
+    }
+
+    pub fn check_value(&self) -> Option<CheckValue> {
+        match &self.value {
+            RowValue::Check { value, .. } => Some(*value),
+            RowValue::Date { .. } | RowValue::Text(_) => None,
+        }
+    }
+
+    pub fn text_value(&self) -> Option<&str> {
+        match &self.value {
+            RowValue::Text(text) => Some(text),
+            // Дата — не сведение: её текст отдаёт `date_text`.
+            RowValue::Check { .. } | RowValue::Date { .. } => None,
+        }
+    }
+
+    /// Тронута ли строка человеком: галочка отличается от той, что была при открытии.
+    pub fn touched(&self) -> bool {
+        match &self.value {
+            RowValue::Check { value, original } => value != original,
+            RowValue::Date { text, original } => text != original,
+            RowValue::Text(_) => false,
+        }
+    }
+
+    /// Подпись строки с буквой: `r только чтение`.
+    pub fn label_with_letter(&self) -> String {
+        match self.letter {
+            Some(letter) => format!("{letter} {}", self.label),
+            None => self.label.clone(),
+        }
     }
 }
 
@@ -162,10 +400,8 @@ pub struct Dialog {
     selected: usize,
     /// Контекст для протокола и отчёта: путь или имя, которого касается вопрос.
     pub context: Option<String>,
-    /// Выделенный кусок поля (границы в байтах). Первый же набор заменяет его.
-    ///
-    /// Так открывается переименование: имя уже набрано, и человек печатает новое,
-    /// а не стирает старое по буквам.
+    /// Выделенный кусок поля (границы в байтах); первый же набор заменяет его — так открывается
+    /// переименование: имя уже набрано, и человек печатает новое, а не стирает старое по буквам.
     selection: Option<(usize, usize)>,
     /// Где стоит каретка (в байтах). Набор без выделения вставляет сюда, а не в конец:
     /// иначе опечатку в середине имени не исправить.
@@ -179,6 +415,11 @@ pub struct Dialog {
     active: usize,
     /// Подписи полей этой формы. Пусто — форма массового переименования.
     labels: &'static [&'static str],
+    /// Строки карточки свойств: таблица `свойство / значение`. У остальных
+    /// диалогов пусто — их содержимое живёт в `text` и `fields`.
+    rows: Vec<CheckRow>,
+    /// Курсор строк свойств: номер строки в `rows`.
+    row_cursor: usize,
 }
 
 impl Dialog {
@@ -205,6 +446,8 @@ impl Dialog {
             pick: 0,
             active: 0,
             labels: &[],
+            rows: Vec::new(),
+            row_cursor: 0,
         };
         dialog.caret = dialog.text.len();
         // Поле с готовым текстом открывается с выделением: иначе набор дописал бы
@@ -218,13 +461,19 @@ impl Dialog {
                 | DialogKind::ColorReplace
                 | DialogKind::Attributes
                 | DialogKind::Split
-                | DialogKind::Path => dialog.select_all(),
+                | DialogKind::Path
+                | DialogKind::FindText
+                | DialogKind::ReplaceText
+                // Номер строки: как у «Путь» и поиска — открылся с готовым значением,
+                // значит его видно выделенным, а не спрятанным за кареткой.
+                | DialogKind::GotoLine => dialog.select_all(),
                 DialogKind::Search => {}
                 DialogKind::Confirm(_)
                 | DialogKind::Conflict
                 | DialogKind::Properties
                 | DialogKind::Report
                 | DialogKind::Pick
+                | DialogKind::Outline
                 | DialogKind::MassRename => {}
             }
         }
@@ -288,6 +537,13 @@ impl Dialog {
                 format!("Удалить безвозвратно: {count} эл.?"),
                 "Удалить",
             ),
+            // У вопросов правки свои конструкторы (`editor_save`, `editor_overwrite`):
+            // здесь они не строятся, но молчать о них нельзя — компилятор прав.
+            ConfirmAction::EditorSave => ("Сохранить изменения?", String::new(), "Сохранить"),
+            ConfirmAction::EditorOverwrite => {
+                ("Файл изменён снаружи", String::new(), "Заменить")
+            }
+            ConfirmAction::EditorReload => ("Перечитать с диска?", String::new(), "Перечитать"),
         };
         let _ = keep;
         Self::build(
@@ -295,9 +551,72 @@ impl Dialog {
             title,
             prompt,
             String::new(),
-            vec![Choice::Yes, Choice::No],
+            // «Отмена» — третьей кнопкой, а не только `Esc`: у вопроса, который
+            // что-то теряет, отказ должен быть виден (решение человека 02.12 —
+            // «не да/нет, а ещё и отмена»).
+            vec![Choice::Yes, Choice::No, Choice::Cancel],
             None,
         )
+    }
+
+    /// «Сохранить изменения?» — закрытие правки с несохранённым текстом.
+    /// Отказ `unsaved` не предлагает ничего: человек видит код и должен сам догадаться про `F2`.
+    /// Кнопки — сохранить, не сохранять, отмена: третья нужна, чтобы «закрыть» можно было
+    /// передумать, не потеряв правку.
+    pub fn editor_save(name: &str) -> Self {
+        Self::build(
+            DialogKind::Confirm(ConfirmAction::EditorSave),
+            "Сохранить изменения?",
+            format!("Файл изменён: {name}"),
+            String::new(),
+            vec![Choice::Save, Choice::Discard, Choice::Cancel],
+            Some(name.to_string()),
+        )
+    }
+
+    /// «Открыть другой файл?» — `F4`/`edit open` при несохранённой правке.
+    /// Тот же ответ, что у закрытия, но своим заголовком: человек должен видеть, что теряет и что
+    /// получит. Раньше открытие заменяло буфер молча — правка исчезала без вопроса (находка A).
+    pub fn editor_open_other(name: &str) -> Self {
+        Self::build(
+            DialogKind::Confirm(ConfirmAction::EditorSave),
+            "Открыть другой файл?",
+            format!("Несохранённые изменения пропадут: {name}"),
+            String::new(),
+            vec![Choice::Save, Choice::Discard, Choice::Cancel],
+            Some(name.to_string()),
+        )
+    }
+
+    /// «Заменить?» — запись поверх файла, который изменили снаружи. Молчаливого
+    /// `changed-on-disk` мало: человек уже нажал `F2`, а «моя правка важнее чужой» решает он.
+    pub fn editor_overwrite(name: &str) -> Self {
+        Self::build(
+            DialogKind::Confirm(ConfirmAction::EditorOverwrite),
+            "Файл изменён снаружи",
+            format!("Заменить на диске: {name}?"),
+            String::new(),
+            vec![Choice::Overwrite, Choice::Cancel],
+            Some(name.to_string()),
+        )
+    }
+
+    /// «Перечитать с диска?» — `F5` в правке с несохранёнными изменениями. По умолчанию выбран
+    /// **отказ**: `Enter` не должен терять правку случайно (`EDITOR_roadmap.md`).
+    pub fn editor_reload(name: &str) -> Self {
+        let mut dialog = Self::build(
+            DialogKind::Confirm(ConfirmAction::EditorReload),
+            "Перечитать с диска?",
+            format!("Несохранённые изменения пропадут: {name}"),
+            String::new(),
+            vec![Choice::Reload, Choice::Cancel],
+            Some(name.to_string()),
+        );
+        // Отказ по умолчанию: `Enter` — «Отмена».
+        if let Some(index) = dialog.choices.iter().position(|choice| *choice == Choice::Cancel) {
+            dialog.selected = index;
+        }
+        dialog
     }
 
     /// Быстрый фильтр: поле с текущим фильтром. Текст применяется на набор, поэтому
@@ -327,10 +646,8 @@ impl Dialog {
         dialog
     }
 
-    /// Форма поиска файлов: маска, текст в содержимом, «с подкаталогами».
-    ///
-    /// Наследство Total Commander: `Alt+F7` открывает форму, а не сразу обход —
-    /// иначе маску не задать, а поиск по всему диску без маски бесполезен.
+    /// Форма поиска файлов: маска, текст в содержимом, «с подкаталогами». Наследство TC:
+    /// `Alt+F7` открывает форму, а не сразу обход — иначе маску не задать.
     pub fn search(root: &str, mask: &str) -> Self {
         let mut dialog = Self::build(
             DialogKind::Search,
@@ -357,10 +674,9 @@ impl Dialog {
     }
 
     /// Текущие значения полей формы.
-    ///
-    /// Активное поле берётся из `text`: набор живёт в нём (там же каретка и
-    /// выделение), а в форме лежат остальные. Так «что видно» и «что посчитает
-    /// модель» — одно и то же, даже если поле ещё не покинули.
+    /// Активное поле берётся из `text`: набор живёт в нём (там же каретка и выделение), а в форме
+    /// лежат остальные. Так «что видно» и «что посчитает модель» — одно и то же, даже если поле
+    /// ещё не покинули.
     pub fn fields(&self) -> Vec<String> {
         let mut fields = self.fields.clone();
         if let Some(slot) = fields.get_mut(self.active) {
@@ -403,10 +719,6 @@ impl Dialog {
         self.prompt = prompt;
     }
 
-    /// Свойства элемента: заголовок — имя, текст — готовые строки, кнопка одна.
-    ///
-    /// Пустой `text` — важно: поле ввода здесь не нужно, иначе `Enter` уходил бы
-    /// в набор, а не в «Ок».
     /// Разбиение файла: размер части числом байт (можно `1M`, `700K`).
     pub fn split(name: &str, initial: &str) -> Self {
         Self::build(
@@ -488,7 +800,7 @@ impl Dialog {
 
     /// Выбранная строка списка.
     pub fn picked(&self) -> Option<&str> {
-        if !matches!(self.kind, DialogKind::Pick) {
+        if !matches!(self.kind, DialogKind::Pick | DialogKind::Outline) {
             return None;
         }
         self.fields.get(self.pick).map(String::as_str)
@@ -508,10 +820,8 @@ impl Dialog {
         self.pick
     }
 
-    /// Поставить курсор списка на строку по номеру с нуля (цифра `1`…`9`).
-    ///
-    /// `true` — строка есть. Номер за пределом списка не двигает ничего: цифра
-    /// в коротком списке не должна выбирать «что-нибудь».
+    /// Поставить курсор списка на строку по номеру с нуля (цифра `1`…`9`); `true` — строка есть.
+    /// Номер за пределом списка не двигает ничего: цифра в коротком списке не выбирает «что-нибудь».
     pub fn pick_to(&mut self, index: usize) -> bool {
         if index < self.fields.len() {
             self.pick = index;
@@ -521,15 +831,89 @@ impl Dialog {
         }
     }
 
-    pub fn properties(name: &str, body: String, context: Option<String>) -> Self {
+    /// Форма поиска по открытому тексту: запрос помнится с прошлого раза.
+    pub fn find_text(initial: &str) -> Self {
         Self::build(
+            DialogKind::FindText,
+            "Найти в тексте",
+            "Enter — первое совпадение; дальше n / Shift+N (в правке F3 / Shift+F3)".to_string(),
+            initial.to_string(),
+            vec![Choice::Ok, Choice::Cancel],
+            None,
+        )
+    }
+
+    /// Переход к строке: номер с единицы, как в статусе окна и в протоколе.
+    pub fn goto_line(current: usize) -> Self {
+        Self::build(
+            DialogKind::GotoLine,
+            "Перейти к строке",
+            format!("Всего строк: {current}"),
+            String::new(),
+            vec![Choice::Ok, Choice::Cancel],
+            None,
+        )
+    }
+
+    /// Оглавление: заголовки списком, курсор — на первом. Вложенность видна отступом в два пробела
+    /// на уровень; подпись — то, что человек видит в документе, плюс номер строки для `Ctrl+G`.
+    pub fn goto_heading(headings: &[crate::markdown::Heading]) -> Self {
+        let mut dialog = Self::build(
+            DialogKind::Outline,
+            "Оглавление",
+            format!(
+                "Заголовков: {} — Enter ведёт к выбранному",
+                headings.len()
+            ),
+            String::new(),
+            vec![Choice::Ok, Choice::Cancel],
+            None,
+        );
+        dialog.fields = headings
+            .iter()
+            .map(|heading| {
+                let indent = "  ".repeat(heading.level.saturating_sub(1) as usize);
+                format!("{indent}{}", heading.label())
+            })
+            .collect();
+        dialog
+    }
+
+    /// Замена в правке: «найти» и «заменить на».
+    /// Рабочая кнопка одна — «Заменить все»: та же операция, что у HEX-палитры (одна запись отмены
+    /// на пачку). Точечная замена по одному совпадению осталась бы без `Ctrl+Z` на нажатие.
+    pub fn replace_text(find: &str, replace: &str) -> Self {
+        let mut dialog = Self::build(
+            DialogKind::ReplaceText,
+            "Заменить в тексте",
+            "Enter — заменить все вхождения; Esc — отмена".to_string(),
+            find.to_string(),
+            vec![Choice::OverwriteAll, Choice::Cancel],
+            None,
+        );
+        dialog.labels = &REPLACE_FIELD_LABELS;
+        dialog.fields = vec![find.to_string(), replace.to_string()];
+        dialog
+    }
+
+    /// Свойства элемента: заголовок — имя, текст — готовые строки, кнопка одна.
+    /// Пустой `text` — важно: поле ввода здесь не нужно, иначе `Enter` уходил бы в набор, а не в «Ок».
+    pub fn properties(name: &str, rows: Vec<CheckRow>, context: Option<String>) -> Self {
+        let mut dialog = Self::build(
             DialogKind::Properties,
             &format!("Свойства: {name}"),
-            body,
             String::new(),
-            vec![Choice::Ok],
+            String::new(),
+            // «Ок» здесь больше нет: пока применять нечего, кнопка недоступна,
+            // а закрыть окно — «Отмена» или `Esc` (`UI.md` §4).
+            vec![Choice::Apply, Choice::Cancel],
             context,
-        )
+        );
+        // Курсор стоит на первой галочке: у сведений править нечего, и `Space`
+        // на строке «размер» не должен делать вид, что что-то переключает.
+        dialog.row_cursor = rows.iter().position(CheckRow::is_check).unwrap_or(0);
+        dialog.rows = rows;
+        dialog
     }
 
     /// Конфликт имени: набор кнопок зависит от того, что столкнулось (`FS-SAFETY.md` §4).
@@ -680,18 +1064,109 @@ impl Dialog {
                 | DialogKind::Split
                 | DialogKind::Attributes
                 | DialogKind::Search
+                | DialogKind::FindText
+                | DialogKind::GotoLine
+                | DialogKind::ReplaceText
         )
     }
 
     /// У диалога несколько полей (форма), а не одно.
     pub fn is_form(&self) -> bool {
-        // У списка выбора `fields` — это строки списка, а не поля формы.
-        !self.fields.is_empty() && !matches!(self.kind, DialogKind::Pick)
+        // У списка выбора `fields` — это строки списка, а не поля формы;
+        // у оглавления — заголовки, а не поля ввода.
+        !self.fields.is_empty() && !matches!(self.kind, DialogKind::Pick | DialogKind::Outline)
     }
 
     /// Есть ли у диалога поле ввода: у подтверждения и конфликта его нет.
     pub fn is_filter(&self) -> bool {
         matches!(self.kind, DialogKind::Filter)
+    }
+
+    /// Строки карточки свойств.
+    pub fn rows(&self) -> &[CheckRow] {
+        &self.rows
+    }
+
+    /// Есть ли что показывать таблицей.
+    pub fn has_rows(&self) -> bool {
+        !self.rows.is_empty()
+    }
+
+    /// Номер строки под курсором.
+    pub fn row_cursor(&self) -> usize {
+        self.row_cursor
+    }
+
+    /// Ходить по строкам: `+1` — вниз, `-1` — вверх. Курсор сведений тоже ходит —
+    /// иначе `Space` на пустой строке выглядел бы поломкой.
+    pub fn step_row(&mut self, delta: isize) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let last = self.rows.len() - 1;
+        let next = self.row_cursor as isize + delta;
+        self.row_cursor = next.clamp(0, last as isize) as usize;
+    }
+
+    /// Переключить галочку под курсором. Сведение не переключается: у него нет
+    /// значения, которое можно поставить.
+    pub fn toggle_row(&mut self) -> bool {
+        let Some(row) = self.rows.get_mut(self.row_cursor) else {
+            return false;
+        };
+        match &mut row.value {
+            RowValue::Check { value, .. } => {
+                *value = value.toggled();
+                true
+            }
+            // Дату не «переключают»: её вписывают дверью `date`.
+            RowValue::Date { .. } | RowValue::Text(_) => false,
+        }
+    }
+
+    /// Вписать дату в строку по её имени: `no-such-row` и `not-a-date` — отказы. Так дата приходит
+    /// из протокола (`dialog date <id> <значение>`) и от кнопки «текущие»; курсор не двигается.
+    pub fn set_date(&mut self, id: &str, text: &str) -> Result<(), &'static str> {
+        let Some(index) = self.rows.iter().position(|row| row.id == id) else {
+            return Err("no-such-row");
+        };
+        match &mut self.rows[index].value {
+            RowValue::Date { text: value, .. } => {
+                *value = text.to_string();
+                Ok(())
+            }
+            _ => Err("not-a-date"),
+        }
+    }
+
+    /// Вписать дату в строку под курсором: `true`, если строка — дата.
+    /// Текст не проверяется: разбор календаря — дело того, кто знает формат окна
+    /// (`format_time`/`parse_time` в `tn-shell`), а модель показывает ровно то, что вписали.
+    pub fn set_row_text(&mut self, text: &str) -> bool {
+        let Some(row) = self.rows.get_mut(self.row_cursor) else {
+            return false;
+        };
+        match &mut row.value {
+            RowValue::Date { text: value, .. } => {
+                *value = text.to_string();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Применять есть что: хоть одна галочка отличается от той, что была.
+    pub fn dirty(&self) -> bool {
+        self.rows.iter().any(CheckRow::touched)
+    }
+
+    /// Тронутые строки: `(id, поставлено ли)`. По ним собирается патч.
+    pub fn touched_rows(&self) -> Vec<(&str, bool)> {
+        self.rows
+            .iter()
+            .filter(|row| row.touched())
+            .filter_map(|row| row.check_value().map(|value| (row.id.as_str(), value.is_on())))
+            .collect()
     }
 }
 
@@ -797,5 +1272,82 @@ mod tests {
         assert_eq!(filter.selection(), Some((0, 3)), "фильтр открывается выделенным");
         filter.clear_text();
         assert!(!filter.has_selection());
+    }
+}
+
+#[cfg(test)]
+mod properties_tests {
+    use super::*;
+
+    /// Карточка свойств: строки двух групп, «Применить» вместо «Ок».
+    fn card() -> Dialog {
+        Dialog::properties(
+            "b.txt",
+            vec![
+                CheckRow::text("modified", "изменён", "01.12.2026 10:00", RowGroup::System),
+                CheckRow::check("u-w", "владелец пишет", Some('w'), CheckValue::On, RowGroup::System),
+                CheckRow::check("u-r", "владелец читает", Some('r'), CheckValue::On, RowGroup::System),
+                CheckRow::check("u-x", "владелец запускает", Some('x'), CheckValue::Off, RowGroup::System),
+                CheckRow::text("name", "имя", "b.txt", RowGroup::Manager),
+            ],
+            Some("/tmp/b.txt".to_string()),
+        )
+    }
+
+    #[test]
+    fn the_card_opens_clean_with_apply_first() {
+        let dialog = card();
+        assert_eq!(dialog.kind, DialogKind::Properties);
+        assert_eq!(dialog.choices, vec![Choice::Apply, Choice::Cancel]);
+        assert_eq!(Choice::Apply.id(), "apply");
+        assert_eq!(Choice::Apply.title(), "Применить");
+        assert_eq!(Choice::from_id("apply"), Some(Choice::Apply));
+        // «Применить» — не кнопка по умолчанию: `Enter` нажимает её только когда
+        // есть изменения, и это решает оболочка.
+        assert!(!Choice::Apply.is_default());
+        assert!(!dialog.dirty(), "открылось — применять нечего");
+        assert_eq!(dialog.row_cursor(), 1, "курсор на первой галочке, а не на дате");
+    }
+
+    #[test]
+    fn the_cursor_toggles_only_checkboxes() {
+        let mut dialog = card();
+        // Сведения не переключаются: на строке «изменён» `Space` ничего не делает.
+        dialog.step_row(-1);
+        assert_eq!(dialog.row_cursor(), 0);
+        assert!(!dialog.toggle_row());
+        assert!(!dialog.dirty());
+        // Галочка переключается и делает окно грязным.
+        dialog.step_row(1);
+        assert!(dialog.toggle_row());
+        assert_eq!(dialog.rows()[1].check_value(), Some(CheckValue::Off));
+        assert!(dialog.dirty());
+        assert_eq!(dialog.touched_rows(), vec![("u-w", false)]);
+        // Обратно — снова чисто.
+        assert!(dialog.toggle_row());
+        assert!(!dialog.dirty());
+        assert!(dialog.touched_rows().is_empty());
+    }
+
+    #[test]
+    fn the_cursor_stops_at_the_edges() {
+        let mut dialog = card();
+        for _ in 0..50 {
+            dialog.step_row(1);
+        }
+        assert_eq!(dialog.row_cursor(), 4, "ниже последней строки курсор не уходит");
+        for _ in 0..50 {
+            dialog.step_row(-1);
+        }
+        assert_eq!(dialog.row_cursor(), 0);
+    }
+
+    #[test]
+    fn a_mixed_checkbox_toggles_to_on() {
+        // Пачка файлов с разными значениями: нажатие ставит, а не снимает —
+        // «снять у всех» было бы угадыванием (`UI.md` §11).
+        assert_eq!(CheckValue::Mixed.toggled(), CheckValue::On);
+        assert_eq!(CheckValue::Mixed.glyph(), "[-]");
+        assert_eq!(CheckValue::id(CheckValue::Mixed), "mixed");
     }
 }

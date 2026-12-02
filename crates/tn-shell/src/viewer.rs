@@ -1,0 +1,2296 @@
+//! Просмотр `F3`: модель окна и методы оболочки, которые его открывают и ведут.
+//!
+//! Здесь `Viewer`, `ViewerRow`, `ViewerData`, открытие окна, прокрутка и горизонтальный
+//! сдвиг, поиск, ANSI и разметка, перечитывание при внешней правке и `render_viewer`.
+//! Данные и поведение — одни: отрисовки (`tn-ui`, `tn-tui`) только читают собранное
+//! здесь (I16). Общее с правкой — в `TextWindow` (`textwindow.rs`) и `TextScreen`
+//! (`textscreen.rs`); своё у просмотра: hex-дамп, карточка картинки, классы лога, ANSI,
+//! оглавление и `tail -f`. Файл — часть `tn-shell`: `use super::*` даёт ядро оболочки.
+
+use super::*;
+
+/// Строка просмотра: номер, текст и тон (лог/diff) — цвет выбирает вьюха.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewerRow {
+    /// Номер строки с номерами для текста, смещение для hex — как в файле.
+    pub number: String,
+    /// Что видно. Для `.md` маркеры уже скрыты, строки с номерами — как в файле.
+    pub text: String,
+    pub class: tn_core::highlight::LineClass,
+    /// Куски разметки (жирный, курсив, код, ссылка). Пусто у обычного текста.
+    pub runs: Vec<tn_core::markdown::Run>,
+}
+
+/// Открытый просмотр файла.
+/// Текст читает `tn_fs::read_text_file` (кодировка, концы строк, предел), тон строк —
+/// `tn_core::highlight`, двоичный файл — hex-дамп `tn_core::preview` через `PagedFile`.
+/// Вьюха только рисует.
+pub struct Viewer {
+    /// Общее с правкой: путь, окно, поиск, кодировка, концы строк.
+    window: TextWindow,
+    lines: Vec<String>,
+    classes: Vec<tn_core::highlight::LineClass>,
+    /// Разбор `.md`: показ берёт из него готовую строку, исходник остаётся в `lines`.
+    markup: Option<Vec<tn_core::markdown::MarkdownLine>>,
+    /// Показывать исходник вместо разметки: переключатель «Разметка / Исходник».
+    raw: bool,
+    bytes: u64,
+    binary: bool,
+    /// Картинка: формат и размеры по сигнатуре (перенос `fm-fs/preview.rs`).
+    image: Option<tn_fs::ImageInfo>,
+    /// Двоичный файл: окно читается байтами, а не строками.
+    paged: Option<tn_fs::PagedFile>,
+    /// Совпадения поиска: номера строк с единицы.
+    matches: Vec<usize>,
+    /// Где мы внутри `matches`.
+    current: Option<usize>,
+    /// Метка файла на момент чтения: по ней видно правку снаружи.
+    stamp: Option<tn_fs::FileStamp>,
+    /// Файл изменили снаружи после чтения — окно показывает это, а не молчит.
+    pub(super) external_change: bool,
+    /// Показывать ANSI-цвета. `false` — escape-последовательности вырезаны,
+    /// текст читается как текст; `true` — строка отдаётся как есть, чтобы
+    /// окно раскрасило её `parse_ansi`.
+    ansi: bool,
+    /// Человек трогал переключатель: автоопределение больше не вмешивается.
+    ansi_touched: bool,
+    /// В файле вообще есть ANSI-последовательности.
+    has_ansi: bool,
+    /// Сдвиг по горизонтали в знаках, когда перенос выключен (`Alt+←`/`Alt+→`).
+    /// Без него длинная строка уходит за правый край и её конец не достать.
+    pub(super) hscroll: usize,
+    /// Справка вместо файла (`F1`): строки собраны в памяти, диска нет.
+    /// `F5` собирает её заново, `Ctrl+N`/`Ctrl+P` и follow честно отказывают.
+    builtin: Option<tn_core::help::Sheet>,
+    /// Статистика документа — считается один раз при открытии, не в кадре.
+    stats: tn_core::stats::TextStats,
+    /// Оглавление разметки: заголовки с номерами строк файла.
+    headings: Vec<tn_core::markdown::Heading>,
+}
+
+/// Готовое содержимое файла для просмотра — то, что переживает закрытие окна.
+/// Читает один раз `Shell::load_view_data`; повторный показ берёт копию отсюда, а не
+/// перечитывает. Ключ — `PreviewKey` (путь, длина, время изменения), счётчики — в `state.preview`.
+#[derive(Clone, Debug)]
+pub(super) struct ViewerData {
+    lines: Vec<String>,
+    classes: Vec<tn_core::highlight::LineClass>,
+    markup: Option<Vec<tn_core::markdown::MarkdownLine>>,
+    bytes: u64,
+    encoding: tn_fs::TextEncoding,
+    line_ending: tn_fs::LineEnding,
+    truncated: bool,
+    binary: bool,
+    image: Option<tn_fs::ImageInfo>,
+    stamp: Option<tn_fs::FileStamp>,
+    has_ansi: bool,
+}
+
+impl ViewerData {
+    /// Просмотр из готовых данных: курсор, поиск и переключатели начинаются заново,
+    /// содержимое — то, что было показано в прошлый раз.
+    fn into_viewer(self, path: &Path) -> Viewer {
+        // Двоичный файл читается окнами байтами: дескриптор — не содержимое,
+        // поэтому он открывается заново на каждый показ, а в кэше его нет.
+        let paged = match (&self.image, self.binary) {
+            (None, true) => Some(tn_fs::PagedFile::new(
+                path.to_path_buf(),
+                self.bytes,
+                tn_fs::TextEncoding::Utf8,
+            )),
+            _ => None,
+        };
+        // Статистика и оглавление считаются здесь, один раз на открытие: в кадре это был бы проход
+        // по всему файлу на каждую отрисовку. У hex-дампа `lines` пустые (строки идут из
+        // `PagedFile`), поэтому строки берутся из размера файла — иначе окно говорило «строк: 0»
+        // при 125 строках дампа (находка D).
+        let mut stats = tn_core::stats::TextStats::of(&self.lines);
+        if self.binary && self.image.is_none() {
+            stats.lines = tn_core::preview::hex_line_count(self.bytes);
+        }
+        let headings: Vec<tn_core::markdown::Heading> = self
+            .markup
+            .as_deref()
+            .map(tn_core::markdown::outline_from)
+            .unwrap_or_default();
+        let window = TextWindow::new(
+            path.to_path_buf(),
+            self.encoding,
+            self.line_ending,
+            self.truncated,
+        );
+        Viewer {
+            window,
+            lines: self.lines,
+            classes: self.classes,
+            markup: self.markup,
+            raw: false,
+            bytes: self.bytes,
+            binary: self.binary,
+            image: self.image,
+            paged,
+            matches: Vec::new(),
+            current: None,
+            stamp: self.stamp,
+            external_change: false,
+            // Цвета в файле есть — значит показываем цветами, пока человек не
+            // тронул переключатель (`ansi_touched` сбрасывается вместе с окном).
+            ansi: self.has_ansi,
+            ansi_touched: false,
+            has_ansi: self.has_ansi,
+            hscroll: 0,
+            builtin: None,
+            stats,
+            headings,
+        }
+    }
+}
+
+impl Viewer {
+    /// Пустой просмотрщик: переключатели выключены, файла нет. Нужен там, где содержимое приходит
+    /// не с диска (справка `F1`): литерал `Viewer { … }` на двадцать полей разъезжался бы с полями.
+    fn blank() -> Viewer {
+        Viewer {
+            window: TextWindow::new(
+                PathBuf::new(),
+                tn_fs::TextEncoding::Utf8,
+                tn_fs::LineEnding::Lf,
+                false,
+            ),
+            lines: Vec::new(),
+            classes: Vec::new(),
+            markup: None,
+            raw: false,
+            bytes: 0,
+            binary: false,
+            image: None,
+            paged: None,
+            matches: Vec::new(),
+            current: None,
+            stamp: None,
+            external_change: false,
+            ansi: false,
+            ansi_touched: false,
+            has_ansi: false,
+            hscroll: 0,
+            builtin: None,
+            stats: tn_core::stats::TextStats::default(),
+            headings: Vec::new(),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        self.window.path()
+    }
+
+    /// Справка вместо файла: `Markdown` или `Keys`. `None` — обычный файл.
+    pub fn builtin(&self) -> Option<tn_core::help::Sheet> {
+        self.builtin
+    }
+
+    /// Статистика документа: строки, слова, знаки.
+    pub fn stats(&self) -> tn_core::stats::TextStats {
+        self.stats
+    }
+
+    /// Подпись статистики: у усечённого файла сказано, что цифры — про начало.
+    pub fn stats_label(&self) -> String {
+        let label = self.stats.label();
+        if self.window.truncated() {
+            format!("{label} · показано начало")
+        } else {
+            label
+        }
+    }
+
+    /// Оглавление: заголовки разметки по порядку строк файла.
+    pub fn headings(&self) -> &[tn_core::markdown::Heading] {
+        &self.headings
+    }
+
+    /// Что показать вместо пути: у справки пути нет, и врать пустой строкой
+    /// нельзя — заголовок окна и `state.viewer.path` берут одно и то же.
+    pub fn label(&self) -> String {
+        match self.builtin {
+            Some(sheet) => format!("справка: {}", sheet.title()),
+            None => self.window.path().display().to_string(),
+        }
+    }
+
+    pub fn line_count(&self) -> usize {
+        // Картинка — не текст и не hex: её строки — карточка формата. Считать
+        // ей hex-строки по размеру файла значило бы показывать «1 из 65» там,
+        // где строк нет вовсе.
+        if self.image.is_some() {
+            return self.lines.len().max(1);
+        }
+        if self.binary {
+            tn_core::preview::hex_line_count(self.bytes)
+        } else {
+            self.lines.len()
+        }
+    }
+
+    /// В просмотре картинка: окно рисует файл, протокол — карточку формата.
+    pub fn is_image(&self) -> bool {
+        self.image.is_some()
+    }
+
+    /// Формат и размеры картинки — то же, что видно в заголовке (`PNG 200×100`).
+    pub fn image_info(&self) -> Option<&tn_fs::ImageInfo> {
+        self.image.as_ref()
+    }
+
+    pub fn scroll(&self) -> usize {
+        self.window.scroll()
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    pub fn binary(&self) -> bool {
+        self.binary
+    }
+
+    pub fn truncated(&self) -> bool {
+        self.window.truncated()
+    }
+
+    pub fn encoding(&self) -> tn_fs::TextEncoding {
+        self.window.encoding()
+    }
+
+    pub fn line_ending(&self) -> tn_fs::LineEnding {
+        self.window.line_ending()
+    }
+
+    /// Сдвиг по горизонтали в знаках — окно срезает его с начала строки.
+    pub fn hscroll(&self) -> usize {
+        self.hscroll
+    }
+
+    /// Сколько знаков в самой длинной строке: дальше сдвигать нечего.
+    fn widest_line(&self) -> usize {
+        self.lines
+            .iter()
+            .map(|line| line.chars().count())
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// `Alt+←`/`Alt+→`: сдвинуть окно по горизонтали. Возвращает `false`,
+    /// когда сдвигать некуда — тогда это честный отказ, а не тишина.
+    fn shift_horizontal(&mut self, delta: isize) -> bool {
+        let limit = self.widest_line();
+        let next = if delta < 0 {
+            self.hscroll.saturating_sub(delta.unsigned_abs())
+        } else {
+            (self.hscroll + delta as usize).min(limit)
+        };
+        if next == self.hscroll {
+            return false;
+        }
+        self.hscroll = next;
+        true
+    }
+
+    pub fn query(&self) -> &str {
+        self.window.query()
+    }
+
+    /// Показывать ANSI-цвета (первая версия: `Ctrl+Shift+A` в просмотре).
+    pub fn ansi(&self) -> bool {
+        self.ansi
+    }
+
+    /// В файле есть ANSI-последовательности: окно рисует кнопку только тогда.
+    pub fn has_ansi(&self) -> bool {
+        self.has_ansi
+    }
+
+    fn toggle_ansi(&mut self) {
+        self.ansi = !self.ansi;
+        self.ansi_touched = true;
+    }
+
+    fn set_ansi(&mut self, ansi: bool) {
+        self.ansi = ansi;
+        self.ansi_touched = true;
+    }
+
+    /// Есть ли у файла разметка: переключатель «Разметка / Исходник» живёт только тут.
+    pub fn has_markup(&self) -> bool {
+        self.markup.is_some()
+    }
+
+    /// Показывать исходник вместо красивого рендера Markdown.
+    pub fn raw(&self) -> bool {
+        self.raw
+    }
+
+    /// Исходный текст файла без разметки: строки как есть, разделённые `\n`.
+    /// Это то, что читает `TextView::markdown` и отдаёт `view raw` в протоколе.
+    pub fn raw_text(&self) -> String {
+        self.lines.join("\n")
+    }
+
+    fn toggle_raw(&mut self) -> bool {
+        if self.markup.is_none() {
+            return false;
+        }
+        self.raw = !self.raw;
+        true
+    }
+
+    fn set_raw(&mut self, raw: bool) -> bool {
+        if self.markup.is_none() {
+            return false;
+        }
+        self.raw = raw;
+        true
+    }
+
+    /// Сколько совпадений нашлось и какое из них текущее (с единицы).
+    pub fn matches(&self) -> usize {
+        self.matches.len()
+    }
+
+    pub fn current_match(&self) -> Option<usize> {
+        self.current.map(|index| index + 1)
+    }
+
+    /// Номер текущей найденной строки с единицы.
+    pub fn hit(&self) -> Option<usize> {
+        self.current
+            .and_then(|index| self.matches.get(index).copied())
+    }
+
+    /// Видимые строки. Окно задаёт модель (`window_rows`), а не вьюха.
+    pub fn rows(&self, visible: usize) -> Vec<ViewerRow> {
+        let visible = visible.max(1);
+        if self.image.is_some() {
+            // Карточка: формат, размеры, размер файла и честная строка о том,
+            // что содержимое показывается картинкой, а не дампом.
+            let end = (self.window.scroll() + visible).min(self.lines.len());
+            return (self.window.scroll()..end)
+                .map(|index| ViewerRow {
+                    number: String::new(),
+                    text: self.lines[index].clone(),
+                    class: tn_core::highlight::LineClass::Plain,
+                    runs: Vec::new(),
+                })
+                .collect();
+        }
+        if self.binary {
+            return self.hex_rows(visible);
+        }
+        if self.lines.is_empty() {
+            return vec![ViewerRow {
+                number: String::new(),
+                text: "файл пуст".to_string(),
+                class: tn_core::highlight::LineClass::Plain,
+                runs: Vec::new(),
+            }];
+        }
+        let end = (self.window.scroll() + visible).min(self.lines.len());
+        let mut rows: Vec<ViewerRow> = (self.window.scroll()..end)
+            .map(|index| {
+                // `.md` показывается разметкой: маркеры скрыты, куски (жирный, курсив, код, ссылка)
+                // раскладывает окно. Исходник остаётся в `lines` — по нему идут поиск и номера строк, а
+                // переключатель «Исходник» берёт его без разбора.
+                let (text, runs) = match self.markup.as_ref().filter(|_| !self.raw) {
+                    Some(markup) => markup
+                        .get(index)
+                        .map(tn_core::markdown::render)
+                        .map_or((String::new(), Vec::new()), |line| (line.text, line.runs)),
+                    None => (
+                        if self.ansi {
+                            self.lines[index].clone()
+                        } else {
+                            tn_core::highlight::strip_ansi(&self.lines[index])
+                        },
+                        Vec::new(),
+                    ),
+                };
+                ViewerRow {
+                    number: format!("{:>6}", index + 1),
+                    text,
+                    class: self.classes.get(index).copied().unwrap_or_default(),
+                    runs,
+                }
+            })
+            .collect();
+        // Пояснение о неполном файле — только если в окне есть свободная строка:
+        // иначе строк стало бы `visible + 1`, и окно считало бы высоту неверно.
+        if self.window.truncated() && end == self.lines.len() && rows.len() < visible {
+            rows.push(ViewerRow {
+                number: String::new(),
+                text: format!(
+                    "… показано начало: файл {} байт — дальше не читали",
+                    self.bytes
+                ),
+                class: tn_core::highlight::LineClass::Plain,
+                runs: Vec::new(),
+            });
+        }
+        rows
+    }
+
+    fn hex_rows(&self, visible: usize) -> Vec<ViewerRow> {
+        let offset = (self.window.scroll() as u64) * tn_core::preview::HEX_BYTES_PER_ROW as u64;
+        let Some(paged) = self.paged.as_ref() else {
+            return Vec::new();
+        };
+        let len = visible * tn_core::preview::HEX_BYTES_PER_ROW;
+        let bytes = paged.read_bytes(offset, len).unwrap_or_default();
+        tn_core::preview::format_hex_window(offset, &bytes)
+            .into_iter()
+            .map(|row| ViewerRow {
+                number: String::new(),
+                text: row.label(),
+                class: tn_core::highlight::LineClass::Plain,
+                runs: Vec::new(),
+            })
+            .collect()
+    }
+
+    /// Прокрутка с ограничением по длине: колесо не уезжает в пустоту.
+    fn scroll_by(&mut self, delta: isize, visible: usize) {
+        let count = self.line_count();
+        self.window.scroll_by(delta, visible, count);
+    }
+
+    fn scroll_to(&mut self, line: usize, visible: usize) {
+        // Найденная строка встаёт в середину окна: сверху и снизу остаётся
+        // контекст, как в первой версии.
+        let count = self.line_count();
+        self.window.scroll_to(line, visible, count);
+    }
+
+    /// Ищет все совпадения и встаёт на первое. `None` — не нашлось.
+    fn search(&mut self, query: &str) -> Option<usize> {
+        self.window.set_query(query);
+        self.matches = tn_core::textwin::matching_lines(&self.lines, query);
+        if self.matches.is_empty() {
+            self.current = None;
+            return None;
+        }
+        self.current = Some(0);
+        let count = self.matches.len();
+        Some(count)
+    }
+
+    /// Следующее/предыдущее совпадение — `n`/`N` в просмотре.
+    fn step_match(&mut self, delta: isize, visible: usize) -> Option<usize> {
+        let count = self.matches.len();
+        let index = tn_core::textwin::step_index(self.current, delta, count)?;
+        self.current = Some(index);
+        let line = self.matches[index];
+        self.scroll_to(line, visible);
+        Some(line)
+    }
+
+    /// Следующая строка с ошибкой или предупреждением — `F8` в просмотре.
+    fn step_problem(&mut self, delta: isize, visible: usize) -> Option<usize> {
+        let from = self.window.scroll() as isize + if delta > 0 { 0 } else { -1 };
+        let mut index = from + delta;
+        while index >= 0 && (index as usize) < self.classes.len() {
+            match self.classes[index as usize] {
+                tn_core::highlight::LineClass::Log(level) if level.is_problem() => {
+                    let line = index as usize + 1;
+                    self.scroll_to(line, visible);
+                    return Some(line);
+                }
+                _ => index += delta,
+            }
+        }
+        None
+    }
+}
+
+impl Shell {
+    /// Сосед по каталогу: `+1` — следующий файл, `-1` — предыдущий. Листаются только файлы:
+    /// каталог в просмотр не открывается, и «следующий» не должен упираться в папку. Предел —
+    /// не ошибка окна, а честный ответ: дальше файлов нет.
+    pub fn viewer_step_file(&mut self, delta: isize) -> Outcome {
+        let Some(viewer) = self.viewer.as_ref() else {
+            return Outcome::Error("no-viewer".to_string());
+        };
+        // У справки нет ни каталога, ни соседей: честный отказ, а не «файл,
+        // которого нет» в заголовке.
+        if viewer.builtin().is_some() {
+            return Outcome::Error("help-not-a-file".to_string());
+        }
+        let current = viewer.path().to_path_buf();
+        let side = self.active;
+        let files: Vec<std::path::PathBuf> = self
+            .pane(side)
+            .rows()
+            .iter()
+            .filter(|entry| entry.kind() == EntryKind::File)
+            .map(|entry| entry.path().to_path_buf())
+            .collect();
+        // Просмотр мог быть открыт не из панели (`viewer open <путь>`): тогда
+        // соседей у него нет, и это видно по ответу, а не по молчанию.
+        let Some(index) = files.iter().position(|path| path == &current) else {
+            return Outcome::Error("viewer-not-in-pane".to_string());
+        };
+        let next = index as isize + delta;
+        if next < 0 || next as usize >= files.len() {
+            return Outcome::Error(
+                if delta > 0 {
+                    "no-next-file"
+                } else {
+                    "no-previous-file"
+                }
+                .to_string(),
+            );
+        }
+        let path = files[next as usize].clone();
+        self.open_view_path(&path)
+    }
+
+    /// `Ctrl+Home`/`Ctrl+End` в просмотре: в начало или в конец файла.
+    pub fn viewer_to_edge(&mut self, end: bool) -> Outcome {
+        let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Viewer);
+        let Some(viewer) = self.viewer.as_mut() else {
+            return Outcome::Error("no-viewer".to_string());
+        };
+        let line = if end { viewer.line_count() } else { 1 };
+        viewer.scroll_to(line, visible);
+        Outcome::Done
+    }
+
+    /// Оглавление открытого окна: заголовки разметки по порядку строк.
+    pub fn viewer_outline(&self) -> Vec<tn_core::markdown::Heading> {
+        self.viewer
+            .as_ref()
+            .map(|viewer| viewer.headings().to_vec())
+            .unwrap_or_default()
+    }
+
+    /// Оглавление списком — для двери `view outline` и для агента. Номера — по порядку
+    /// заголовков, а не по строкам: строку человек видит в окне, а `Ctrl+G` принимает и её.
+    pub fn viewer_outline_text(&self) -> String {
+        let headings = self.viewer_outline();
+        if headings.is_empty() {
+            return "none\n".to_string();
+        }
+        let mut out = String::new();
+        for (index, heading) in headings.iter().enumerate() {
+            let indent = "  ".repeat(heading.level.saturating_sub(1) as usize);
+            out.push_str(&format!("{}. {indent}{}\n", index + 1, heading.label()));
+        }
+        out
+    }
+
+    /// `Ctrl+J` в просмотре: оглавление списком — как `Ctrl+G`, только по
+    /// заголовкам. Нечего показать — честный отказ, а не пустое окно.
+    pub fn open_outline(&mut self) -> Outcome {
+        let Some(viewer) = self.viewer.as_ref() else {
+            return Outcome::Error("no-viewer".to_string());
+        };
+        if viewer.headings().is_empty() {
+            return Outcome::Error("no-headings".to_string());
+        }
+        let headings = viewer.headings().to_vec();
+        self.dialog = Some(tn_core::dialog::Dialog::goto_heading(&headings));
+        Outcome::Done
+    }
+
+    /// `Enter` в оглавлении: к заголовку по номеру в списке (с нуля).
+    pub fn viewer_goto_heading_index(&mut self, index: usize) -> Outcome {
+        let Some(heading) = self.viewer_outline().get(index).cloned() else {
+            return Outcome::Error(format!("heading-out-of-range: {index}"));
+        };
+        self.viewer_goto_line(heading.line)
+    }
+
+    /// Дверь `view heading <номер|часть названия>`: прыжок мимо диалога. Номер — с единицы, как
+    /// в `view outline`; текст ищется без учёта регистра по первым подходящим заголовкам.
+    pub fn viewer_goto_heading(&mut self, input: &str) -> Outcome {
+        let text = input.trim();
+        if text.is_empty() {
+            return Outcome::Error("bad-heading: empty".to_string());
+        }
+        let headings = self.viewer_outline();
+        if headings.is_empty() {
+            return Outcome::Error("no-headings".to_string());
+        }
+        if let Ok(number) = text.parse::<usize>() {
+            if number == 0 || number > headings.len() {
+                return Outcome::Error(format!(
+                    "heading-out-of-range: {number} (1..={})",
+                    headings.len()
+                ));
+            }
+            return self.viewer_goto_heading_index(number - 1);
+        }
+        let needle = text.to_lowercase();
+        match headings
+            .iter()
+            .position(|heading| heading.text.to_lowercase().contains(&needle))
+        {
+            Some(index) => self.viewer_goto_heading_index(index),
+            None => Outcome::Error(format!("heading-not-found: {text}")),
+        }
+    }
+
+    /// Статистика открытого документа: строки, слова, знаки.
+    pub fn viewer_stats(&self) -> Option<tn_core::stats::TextStats> {
+        self.viewer.as_ref().map(Viewer::stats)
+    }
+
+    /// Статистика текстом — для двери `view stats`.
+    pub fn viewer_stats_text(&self) -> String {
+        match self.viewer.as_ref() {
+            Some(viewer) => viewer.stats_label(),
+            None => "none".to_string(),
+        }
+    }
+
+    /// Открыть справку в окне просмотра (`F1`, меню «Справка»).
+    /// Справка — такой же `Viewer`, только строки собраны в памяти: поиск, переход к строке,
+    /// оглавление и прокрутка работают как в файле, а `✗` — тот же знак, что в меню. Что было в
+    /// окне до неё, помнится на один шаг (`help_back`): `Esc` возвращает файл.
+    pub fn open_sheet(&mut self, sheet: tn_core::help::Sheet) -> Outcome {
+        let lines: Vec<String> = match sheet {
+            tn_core::help::Sheet::Markdown => tn_core::help::markdown_sheet(),
+            tn_core::help::Sheet::Keys => self.keys_sheet(),
+        };
+        let markup = tn_core::markdown::parse(&lines);
+        let classes = markup
+            .iter()
+            .map(|line| tn_core::markdown::line_class(&line.kind))
+            .collect();
+        let headings = tn_core::markdown::outline_from(&markup);
+        let stats = tn_core::stats::TextStats::of(&lines);
+        let bytes = lines.iter().map(|line| line.len() as u64 + 1).sum();
+        // Справка поверх справки не копит стек: `Esc` ведёт туда, откуда пришли.
+        if !self
+            .viewer
+            .as_ref()
+            .is_some_and(|viewer| viewer.builtin().is_some())
+        {
+            self.help_back = self.viewer.take().map(Box::new);
+        }
+        // Справка — тот же `Viewer`, только без файла: общий конструктор
+        // (`Viewer::blank`) держит умолчания в одном месте, чтобы новое поле не
+        // пришлось прописывать в двух литералах.
+        self.viewer = Some(Viewer {
+            lines,
+            classes,
+            markup: Some(markup),
+            bytes,
+            builtin: Some(sheet),
+            stats,
+            headings,
+            ..Viewer::blank()
+        });
+        Outcome::Done
+    }
+
+    /// Клавиши окон — документ разметки из самих меню (`tn_core::winmenu`).
+    /// Собирается из `window_menus`, а не из карты клавиш: у пунктов-состояний в подписи уже
+    /// стоит значение (`Кодировка: Windows-1251`), `✗` остаётся `✗`, и переназначенная клавиша
+    /// едет в шпаргалку следом — подпись берётся из того же места.
+    pub fn keys_sheet(&self) -> Vec<String> {
+        let mut lines: Vec<String> = vec![
+            "# Клавиши окон".to_string(),
+            String::new(),
+            "Пункт с `✗` — то, чего у нас пока нет: он виден в меню и не нажимается.".to_string(),
+        ];
+        let windows = [
+            (tn_core::winmenu::WindowKind::Editor, "Окно правки (`F4`)"),
+            (
+                tn_core::winmenu::WindowKind::Viewer,
+                "Окно просмотра (`F3`)",
+            ),
+        ];
+        for (kind, title) in windows {
+            lines.push(String::new());
+            lines.push(format!("## {title}"));
+            for menu in self.window_menus(kind) {
+                lines.push(String::new());
+                lines.push(format!("### {}", menu.title));
+                lines.push(String::new());
+                for item in &menu.items {
+                    if item.separator {
+                        continue;
+                    }
+                    let chord = crate::windowmenu::chord_label(&item.chord);
+                    let label = if item.missing {
+                        format!("- ✗ {}", item.label)
+                    } else {
+                        match (item.state, chord.is_empty()) {
+                            // Состояние: подпись уже с значением.
+                            (true, _) => format!("- {}", item.label),
+                            (false, false) => format!("- {} — {chord}", item.label),
+                            (false, true) => format!("- {}", item.label),
+                        }
+                    };
+                    lines.push(label);
+                }
+            }
+        }
+        lines
+    }
+
+    /// `Ctrl+G`: к строке (`12`) или к смещению (`0x1A40`). Смещение понимается только в
+    /// hex-виде: в текстовом файле байт и строка — разные вещи, и молча прыгать нельзя.
+    pub fn viewer_goto(&mut self, input: &str) -> Outcome {
+        let text = input.trim();
+        if text.is_empty() {
+            return Outcome::Error("bad-line: empty".to_string());
+        }
+        let hex = text
+            .strip_prefix("0x")
+            .or_else(|| text.strip_prefix("0X"))
+            .or_else(|| text.strip_prefix('#'))
+            .and_then(|digits| u64::from_str_radix(digits.trim(), 16).ok());
+        let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Viewer);
+        let Some(viewer) = self.viewer.as_mut() else {
+            return Outcome::Error("no-viewer".to_string());
+        };
+        if let Some(offset) = hex {
+            if !viewer.binary() {
+                return Outcome::Error("not-a-hex-view".to_string());
+            }
+            if offset >= viewer.bytes() {
+                return Outcome::Error(format!(
+                    "offset-out-of-range: 0x{offset:X} (0..0x{:X})",
+                    viewer.bytes()
+                ));
+            }
+            let per_line = tn_core::preview::HEX_BYTES_PER_ROW as u64;
+            let line = (offset / per_line) as usize + 1;
+            viewer.scroll_to(line, visible);
+            return Outcome::Done;
+        }
+        match text.parse::<usize>() {
+            Ok(line) if line >= 1 && line <= viewer.line_count() => {
+                viewer.scroll_to(line, visible);
+                Outcome::Done
+            }
+            Ok(line) => Outcome::Error(format!(
+                "line-out-of-range: {line} (1..={})",
+                viewer.line_count()
+            )),
+            Err(_) => Outcome::Error("bad-line: not-a-number".to_string()),
+        }
+    }
+
+    /// `F`: дочитывать хвост растущего файла.
+    pub fn viewer_toggle_follow(&mut self) -> Outcome {
+        let Some(viewer) = self.viewer.as_ref() else {
+            return Outcome::Error("no-viewer".to_string());
+        };
+        // `tail -f` для справки — бессмыслица: она не на диске и не растёт.
+        if viewer.builtin().is_some() {
+            return Outcome::Error("help-not-a-file".to_string());
+        }
+        self.viewer_follow = !self.viewer_follow;
+        if self.viewer_follow {
+            self.viewer_to_edge(true);
+            self.viewer_follow_tick();
+        }
+        Outcome::Done
+    }
+
+    /// `follow on|off`: включить или выключить дочитывание хвоста.
+    pub fn viewer_set_follow(&mut self, follow: bool) -> Outcome {
+        if self.viewer.is_none() {
+            return Outcome::Error("no-viewer".to_string());
+        }
+        if self.viewer_follow == follow {
+            return Outcome::Done;
+        }
+        self.viewer_toggle_follow()
+    }
+
+    /// Один шаг «дочитывания»: файл вырос — перечитать и встать в конец.
+    /// Сравнивается длина: `follow` нужен растущим логам, а они только добавляются. Уменьшился
+    /// файл или сменил время — это уже не хвост, такой случай остаётся `F5` и баннеру «изменён».
+    pub fn viewer_follow_tick(&mut self) -> bool {
+        if !self.viewer_follow {
+            return false;
+        }
+        let Some(viewer) = self.viewer.as_ref() else {
+            return false;
+        };
+        let path = viewer.path().to_path_buf();
+        let known = viewer.bytes();
+        let now = std::fs::metadata(&path)
+            .map(|meta| meta.len())
+            .unwrap_or(known);
+        if now <= known {
+            return false;
+        }
+        if !matches!(self.viewer_reload(), Outcome::Done) {
+            return false;
+        }
+        self.viewer_to_edge(true);
+        true
+    }
+
+    pub(super) fn press_in_viewer(&mut self, text: &str) -> Option<Outcome> {
+        match text {
+            "escape" | "esc" | "ctrl-w" => Some(self.viewer_close()),
+            "n" => Some(self.viewer_next_match(1)),
+            "shift-n" => Some(self.viewer_next_match(-1)),
+            "f8" => Some(self.viewer_next_problem(1)),
+            "shift-f8" => Some(self.viewer_next_problem(-1)),
+            // Длинная строка без переноса уходит за край: эти две клавиши ведут
+            // окно по горизонтали, как в первой версии.
+            "alt-left" => Some(self.viewer_shift_horizontal(-4)),
+            "alt-right" => Some(self.viewer_shift_horizontal(4)),
+            "f5" => Some(self.viewer_reload()),
+            // Каталог листается из окна: `N`/`P` уже заняты поиском (как в первой
+            // версии), поэтому соседи по каталогу — `Ctrl+N`/`Ctrl+P`.
+            "ctrl-n" => Some(self.viewer_step_file(1)),
+            "ctrl-p" => Some(self.viewer_step_file(-1)),
+            "ctrl-g" => Some(self.open_goto_line()),
+            // Оглавление: список заголовков разметки (`Ctrl+J`, как в ghostwriter).
+            "ctrl-j" => Some(self.open_outline()),
+            // Справка: шпаргалка по Markdown в этом же окне, файл вернёт `Esc`.
+            "f1" => Some(self.open_sheet(tn_core::help::Sheet::Markdown)),
+            "ctrl-home" => Some(self.viewer_to_edge(false)),
+            "ctrl-end" => Some(self.viewer_to_edge(true)),
+            // `tail -f`: дочитывать хвост растущего файла. Клавиша `f` свободна:
+            // буквы в просмотре не печатаются, поиск идёт через диалог.
+            "f" => Some(self.viewer_toggle_follow()),
+            "ctrl-shift-a" => Some(self.viewer_toggle_ansi()),
+            _ => None,
+        }
+    }
+
+    /// Открыть просмотр файла под курсором активной панели.
+    pub fn open_view(&mut self) -> Outcome {
+        let Some(entry) = self.pane(self.active).cursor_entry().cloned() else {
+            return Outcome::Error("empty-pane".to_string());
+        };
+        if entry.kind() == EntryKind::Dir || entry.kind() == EntryKind::Parent {
+            return Outcome::Error(format!("is-a-directory: {}", entry.path().display()));
+        }
+        self.open_view_path(entry.path())
+    }
+
+    /// Открыть просмотр конкретного файла: одна дверь для `F3`, `Enter` и протокола.
+    /// Сперва кэш (`tn_core::preview::PreviewCache`): тот же файл с той же меткой — без чтения и
+    /// разбора. Промах читает как всегда: текст — `read_text_file`, двоичный — hex-дампом через
+    /// `PagedFile`, картинка — карточкой.
+    pub fn open_view_path(&mut self, path: &Path) -> Outcome {
+        // Пока отдельное окно не сказало свою высоту, действует текстовый
+        // экран: `F3` в TUI не должен зависеть от размера окна GPUI.
+        self.text_rows[tn_core::winmenu::WindowKind::Viewer.index()] = None;
+        // Правку просмотр не закрывает: в буфере может лежать несохранённое, а закрывать его молча
+        // нельзя (находка G). Обратное можно — `open_edit_path` гасит просмотр, тот ничего не теряет.
+        // Клавиши при двух окнах разведены `press_in` (находка B), поэтому «просмотр поверх правки»
+        // безопасен. Открыли файл — справка больше не «под ним», возвращаться некуда.
+        self.help_back = None;
+        let key = match tn_fs::file_stamp(path) {
+            Ok(stamp) => tn_core::preview::PreviewKey::of(path, stamp.len, stamp.modified),
+            // Метки нет (файла нет, прав нет) — ключ без неё: читатель всё равно
+            // ответит ошибкой, а кэш не должен врать про «тот же файл».
+            Err(_) => tn_core::preview::PreviewKey::of(path, 0, None),
+        };
+        let data = match self.preview_cache.get(&key) {
+            Some(data) => data,
+            None => match self.load_view_data(path) {
+                Ok(data) => {
+                    self.preview_cache.put(key, data.clone());
+                    data
+                }
+                Err(outcome) => return outcome,
+            },
+        };
+        self.viewer = Some(data.into_viewer(path));
+        Outcome::Done
+    }
+
+    /// Прочитать файл для просмотра. Это единственное место, где `F3` трогает диск.
+    fn load_view_data(&mut self, path: &Path) -> Result<ViewerData, Outcome> {
+        // Картинка узнаётся по сигнатуре до чтения текста: иначе PNG открывался
+        // бы hex-дампом, хотя это картинка (`fm-fs/src/preview.rs`, перенос).
+        if let Some(image) = tn_fs::image_info(path) {
+            let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+            let mut lines = vec![format!("{} — {}", image.label(), path.display())];
+            lines.push(String::new());
+            lines.push("Картинка: окно рисует файл целиком, вписанным в окно.".to_string());
+            lines.push("Здесь — формат, размеры и размер файла; в текстовом".to_string());
+            lines.push("протоколе самой картинки нет.".to_string());
+            lines.push(format!("файл: {size} Б"));
+            let classes = vec![tn_core::highlight::LineClass::default(); lines.len()];
+            return Ok(ViewerData {
+                lines,
+                classes,
+                markup: None,
+                bytes: size,
+                encoding: tn_fs::TextEncoding::Utf8,
+                line_ending: tn_fs::LineEnding::Lf,
+                truncated: false,
+                binary: true,
+                image: Some(image),
+                stamp: tn_fs::file_stamp(path).ok(),
+                has_ansi: false,
+            });
+        }
+        match tn_fs::read_text_file(path, VIEW_LIMIT) {
+            Ok(file) => {
+                let diff = file
+                    .text
+                    .lines()
+                    .next()
+                    .map(|line| line.starts_with("diff --git") || line.starts_with("--- "))
+                    .unwrap_or(false)
+                    || path
+                        .extension()
+                        .map(|ext| matches!(ext.to_string_lossy().as_ref(), "diff" | "patch"))
+                        .unwrap_or(false);
+                let mut lines: Vec<String> = file.text.split('\n').map(str::to_string).collect();
+                // «a\n» в просмотре — одна строка: последний пустой кусок это
+                // перевод строки в конце файла, а не отдельная строка.
+                if lines.last().is_some_and(String::is_empty) && lines.len() > 1 {
+                    lines.pop();
+                }
+                // `.md` разбирается как разметка (`tn_core::markdown`, перенос из
+                // первой версии): заголовки, цитаты и код получают свой тон,
+                // а показ идёт по `render` — маркеры скрыты.
+                let markup = is_markdown(path).then(|| tn_core::markdown::parse(&lines));
+                let classes = match markup.as_ref() {
+                    Some(markup) => markup
+                        .iter()
+                        .map(|line| tn_core::markdown::line_class(&line.kind))
+                        .collect(),
+                    None => lines
+                        .iter()
+                        .map(|line| tn_core::highlight::classify(line, diff))
+                        .collect(),
+                };
+                // ANSI первой версии: если в файле есть цвета и человек ещё не
+                // трогал переключатель — показываем цветами, а не кашей из `\x1b`.
+                let has_ansi = lines.iter().any(|line| tn_core::highlight::has_ansi(line));
+                Ok(ViewerData {
+                    lines,
+                    classes,
+                    markup,
+                    bytes: file.size,
+                    encoding: file.encoding,
+                    line_ending: file.line_ending,
+                    truncated: file.truncated,
+                    binary: false,
+                    image: None,
+                    stamp: Some(file.stamp),
+                    has_ansi,
+                })
+            }
+            // Двоичный файл — не отказ, а другой вид: hex-дамп, как в первой версии.
+            Err(tn_fs::FsError::NotText { path }) => {
+                let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+                let stamp = tn_fs::file_stamp(&path).ok();
+                Ok(ViewerData {
+                    lines: Vec::new(),
+                    classes: Vec::new(),
+                    markup: None,
+                    bytes: size,
+                    encoding: tn_fs::TextEncoding::Utf8,
+                    line_ending: tn_fs::LineEnding::Lf,
+                    truncated: false,
+                    binary: true,
+                    image: None,
+                    stamp,
+                    has_ansi: false,
+                })
+            }
+            Err(error) => {
+                self.stats.errors += 1;
+                Err(Outcome::Error(error.wire()))
+            }
+        }
+    }
+
+    pub fn viewer(&self) -> Option<&Viewer> {
+        self.viewer.as_ref()
+    }
+
+    /// Заголовок просмотра: путь, кодировка, концы строк, размер — всё, что
+    /// человеку нужно знать про показанное.
+    pub fn viewer_title(&self) -> Option<String> {
+        let viewer = self.viewer.as_ref()?;
+        // Справка — не файл: у неё нет ни размера, ни кодировки, ни «показано
+        // начало». В заголовке — название и статистика документа.
+        if let Some(sheet) = viewer.builtin() {
+            return Some(format!("{} · {}", sheet.title(), viewer.stats_label()));
+        }
+        if let Some(image) = viewer.image.as_ref() {
+            return Some(format!(
+                "{} — {} · {} Б",
+                viewer.window.path().display(),
+                image.label(),
+                viewer.bytes
+            ));
+        }
+        let mut title = format!(
+            "{} — {} строк, {}, {}",
+            viewer.path().display(),
+            viewer.line_count(),
+            human_size(viewer.bytes),
+            viewer.encoding().label()
+        );
+        if viewer.binary() {
+            title.push_str(" · hex");
+        }
+        if !viewer.binary() && viewer.line_ending() == tn_fs::LineEnding::Crlf {
+            title.push_str(" · CRLF");
+        }
+        if viewer.truncated() {
+            title.push_str(" · показано начало");
+        }
+        if let Some(hit) = viewer.hit() {
+            title.push_str(&format!(
+                " · найдено {}/{} в строке {hit}",
+                viewer.current_match().unwrap_or(0),
+                viewer.matches()
+            ));
+        }
+        Some(title)
+    }
+
+    /// Картинка в просмотре: путь и формат с размерами — окно рисует её саму,
+    /// а не hex-дамп. `None` — обычный файл (текст или двоичный).
+    pub fn viewer_image(&self) -> Option<(&std::path::Path, &tn_fs::ImageInfo)> {
+        let viewer = self.viewer.as_ref()?;
+        let info = viewer.image.as_ref()?;
+        Some((viewer.path(), info))
+    }
+
+    pub fn viewer_rows(&self) -> Vec<ViewerRow> {
+        match self.viewer.as_ref() {
+            Some(viewer) => viewer.rows(self.text_rows_count(tn_core::winmenu::WindowKind::Viewer)),
+            None => Vec::new(),
+        }
+    }
+
+    /// Сколько строк текста видно в окне: отдельное окно говорит само (у каждого
+    /// своё число — `F3` и `F4` разной высоты не перебивают друг друга),
+    /// текстовый экран берёт строки панели минус заголовок.
+    pub(super) fn text_rows_count(&self, kind: tn_core::winmenu::WindowKind) -> usize {
+        self.text_rows[kind.index()]
+            .unwrap_or_else(|| self.window_rows.saturating_sub(1))
+            .max(1)
+    }
+
+    /// Сколько строк файла видно в просмотре — сокращение для читаемости.
+    fn viewer_rows_count(&self) -> usize {
+        self.text_rows_count(tn_core::winmenu::WindowKind::Viewer)
+    }
+
+    /// Отдельное окно `F3`/`F4` сообщает, сколько строк текста оно вмещает.
+    /// `None` возвращает текстовому экрану прежнее правило (`window_rows - 1`).
+    pub fn set_text_rows(&mut self, kind: tn_core::winmenu::WindowKind, rows: Option<usize>) {
+        self.text_rows[kind.index()] = rows.map(|rows| rows.clamp(1, 500));
+    }
+
+    /// Сокращение для окна просмотра: его высота.
+    pub fn set_viewer_rows(&mut self, rows: Option<usize>) {
+        self.set_text_rows(tn_core::winmenu::WindowKind::Viewer, rows);
+    }
+
+    /// Сколько строк сейчас считается видимыми в окне. Нужно окну, чтобы не
+    /// обновлять модель, когда число не изменилось.
+    pub fn text_capacity(&self, kind: tn_core::winmenu::WindowKind) -> usize {
+        self.text_rows_count(kind)
+    }
+
+    /// Сокращение для окна просмотра.
+    pub fn viewer_capacity(&self) -> usize {
+        self.viewer_rows_count()
+    }
+
+    pub fn viewer_scroll(&mut self, delta: isize) -> Outcome {
+        let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Viewer);
+        match self.viewer.as_mut() {
+            Some(viewer) => {
+                viewer.scroll_by(delta, visible);
+                Outcome::Done
+            }
+            None => Outcome::Error("no-viewer".to_string()),
+        }
+    }
+
+    /// `Alt+←`/`Alt+→`: сдвиг окна просмотра по горизонтали.
+    /// Только без переноса: при переносе строка ломается по краю, и сдвиг срезал бы её начало,
+    /// показывая середину вместо целого.
+    pub fn viewer_shift_horizontal(&mut self, delta: isize) -> Outcome {
+        if self.text_wrap {
+            return Outcome::Error("wrap-on".to_string());
+        }
+        let Some(viewer) = self.viewer.as_mut() else {
+            return Outcome::Error("no-viewer".to_string());
+        };
+        if viewer.binary() || viewer.image.is_some() {
+            return Outcome::Error("not-a-text-file".to_string());
+        }
+        if viewer.shift_horizontal(delta) {
+            Outcome::Done
+        } else {
+            Outcome::Error("edge-of-line".to_string())
+        }
+    }
+
+    /// Поиск в просмотре: все совпадения, текущее — первое.
+    pub fn viewer_search(&mut self, query: &str) -> Outcome {
+        if query.trim().is_empty() {
+            return Outcome::Error("empty-query".to_string());
+        }
+        let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Viewer);
+        let Some(viewer) = self.viewer.as_mut() else {
+            return Outcome::Error("no-viewer".to_string());
+        };
+        if viewer.binary() {
+            return Outcome::Error("binary-file".to_string());
+        }
+        match viewer.search(query) {
+            Some(_) => {
+                if let Some(line) = viewer.matches.first().copied() {
+                    viewer.scroll_to(line, visible);
+                }
+                Outcome::Done
+            }
+            None => Outcome::Error("no-match".to_string()),
+        }
+    }
+
+    /// Следующее (`n`) или предыдущее (`N`) совпадение.
+    pub fn viewer_next_match(&mut self, delta: isize) -> Outcome {
+        let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Viewer);
+        let Some(viewer) = self.viewer.as_mut() else {
+            return Outcome::Error("no-viewer".to_string());
+        };
+        match viewer.step_match(delta, visible) {
+            Some(_) => Outcome::Done,
+            None => Outcome::Error("no-match".to_string()),
+        }
+    }
+
+    /// `F8`/`Shift+F8`: следующая/предыдущая ошибка или предупреждение в логе.
+    pub fn viewer_next_problem(&mut self, delta: isize) -> Outcome {
+        let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Viewer);
+        let Some(viewer) = self.viewer.as_mut() else {
+            return Outcome::Error("no-viewer".to_string());
+        };
+        match viewer.step_problem(delta, visible) {
+            Some(_) => Outcome::Done,
+            None => Outcome::Error("no-problem".to_string()),
+        }
+    }
+
+    /// Включены ли ANSI-цвета в просмотре.
+    pub fn viewer_ansi_enabled(&self) -> bool {
+        self.viewer.as_ref().is_some_and(|viewer| viewer.ansi())
+    }
+
+    /// Есть ли в открытом файле ANSI: окно рисует переключатель только тогда.
+    pub fn viewer_has_ansi(&self) -> bool {
+        self.viewer.as_ref().is_some_and(|viewer| viewer.has_ansi())
+    }
+
+    /// `Ctrl+Shift+A` в просмотре: цвета против вырезанных последовательностей.
+    pub fn viewer_toggle_ansi(&mut self) -> Outcome {
+        let Some(viewer) = self.viewer.as_mut() else {
+            return Outcome::Error("no-viewer".to_string());
+        };
+        viewer.toggle_ansi();
+        Outcome::Done
+    }
+
+    /// Явная установка: `on`/`off` из протокола и кнопки окна.
+    pub fn viewer_set_ansi(&mut self, ansi: bool) -> Outcome {
+        let Some(viewer) = self.viewer.as_mut() else {
+            return Outcome::Error("no-viewer".to_string());
+        };
+        viewer.set_ansi(ansi);
+        Outcome::Done
+    }
+
+    /// Есть ли у открытого файла разметка: кнопка «Исходник» живёт только тут.
+    pub fn viewer_has_markup(&self) -> bool {
+        self.viewer
+            .as_ref()
+            .is_some_and(|viewer| viewer.has_markup())
+    }
+
+    /// Показывать исходник вместо разметки Markdown.
+    pub fn viewer_raw_enabled(&self) -> bool {
+        self.viewer.as_ref().is_some_and(|viewer| viewer.raw())
+    }
+
+    /// `Ctrl+Shift+M` в просмотре: красивый рендер ↔ исходник с номерами строк.
+    pub fn viewer_toggle_raw(&mut self) -> Outcome {
+        let Some(viewer) = self.viewer.as_mut() else {
+            return Outcome::Error("no-viewer".to_string());
+        };
+        if viewer.toggle_raw() {
+            Outcome::Done
+        } else {
+            Outcome::Error("not-markdown".to_string())
+        }
+    }
+
+    /// Явная установка режима: `view raw on|off` в протоколе и кнопка окна.
+    pub fn viewer_set_raw(&mut self, raw: bool) -> Outcome {
+        let Some(viewer) = self.viewer.as_mut() else {
+            return Outcome::Error("no-viewer".to_string());
+        };
+        if viewer.set_raw(raw) {
+            Outcome::Done
+        } else {
+            Outcome::Error("not-markdown".to_string())
+        }
+    }
+
+    /// Переход к строке в просмотре (с единицы): тот же `scroll_to_line`, что
+    /// у первой версии. Для hex-дампа строкой считается строка дампа.
+    pub fn viewer_goto_line(&mut self, line: usize) -> Outcome {
+        let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Viewer);
+        let Some(viewer) = self.viewer.as_mut() else {
+            return Outcome::Error("no-viewer".to_string());
+        };
+        let last = viewer.line_count().max(1);
+        if line == 0 || line > last {
+            return Outcome::Error(format!("line-out-of-range: {line} (1..={last})"));
+        }
+        // `scroll_to` принимает номер строки **с единицы** и сам вычитает
+        // единицу — второй раз этого делать нельзя: переход вставал на строку
+        // выше, чем `view goto` (аудит, находка E).
+        viewer.scroll_to(line, visible);
+        Outcome::Done
+    }
+
+    /// Файл изменили снаружи после чтения: окно показывает это, а не молчит.
+    pub fn viewer_external_change(&self) -> bool {
+        self.viewer
+            .as_ref()
+            .is_some_and(|viewer| viewer.external_change)
+    }
+
+    /// Сравнить метку файла просмотра с той, что была при чтении.
+    pub fn watch_viewer_now(&mut self) -> bool {
+        let Some(viewer) = self.viewer.as_mut() else {
+            return false;
+        };
+        // У справки нет файла: «изменился снаружи» тут означало бы «файла нет»,
+        // и окно врало бы баннером на каждом кадре.
+        if viewer.builtin().is_some() {
+            viewer.external_change = false;
+            return false;
+        }
+        let changed = match tn_fs::file_stamp(viewer.window.path()) {
+            Ok(stamp) => Some(stamp) != viewer.stamp,
+            // Файл исчез — это тоже изменение снаружи.
+            Err(_) => true,
+        };
+        viewer.external_change = changed;
+        changed
+    }
+
+    /// Тот же опрос, но не чаще `WATCH_EVERY`: его двигает кадр.
+    pub fn poll_viewer_watch(&mut self) -> bool {
+        if self.viewer.is_none() || self.last_viewer_watch.elapsed() < WATCH_EVERY {
+            return false;
+        }
+        self.last_viewer_watch = Instant::now();
+        self.watch_viewer_now()
+    }
+
+    /// `F5` в просмотре: перечитать файл с диска, сохранив место чтения.
+    /// Правок здесь нет, поэтому «несохранённого» не бывает — перечитываем сразу. Место и число
+    /// видимых строк возвращаются на прежнее, иначе большой лог отбрасывал бы человека в начало.
+    pub fn viewer_reload(&mut self) -> Outcome {
+        let Some(viewer) = self.viewer.as_ref() else {
+            return Outcome::Error("no-viewer".to_string());
+        };
+        // Справка не читается с диска: `F5` собирает её заново из тех же данных
+        // (меню могло измениться — сменилась кодировка, концы строк, режим).
+        if let Some(sheet) = viewer.builtin() {
+            let scroll = viewer.scroll();
+            let outcome = self.open_sheet(sheet);
+            let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Viewer);
+            let last = self
+                .viewer
+                .as_ref()
+                .map(|viewer| viewer.line_count().saturating_sub(visible))
+                .unwrap_or(0);
+            if let Some(viewer) = self.viewer.as_mut() {
+                viewer.window.set_scroll(scroll.min(last));
+            }
+            return outcome;
+        }
+        let path = viewer.window.path().to_path_buf();
+        let scroll = viewer.scroll();
+        // Выбор человека и найденный запрос — часть состояния просмотра, а не
+        // файла: `F5` не должен возвращать цвета и забывать «найдено 3/7».
+        let ansi = viewer.ansi();
+        let ansi_touched = viewer.ansi_touched;
+        let raw = viewer.raw();
+        let query = viewer.query().to_string();
+        let current = viewer.current;
+        let existing_rows = self.text_rows[tn_core::winmenu::WindowKind::Viewer.index()];
+        let outcome = self.open_view_path(&path);
+        if !matches!(outcome, Outcome::Done) {
+            return outcome;
+        }
+        self.set_text_rows(tn_core::winmenu::WindowKind::Viewer, existing_rows);
+        let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Viewer);
+        if let Some(viewer) = self.viewer.as_mut() {
+            // Перечитывание строит новый `Viewer`, поэтому «цвета есть в файле»
+            // снова включает показ: уважаем прежний выбор, если он был сделан.
+            if ansi_touched {
+                viewer.set_ansi(ansi);
+            }
+            if raw {
+                viewer.set_raw(true);
+            }
+            if !query.is_empty() {
+                viewer.search(&query);
+                if let (Some(index), Some(last)) = (current, viewer.matches.len().checked_sub(1)) {
+                    viewer.current = Some(index.min(last));
+                }
+            }
+            // Место чтения — это смещение, а не номер строки: `scroll_to`
+            // центрирует цель, здесь нужен ровно прежний верх окна.
+            let last = viewer.line_count().saturating_sub(visible);
+            viewer.window.set_scroll(scroll.min(last));
+            viewer.external_change = false;
+        }
+        Outcome::Done
+    }
+
+    pub fn viewer_close(&mut self) -> Outcome {
+        if self.viewer.is_none() {
+            return Outcome::Error("no-viewer".to_string());
+        }
+        // `Esc` в справке закрывает справку, а не окно: под ней был файл, и
+        // терять место чтения из-за `F1` нельзя.
+        let sheet_open = self
+            .viewer
+            .as_ref()
+            .is_some_and(|viewer| viewer.builtin().is_some());
+        if sheet_open && let Some(back) = self.help_back.take() {
+            self.viewer = Some(*back);
+            self.set_viewer_rows(None);
+            return Outcome::Done;
+        }
+        self.help_back = None;
+        self.viewer = None;
+        self.set_viewer_rows(None);
+        Outcome::Done
+    }
+
+    /// Экран просмотра (`F3`) для протокола: заголовок, видимые строки, подсказка.
+    pub fn render_viewer(&self) -> String {
+        let Some(viewer) = self.viewer.as_ref() else {
+            return "none\n".to_string();
+        };
+        // Текстовый экран — не окно: цветов в нём нет, а управляющие байты
+        // ломали бы кадр. Цвета показывает окно (`Ctrl+Shift+A`), протокол
+        // всегда отдаёт текст.
+        let rows: Vec<String> = self
+            .viewer_rows()
+            .into_iter()
+            .map(|row| {
+                let text = tn_core::highlight::strip_ansi(&row.text);
+                if row.number.is_empty() {
+                    text
+                } else {
+                    format!("{}  {}", row.number, text)
+                }
+            })
+            .collect();
+        let footer = if viewer.is_image() {
+            "-- картинка: показана в окне · Esc закрыть".to_string()
+        } else if viewer.builtin().is_some() {
+            // Справка: в футере видно, что это не файл, и чем закрывается.
+            format!(
+                "-- строка {} из {} · {} · Esc — назад",
+                viewer.scroll() + 1,
+                viewer.line_count().max(1),
+                viewer.stats_label()
+            )
+        } else {
+            format!(
+                "-- строка {} из {} · {} · Esc закрыть",
+                viewer.scroll() + 1,
+                viewer.line_count().max(1),
+                viewer.stats().short()
+            )
+        };
+        self.render_screen(TextScreen {
+            title: self.viewer_title(),
+            kind: tn_core::winmenu::WindowKind::Viewer,
+            rows,
+            footer,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{picture, work_dir};
+
+    fn shell_with_viewer(name: &str, contents: &[u8]) -> (Shell, PathBuf) {
+        let dir = work_dir(name);
+        let path = dir.join("view.txt");
+        std::fs::write(&path, contents).expect("файл");
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+        assert!(matches!(shell.open_view_path(&path), Outcome::Done));
+        (shell, path)
+    }
+
+    /// Соседи по каталогу: `Ctrl+N`/`Ctrl+P` листают файлы, а не панель.
+    #[test]
+    fn the_viewer_steps_through_the_files_of_the_pane() {
+        let dir = work_dir("viewer-step");
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(dir.join(name), format!("{name}\n")).expect("файл");
+        }
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+        shell.settle_scans();
+        let start = dir.join("a.txt");
+        assert!(matches!(shell.open_view_path(&start), Outcome::Done));
+        assert_eq!(shell.press("ctrl-n"), Outcome::Done);
+        assert_eq!(
+            shell.viewer().map(|viewer| viewer.path().to_path_buf()),
+            Some(dir.join("b.txt")),
+            "следующий файл каталога"
+        );
+        assert_eq!(shell.press("ctrl-p"), Outcome::Done);
+        assert_eq!(
+            shell.viewer().map(|viewer| viewer.path().to_path_buf()),
+            Some(start.clone())
+        );
+        // Дальше файлов нет — это ответ, а не молчание.
+        assert_eq!(
+            shell.press("ctrl-p"),
+            Outcome::Error("no-previous-file".to_string())
+        );
+        // Курсор панели при этом не ездит: окно листает файлы, а не каталог.
+        assert_eq!(shell.pane(shell.active()).cursor(), 0);
+    }
+
+    /// `Ctrl+G` в просмотре: строка — числом, смещение — в hex.
+    #[test]
+    fn goto_understands_a_line_and_a_hex_offset() {
+        let digits: Vec<u8> = (0..1024u32).map(|byte| byte as u8).collect();
+        let (mut shell, _path) = shell_with_viewer("viewer-goto-hex", &digits);
+        assert!(
+            shell
+                .viewer()
+                .map(|viewer| viewer.binary())
+                .unwrap_or(false)
+        );
+        // Строка hex-дампа — шестнадцать байт: 0x200 — тридцать третья строка,
+        // и окно уезжает вниз, а не остаётся на первой.
+        assert_eq!(shell.viewer_goto("0x200"), Outcome::Done);
+        let scroll = shell.viewer().map(|viewer| viewer.scroll()).unwrap_or(0);
+        assert!(scroll > 0, "окно не уехало к смещению: {scroll}");
+        assert!(scroll < 33, "цель выше видимой строки: {scroll}");
+        // Ближнее смещение оставляет окно на месте.
+        assert_eq!(shell.viewer_goto("0x0"), Outcome::Done);
+        assert_eq!(shell.viewer().map(|viewer| viewer.scroll()), Some(0));
+        assert_eq!(shell.viewer_goto("3"), Outcome::Done);
+        assert!(matches!(
+            shell.viewer_goto("0x100000"),
+            Outcome::Error(ref error) if error.starts_with("offset-out-of-range")
+        ));
+        assert!(matches!(
+            shell.viewer_goto("0"),
+            Outcome::Error(ref error) if error.starts_with("line-out-of-range")
+        ));
+        assert_eq!(
+            shell.viewer_goto("не число"),
+            Outcome::Error("bad-line: not-a-number".to_string())
+        );
+        // В текстовом файле смещения нет: байт и строка — разные вещи.
+        let mut many = String::new();
+        for number in 1..=40 {
+            many.push_str(&format!("строка {number}\n"));
+        }
+        let (mut shell, _path) = shell_with_viewer("viewer-goto-text", many.as_bytes());
+        assert_eq!(
+            shell.viewer_goto("0x10"),
+            Outcome::Error("not-a-hex-view".to_string())
+        );
+        assert_eq!(shell.viewer_goto("30"), Outcome::Done);
+        let scroll = shell.viewer().map(|viewer| viewer.scroll()).unwrap_or(0);
+        assert!(
+            scroll > 0 && scroll < 30,
+            "окно уехало к строке 30: {scroll}"
+        );
+    }
+
+    /// `F` — дочитывать хвост: файл вырос, окно перечитало и встало в конец.
+    #[test]
+    fn follow_reads_the_tail_of_a_growing_file() {
+        let mut lines = String::new();
+        for number in 1..=40 {
+            lines.push_str(&format!("строка {number}\n"));
+        }
+        let (mut shell, path) = shell_with_viewer("viewer-follow", lines.as_bytes());
+        assert!(!shell.viewer_following());
+        assert_eq!(shell.press("f"), Outcome::Done);
+        assert!(shell.viewer_following());
+        // Файл вырос: шаг дочитывания перечитывает и встаёт в конец.
+        let mut grown = lines.clone();
+        grown.push_str("хвост\n");
+        std::fs::write(&path, grown.as_bytes()).expect("дописали");
+        assert!(shell.viewer_follow_tick(), "хвост дочитан");
+        let lines_now = shell
+            .viewer()
+            .map(|viewer| viewer.line_count())
+            .unwrap_or(0);
+        let scroll = shell.viewer().map(|viewer| viewer.scroll()).unwrap_or(0);
+        assert!(
+            scroll + 1 >= lines_now.saturating_sub(shell.viewer_rows_count()),
+            "окно в конце файла"
+        );
+        // Файл не менялся — шаг ничего не делает.
+        assert!(!shell.viewer_follow_tick());
+        // Выключили — и хвост больше не догоняется.
+        assert_eq!(shell.viewer_set_follow(false), Outcome::Done);
+        assert!(!shell.viewer_following());
+    }
+
+    /// Файл из `lines` строк: окно просмотра прокручивается только когда строк
+    /// заведомо больше, чем влезает в экран.
+    fn numbered(lines: usize) -> Vec<u8> {
+        (1..=lines)
+            .map(|number| format!("line {number}\n"))
+            .collect::<String>()
+            .into_bytes()
+    }
+
+    #[test]
+    fn the_viewer_notices_a_change_made_on_disk_and_reloads_in_place() {
+        let (mut shell, path) = shell_with_viewer("view-watch", &numbered(60));
+        assert!(
+            !shell.watch_viewer_now(),
+            "сразу после чтения изменений нет"
+        );
+        std::fs::write(&path, numbered(61)).expect("правка снаружи");
+        assert!(shell.watch_viewer_now(), "правка снаружи видна");
+        assert!(shell.viewer_external_change());
+        // F5: перечитываем, место чтения сохраняется.
+        assert!(matches!(shell.viewer_goto_line(40), Outcome::Done));
+        let before = shell.viewer().map(|viewer| viewer.scroll());
+        assert!(matches!(shell.viewer_reload(), Outcome::Done));
+        assert_eq!(
+            shell.viewer().map(|viewer| viewer.line_count()),
+            Some(61),
+            "перечитали новый файл"
+        );
+        assert_eq!(
+            shell.viewer().map(|viewer| viewer.scroll()),
+            before,
+            "место чтения не потеряно"
+        );
+        assert!(
+            !shell.viewer_external_change(),
+            "после перечитывания флага нет"
+        );
+    }
+
+    #[test]
+    fn ansi_colors_are_on_for_a_colored_log_and_off_after_the_toggle() {
+        let (mut shell, _path) =
+            shell_with_viewer("view-ansi", b"\x1b[31mERROR\x1b[0m ok\nplain\n");
+        assert!(shell.viewer_has_ansi(), "в файле есть последовательности");
+        assert!(
+            shell.viewer_ansi_enabled(),
+            "автоопределение включает цвета"
+        );
+        let colored = shell.viewer_rows().first().map(|row| row.text.clone());
+        assert!(
+            colored
+                .as_deref()
+                .is_some_and(|text| text.contains('\u{1b}')),
+            "цвета отдаются как есть: {colored:?}"
+        );
+        assert!(matches!(shell.viewer_toggle_ansi(), Outcome::Done));
+        assert!(!shell.viewer_ansi_enabled());
+        let plain = shell.viewer_rows().first().map(|row| row.text.clone());
+        assert_eq!(
+            plain.as_deref(),
+            Some("ERROR ok"),
+            "последовательности вырезаны"
+        );
+        // Явная установка — та же дверь, что у протокола и кнопки окна.
+        assert!(matches!(shell.viewer_set_ansi(true), Outcome::Done));
+        assert!(shell.viewer_ansi_enabled());
+    }
+
+    #[test]
+    fn a_plain_file_does_not_claim_to_have_ansi() {
+        let (shell, _path) = shell_with_viewer("view-plain", b"just text\n");
+        assert!(!shell.viewer_has_ansi());
+        assert!(!shell.viewer_ansi_enabled());
+    }
+
+    #[test]
+    fn viewer_goto_line_is_one_based_and_keeps_scroll_inside_the_file() {
+        let (mut shell, _path) = shell_with_viewer("view-goto", &numbered(60));
+        // Целевая строка встаёт в середину окна, поэтому далёкая строка
+        // обязательно сдвигает окно, а отказ его не трогает.
+        assert!(matches!(shell.viewer_goto_line(40), Outcome::Done));
+        let scrolled = shell.viewer().map(|viewer| viewer.scroll()).unwrap_or(0);
+        assert!(scrolled > 0, "окно уехало к строке 40");
+        assert!(
+            scrolled <= 39,
+            "строка 40 попала в видимую часть: scroll={scrolled}"
+        );
+        assert!(matches!(
+            shell.viewer_goto_line(0),
+            Outcome::Error(ref message) if message.starts_with("line-out-of-range")
+        ));
+        assert!(matches!(
+            shell.viewer_goto_line(99),
+            Outcome::Error(ref message) if message.starts_with("line-out-of-range")
+        ));
+        assert_eq!(
+            shell.viewer().map(|viewer| viewer.scroll()),
+            Some(scrolled),
+            "отказ не двигает окно"
+        );
+    }
+
+    #[test]
+    fn going_to_a_line_puts_that_line_in_the_window() {
+        // Находка E: `scroll_to` сам вычитает единицу, а `viewer_goto_line`
+        // вычитал её ещё раз — окно вставало на строку выше.
+        let (mut shell, _path) = shell_with_viewer("view-goto-exact", &numbered(200));
+        shell.set_viewer_rows(Some(5));
+        assert!(matches!(shell.viewer_goto_line(50), Outcome::Done));
+        let scroll = shell.viewer().expect("открыт").scroll();
+        assert!(
+            scroll <= 49 && scroll + 5 > 49,
+            "строка 50 (с нуля — 49) видна: scroll={scroll}"
+        );
+        // И заголовок разметки встаёт туда же, куда `view goto` с тем же номером.
+        let dir = work_dir("view-goto-heading");
+        let path = dir.join("note.md");
+        let mut text = String::new();
+        for number in 1..=60 {
+            if number % 20 == 0 {
+                text.push_str(&format!("## Раздел {number}\n\n"));
+            }
+            text.push_str(&format!("строка {number}\n\n"));
+        }
+        std::fs::write(&path, text.as_bytes()).expect("файл");
+        let mut markdown = Shell::new(&dir).expect("оболочка");
+        assert_eq!(markdown.open_view_path(&path), Outcome::Done);
+        markdown.set_viewer_rows(Some(5));
+        assert!(matches!(
+            markdown.viewer_goto_heading_index(1),
+            Outcome::Done
+        ));
+        let by_heading = markdown.viewer().expect("открыт").scroll();
+        let line = markdown
+            .viewer()
+            .expect("открыт")
+            .headings()
+            .get(1)
+            .map(|heading| heading.line)
+            .expect("второй заголовок");
+        assert!(matches!(markdown.viewer_goto_line(line), Outcome::Done));
+        assert_eq!(
+            by_heading,
+            markdown.viewer().expect("открыт").scroll(),
+            "заголовок и `view goto` с его номером ставят окно одинаково"
+        );
+    }
+
+    #[test]
+    fn hex_and_cut_short_files_say_the_truth_about_their_lines() {
+        // Находка D: у hex-дампа `lines` пустые, и статистика говорила «строк: 0»
+        // при 125 строках; усечённый файл считался без пометки.
+        let dir = work_dir("viewer-stats-hex");
+        let binary = dir.join("data.bin");
+        std::fs::write(&binary, vec![0u8; 2000]).expect("файл");
+        let mut shell = Shell::new(&dir).expect("оболочка");
+        assert_eq!(shell.open_view_path(&binary), Outcome::Done);
+        let viewer = shell.viewer().expect("открыт");
+        assert!(viewer.line_count() > 1, "hex-дамп листается");
+        assert_eq!(
+            viewer.stats().lines,
+            viewer.line_count(),
+            "в статистике столько же строк, сколько в дампе"
+        );
+        assert!(!viewer.stats_label().contains("показано начало"));
+
+        // Усечённый файл: в подписи видно, что цифры — про начало.
+        let big = dir.join("big.txt");
+        let text: String = (1..=4000).map(|n| format!("строка {n}\n")).collect();
+        std::fs::write(&big, text.as_bytes()).expect("файл");
+        let mut shell = Shell::new(&dir).expect("оболочка");
+        assert_eq!(shell.open_view_path(&big), Outcome::Done);
+        let viewer = shell.viewer().expect("открыт");
+        if viewer.truncated() {
+            assert!(
+                viewer.stats_label().contains("показано начало"),
+                "{}",
+                viewer.stats_label()
+            );
+        }
+        // `Viewer::rows` не отдаёт лишнюю строку: их не больше, чем видно.
+        let visible = shell.text_rows_count(tn_core::winmenu::WindowKind::Viewer);
+        assert!(
+            shell.viewer_rows().len() <= visible,
+            "строк {} при видимых {visible}",
+            shell.viewer_rows().len()
+        );
+    }
+
+    #[test]
+    fn each_text_window_keeps_its_own_height() {
+        // Находка F: одно поле `viewer_rows` на два окна — окно правки меньшей
+        // высоты урезало просмотр и наоборот.
+        let dir = work_dir("viewer-two-heights");
+        let text = dir.join("note.txt");
+        std::fs::write(&text, b"one\ntwo\n").expect("файл");
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+        shell.settle_scans();
+        assert_eq!(shell.open_view_path(&text), Outcome::Done);
+        shell.set_viewer_rows(Some(4));
+        assert_eq!(shell.open_edit_path(&text), Outcome::Done);
+        // Открытие правки высоту просмотра не трогает: слот у каждого свой.
+        assert_eq!(shell.text_capacity(tn_core::winmenu::WindowKind::Viewer), 4);
+        shell.set_text_rows(tn_core::winmenu::WindowKind::Editor, Some(9));
+        assert_eq!(shell.text_capacity(tn_core::winmenu::WindowKind::Viewer), 4);
+        assert_eq!(
+            shell.text_capacity(tn_core::winmenu::WindowKind::Editor),
+            9,
+            "высоты не перебивают друг друга"
+        );
+    }
+
+    #[test]
+    fn a_second_look_at_the_same_file_comes_from_the_preview_cache() {
+        // Кэш превью: ключ — путь, длина и время изменения. Второй `F3` на том же
+        // файле берёт готовое, и это видно в `state`, а не только «на глаз».
+        let dir = work_dir("viewer-cache-hit");
+        let file = dir.join("note.txt");
+        std::fs::write(&file, b"one\ntwo\n").expect("файл");
+        let mut shell = Shell::new(&dir).expect("оболочка");
+
+        assert_eq!(shell.open_view_path(&file), Outcome::Done);
+        let first = shell.preview_stats();
+        assert_eq!(
+            (first.hits, first.misses, first.entries),
+            (0, 1, 1),
+            "первый показ — чтение"
+        );
+        assert_eq!(shell.viewer_close(), Outcome::Done);
+        assert_eq!(shell.open_view_path(&file), Outcome::Done);
+        let second = shell.preview_stats();
+        assert_eq!(
+            (second.hits, second.misses, second.entries),
+            (1, 1, 1),
+            "второй показ — из кэша"
+        );
+        assert_eq!(
+            shell.viewer().map(|viewer| viewer.line_count()),
+            Some(2),
+            "готовые строки те же"
+        );
+        // Сравниваем по полям, а не подстрокой: `state` собирает `serde_json`,
+        // и порядок ключей в строке — не контракт (контракт — имена и значения).
+        let state: serde_json::Value =
+            serde_json::from_str(&shell.state_json()).expect("state — это JSON");
+        assert_eq!(
+            state["preview"]["hits"], 1,
+            "протокол видит попадание: {state}"
+        );
+        assert_eq!(state["preview"]["misses"], 1, "и промах: {state}");
+        assert_eq!(state["preview"]["entries"], 1, "и занятость: {state}");
+    }
+
+    #[test]
+    fn markdown_in_the_viewer_is_markup_and_not_plain_text() {
+        // Перенос из первой версии: `.md` в `F3` разбирается как разметка, поэтому
+        // заголовок, цитата и код получают свой тон, а обычный текст — нет.
+        use tn_core::highlight::LineClass;
+        let dir = work_dir("viewer-md");
+        let file = dir.join("README.md");
+        std::fs::write(
+            &file,
+            b"# Title\n\nplain text\n\n> quote\n\n```\ncode\n```\n\n---\n",
+        )
+        .expect("файл");
+        let mut shell = Shell::new(&dir).expect("оболочка");
+        assert!(matches!(shell.open_view_path(&file), Outcome::Done));
+        let classes: Vec<LineClass> = shell.viewer_rows().iter().map(|row| row.class).collect();
+        assert_eq!(classes.first(), Some(&LineClass::Heading(1)), "{classes:?}");
+        assert!(
+            classes.contains(&LineClass::Quote) && classes.contains(&LineClass::Code),
+            "цитата и код видны: {classes:?}"
+        );
+        assert!(
+            classes.contains(&LineClass::Plain),
+            "обычный текст остаётся без тона: {classes:?}"
+        );
+
+        // Показ идёт по разметке: маркеры скрыты, номера строк — по файлу.
+        let rows = shell.viewer().expect("просмотр открыт").rows(20);
+        assert_eq!(rows[0].text, "Title", "решётка не показывается");
+        assert_eq!(rows[2].text, "plain text");
+        assert_eq!(rows[4].text, "│ quote", "цитата без `>`");
+        assert_eq!(rows[7].text, "code");
+        assert_eq!(rows[6].text, "", "ограда блока кода скрыта");
+        assert_eq!(
+            rows[0].runs.len(),
+            1,
+            "заголовок — один кусок, номер строки отдельно: {:?}",
+            rows[0].runs
+        );
+
+        // Тот же файл без расширения `.md` — просто текст: разметка не угадывается.
+        let plain = dir.join("notes.txt");
+        std::fs::write(&plain, b"# Title\n").expect("файл");
+        assert!(matches!(shell.open_view_path(&plain), Outcome::Done));
+        assert!(
+            shell
+                .viewer_rows()
+                .iter()
+                .all(|row| row.class == LineClass::Plain),
+            "разметка по содержимому не угадывается"
+        );
+        assert!(
+            shell
+                .viewer()
+                .expect("просмотр открыт")
+                .rows(5)
+                .iter()
+                .all(|row| row.runs.is_empty()),
+            "у обычного текста разметки нет"
+        );
+    }
+
+    #[test]
+    fn raw_toggle_returns_the_markdown_source_without_losing_lines() {
+        // Переключатель «Разметка / Исходник»: рендер скрывает маркеры, исходник
+        // отдаёт строки как в файле — по ним же идут поиск и `F8`.
+        let dir = work_dir("viewer-md-raw");
+        let file = dir.join("README.md");
+        std::fs::write(&file, b"# Title\n\nplain **text**\n").expect("файл");
+        let mut shell = Shell::new(&dir).expect("оболочка");
+        assert!(matches!(shell.open_view_path(&file), Outcome::Done));
+        assert!(shell.viewer_has_markup(), "`.md` размечен");
+        assert!(
+            !shell.viewer_raw_enabled(),
+            "по умолчанию — красивый рендер"
+        );
+        assert_eq!(
+            shell.viewer().expect("просмотр открыт").rows(20)[0].text,
+            "Title",
+            "маркер заголовка скрыт"
+        );
+
+        assert_eq!(shell.viewer_toggle_raw(), Outcome::Done);
+        assert!(shell.viewer_raw_enabled(), "исходник включён");
+        let raw = shell.viewer().expect("просмотр открыт").rows(20);
+        assert_eq!(raw[0].text, "# Title", "исходник с маркером");
+        assert_eq!(raw[2].text, "plain **text**", "инлайн не разобран");
+        assert_eq!(
+            shell.viewer().expect("просмотр открыт").raw_text(),
+            "# Title\n\nplain **text**",
+            "текст отдан без потерь"
+        );
+        assert_eq!(shell.viewer_search("**text**"), Outcome::Done);
+        assert_eq!(shell.viewer().expect("просмотр открыт").hit(), Some(3));
+
+        // `F5` не должен молча вернуть рендер: выбор режима — наш, не файловый.
+        assert_eq!(shell.viewer_reload(), Outcome::Done);
+        assert!(
+            shell.viewer_raw_enabled(),
+            "перечитывание сохраняет исходник"
+        );
+        assert_eq!(shell.viewer_toggle_raw(), Outcome::Done);
+        assert!(!shell.viewer_raw_enabled());
+    }
+
+    #[test]
+    fn raw_toggle_is_rejected_where_there_is_no_markup() {
+        let dir = work_dir("viewer-plain-raw");
+        let file = dir.join("notes.txt");
+        std::fs::write(&file, b"# not markdown by extension\n").expect("файл");
+        let mut shell = Shell::new(&dir).expect("оболочка");
+        assert!(matches!(shell.open_view_path(&file), Outcome::Done));
+        assert!(!shell.viewer_has_markup());
+        assert_eq!(
+            shell.viewer_toggle_raw(),
+            Outcome::Error("not-markdown".to_string())
+        );
+        assert!(!shell.viewer_raw_enabled());
+    }
+
+    #[test]
+    fn the_viewer_shows_the_file_and_keeps_its_scroll_inside_it() {
+        // `F3` — это слой над панелями: файл читается целиком (в пределе),
+        // прокрутка не уезжает в пустоту, а состояние остаётся панели.
+        let dir = work_dir("viewer");
+        let file = dir.join("log.txt");
+        let text: String = (1..=30).map(|n| format!("line {n}\n")).collect();
+        std::fs::write(&file, text.as_bytes()).expect("файл");
+        std::fs::write(dir.join("a.txt"), b"x").expect("файл списка");
+
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+        shell.settle_scans();
+        let cursor = shell
+            .pane(Side::Left)
+            .rows()
+            .iter()
+            .position(|entry| entry.display() == "log.txt")
+            .expect("файл в списке");
+        assert_eq!(shell.set_cursor_row(cursor + 1), Outcome::Done);
+
+        assert_eq!(shell.open_view(), Outcome::Done);
+        let viewer = shell.viewer().expect("просмотр открыт");
+        assert_eq!(viewer.line_count(), 30);
+        assert!(!viewer.binary() && !viewer.truncated());
+        assert!(
+            shell.viewer_rows()[0].text.ends_with("line 1"),
+            "{:?}",
+            shell.viewer_rows()
+        );
+
+        // Прокрутка: вниз на 3, потом «в самый низ», потом «выше начала».
+        let _ = shell.viewer_scroll(3);
+        assert_eq!(shell.viewer().expect("открыт").scroll(), 3);
+        let _ = shell.dispatch(Command::CursorLast);
+        let scroll = shell.viewer().expect("открыт").scroll();
+        assert!(scroll > 3, "End уводит к концу файла: {scroll}");
+        let visible = shell.viewer_rows().len();
+        assert!(
+            scroll + visible >= 30,
+            "окно просмотра достаёт до последней строки: {scroll} + {visible}"
+        );
+        let _ = shell.dispatch(Command::CursorFirst);
+        assert_eq!(shell.viewer().expect("открыт").scroll(), 0);
+        let _ = shell.dispatch(Command::CursorDown);
+        assert_eq!(
+            shell.viewer().expect("открыт").scroll(),
+            1,
+            "стрелка листает файл, а не двигает курсор панели"
+        );
+
+        // Отдельное окно `F3` присылает свою высоту: видимых строк ровно
+        // столько, и `End` достаёт до последней строки при меньшем окне.
+        // Иначе прокрутка считала бы по главному окну и прятала конец файла.
+        shell.set_viewer_rows(Some(5));
+        assert_eq!(shell.viewer_rows().len(), 5);
+        let _ = shell.dispatch(Command::CursorLast);
+        let scroll = shell.viewer().expect("открыт").scroll();
+        assert_eq!(scroll + 5, 30, "пять строк достают до конца файла");
+        assert_eq!(shell.viewer_close(), Outcome::Done);
+        assert!(
+            shell.text_rows[tn_core::winmenu::WindowKind::Viewer.index()].is_none(),
+            "вместе с просмотром сбрасывается и высота окна"
+        );
+        assert!(
+            shell.text_rows[tn_core::winmenu::WindowKind::Editor.index()].is_none(),
+            "высота правки от просмотра не зависит"
+        );
+
+        // Курсор панели за время просмотра не сдвинулся: просмотр — слой.
+        assert_eq!(shell.pane(Side::Left).cursor(), cursor);
+    }
+
+    #[test]
+    fn escape_closes_the_viewer_before_it_touches_the_filter() {
+        // Порядок `Esc` (I20): верхний слой закрывается первым. Иначе `Esc`
+        // из просмотра снимал бы фильтр панели под ним — и человек терял бы вид.
+        let dir = work_dir("viewer-esc");
+        std::fs::write(dir.join("a.txt"), b"alpha\nbeta\n").expect("файл");
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+        shell.settle_scans();
+        shell.pane_mut(Side::Left).set_filter("a".to_string());
+
+        let cursor = shell
+            .pane(Side::Left)
+            .rows()
+            .iter()
+            .position(|entry| entry.display() == "a.txt")
+            .expect("файл под фильтром");
+        assert_eq!(shell.set_cursor_row(cursor + 1), Outcome::Done);
+        assert_eq!(shell.open_view(), Outcome::Done);
+
+        assert_eq!(shell.press("escape"), Outcome::Done);
+        assert!(shell.viewer().is_none(), "Esc закрыл просмотр");
+        assert_eq!(shell.pane(Side::Left).filter(), "a", "фильтр не тронут");
+
+        // Второй `Esc` — уже про фильтр, потому что просмотра больше нет.
+        assert_eq!(shell.press("escape"), Outcome::Done);
+        assert_eq!(shell.pane(Side::Left).filter(), "");
+    }
+
+    #[test]
+    fn the_viewer_finds_a_line_and_says_when_there_is_none() {
+        let dir = work_dir("viewer-search");
+        let file = dir.join("log.txt");
+        std::fs::write(&file, b"alpha\nBETA\ngamma\n").expect("файл");
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+        shell.settle_scans();
+        assert_eq!(shell.open_view_path(&file), Outcome::Done);
+
+        assert_eq!(
+            shell.viewer_search("beta"),
+            Outcome::Done,
+            "регистр не важен"
+        );
+        assert_eq!(shell.viewer().expect("открыт").hit(), Some(2));
+        assert_eq!(
+            shell.viewer_search("delta"),
+            Outcome::Error("no-match".to_string())
+        );
+        assert_eq!(
+            shell.viewer().expect("открыт").hit(),
+            None,
+            "промах не оставляет следа"
+        );
+    }
+
+    #[test]
+    fn a_picture_in_the_viewer_is_a_card_not_a_hex_dump() {
+        // `F3` на картинке: заголовок с форматом, карточка, и никакого hex.
+        let dir = work_dir("viewer-image");
+        let path = dir.join("pic.png");
+        picture(&path);
+        let mut shell = Shell::new(&dir).expect("оболочка");
+        shell.settle_scans();
+        assert!(matches!(shell.open_view_path(&path), Outcome::Done));
+        let viewer = shell.viewer().expect("просмотр");
+        assert!(viewer.is_image());
+        assert_eq!(
+            viewer.line_count(),
+            6,
+            "строки карточки, а не hex по размеру"
+        );
+        let rows = shell.viewer_rows();
+        assert_eq!(rows.len(), 6, "{rows:?}");
+        assert!(rows[0].text.contains("PNG"), "{}", rows[0].text);
+        assert!(
+            rows.iter().any(|row| row.text.contains("окно рисует файл")),
+            "{rows:?}"
+        );
+        let screen = shell.render_viewer();
+        assert!(screen.contains("-- картинка: показана в окне"), "{screen}");
+        let state = shell.state_json();
+        assert!(state.contains("\"image\":\"PNG 40×20\""), "{state}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- Оглавление, статистика и справки (заход 91) -----------------------
+
+    fn shell_with_note(name: &str) -> (Shell, PathBuf) {
+        let dir = work_dir(name);
+        let path = dir.join("note.md");
+        std::fs::write(
+            &path,
+            "# Начало\n\nТекст с двумя словами.\n\n## Второй раздел\n\nЕщё строка.\n\n### Третий\n\nконец\n",
+        )
+        .expect("файл");
+        let mut shell = Shell::new(&dir).expect("оболочка");
+        shell.settle_scans();
+        assert!(matches!(shell.open_view_path(&path), Outcome::Done));
+        (shell, dir)
+    }
+
+    #[test]
+    fn the_document_statistics_are_counted_once_and_visible() {
+        let (shell, dir) = shell_with_note("stats");
+        let stats = shell.viewer_stats().expect("статистика");
+        assert_eq!(stats.lines, 11);
+        assert_eq!(stats.words, 14);
+        assert!(stats.chars > 40, "{stats:?}");
+        // Подпись — одна на окно, меню и протокол.
+        assert_eq!(shell.viewer_stats_text(), stats.label());
+        let screen = shell.render_viewer();
+        assert!(screen.contains(&stats.short()), "{screen}");
+        let state = shell.state_json();
+        assert!(state.contains("\"words\":14"), "{state}");
+        assert!(state.contains("\"headings\":3"), "{state}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_outline_lists_headings_and_ctrl_j_jumps_to_one() {
+        let (mut shell, dir) = shell_with_note("outline");
+        let outline = shell.viewer_outline_text();
+        assert!(outline.starts_with("1. Начало — строка 1"), "{outline}");
+        assert!(
+            outline.contains("2.   Второй раздел — строка 5"),
+            "{outline}"
+        );
+        assert!(outline.contains("3.     Третий — строка 9"), "{outline}");
+
+        // Окно теста низкое: иначе весь файл влезает и «переход» ничего не двигает.
+        shell.set_viewer_rows(Some(3));
+        // `Ctrl+J` открывает список так же, как `Ctrl+G` — поле перехода.
+        assert_eq!(shell.press("ctrl-j"), Outcome::Done);
+        let dialog = shell.dialog().expect("оглавление");
+        assert_eq!(dialog.kind, tn_core::dialog::DialogKind::Outline);
+        assert_eq!(dialog.pick_items().len(), 3);
+        // Стрелка вниз — второй заголовок, `Enter` ведёт окно к нему.
+        assert_eq!(shell.press("down"), Outcome::Done);
+        assert_eq!(shell.press("enter"), Outcome::Done);
+        assert!(shell.dialog().is_none());
+        let scroll = shell.viewer().expect("просмотр").scroll();
+        assert!(scroll >= 2, "окно не поехало к заголовку: {scroll}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_outline_door_takes_a_number_or_a_part_of_the_title() {
+        let (mut shell, dir) = shell_with_note("outline-door");
+        shell.set_viewer_rows(Some(3));
+        assert!(matches!(shell.viewer_goto_heading("3"), Outcome::Done));
+        assert!(shell.viewer().expect("просмотр").scroll() >= 6);
+        assert!(matches!(shell.viewer_goto_heading("второй"), Outcome::Done));
+        assert_eq!(
+            shell.viewer_goto_heading("9"),
+            Outcome::Error("heading-out-of-range: 9 (1..=3)".to_string())
+        );
+        assert_eq!(
+            shell.viewer_goto_heading("нет такого"),
+            Outcome::Error("heading-not-found: нет такого".to_string())
+        );
+        assert_eq!(
+            shell.viewer_goto_heading("  "),
+            Outcome::Error("bad-heading: empty".to_string())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_plain_text_file_says_it_has_no_outline() {
+        let dir = work_dir("no-outline");
+        let path = dir.join("plain.txt");
+        std::fs::write(&path, "просто текст\nещё строка\n").expect("файл");
+        let mut shell = Shell::new(&dir).expect("оболочка");
+        shell.settle_scans();
+        assert!(matches!(shell.open_view_path(&path), Outcome::Done));
+        assert_eq!(shell.viewer_outline_text(), "none\n");
+        assert_eq!(
+            shell.press("ctrl-j"),
+            Outcome::Error("no-headings".to_string())
+        );
+        assert_eq!(
+            shell.viewer_goto_heading("любой"),
+            Outcome::Error("no-headings".to_string())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f1_opens_the_cheatsheet_and_escape_returns_to_the_file() {
+        let (mut shell, dir) = shell_with_note("sheet");
+        let path = shell.viewer().expect("просмотр").path().to_path_buf();
+        assert_eq!(shell.press("f1"), Outcome::Done);
+        let viewer = shell.viewer().expect("шпаргалка");
+        assert_eq!(viewer.builtin(), Some(tn_core::help::Sheet::Markdown));
+        let screen = shell.render_viewer();
+        assert!(screen.contains("Шпаргалка по Markdown"), "{screen}");
+        assert!(screen.contains("слов:"), "{screen}");
+        assert!(screen.contains("Esc — назад"), "{screen}");
+
+        // В шпаргалке работает всё, что в файле: поиск и оглавление.
+        assert!(matches!(shell.viewer_search("таблица"), Outcome::Done));
+        assert!(shell.viewer_outline().len() >= 4);
+
+        // `Esc` возвращает файл, а не закрывает окно.
+        assert_eq!(shell.press("escape"), Outcome::Done);
+        let back = shell.viewer().expect("файл вернулся");
+        assert_eq!(back.builtin(), None);
+        assert_eq!(back.path(), path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_sheet_is_not_a_file_and_says_so() {
+        let (mut shell, dir) = shell_with_note("sheet-refuse");
+        assert_eq!(shell.press("f1"), Outcome::Done);
+        assert_eq!(
+            shell.viewer_step_file(1),
+            Outcome::Error("help-not-a-file".to_string())
+        );
+        assert_eq!(
+            shell.viewer_toggle_follow(),
+            Outcome::Error("help-not-a-file".to_string())
+        );
+        // Диска у справки нет: слежение молчит, а не кричит «изменён снаружи».
+        assert!(!shell.watch_viewer_now());
+        assert!(!shell.viewer_external_change());
+        // `F5` собирает её заново, а не читает пустой путь.
+        assert_eq!(shell.viewer_reload(), Outcome::Done);
+        assert_eq!(
+            shell.viewer().expect("шпаргалка").builtin(),
+            Some(tn_core::help::Sheet::Markdown)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_keys_sheet_is_built_from_the_menus_and_keeps_the_crosses() {
+        let (mut shell, dir) = shell_with_note("keys-sheet");
+        assert_eq!(shell.window_action("help keys"), Outcome::Done);
+        assert_eq!(
+            shell.viewer().expect("шпаргалка").builtin(),
+            Some(tn_core::help::Sheet::Keys)
+        );
+        // Окно теста высокое: шпаргалка длиннее любого экрана, а проверяем мы
+        // не прокрутку, а содержимое.
+        shell.set_viewer_rows(Some(400));
+        let screen = shell.render_viewer();
+        assert!(screen.contains("Клавиши окон"), "{screen}");
+        assert!(screen.contains("Окно правки"), "{screen}");
+        assert!(screen.contains("Окно просмотра"), "{screen}");
+        // Клавиши — те же подписи, что в меню, вместе с `✗` у планов.
+        assert!(
+            screen.contains("Ctrl+J") || screen.contains("Ctrl+Home"),
+            "{screen}"
+        );
+        assert!(screen.contains("✗"), "{screen}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_help_points_of_the_menu_open_the_sheets() {
+        use tn_core::winmenu::WindowKind;
+        let (mut shell, dir) = shell_with_note("menu-help");
+        // «Справка» — последний раздел меню просмотра: шпаргалка и клавиши.
+        assert_eq!(
+            shell.window_menu_choose(WindowKind::Viewer, "help", 0),
+            Outcome::Done
+        );
+        assert_eq!(
+            shell.viewer().expect("шпаргалка").builtin(),
+            Some(tn_core::help::Sheet::Markdown)
+        );
+        assert_eq!(
+            shell.window_menu_choose(WindowKind::Viewer, "help", 1),
+            Outcome::Done
+        );
+        assert_eq!(
+            shell.viewer().expect("шпаргалка").builtin(),
+            Some(tn_core::help::Sheet::Keys)
+        );
+        // Пункт планов меню не нажимается — он с `✗`.
+        assert_eq!(
+            shell.window_menu_choose(WindowKind::Viewer, "features", 0),
+            Outcome::Error("menu-missing: Сплит: исходник и разметка".to_string())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

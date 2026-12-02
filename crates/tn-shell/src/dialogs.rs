@@ -1,0 +1,395 @@
+//! Диалоги: поля, выбор, `dialog_choose`. — методы `Shell` по темам:
+//! правила видимости и поля те же, что в `lib.rs`, меняется только адрес.
+
+use super::*;
+
+impl Shell {
+    pub fn dialog(&self) -> Option<&Dialog> {
+        self.dialog.as_ref()
+    }
+
+    pub fn dialog_open(&mut self, dialog: Dialog) -> Outcome {
+        let title = dialog.title.clone();
+        self.dialog = Some(dialog);
+        Outcome::Question(title)
+    }
+
+    pub fn dialog_type(&mut self, text: &str) -> Outcome {
+        let mut filter = None;
+        if let Some(dialog) = self.dialog.as_mut()
+            && dialog.has_input()
+        {
+            dialog.insert(text);
+            if dialog.is_filter() {
+                filter = Some(dialog.text.clone());
+            }
+        }
+        // Форма массового переименования: превью пересчитывается на каждый
+        // символ, иначе «заменить» пришлось бы проверять вслепую.
+        self.refresh_mass_rename();
+        if let Some(text) = filter {
+            // Список меняется под пальцами: фильтр применяется на каждый символ,
+            // а не после `Enter` — иначе быстрый фильтр не быстрый.
+            self.pane_mut(self.active).set_filter(text);
+        }
+        Outcome::Done
+    }
+
+    /// Стрелка в поле диалога: каретка на букву влево или вправо.
+    pub fn dialog_move_caret(&mut self, left: bool) -> Outcome {
+        if let Some(dialog) = self.dialog.as_mut() {
+            dialog.move_caret(left);
+        }
+        Outcome::Done
+    }
+
+    /// Выделить всё поле диалога: следующим набором текст заменяется целиком.
+    pub fn dialog_select_all(&mut self) -> Outcome {
+        if let Some(dialog) = self.dialog.as_mut() {
+            dialog.select_all();
+        }
+        Outcome::Done
+    }
+
+    pub fn dialog_backspace(&mut self) -> Outcome {
+        let mut filter = None;
+        if let Some(dialog) = self.dialog.as_mut() {
+            dialog.backspace();
+            if dialog.is_filter() {
+                filter = Some(dialog.text.clone());
+            }
+        }
+        if let Some(text) = filter {
+            self.pane_mut(self.active).set_filter(text);
+        }
+        self.refresh_mass_rename();
+        Outcome::Done
+    }
+
+    /// `Tab` в форме: перейти к следующему полю и пересчитать превью.
+    pub fn dialog_step_field(&mut self, delta: isize) -> Outcome {
+        if let Some(dialog) = self.dialog.as_mut() {
+            dialog.step_field(delta);
+        }
+        self.refresh_mass_rename();
+        Outcome::Done
+    }
+
+    /// Перейти к полю по номеру (мышь, протокол). Номер — с нуля, как в форме.
+    pub fn dialog_focus_field(&mut self, index: usize) -> Outcome {
+        if let Some(dialog) = self.dialog.as_mut() {
+            dialog.focus_field(index);
+        }
+        self.refresh_mass_rename();
+        Outcome::Done
+    }
+
+    /// Поставить курсор списка выбора на строку (клик мышью в окне).
+    pub fn dialog_pick_to(&mut self, index: usize) -> Outcome {
+        if let Some(dialog) = self.dialog.as_mut() {
+            dialog.pick_to(index);
+        }
+        Outcome::Done
+    }
+
+    /// Цифра в списке выбора: строка `1`…`9` и сразу `Enter`, как в истории TC.
+    /// Номер за пределом списка ничего не делает — окно остаётся открытым.
+    pub fn dialog_pick_number(&mut self, text: &str) -> Outcome {
+        let Some(digit) = digit_of(text) else {
+            return Outcome::Done;
+        };
+        let index = digit.saturating_sub(1);
+        let moved = self
+            .dialog
+            .as_mut()
+            .map(|dialog| dialog.pick_to(index))
+            .unwrap_or(false);
+        if moved {
+            return self.dialog_accept();
+        }
+        Outcome::Done
+    }
+
+    /// Стрелка в списке выбора (`DialogKind::Pick`).
+    pub fn dialog_pick_step(&mut self, delta: isize) -> Outcome {
+        if let Some(dialog) = self.dialog.as_mut() {
+            dialog.pick_step(delta);
+        }
+        Outcome::Done
+    }
+
+    /// Курсор строк свойств: стрелки ходят по таблице, а не по кнопкам.
+    pub(crate) fn dialog_row_step(&mut self, delta: isize) -> Outcome {
+        match self.dialog.as_mut() {
+            Some(dialog) => {
+                dialog.step_row(delta);
+                Outcome::Done
+            }
+            None => Outcome::Error("dialog-closed".to_string()),
+        }
+    }
+
+    /// Переключить галочку под курсором. `Space` в свойствах — это она; на строке
+    /// сведения не меняется ничего, и это не ошибка.
+    pub fn dialog_toggle_row(&mut self) -> Outcome {
+        let Some(dialog) = self.dialog.as_mut() else {
+            return Outcome::Error("dialog-closed".to_string());
+        };
+        if dialog.toggle_row() {
+            return Outcome::Done;
+        }
+        // Дата не переключается, зато `Space` на ней ставит текущее время — это
+        // и есть взятая из TC «кнопка Текущие»: тронул строку и применил.
+        let Some(id) = dialog
+            .rows()
+            .get(dialog.row_cursor())
+            .map(|row| row.id.clone())
+        else {
+            return Outcome::Error("no-row".to_string());
+        };
+        let now = format_time(std::time::SystemTime::now());
+        match dialog.set_date(&id, &now) {
+            Ok(()) => Outcome::Done,
+            Err(code) => Outcome::Error(code.to_string()),
+        }
+    }
+
+    /// `dialog date <id> <значение|now>`: вписать дату в строку окна свойств. Значение проверяется
+    /// сразу, а не при «Применить»: опечатка в дате должна быть слышна там, где её сделали.
+    pub fn dialog_set_date(&mut self, id: &str, text: &str) -> Outcome {
+        if self.dialog.is_none() {
+            return Outcome::Error("dialog-closed".to_string());
+        }
+        let value = if text.trim() == "now" {
+            format_time(std::time::SystemTime::now())
+        } else if parse_time(text).is_some() {
+            text.trim().to_string()
+        } else {
+            return Outcome::Error(format!("bad-date: {id}"));
+        };
+        let Some(dialog) = self.dialog.as_mut() else {
+            return Outcome::Error("dialog-closed".to_string());
+        };
+        match dialog.set_date(id, &value) {
+            Ok(()) => Outcome::Done,
+            Err(code) => Outcome::Error(code.to_string()),
+        }
+    }
+
+    pub fn dialog_move_choice(&mut self, delta: isize) -> Outcome {
+        if let Some(dialog) = self.dialog.as_mut() {
+            dialog.move_choice(delta);
+        }
+        Outcome::Done
+    }
+
+    /// Чем кончается вопрос «сохранить изменения?»: закрыть окно правки или
+    /// открыть файл, который ждал ответа (`pending_open`).
+    pub(crate) fn finish_editor_question(&mut self) -> Outcome {
+        match self.pending_open.take() {
+            Some(path) => self.open_edit_path_now(&path),
+            None => self.close_editor_now(),
+        }
+    }
+
+    /// `Escape`: закрыть диалог. Ожидающая операция при этом не выполняется. У быстрого фильтра `Esc` —
+    /// «снять фильтр»: фильтр, который нельзя убрать той же клавишей, что и поставил, бесполезен (`KEYS.md` §6).
+    pub fn dialog_cancel(&mut self) -> Outcome {
+        let was_filter = self.dialog.as_ref().is_some_and(Dialog::is_filter);
+        self.dialog = None;
+        self.pending_op = None;
+        // Вопрос о правке закрыт без ответа — отложенный файл тоже.
+        self.pending_open = None;
+        if let Some(plan) = self.pending_undo.take()
+            && !plan.is_empty()
+        {
+            self.undo_log.push(plan);
+            if self.undo_log.len() > Self::UNDO_DEPTH {
+                self.undo_log.remove(0);
+            }
+        }
+        // Форма массового переименования закрыта — её снимок тоже.
+        self.mass_rename = None;
+        if was_filter {
+            self.pane_mut(self.active).set_filter(String::new());
+        }
+        Outcome::Done
+    }
+
+    pub fn dialog_accept(&mut self) -> Outcome {
+        match self.dialog.as_ref().and_then(Dialog::selected_choice) {
+            Some(choice) => self.dialog_choose(choice),
+            None => Outcome::Error("dialog-empty".to_string()),
+        }
+    }
+
+    /// Выбор кнопки: одна и та же дверь для мыши, `Enter`, стрелок и протокола.
+    pub fn dialog_choose(&mut self, choice: Choice) -> Outcome {
+        let Some(dialog) = self.dialog.clone() else {
+            return Outcome::Error("dialog-closed".to_string());
+        };
+        if !dialog.choices.contains(&choice) {
+            return Outcome::Error(format!("bad-choice: {}", choice.id()));
+        }
+        self.dialog = None;
+        if matches!(choice, Choice::Cancel | Choice::No) {
+            self.pending_op = None;
+            self.pending_open = None;
+            // Форма массового переименования отменена: её снимок больше не нужен.
+            self.mass_rename = None;
+            if dialog.is_filter() {
+                self.pane_mut(self.active).set_filter(String::new());
+            }
+            return Outcome::Done;
+        }
+        let reusable = matches!(
+            dialog.kind,
+            DialogKind::Name(_)
+                | DialogKind::Mask(_)
+                | DialogKind::ReplaceText
+                // Свойства: не записалось — окно открывается снова с теми же
+                // галочками, а не с потерянной правкой.
+                | DialogKind::Properties
+        );
+        let outcome = match dialog.kind {
+            DialogKind::Name(NameAction::CreateDir) => self.create_dir_here(&dialog.text),
+            DialogKind::Name(NameAction::CreateFile) => self.create_file_here(&dialog.text),
+            DialogKind::Name(NameAction::Rename) => self.rename_cursor(&dialog.text),
+            DialogKind::Mask(MaskAction::Mark) => self.mark_mask(&dialog.text),
+            DialogKind::Mask(MaskAction::Unmark) => self.unmark_mask(&dialog.text),
+            DialogKind::Confirm(action) => match action {
+                ConfirmAction::TrashDelete | ConfirmAction::PermanentDelete => {
+                    let mode = match action {
+                        ConfirmAction::TrashDelete => DeleteMode::Trash,
+                        _ => DeleteMode::Permanent,
+                    };
+                    self.delete_selection(mode)
+                }
+                // «Сохранить изменения?» при закрытии правки. «Не сохранять» —
+                // сознательный отказ от правки, «Отмена» оставляет окно как было.
+                ConfirmAction::EditorSave => match choice {
+                    Choice::Save => {
+                        let saved = self.editor_save();
+                        if let Outcome::Error(code) = saved {
+                            return Outcome::Error(code);
+                        }
+                        // Запись могла не случиться и без ошибки: файл правили
+                        // снаружи — тогда открыт вопрос «Заменить?», и это он, а
+                        // не «не сохранено».
+                        if let Some(question) = self.dialog() {
+                            return Outcome::Question(question.title.clone());
+                        }
+                        if self.editor().is_some_and(|editor| editor.is_dirty()) {
+                            return Outcome::Error("unsaved".to_string());
+                        }
+                        self.finish_editor_question()
+                    }
+                    Choice::Discard => self.finish_editor_question(),
+                    _ => {
+                        self.pending_open = None;
+                        Outcome::Done
+                    }
+                },
+                // «Заменить?» — запись поверх чужой правки: это и есть осознанное
+                // `F2` после вопроса, тот же путь, что `editor overwrite`.
+                ConfirmAction::EditorOverwrite => match choice {
+                    Choice::Overwrite => self.editor_overwrite(),
+                    _ => Outcome::Done,
+                },
+                // «Перечитать» — это `F5` с силой: буфер заменяется тем, что на диске.
+                ConfirmAction::EditorReload => match choice {
+                    Choice::Reload => self.editor_reload_force(),
+                    _ => Outcome::Done,
+                },
+            },
+            DialogKind::Conflict => self.resolve_conflict(choice),
+            // У свойств нет действия: окно прочитано и закрывается.
+            DialogKind::ColorReplace => {
+                // Диалог к этому моменту уже снят (`self.dialog = None` выше),
+                // поэтому старый цвет и новый HEX берутся из снимка `dialog`.
+                let old_hex = dialog.context.clone().unwrap_or_default();
+                return self.editor_replace_color(&old_hex, &dialog.text);
+            }
+            DialogKind::Split => {
+                // Диалог уже снят — снимок `dialog` держит введённый размер.
+                self.apply_split(&dialog.text)
+            }
+            DialogKind::Attributes => self.apply_attributes(&dialog.text),
+            // Поиск: три поля формы. Поля читаются до начала обхода — форма
+            // закрывается сразу, дальше идёт задача в очереди.
+            DialogKind::Search => match choice {
+                Choice::Ok => {
+                    let fields = dialog.fields();
+                    let mask = fields.first().cloned().unwrap_or_default();
+                    let content = fields.get(1).cloned().unwrap_or_default();
+                    let subdirs = !matches!(
+                        fields.get(2).map(|value| value.trim().to_lowercase()),
+                        Some(value) if value == "нет" || value == "no" || value == "n" || value == "0"
+                    );
+                    self.search_start(&mask, &content, subdirs)
+                }
+                _ => Outcome::Done,
+            },
+            DialogKind::Pick => self.apply_pick(&dialog),
+            DialogKind::Path => {
+                let path = PathBuf::from(dialog.text.trim());
+                self.navigate(self.active, &path)
+            }
+            DialogKind::Properties => self.apply_properties(&dialog),
+            DialogKind::Report => Outcome::Done,
+            // Массовое переименование: план уже посчитан, остаётся выполнить пары.
+            // Поля приходят аргументом — диалог к этому моменту уже закрыт.
+            DialogKind::MassRename => match choice {
+                Choice::Ok => self.apply_mass_rename(&dialog.fields()),
+                _ => Outcome::Done,
+            },
+            // Поиск по открытому тексту: одно поле. Куда искать — решает то,
+            // что открыто: правка важнее, просмотр следом.
+            DialogKind::FindText => {
+                if self.editor.is_some() {
+                    self.editor_search(&dialog.text)
+                } else if self.viewer.is_some() {
+                    self.viewer_search(&dialog.text)
+                } else {
+                    Outcome::Error("no-text".to_string())
+                }
+            }
+            // Переход к строке: поле проверяет `editor_goto_line`, он же и
+            // отвечает номером выхода за предел («1..=N»), а не молчанием.
+            DialogKind::GotoLine => {
+                if self.editor.is_some() {
+                    match dialog.text.trim().parse::<usize>() {
+                        Ok(line) => self.editor_goto_line(line),
+                        Err(_) => Outcome::Error("bad-line: not-a-number".to_string()),
+                    }
+                } else {
+                    // В просмотре то же поле принимает и смещение (`0x1A40`).
+                    self.viewer_goto(&dialog.text)
+                }
+            }
+            // Оглавление: `Enter` ведёт к выбранному заголовку. Номер строки
+            // взят из разбора, а не из строки списка — подпись человеку можно
+            // менять, номер строки в файле остаётся верным.
+            DialogKind::Outline => {
+                let index = dialog.pick_index();
+                self.viewer_goto_heading_index(index)
+            }
+            DialogKind::ReplaceText => match choice {
+                Choice::OverwriteAll => {
+                    let fields = dialog.fields();
+                    let find = fields.first().cloned().unwrap_or_default();
+                    let replace = fields.get(1).cloned().unwrap_or_default();
+                    self.editor_replace(&find, &replace)
+                }
+                _ => Outcome::Done,
+            },
+            // Фильтр применён на набор: «Ок» только закрывает поле.
+            DialogKind::Filter => Outcome::Done,
+        };
+        // Ошибка ввода не должна съедать введённое: диалог открывается снова с тем же текстом.
+        if reusable && matches!(outcome, Outcome::Error(_)) {
+            self.dialog = Some(dialog);
+        }
+        outcome
+    }
+}

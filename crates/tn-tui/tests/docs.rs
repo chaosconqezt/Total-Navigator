@@ -46,6 +46,7 @@ const REFERENCE_DOCS: &[&str] = &[
     "docs/INVARIANTS.md",
     "docs/KEYS.md",
     "docs/SMOKE.md",
+    "docs/UI.md",
 ];
 
 /// Предел процессного документа.
@@ -389,6 +390,30 @@ fn collect_mentions(dir: &Path, missing: &mut BTreeSet<String>) {
     }
 }
 
+/// Весь исходник каталога в одну строку: правила ниже ищут литералы по тексту.
+fn collect_sources(dir: &Path, into: &mut String) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            collect_sources(&path, into);
+            continue;
+        }
+        if path.extension().is_none_or(|ext| ext != "rs") {
+            continue;
+        }
+        if let Ok(source) = fs::read_to_string(&path) {
+            into.push_str(&source);
+            into.push('\n');
+        }
+    }
+}
+
 /// Строки протокола, которые в таблицах выглядят командой, но ею не являются:
 /// это нажатия (`space` через `key space`) и имена диалогов. Список короткий и
 /// именованный намеренно: новое имя здесь — повод перечитать правило.
@@ -401,7 +426,10 @@ fn every_protocol_command_in_the_docs_exists_in_the_protocol() {
     // и `grid`. Агент послал бы команду и получил отказ. Правило читает документ
     // и ищет строковый литерал команды в разборе `tn-tui`.
     let doc = read("docs/HEADLESS.md");
-    let source = read("crates/tn-tui/src/main.rs");
+    // Разбор протокола живёт не в одном `main.rs`, а в `src/protocol/*` (заход 93):
+    // правило читает каталог целиком, иначе оно краснеет на живой команде.
+    let mut source = String::new();
+    collect_sources(&root().join("crates/tn-tui/src"), &mut source);
     let mut missing = Vec::new();
     for line in doc.lines() {
         let Some(cell) = line.strip_prefix("| `") else {

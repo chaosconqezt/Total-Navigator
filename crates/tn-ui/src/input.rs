@@ -1,9 +1,7 @@
 //! Клавиатура окна → строка привязки протокола.
-//!
-//! Здесь нет GPUI: сюда приходит уже разобранное нажатие («F5», `Ctrl`, `Shift`), а
-//! выходит та же строка, что принимает `tn-tui` и `tn-shell::press` — `f5`,
-//! `ctrl-shift-k`, `shift-delete`. Поэтому соответствие «нажатие в окне → команда»
-//! проверяется тестами без дисплея: одна карта привязок на GUI и TUI (`I9`).
+//! Здесь нет GPUI: приходит уже разобранное нажатие («F5», `Ctrl`, `Shift`), а выходит та же строка,
+//! что принимает `tn-tui` и `tn-shell::press` — `f5`, `ctrl-shift-k`, `shift-delete`. Поэтому
+//! «нажатие в окне → команда» проверяется тестами без дисплея: одна карта привязок на GUI и TUI (I9).
 
 /// Что нажали: имя клавиши так, как его даёт платформа, и три модификатора.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,11 +23,9 @@ impl<'a> Press<'a> {
     }
 }
 
-/// Имя клавиши платформы → имя, которое понимает `tn_core::keys::Chord::parse`.
-///
-/// Совпадающие имена (`escape`, `up`, `f5`) проходят как есть. Одиночный символ
-/// приводится к нижнему регистру. Всё остальное (`media-play-pause`,
-/// мёртвые клавиши) не привязывается: молча съедать нажатие хуже, чем не услышать.
+/// Имя клавиши платформы → имя, которое понимает `tn_core::keys::Chord::parse`. Совпадающие имена
+/// (`escape`, `up`, `f5`) проходят как есть, одиночный символ приводится к нижнему регистру. Всё
+/// остальное (`media-play-pause`, мёртвые клавиши) не привязывается: съесть нажатие молча хуже, чем не услышать.
 fn key_name(key: &str) -> Option<String> {
     // Пробел — это клавиша, а не пустая строка: `trim` съел бы его целиком, и
     // `space` в окне не работал бы, хотя в протоколе работает.
@@ -78,10 +74,8 @@ fn key_name(key: &str) -> Option<String> {
     Some(name.to_string())
 }
 
-/// Строка привязки для `tn-shell`: `ctrl-alt-shift-f5`, `shift-delete`, `num+`.
-///
-/// Порядок модификаторов фиксирован (`KEYS.md` §1.3): иначе `ctrl-shift-k` и
-/// `shift-ctrl-k` были бы разными строками при одном и том же нажатии.
+/// Строка привязки для `tn-shell`: `ctrl-alt-shift-f5`, `shift-delete`, `num+`. Порядок модификаторов
+/// фиксирован (`KEYS.md` §1.3): иначе `ctrl-shift-k` и `shift-ctrl-k` были бы разными строками.
 pub fn chord_text(press: Press<'_>) -> Option<String> {
     let key = key_name(press.key)?;
     let mut text = String::new();
@@ -98,26 +92,44 @@ pub fn chord_text(press: Press<'_>) -> Option<String> {
     Some(text)
 }
 
+/// Что человек набрал в поле: символ с учётом `Shift`, а не строка привязки.
+/// Полю поиска нужен символ: `shift-a` для карты клавиш — привязка, а для поля — буква `A`; пробел
+/// приходит отдельным именем. Клавиши без символа (стрелки, `F5`, модификаторы) возвращают `None`:
+/// поле их не печатает, они остаются окну.
+pub fn typed_char(key: &str, shift: bool) -> Option<char> {
+    if key == " " || key == "space" {
+        return Some(' ');
+    }
+    let mut chars = key.chars();
+    match (chars.next(), chars.next()) {
+        // Имена клавиш длиннее одного знака (`left`, `f5`, `escape`), поэтому
+        // одиночный знак — это набранный символ. Знаки препинания тоже: запрос
+        // `error-500` или `a/b` иначе было бы не набрать.
+        (Some(ch), None) if !ch.is_control() && !ch.is_whitespace() => {
+            if shift {
+                Some(ch.to_uppercase().next().unwrap_or(ch))
+            } else {
+                Some(ch)
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Сколько миллисекунд второй клик ещё считается «двойным».
-///
-/// Число — привычка платформ (Windows по умолчанию 500 мс, GTK 400); берём
-/// меньшее: случайный двойной клик по чужой строке заметнее, чем медленное
-/// открытие каталога.
+/// Число — привычка платформ (Windows по умолчанию 500 мс, GTK 400); берём меньшее: случайный двойной
+/// клик по чужой строке заметнее, чем медленное открытие каталога.
 pub const DOUBLE_CLICK_MS: u64 = 400;
 
-/// `Tab` без модификаторов — переключатель панелей.
-///
-/// Проверка отдельной функцией, потому что клавишу приходится ловить в перехвате
-/// до привязок (`Root` вешает `Tab` на переход фокуса): правило «какая клавиша
+/// `Tab` без модификаторов — переключатель панелей. Отдельной функцией, потому что клавишу приходится
+/// ловить в перехвате до привязок (`Root` вешает `Tab` на переход фокуса): правило «какая клавиша
 /// наша» должно быть видно и проверяться без окна.
 pub fn is_pane_switch(key: &str, control: bool, alt: bool, shift: bool, platform: bool) -> bool {
     key == "tab" && !control && !alt && !shift && !platform
 }
 
-/// Второй ли это клик по той же строке: тогда строка открывается, как по `Enter`.
-///
-/// `previous_row` — строка прошлого клика, `elapsed_ms` — сколько прошло с него.
-/// Клик по другой строке всегда одиночный, даже если он был мгновенным.
+/// Второй ли это клик по той же строке: тогда строка открывается, как по `Enter`. `previous_row` —
+/// строка прошлого клика, `elapsed_ms` — сколько прошло. Клик по другой строке всегда одиночный.
 pub fn is_double_click(previous_row: Option<usize>, row: usize, elapsed_ms: u64) -> bool {
     previous_row == Some(row) && elapsed_ms <= DOUBLE_CLICK_MS
 }
@@ -161,6 +173,23 @@ mod tests {
         );
         assert!(!is_pane_switch("tab", true, false, false, false), "Ctrl+Tab — вкладки");
         assert!(!is_pane_switch("enter", false, false, false, false));
+    }
+
+    #[test]
+    fn a_typed_key_gives_a_character_and_not_a_binding_name() {
+        // Поле поиска в окне просмотра печатает символ, а не имя клавиши:
+        // `shift-a` — это `A` для поля и привязка для карты клавиш.
+        assert_eq!(typed_char("a", false), Some('a'));
+        assert_eq!(typed_char("a", true), Some('A'));
+        assert_eq!(typed_char("я", false), Some('я'));
+        assert_eq!(typed_char("я", true), Some('Я'));
+        assert_eq!(typed_char(" ", false), Some(' '));
+        assert_eq!(typed_char("space", false), Some(' '));
+        assert_eq!(typed_char("-", false), Some('-'));
+        assert_eq!(typed_char("left", false), None, "стрелка не печатается");
+        assert_eq!(typed_char("f3", false), None);
+        assert_eq!(typed_char("escape", false), None);
+        assert_eq!(typed_char("", false), None);
     }
 
     #[test]

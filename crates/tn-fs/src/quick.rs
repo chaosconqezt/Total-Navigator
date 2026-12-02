@@ -1,13 +1,9 @@
 //! Быстрый просмотр (`Ctrl+Q`): содержимое строки под курсором без `F3`.
-//!
-//! Зачем отдельно от просмотрщика: `F3` — окно, его открывают и закрывают, а
-//! быстрый просмотр живёт рядом с панелью и меняется вместе с курсором. Поэтому
-//! здесь только «первые строки» и карточка, без прокрутки, поиска и кодировок
-//! на запись: читаем, показываем, забываем.
-//!
-//! Всё, что читает файл, живёт в рабочем потоке (`tn_shell::jobs`): окно не
-//! должно замирать на сетевом диске, пока человек ведёт курсор.
+//! Отдельно от просмотрщика: `F3` — окно, его открывают и закрывают, а быстрый просмотр живёт рядом
+//! с панелью и меняется вместе с курсором. Поэтому здесь только первые строки и карточка: без
+//! прокрутки, поиска и кодировок на запись. Читает файл рабочий поток (`tn_shell::jobs`).
 
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use crate::FsError;
@@ -42,10 +38,8 @@ impl QuickView {
     }
 }
 
-/// Собрать быстрый просмотр для пути.
-///
-/// Каталог — список первых имён; картинка — карточка формата и размеров; текст —
-/// первые строки; всё остальное — hex-дамп, как в `F3` для двоичных файлов.
+/// Собрать быстрый просмотр для пути: каталог — список первых имён; картинка — карточка формата и
+/// размеров; текст — первые строки; всё остальное — hex-дамп, как в `F3` для двоичных файлов.
 pub fn quick_view(path: impl AsRef<Path>) -> Result<QuickView, FsError> {
     let path = path.as_ref();
     let metadata = std::fs::metadata(path).map_err(|error| FsError::from_io(&error, path))?;
@@ -64,7 +58,7 @@ pub fn quick_view(path: impl AsRef<Path>) -> Result<QuickView, FsError> {
     match crate::textfile::read_text_file(path, QUICK_BYTES) {
         Ok(file) => Ok(text_view(path, file)),
         // Двоичный файл текстом не читается — показываем hex, а не отказ.
-        Err(FsError::NotText { .. }) => Ok(hex_view(path)),
+        Err(FsError::NotText { .. }) => Ok(hex_view(path, metadata.len())),
         Err(error) => Err(error),
     }
 }
@@ -111,10 +105,15 @@ fn text_view(path: &Path, file: crate::textfile::TextFile) -> QuickView {
     }
 }
 
-fn hex_view(path: &Path) -> QuickView {
-    let bytes = std::fs::read(path).unwrap_or_default();
-    let shown: &[u8] = &bytes[..bytes.len().min(QUICK_LINES * 16)];
-    let lines: Vec<String> = shown
+fn hex_view(path: &Path, size: u64) -> QuickView {
+    // Читаем только то, что поместится на экран: `std::fs::read` тянул в память
+    // весь файл ради 256 байт, и `Ctrl+Q` на образе диска стоил гигабайты.
+    const SHOWN: usize = QUICK_LINES * 16;
+    let mut bytes = Vec::new();
+    if let Ok(file) = std::fs::File::open(path) {
+        let _ = file.take(SHOWN as u64).read_to_end(&mut bytes);
+    }
+    let lines: Vec<String> = bytes
         .chunks(16)
         .enumerate()
         .map(|(index, chunk)| {
@@ -135,22 +134,16 @@ fn hex_view(path: &Path) -> QuickView {
     QuickView {
         path: path.to_path_buf(),
         kind: "hex",
-        note: format!("двоичный · {} байт", bytes.len()),
+        // Размер — файла, а не прочитанного куска: кусок теперь маленький.
+        note: format!("двоичный · {size} байт"),
         lines,
     }
 }
 
-/// Размер для подписи: `512 Б`, `12 Кб`, `3,4 Мб` — коротко, как в панели.
+/// Размер для подписи: `512 Б`, `12 Кб`, `3.4 Мб` — коротко, как в панели. Правило одно на всё
+/// приложение (`tn_core::units::size_text`): своя копия не знала `Гб` и звала 2 ГБ `2048.0 Мб`.
 fn size_text(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    let value = bytes as f64;
-    if bytes < 1024 {
-        format!("{bytes} Б")
-    } else if value < KIB * KIB {
-        format!("{} Кб", (value / KIB).round() as u64)
-    } else {
-        format!("{:.1} Мб", value / (KIB * KIB))
-    }
+    tn_core::units::size_text(bytes)
 }
 
 #[cfg(test)]
@@ -196,6 +189,20 @@ mod tests {
         assert!(view.lines[0].starts_with("00000000  00 01 02 03"), "{}", view.lines[0]);
         assert!(view.lines[0].contains("|....AB...|"), "{}", view.lines[0]);
         assert!(view.note.contains("9 байт"), "{}", view.note);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_huge_binary_is_read_only_as_far_as_the_screen() {
+        // 1 МБ нулей: раньше `Ctrl+Q` читал файл целиком ради 16 строк, теперь —
+        // только 256 байт, а размер в подписи берётся из метаданных.
+        let dir = work_dir("huge-binary");
+        let path = dir.join("disk.img");
+        std::fs::write(&path, vec![0u8; 1 << 20]).expect("файл");
+        let view = quick_view(&path).expect("просмотр");
+        assert_eq!(view.kind, "hex");
+        assert_eq!(view.lines.len(), QUICK_LINES, "ровно окно просмотра");
+        assert!(view.note.contains("1048576 байт"), "{}", view.note);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

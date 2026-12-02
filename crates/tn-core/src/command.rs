@@ -214,6 +214,20 @@ pub enum Command {
     ToggleLineEnding,
     /// Принять внешнее изменение как новую точку отсчёта, не перечитывая буфер.
     IgnoreExternalChange,
+    /// Поиск по открытому тексту (`Ctrl+F`): одна форма для просмотра и правки.
+    FindText,
+    /// Замена по всему файлу (`Ctrl+Shift+F`): только в правке.
+    ReplaceText,
+    /// Переход к строке (`Ctrl+G`): только в правке.
+    GotoLine,
+    /// Крупнее текст в окне `F3`/`F4` (`Ctrl+=`). Шаги общие на оба окна.
+    ZoomIn,
+    /// Мельче текст в окне `F3`/`F4` (`Ctrl+-`).
+    ZoomOut,
+    /// Кегль обратно к 100 % (`Ctrl+0`).
+    ZoomReset,
+    /// Перенос длинных строк в окне `F3`/`F4` (`Alt+Z`).
+    ToggleWrap,
     Copy,
     Move,
     Delete,
@@ -373,6 +387,13 @@ impl Command {
         Command::ContextMenu,
         Command::MenuClose,
         Command::Quit,
+        Command::FindText,
+        Command::ReplaceText,
+        Command::GotoLine,
+        Command::ZoomIn,
+        Command::ZoomOut,
+        Command::ZoomReset,
+        Command::ToggleWrap,
     ];
 
     /// Стабильный идентификатор для конфига, протокола и тестов.
@@ -547,6 +568,13 @@ impl Command {
             Command::ContextMenu => "context_menu",
             Command::MenuClose => "menu_close",
             Command::Quit => "quit",
+            Command::FindText => "find_text",
+            Command::ReplaceText => "replace_text",
+            Command::GotoLine => "goto_line",
+            Command::ZoomIn => "zoom_in",
+            Command::ZoomOut => "zoom_out",
+            Command::ZoomReset => "zoom_reset",
+            Command::ToggleWrap => "toggle_wrap",
         }
     }
 

@@ -1,0 +1,454 @@
+//! Раскладка, вкладки, история, диски, ветка, синхронизация, командная строка — тесты оболочки, вынесенные из `lib.rs`.
+//!
+//! Проверяют поведение через двери `Shell` (то же, чем ходит окно и протокол), а не
+//! устройство кода: красный тест здесь — факт о поведении.
+
+use super::*;
+
+#[test]
+fn the_command_line_runs_in_the_panel_directory_and_keeps_a_history() {
+    let dir = work_dir("cmdline");
+    std::fs::write(dir.join("marker.txt"), b"x").expect("файл");
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    // Одна и та же проверка разными словами платформы: `ls` на Windows нет.
+    let list = if cfg!(windows) {
+        "dir marker.txt"
+    } else {
+        "ls marker.txt"
+    };
+
+    // Пустая строка — не команда: запускать нечего.
+    assert_eq!(
+        shell.command_line_exec(),
+        Outcome::Error("command-line-empty".to_string())
+    );
+    shell.command_line_set(list);
+    assert_eq!(shell.command_line(), list);
+    assert!(matches!(shell.command_line_exec(), Outcome::Question(_)));
+    let output = shell.command_output().unwrap_or_default();
+    assert!(
+        output.contains("marker.txt"),
+        "команда шла в каталоге панели: {output}"
+    );
+    assert_eq!(shell.command_history().len(), 1, "команда попала в историю");
+
+    // Повтор не дублирует историю, а листание возвращает прошлую команду.
+    shell.command_line_set(list);
+    assert!(matches!(shell.command_line_exec(), Outcome::Question(_)));
+    assert_eq!(shell.command_history().len(), 1, "дубль не копится");
+    shell.command_line_set("");
+    assert!(matches!(shell.command_line_step(-1), Outcome::Done));
+    assert_eq!(shell.command_line(), list, "стрелка вверх дала историю");
+    assert!(
+        matches!(shell.command_line_clear(), Outcome::Done),
+        "строка очищена"
+    );
+    assert_eq!(shell.command_line(), "");
+}
+
+/// `Ctrl+B` — ветка: в панели видны файлы вложенных каталогов, а `Backspace`
+/// из ветки выходит, не уезжая в родительский каталог.
+#[test]
+fn ctrl_b_shows_the_branch_and_backspace_leaves_it() {
+    let dir = work_dir("branch");
+    // Строка ветки — подпись пути от корня с `/` на любой платформе, а не
+    // путь с разделителем ОС: так её и видит протокол.
+    let inner = "sub/inner.txt".to_string();
+    std::fs::create_dir_all(dir.join("sub")).expect("подкаталог");
+    std::fs::write(dir.join("top.txt"), b"top").expect("файл");
+    std::fs::write(dir.join("sub").join("inner.txt"), b"inner").expect("файл");
+
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    let names = |shell: &Shell| -> Vec<String> {
+        shell
+            .pane(Side::Left)
+            .rows()
+            .iter()
+            .map(|entry| entry.display().to_string())
+            .collect()
+    };
+    assert!(!names(&shell).contains(&inner));
+    assert!(!shell.branch(Side::Left));
+
+    assert_eq!(shell.press("ctrl-b"), Outcome::Done);
+    shell.settle_scans();
+    assert!(shell.branch(Side::Left), "режим включён");
+    let after = names(&shell);
+    assert!(after.contains(&"top.txt".to_string()), "{after:?}");
+    assert!(after.contains(&inner), "{after:?}");
+    // Каталог в ветке — не строка списка: он контейнер, а не элемент.
+    assert!(!after.contains(&"sub".to_string()), "{after:?}");
+
+    // Выход из ветки остаётся в том же каталоге: это режим, а не переход.
+    assert_eq!(shell.press("backspace"), Outcome::Done);
+    shell.settle_scans();
+    assert!(!shell.branch(Side::Left), "режим выключен");
+    assert_eq!(shell.pane(Side::Left).location(), dir);
+    assert!(!names(&shell).contains(&inner));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Ветка знает, что часть дерева закрыта: счёт непрочитанного уходит в
+/// `state`, а причина — в строку подсказки. Молча выпавший каталог читался
+/// бы как «файлов нет», хотя они есть.
+#[test]
+fn the_branch_says_which_directories_it_could_not_read() {
+    let dir = work_dir("branch-failed");
+    std::fs::create_dir_all(dir.join("sub")).expect("подкаталог");
+    std::fs::write(dir.join("top.txt"), b"top").expect("файл");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    assert!(
+        !shell.hint_line().contains("не прочитано"),
+        "полное чтение ничего не обещает: {}",
+        shell.hint_line()
+    );
+
+    // Обход ответил, что каталог закрыт: так приходит ветка с чужим каталогом.
+    shell.branch_failed[Side::Left.index()] =
+        vec![(PathBuf::from("sub"), "нет доступа".to_string())];
+    let hint = shell.hint_line();
+    assert!(
+        hint.contains("не прочитано каталогов: 1"),
+        "в подсказке счёт: {hint}"
+    );
+    assert!(hint.contains("sub"), "и адрес: {hint}");
+    let state: serde_json::Value = serde_json::from_str(&shell.state_json()).expect("state — JSON");
+    assert_eq!(state["left"]["branch_failed"], 1, "счёт виден протоколу");
+
+    // Подсказка — на экране, а не только в поле `state`: человек, читающий
+    // текстовый экран, обязан видеть, что дерево показано не целиком.
+    let screen = shell.render();
+    assert!(
+        screen.contains("не прочитано каталогов: 1"),
+        "подсказка доехала до экрана: {screen}"
+    );
+    // И она стоит до итоговой строки: `status` остаётся последней строкой.
+    let last = screen.lines().last().unwrap_or_default();
+    assert!(
+        last.starts_with("status:"),
+        "последняя строка — итог: {last}"
+    );
+
+    // Полное чтение панели стирает жалобу: список снова полный.
+    let path = shell.pane(Side::Left).location().to_path_buf();
+    shell.request_scan(Side::Left, &path, false, true);
+    shell.settle_scans();
+    assert!(
+        !shell.hint_line().contains("не прочитано"),
+        "жалоба не пережила полное чтение: {}",
+        shell.hint_line()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Сводка панели видна снаружи (её показывает нижняя полоса) и считает
+/// отмеченное из всего — как в первой версии.
+#[test]
+fn the_pane_summary_is_visible_from_the_shell() {
+    let dir = work_dir("summary");
+    std::fs::write(dir.join("one.txt"), vec![b'x'; 2048]).expect("файл");
+    std::fs::create_dir_all(dir.join("sub")).expect("подкаталог");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    let empty = shell.pane_summary(Side::Left);
+    assert!(empty.starts_with("0 Б из 2 Кб"), "{empty}");
+    assert!(empty.contains("файлов: 0 из 1"), "{empty}");
+    assert!(empty.contains("папок: 0 из 1"), "{empty}");
+    // Строки: `..`, каталог `sub`, файл — встаём на файл и отмечаем его.
+    shell.press("down");
+    shell.press("down");
+    shell.press("insert"); // `Space` — размер каталога, отметка — `Insert`
+    let marked = shell.pane_summary(Side::Left);
+    assert!(marked.starts_with("2 Кб из 2 Кб"), "{marked}");
+    assert!(marked.contains("файлов: 1 из 1"), "{marked}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_closed_tab_comes_back() {
+    // `Ctrl+Alt+T`: закрытая вкладка возвращается, а когда возвращать нечего —
+    // это ошибка, а не тишина.
+    let left = work_dir("reopen-left");
+    let right = work_dir("reopen-right");
+    let mut shell = Shell::with_scans(&left, &right, ScanPool::default()).expect("оболочка");
+    shell.settle_scans();
+
+    let _ = shell.dispatch(Command::NewTab);
+    shell.settle_scans();
+    assert_eq!(shell.tabs(Side::Left).count(), 2);
+    let _ = shell.dispatch(Command::CloseTab);
+    assert_eq!(shell.tabs(Side::Left).count(), 1);
+    assert_eq!(
+        shell.tabs(Side::Left).closed_count(),
+        1,
+        "закрытие запомнено"
+    );
+
+    let _ = shell.dispatch(Command::ReopenTab);
+    shell.settle_scans();
+    assert_eq!(shell.tabs(Side::Left).count(), 2, "вкладка вернулась");
+    assert_eq!(
+        shell.tabs(Side::Left).closed_count(),
+        0,
+        "история закрытий пуста"
+    );
+
+    match shell.dispatch(Command::ReopenTab) {
+        Outcome::Error(code) => assert_eq!(code, "no-closed-tab"),
+        other => panic!("ожидалась ошибка, пришло {other:?}"),
+    }
+}
+
+#[test]
+fn the_shortcut_lands_in_the_other_pane() {
+    // «Создать ярлык…»: файл под курсором левой панели, ярлык — в каталоге
+    // правой (в TC ярлык появляется у цели, когда панели смотрят в одно место).
+    let left = work_dir("link-left");
+    let right = work_dir("link-right");
+    std::fs::write(left.join("report.txt"), b"x").expect("файл");
+    let mut shell = Shell::new(&left).expect("оболочка");
+    shell.settle_scans();
+    shell.navigate(Side::Right, &right);
+    shell.settle_scans();
+    cursor_to(&mut shell, "report.txt");
+    let outcome = shell.dispatch(Command::Shortcut);
+    if cfg!(unix) {
+        assert_eq!(outcome, Outcome::Done, "{outcome:?}");
+        let link = right.join("report - ярлык.txt");
+        assert!(link.symlink_metadata().is_ok(), "ярлык создан: {link:?}");
+    } else {
+        assert!(matches!(outcome, Outcome::Error(_)), "на Windows — отказ");
+    }
+    let _ = std::fs::remove_dir_all(&left);
+    let _ = std::fs::remove_dir_all(&right);
+}
+
+#[test]
+fn swap_panes_exchanges_the_active_tabs_and_the_all_variant_the_stacks() {
+    // `Ctrl+U` меняет активные вкладки, `Ctrl+Shift+U` — панели целиком:
+    // раньше обе команды делали одно и то же, и вкладки переезжали вместе
+    // с историей, чего TC не делает.
+    let left = work_dir("swap-left");
+    let right = work_dir("swap-right");
+    let deep = left.join("sub");
+    std::fs::create_dir_all(&deep).expect("подкаталог");
+    let mut shell = Shell::new(&left).expect("оболочка");
+    shell.settle_scans();
+    shell.navigate(Side::Right, &right);
+    shell.settle_scans();
+    shell.navigate(Side::Left, &deep);
+    shell.settle_scans();
+
+    assert_eq!(shell.dispatch(Command::SwapPanes), Outcome::Done);
+    assert_eq!(
+        shell.pane(Side::Left).location(),
+        right.as_path(),
+        "активная вкладка левой панели стала правой"
+    );
+    assert_eq!(
+        shell.pane(Side::Right).location(),
+        deep.as_path(),
+        "и наоборот"
+    );
+
+    assert_eq!(shell.dispatch(Command::SwapPanesAll), Outcome::Done);
+    assert_eq!(shell.pane(Side::Left).location(), deep.as_path());
+    assert_eq!(shell.pane(Side::Right).location(), right.as_path());
+    let _ = std::fs::remove_dir_all(&left);
+    let _ = std::fs::remove_dir_all(&right);
+}
+
+#[test]
+fn layout_activation_and_hiding_are_state_not_decoration() {
+    // «Панели одна над другой», «Скрыть неактивную панель», «Левая/Правая
+    // панель»: всё это видно в `state` и в экране, а не только в окне.
+    let dir = work_dir("layout");
+    std::fs::write(dir.join("one.txt"), b"x").expect("файл");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+
+    assert_eq!(shell.dispatch(Command::ActivateRight), Outcome::Done);
+    assert_eq!(shell.active(), Side::Right);
+    assert_eq!(shell.dispatch(Command::PanelsStacked), Outcome::Done);
+    assert!(shell.layout().stacked, "панели друг под друга");
+    assert!(shell.state_json().contains("\"stacked\":true"));
+
+    assert_eq!(shell.dispatch(Command::HideInactivePane), Outcome::Done);
+    let screen = shell.render();
+    assert!(
+        !screen.contains("---- left ----"),
+        "неактивная панель скрыта: {screen}"
+    );
+    assert!(screen.contains("---- right ----"), "{screen}");
+    assert_eq!(shell.dispatch(Command::ActivateLeft), Outcome::Done);
+    assert!(
+        !shell.render().contains("---- right ----"),
+        "после переключения скрыта правая панель"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn history_favorites_and_chains_are_lists_you_can_pick_from() {
+    // Список с выбором: `Enter` ведёт панель в выбранный каталог. Раньше
+    // такого окна не было вовсе, и «История каталогов» была крестиком.
+    let dir = work_dir("lists");
+    std::fs::create_dir_all(dir.join("sub/deep")).expect("каталоги");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    assert_eq!(shell.navigate(Side::Left, &dir.join("sub")), Outcome::Done);
+    shell.settle_scans();
+
+    assert!(matches!(
+        shell.dispatch(Command::HistoryList),
+        Outcome::Question(_)
+    ));
+    let items: Vec<String> = shell
+        .dialog()
+        .expect("список истории")
+        .pick_items()
+        .to_vec();
+    assert!(
+        items
+            .iter()
+            .any(|item| Path::new(item).file_name().and_then(|name| name.to_str()) == Some("sub")),
+        "история помнит подкаталог: {items:?}"
+    );
+    // Первая строка списка — свежая: подкаталог. `Enter` возвращает туда.
+    assert_eq!(shell.dialog_accept(), Outcome::Done);
+    assert_eq!(shell.pane(Side::Left).location(), dir.join("sub"));
+
+    // Цепочки навигации: предки каталога, от корня к нему.
+    assert!(matches!(
+        shell.dispatch(Command::NavChains),
+        Outcome::Question(_)
+    ));
+    let chains = shell.dialog().expect("цепочки").pick_items().to_vec();
+    assert!(
+        chains
+            .last()
+            .is_some_and(
+                |last| Path::new(last).file_name().and_then(|name| name.to_str()) == Some("sub")
+            ),
+        "{chains:?}"
+    );
+
+    // Избранное: первая строка добавляет текущий каталог.
+    assert!(matches!(
+        shell.dispatch(Command::Favorites),
+        Outcome::Question(_)
+    ));
+    assert_eq!(shell.dialog_accept(), Outcome::Done);
+    assert_eq!(shell.favorites().len(), 1, "каталог в избранном");
+    assert!(matches!(
+        shell.dispatch(Command::Favorites),
+        Outcome::Question(_)
+    ));
+    assert_eq!(shell.dialog_pick_step(1), Outcome::Done);
+    assert_eq!(shell.dialog_accept(), Outcome::Done);
+    assert_eq!(shell.pane(Side::Left).location(), dir.join("sub"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn editing_the_path_and_switching_drives_lead_the_panel() {
+    // «Редактировать путь в заголовке панели» — диалог с готовым путём.
+    let dir = work_dir("editpath");
+    std::fs::create_dir_all(dir.join("target")).expect("каталог");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    assert!(matches!(
+        shell.dispatch(Command::EditPath),
+        Outcome::Question(_)
+    ));
+    let dialog = shell.dialog().expect("диалог пути");
+    assert_eq!(dialog.kind, tn_core::dialog::DialogKind::Path);
+    assert_eq!(dialog.text, dir.display().to_string(), "путь уже набран");
+    shell.dialog_select_all();
+    shell.dialog_type(dir.join("target").to_str().unwrap_or_default());
+    assert_eq!(shell.dialog_accept(), Outcome::Done);
+    assert_eq!(shell.pane(Side::Left).location(), dir.join("target"));
+
+    // Диски: список не пуст, и «следующий диск» не оставляет панель на месте,
+    // если в системе есть куда идти.
+    let drives = Shell::drives();
+    assert!(!drives.is_empty(), "хотя бы корень");
+    let before = shell.pane(Side::Left).location().to_path_buf();
+    // Переход может и не случиться (точка монтирования недоступна) — тогда
+    // команда честно отвечает ошибкой, а панель остаётся на месте.
+    match shell.dispatch(Command::NextDrive) {
+        Outcome::Done => assert_ne!(shell.pane(Side::Left).location(), before.as_path()),
+        Outcome::Error(_) => assert_eq!(shell.pane(Side::Left).location(), before.as_path()),
+        other => panic!("неожиданный исход: {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sync_watch_filters_and_excludes_are_switches_that_do_something() {
+    // Синхронная смена каталогов, слежение за каталогами, пресеты фильтра и
+    // список исключений — четыре переключателя, и у каждого видимое следствие.
+    let dir = work_dir("switches");
+    std::fs::create_dir_all(dir.join("sub")).expect("подкаталог");
+    std::fs::write(dir.join("photo.png"), b"x").expect("файл");
+    std::fs::write(dir.join("note.txt"), b"x").expect("файл");
+    std::fs::write(dir.join("draft.txt~"), b"x").expect("файл");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+
+    // Синхронизация: правая панель идёт туда же, куда левая.
+    assert_eq!(shell.dispatch(Command::SyncDirs), Outcome::Done);
+    assert_eq!(shell.navigate(Side::Left, &dir.join("sub")), Outcome::Done);
+    shell.settle_scans();
+    assert_eq!(shell.pane(Side::Right).location(), dir.join("sub"));
+    assert_eq!(
+        shell.dispatch(Command::SyncDirs),
+        Outcome::Done,
+        "выключили"
+    );
+
+    // Слежение: файл появился снаружи — опрос это видит.
+    assert_eq!(shell.dispatch(Command::WatchDirs), Outcome::Done);
+    std::fs::write(dir.join("sub/fresh.txt"), b"x").expect("файл");
+    assert!(shell.poll_dirs(), "опрос заметил изменение");
+    shell.settle_scans();
+    assert!(
+        shell
+            .pane(Side::Left)
+            .rows()
+            .iter()
+            .any(|entry| entry.name().to_string_lossy() == "fresh.txt"),
+        "новый файл в панели"
+    );
+
+    // Возвращаемся в исходный каталог: пресеты проверяются на нём.
+    assert_eq!(shell.navigate(Side::Left, &dir), Outcome::Done);
+    shell.settle_scans();
+
+    // Пресет «Изображения» и «Все файлы».
+    shell.dispatch(Command::ViewDetailed);
+    assert_eq!(shell.dispatch(Command::FilterImages), Outcome::Done);
+    let names: Vec<String> = shell
+        .pane(Side::Left)
+        .rows()
+        .iter()
+        .map(|entry| entry.name().to_string_lossy().to_string())
+        .collect();
+    assert!(names.iter().any(|name| name == "photo.png"), "{names:?}");
+    assert!(!names.iter().any(|name| name == "note.txt"), "{names:?}");
+    assert_eq!(shell.dispatch(Command::FilterAll), Outcome::Done);
+
+    // Список исключений: `draft.txt~` пропадает, остальные остаются.
+    assert_eq!(shell.dispatch(Command::ExcludeList), Outcome::Done);
+    let names: Vec<String> = shell
+        .pane(Side::Left)
+        .rows()
+        .iter()
+        .map(|entry| entry.name().to_string_lossy().to_string())
+        .collect();
+    assert!(!names.iter().any(|name| name == "draft.txt~"), "{names:?}");
+    assert!(names.iter().any(|name| name == "note.txt"), "{names:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

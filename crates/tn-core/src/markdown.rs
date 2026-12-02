@@ -1,10 +1,7 @@
 //! Лёгкий построчный разбор Markdown для просмотрщика.
-//!
-//! Это не CommonMark: поддерживается ровно то, что встречается в README,
-//! заметках и документации — заголовки, списки, цитаты, блоки кода,
-//! горизонтальные линии, таблицы и базовый инлайн (`**`, `*`, `` ` ``, ссылки).
-//! HTML и вложенные блоки намеренно не разбираются: их место —
-//! отдельные пункты roadmap. Разбор не знает про UI и не меняет текст.
+//! Это не CommonMark: только то, что встречается в README, заметках и документации — заголовки,
+//! списки, цитаты, блоки кода, линии, таблицы и инлайн (`**`, `*`, `` ` ``, ссылки). HTML и
+//! вложенные блоки намеренно не разбираются (их место — roadmap). Разбор не знает про UI.
 
 /// Строка после разбора.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,8 +44,142 @@ pub enum MarkdownSpan {
     Link(String),
 }
 
-/// Разбирает строки файла. Длина результата всегда равна длине входа,
-/// чтобы номер строки в просмотрщике совпадал с файлом.
+/// Разметка, которую правка вставляет в текст (`Ctrl+B` и меню «Markdown»).
+/// Здесь только само письмо: разбор и отрисовка — выше, в `parse`/`render`. Маркеры живут
+/// данными, чтобы меню окна, панель инструментов и дверь протокола брали их из одного места.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MdMark {
+    Bold,
+    Italic,
+    Strike,
+    Code,
+    CodeBlock,
+    Heading,
+    List,
+    NumberList,
+    Quote,
+    Link,
+    Rule,
+}
+
+/// Все маркеры в порядке панели инструментов.
+pub const MD_MARKS: &[MdMark] = &[
+    MdMark::Bold,
+    MdMark::Italic,
+    MdMark::Strike,
+    MdMark::Code,
+    MdMark::CodeBlock,
+    MdMark::Heading,
+    MdMark::List,
+    MdMark::NumberList,
+    MdMark::Quote,
+    MdMark::Link,
+    MdMark::Rule,
+];
+
+impl MdMark {
+    /// Идентификатор для протокола и меню (`edit md bold`).
+    pub fn id(self) -> &'static str {
+        match self {
+            MdMark::Bold => "bold",
+            MdMark::Italic => "italic",
+            MdMark::Strike => "strike",
+            MdMark::Code => "code",
+            MdMark::CodeBlock => "code-block",
+            MdMark::Heading => "heading",
+            MdMark::List => "list",
+            MdMark::NumberList => "number-list",
+            MdMark::Quote => "quote",
+            MdMark::Link => "link",
+            MdMark::Rule => "rule",
+        }
+    }
+
+    /// Подпись кнопки: короткая, как на панели инструментов блокнота.
+    pub fn label(self) -> &'static str {
+        match self {
+            MdMark::Bold => "Ж",
+            MdMark::Italic => "К",
+            MdMark::Strike => "З",
+            MdMark::Code => "</>",
+            MdMark::CodeBlock => "```",
+            MdMark::Heading => "H1",
+            MdMark::List => "•",
+            MdMark::NumberList => "1.",
+            MdMark::Quote => "❝",
+            MdMark::Link => "🔗",
+            MdMark::Rule => "—",
+        }
+    }
+
+    /// Длинная подпись для меню окна.
+    pub fn title(self) -> &'static str {
+        match self {
+            MdMark::Bold => "Жирный",
+            MdMark::Italic => "Курсив",
+            MdMark::Strike => "Зачёркнутый",
+            MdMark::Code => "Код в строке",
+            MdMark::CodeBlock => "Блок кода",
+            MdMark::Heading => "Заголовок",
+            MdMark::List => "Список",
+            MdMark::NumberList => "Нумерованный список",
+            MdMark::Quote => "Цитата",
+            MdMark::Link => "Ссылка",
+            MdMark::Rule => "Разделитель",
+        }
+    }
+
+    pub fn parse(id: &str) -> Option<MdMark> {
+        MD_MARKS.iter().copied().find(|mark| mark.id() == id)
+    }
+
+    /// Что вставить вокруг выделения (и вокруг пустого места, если его нет).
+    pub fn wrap(self) -> Option<(&'static str, &'static str)> {
+        Some(match self {
+            MdMark::Bold => ("**", "**"),
+            MdMark::Italic => ("*", "*"),
+            MdMark::Strike => ("~~", "~~"),
+            MdMark::Code => ("`", "`"),
+            MdMark::CodeBlock => ("```\n", "\n```"),
+            MdMark::Link => ("[", "](адрес)"),
+            _ => return None,
+        })
+    }
+
+    /// Как маркер выглядит в тексте — для шпаргалки (`help::markdown_sheet`).
+    /// Всё, что можно показать буквально, показано в обратных кавычках: разбор такие куски не
+    /// трогает, и человек видит ровно то, что набирает. У маркеров из кавычек образца быть не
+    /// может — они описаны словами.
+    pub fn sample(self) -> &'static str {
+        match self {
+            MdMark::Bold => "`**текст**`",
+            MdMark::Italic => "`*текст*`",
+            MdMark::Strike => "`~~текст~~`",
+            MdMark::Code => "одна обратная кавычка с двух сторон",
+            MdMark::CodeBlock => "три обратные кавычки с двух сторон",
+            MdMark::Heading => "`# текст` — от одной решётки до шести",
+            MdMark::List => "`- пункт`",
+            MdMark::NumberList => "`1. пункт`",
+            MdMark::Quote => "`> текст`",
+            MdMark::Link => "`[текст](адрес)`",
+            MdMark::Rule => "`---` отдельной строкой",
+        }
+    }
+
+    /// Что поставить в начало строки (или снять с неё).
+    pub fn line_prefix(self) -> Option<&'static str> {
+        Some(match self {
+            MdMark::Heading => "# ",
+            MdMark::List => "- ",
+            MdMark::NumberList => "1. ",
+            MdMark::Quote => "> ",
+            _ => return None,
+        })
+    }
+}
+
+/// Разбирает строки файла. Длина результата всегда равна длине входа, чтобы номер строки
+/// в просмотрщике совпадал с файлом.
 pub fn parse(lines: &[String]) -> Vec<MarkdownLine> {
     let mut parsed = Vec::with_capacity(lines.len());
     let mut fence = None;
@@ -117,6 +248,10 @@ fn table_end(lines: &[String], start: usize) -> Option<usize> {
 /// Складывает блок таблицы в те же по длине строки: шапка, линия, тело.
 fn push_table(block: &[String], parsed: &mut Vec<MarkdownLine>) {
     let Some(header) = block.first().and_then(|line| table_cells(line)) else {
+        // Шапка не разобралась — таблицы нет, но и строки терять нельзя: их число обязано совпасть с
+        // числом строк файла, по нему просмотр считает номера и ставит маркер ошибки. Раньше блок молча
+        // исчезал, а `index` уже стоял за ним (B4).
+        parsed.extend(block.iter().map(|line| parse_line(line)));
         return;
     };
     let mut rows: Vec<Vec<String>> = vec![header.iter().map(|cell| plain_inline(cell)).collect()];
@@ -473,10 +608,8 @@ const INDENT: &str = "  ";
 /// Длина горизонтальной линии: в сточном просмотре она не переносится.
 const RULE_WIDTH: usize = 48;
 
-/// Показ строки разметки: маркеры скрыты, вложенность — отступом, инлайн — кусками.
-///
-/// Это не CommonMark, а тот же набор, что разбирает `parse`: то, чего разбор не
-/// знает, остаётся текстом как есть.
+/// Показ строки разметки: маркеры скрыты, вложенность — отступом, инлайн — кусками. Это не
+/// CommonMark, а тот же набор, что разбирает `parse`: чего разбор не знает, остаётся текстом.
 pub fn render(line: &MarkdownLine) -> RenderedLine {
     let indent = INDENT.repeat(line.indent as usize);
     let (prefix, spans) = match &line.kind {
@@ -587,10 +720,8 @@ fn render_table_rule(widths: &[usize]) -> RenderedLine {
     }
 }
 
-/// Тон строки для просмотрщика: разметка решает, как строка выглядит в `F3`.
-///
-/// Тон отдаётся только там, где он что-то значит: обычный текст, пункты
-/// списков и пустые строки остаются `Plain` — иначе подсветкой становится всё.
+/// Тон строки для просмотрщика: разметка решает, как строка выглядит в `F3`. Тон отдаётся
+/// только там, где он что-то значит: обычный текст, пункты списков и пустые строки — `Plain`.
 pub fn line_class(kind: &MarkdownKind) -> crate::highlight::LineClass {
     use crate::highlight::LineClass;
     match kind {
@@ -606,9 +737,64 @@ pub fn line_class(kind: &MarkdownKind) -> crate::highlight::LineClass {
     }
 }
 
+/// Заголовок документа — строка оглавления (`Ctrl+J` в просмотре).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Heading {
+    /// Номер строки **с единицы** — как в просмотре и в файле.
+    pub line: usize,
+    /// Уровень от 1 до 6: сколько решёток.
+    pub level: u8,
+    /// Текст без решёток и без инлайновых маркеров.
+    pub text: String,
+}
+
+impl Heading {
+    /// Подпись строки оглавления: заголовок и номер строки.
+    pub fn label(&self) -> String {
+        format!("{} — строка {}", self.text, self.line)
+    }
+}
+
+/// Оглавление разобранного документа: только настоящие заголовки. Идём по разбору, а не по
+/// строкам: `# ` внутри блока кода — код, и в оглавление он не попадает.
+pub fn outline_from(markup: &[MarkdownLine]) -> Vec<Heading> {
+    markup
+        .iter()
+        .enumerate()
+        .filter_map(|(index, line)| match &line.kind {
+            MarkdownKind::Heading(level) => {
+                let text: String = line
+                    .spans
+                    .iter()
+                    .map(|span| match span {
+                        MarkdownSpan::Text(text)
+                        | MarkdownSpan::Strong(text)
+                        | MarkdownSpan::Emphasis(text)
+                        | MarkdownSpan::Code(text)
+                        | MarkdownSpan::Link(text) => text.as_str(),
+                    })
+                    .collect::<String>()
+                    .trim()
+                    .to_string();
+                Some(Heading {
+                    line: index + 1,
+                    level: *level,
+                    text,
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Оглавление по строкам файла: разбор и оглавление одной дверью.
+pub fn outline(lines: &[String]) -> Vec<Heading> {
+    outline_from(&parse(lines))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{MarkdownKind, MarkdownSpan, line_class, parse};
+    use super::{MarkdownKind, MarkdownSpan, line_class, outline, outline_from, parse};
 
     #[test]
     fn markup_lines_get_a_tone_and_plain_ones_do_not() {
@@ -624,6 +810,34 @@ mod tests {
             MarkdownKind::Blank,
         ] {
             assert_eq!(line_class(&kind), LineClass::Plain, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn every_input_line_becomes_exactly_one_parsed_line() {
+        // Число разобранных строк обязано совпадать с числом строк файла: по нему просмотр считает
+        // номера и ставит маркер ошибки. Раньше таблица без разобравшейся шапки возвращалась из
+        // `push_table` раньше времени, а `index` уже стоял за ней — строки исчезали, нумерация съезжала.
+        let blocks: Vec<Vec<&str>> = vec![
+            // Настоящая таблица: шапка, линия, две строки.
+            vec!["| a | b |", "| --- | --- |", "| 1 | 2 |", "| 3 | 4 |"],
+            // Похоже на таблицу, но линии-разделителя нет — обычный текст.
+            vec!["| a | b |", "| 1 | 2 |"],
+            // Разделитель есть, но число колонок другое: таблица не начинается.
+            vec!["| a | b |", "| --- |", "| 1 | 2 |"],
+            // Текст вокруг таблицы: важно, что до и после тоже на месте.
+            vec!["до", "| a |", "| --- |", "| 1 |", "после"],
+        ];
+        for block in blocks {
+            let lines: Vec<String> = block.iter().map(|line| line.to_string()).collect();
+            let parsed = parse(&lines);
+            assert_eq!(
+                parsed.len(),
+                lines.len(),
+                "блок {block:?}: разобрано {}, строк {}",
+                parsed.len(),
+                lines.len()
+            );
         }
     }
 
@@ -778,5 +992,65 @@ mod tests {
         assert_eq!(render(&parsed[0]).text, "│ Name   │ Value │");
         assert_eq!(render(&parsed[1]).text, "├────────┼───────┤");
         assert_eq!(render(&parsed[3]).text, "│ longer │ 22    │");
+    }
+
+    fn lines(text: &str) -> Vec<String> {
+        text.split('\n').map(str::to_string).collect()
+    }
+
+    #[test]
+    fn the_outline_keeps_headings_with_their_lines_and_levels() {
+        let document = lines("# Начало\n\nтекст\n\n## Первый раздел\n\n### Глубже\n");
+        let headings = outline(&document);
+        assert_eq!(headings.len(), 3);
+        assert_eq!(headings[0].text, "Начало");
+        assert_eq!(headings[0].level, 1);
+        assert_eq!(headings[0].line, 1);
+        assert_eq!(headings[1].text, "Первый раздел");
+        assert_eq!(headings[1].level, 2);
+        assert_eq!(headings[1].line, 5);
+        assert_eq!(headings[2].level, 3);
+        assert_eq!(headings[2].label(), "Глубже — строка 7");
+    }
+
+    #[test]
+    fn a_hash_inside_a_code_fence_is_not_a_heading() {
+        let document = lines("```\n# не заголовок\n```\n# настоящий\n");
+        let headings = outline(&document);
+        assert_eq!(headings.len(), 1);
+        assert_eq!(headings[0].text, "настоящий");
+        assert_eq!(headings[0].line, 4);
+    }
+
+    #[test]
+    fn heading_text_comes_without_markers_or_backticks() {
+        let document = lines("## **Жирный** и `код`\n");
+        let headings = outline(&document);
+        assert_eq!(headings.len(), 1);
+        assert_eq!(headings[0].text, "Жирный и код");
+    }
+
+    #[test]
+    fn a_plain_text_file_has_no_outline() {
+        assert!(outline(&lines("просто текст\nещё строка\n")).is_empty());
+        assert!(outline_from(&[]).is_empty());
+    }
+
+    #[test]
+    fn every_mark_says_how_it_is_written() {
+        use super::MD_MARKS;
+        for mark in MD_MARKS {
+            let sample = mark.sample();
+            assert!(!sample.trim().is_empty(), "у маркера {} нет образца", mark.id());
+            // Образец в обратных кавычках не должен содержать их внутри: иначе
+            // разбор закроет кусок раньше времени и шпаргалка поедет.
+            if sample.starts_with('`') && sample.ends_with('`') && sample.len() > 2 {
+                assert!(
+                    !sample[1..sample.len() - 1].contains('`'),
+                    "образец {} ломает кусок кода",
+                    mark.id()
+                );
+            }
+        }
     }
 }

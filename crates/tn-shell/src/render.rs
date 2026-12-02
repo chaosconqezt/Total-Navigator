@@ -61,7 +61,14 @@ impl Shell {
         let inner = width.saturating_sub(4);
         let mut body: Vec<String> = Vec::new();
         if let Some(dialog) = self.dialog.as_ref() {
-            body.extend(frame_dialog(dialog, inner));
+            // Диалог не длиннее окна: список свойств бывает выше экрана, и раньше
+            // полоса кнопок уезжала за нижнюю границу — обещание «кнопки последние»
+            // держалось только на коротких вопросах.
+            body.extend(clip_frame_body(
+                frame_dialog(dialog, inner),
+                self.window_rows,
+                inner,
+            ));
         } else {
             // Диалога нет — в теле то же, что на экране: панели и их шапки.
             // Строка состояния уходит в футер, чтобы она была одна на окно.

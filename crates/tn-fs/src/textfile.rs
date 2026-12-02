@@ -169,6 +169,11 @@ pub struct WrittenText {
     pub bytes: Vec<u8>,
 }
 
+/// Предел текста для всех, кто читает файл целиком: показ `F3`, буфер правки `F4` и
+/// всё, что спрашивает «файл прочитан весь?». Одно число на дерево: предел в два
+/// значения разъезжается молча (в дереве уже лежал мёртвый `text.rs` с 1 МБ).
+pub const TEXT_LIMIT: u64 = 8 * 1024 * 1024;
+
 /// Читает текстовый файл и определяет его кодировку.
 pub fn read_text_file(path: impl AsRef<Path>, limit: u64) -> Result<TextFile, FsError> {
     read_text_file_as(path, limit, None)

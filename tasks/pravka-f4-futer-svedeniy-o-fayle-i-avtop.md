@@ -78,14 +78,14 @@ scripts/check.sh --card tasks/<эта карточка>.md
 | Палитра HEX справа от текста, пикер цвета и замена всех вхождений | `crates/fm-ui/src/views/editor/colors.rs` (266 строк) | уже есть (`the_editor_palette_is_listed_and_recolors_every_occurrence`) |
 | Клавиши окна: `Ctrl+S`, `Ctrl+G`, `Ctrl+W`, `Ctrl+±`, `Ctrl+0`, `F5`, `Tab`/`Shift+Tab`, `Ctrl+M` — все в одном `init` | `crates/fm-ui/src/views/editor/mod.rs:42-76` | `Ctrl+W` у нас нет (у нас `Esc`) — добавить как алиас |
 | Отступ блока, снятие отступа, переход к паре скобок, undo/redo | `crates/fm-ui/src/views/editor/mod.rs:812-830` | уже есть (`tab`, `shift-tab`, `ctrl-m`/`ctrl-b`, `ctrl-z`/`ctrl-y`) |
-| Диалоги правки: поиск, замена, переход к строке | `crates/fm-ui/src/views/editor/dialogs.rs` | уже есть (заход 72) |
+| Диалоги правки: поиск, замена, переход к строке | `crates/fm-ui/src/views/editor/dialogs.rs` | уже есть (заход 16) |
 | Единственное место физических размеров: `bar_height()`, `editor_base_size()`, `button_width()` | `crates/fm-ui/src/theme.rs` | берём частично: общая функция полос на F3/F4 |
 
 **Вне этой карточки** (из v0, но не про правку): режим diff в просмотре
 (`crates/fm-ui/src/views/preview.rs:287,1149,1799`) — отдельная карточка; песочница границ
 файловой системы (`crates/fm-fs/src/boundary.rs`, `sandbox.rs`) — это пункт M9 в `GAPS.md`.
 
-## Итог захода 75 (код написан, прогон за человеком)
+## Итог захода 19 (код написан, прогон за человеком)
 
 Сделано:
 

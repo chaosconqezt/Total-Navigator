@@ -89,12 +89,14 @@ fn is_markdown(path: &Path) -> bool {
 }
 
 /// Сколько байт просмотр читает в память. Дальше — «показано начало».
-const VIEW_LIMIT: u64 = 8 * 1024 * 1024;
+/// Число живёт в `tn_fs::TEXT_LIMIT`: у просмотра и правки один и тот же предел,
+/// и второе объявление когда-то уже разъехалось (мёртвый `tn-fs/src/text.rs` с 1 МБ).
+const VIEW_LIMIT: u64 = tn_fs::TEXT_LIMIT;
 /// Сколько просмотренных файлов помнит «Переключить файл».
 const VIEW_HISTORY_LIMIT: usize = 30;
 
 /// Сколько байт редактор берёт в буфер. Больше — не редактор, а просмотр.
-const EDIT_LIMIT: u64 = 8 * 1024 * 1024;
+const EDIT_LIMIT: u64 = tn_fs::TEXT_LIMIT;
 
 /// Файл крупнее этого проверяется не в момент нажатия, а на ближайшем кадре
 /// (`CHECK_EVERY`): разбор сотен килобайт на каждую букву сделал бы набор вязким.
@@ -904,6 +906,23 @@ fn frame_dialog(dialog: &Dialog, inner: usize) -> Vec<String> {
         .collect();
     lines.push(pad_start(&buttons.join(" "), inner));
     lines
+}
+
+/// Тело рамы не длиннее окна: середина выбрасывается с видимым `…`, голова и хвост
+/// остаются. Хвост важнее головы — именно в нём полоса кнопок и последние строки
+/// сведения (`путь`, `отмечен`), а «кнопок нет» и было багом (FM-22).
+fn clip_frame_body(lines: Vec<String>, rows: usize, inner: usize) -> Vec<String> {
+    // Меньше четырёх строк на тело — уже не окно, а рамка: держим хотя бы голову и хвост.
+    let rows = rows.max(4);
+    if lines.len() <= rows {
+        return lines;
+    }
+    let tail = (rows - 1) / 2;
+    let head = rows - 1 - tail;
+    let mut out: Vec<String> = lines.iter().take(head).cloned().collect();
+    out.push(fit("…", inner));
+    out.extend(lines.iter().skip(lines.len() - tail).cloned());
+    out
 }
 
 /// Размер для подписи: `512 Б`, `12 Кб`, `3.4 Мб` — это `tn_core::units::size_text`, то же

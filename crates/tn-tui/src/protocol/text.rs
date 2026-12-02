@@ -72,7 +72,10 @@ pub(super) fn handle(
             "refresh" => report(&mut out, shell.dispatch(Command::ThumbsRefresh)),
             "wait" => {
                 // Миниатюры считает очередь задач: ждём её, потом показываем.
-                report(&mut out, shell.wait_jobs(std::time::Duration::from_secs(30)));
+                report(
+                    &mut out,
+                    shell.wait_jobs(std::time::Duration::from_secs(30)),
+                );
                 for (path, label) in shell.thumbs_labels() {
                     let _ = writeln!(out, "{path}\t{label}");
                 }
@@ -234,7 +237,7 @@ pub(super) fn handle(
                                 );
                             }
                         },
-                    }
+                    },
                 },
             },
         },
@@ -388,8 +391,40 @@ pub(super) fn handle(
                         report(&mut out, shell.viewer_set_mode(arg));
                     }
                 }
-                // «Копировать как текст»: показанный текст — в системный буфер (без сессии — `no-clipboard`).
+                // «Копировать как текст»: выделение (если есть) — в системный буфер;
+                // без выделения копируется показанный текст целиком (без сессии — `no-clipboard`).
                 "copy" => report(&mut out, shell.viewer_copy_text()),
+                // Текстовый курсор (`F6`, как в Lister) и выделение `Ctrl+A`: та же
+                // дверь, что у клавиш окна; `selection` в `state` читается после.
+                "cursor" => match arg {
+                    "" | "toggle" => report(&mut out, shell.viewer_toggle_cursor()),
+                    "on" => {
+                        let outcome = if shell.viewer_cursor().is_some() {
+                            Outcome::Done
+                        } else {
+                            shell.viewer_toggle_cursor()
+                        };
+                        report(&mut out, outcome);
+                    }
+                    "off" => {
+                        let outcome = if shell.viewer_cursor().is_some() {
+                            shell.viewer_toggle_cursor()
+                        } else {
+                            Outcome::Done
+                        };
+                        report(&mut out, outcome);
+                    }
+                    other => {
+                        let _ = writeln!(out, "error: bad-cursor: {other}");
+                    }
+                },
+                "select" => match arg {
+                    "all" | "" => report(&mut out, shell.viewer_select_all()),
+                    "clear" => report(&mut out, shell.viewer_clear_selection()),
+                    other => {
+                        let _ = writeln!(out, "error: bad-select: {other}");
+                    }
+                },
                 // «Переключить файл»: список просмотренных (открытый диалог — `dialog pick N`, `dialog ok`).
                 "switch-file" => report(&mut out, shell.viewer_switch_file()),
                 // «Сохранить как…»: без аргумента — диалог пути, с путём — запись сразу.
@@ -415,7 +450,7 @@ pub(super) fn handle(
                 _ => report(
                     &mut out,
                     Outcome::Error(
-                        "usage: view [open <путь>|close|next|prev|problem|next-file|prev-file|goto <строка>|heading <номер|текст>|outline|stats|search <текст>|help [markdown|keys]|encoding [имя|auto]|mode [auto|text|binary|hex|image|html]|copy|switch-file|save|save-as <путь>|ansi on|off|toggle|raw on|off|toggle|reload|follow on|off|toggle|watch|menu [open <номер>|раздел <номер>]]"
+                        "usage: view [open <путь>|close|next|prev|problem|next-file|prev-file|goto <строка>|heading <номер|текст>|outline|stats|search <текст>|help [markdown|keys]|encoding [имя|auto]|mode [auto|text|binary|hex|image|html]|copy|cursor [on|off|toggle]|select [all|clear]|switch-file|save|save-as <путь>|ansi on|off|toggle|raw on|off|toggle|reload|follow on|off|toggle|watch|menu [open <номер>|раздел <номер>]]"
                             .to_string(),
                     ),
                 ),

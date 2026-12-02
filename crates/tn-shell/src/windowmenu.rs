@@ -232,7 +232,8 @@ impl Shell {
             return Outcome::Error("menu-closed".to_string());
         }
         let count = tn_core::winmenu::menus(kind).len();
-        let next = (self.window_menu_section(kind) as isize + delta).rem_euclid(count as isize) as usize;
+        let next =
+            (self.window_menu_section(kind) as isize + delta).rem_euclid(count as isize) as usize;
         self.window_menu_open_section(kind, next)
     }
 
@@ -326,12 +327,7 @@ impl Shell {
 
     /// Нажать пункт меню окна: раздел по имени, пункт по номеру в разделе. Номер считается по всем
     /// строкам раздела, включая разделители — ровно так, как их видит человек в меню.
-    pub fn window_menu_choose(
-        &mut self,
-        kind: WindowKind,
-        section: &str,
-        index: usize,
-    ) -> Outcome {
+    pub fn window_menu_choose(&mut self, kind: WindowKind, section: &str, index: usize) -> Outcome {
         let Some(menu) = tn_core::winmenu::menus(kind)
             .iter()
             .find(|menu| menu.id == section)
@@ -354,9 +350,7 @@ impl Shell {
             WindowEntry::Toggle { chord, .. } => self.press(chord),
             // «Один из нескольких» — дверь протокола; отметку подпись берёт из состояния.
             WindowEntry::Radio { id, .. } => self.window_action(id),
-            WindowEntry::Missing { label, .. } => {
-                Outcome::Error(format!("menu-missing: {label}"))
-            }
+            WindowEntry::Missing { label, .. } => Outcome::Error(format!("menu-missing: {label}")),
             WindowEntry::Separator => Outcome::Error("menu-separator".to_string()),
         }
     }
@@ -368,6 +362,10 @@ impl Shell {
             (WindowKind::Viewer, "follow") => self.viewer_follow,
             (WindowKind::Viewer, "ansi") => self.viewer_ansi_enabled(),
             (WindowKind::Viewer, "raw") => self.viewer_raw_enabled(),
+            (WindowKind::Viewer, "cursor") => self
+                .viewer
+                .as_ref()
+                .is_some_and(|viewer| viewer.cursor_on()),
             _ => false,
         }
     }
@@ -456,7 +454,9 @@ impl Shell {
             }
             // Авто называет то, что показано; выбранный из «Вида» — себя (`hex`, `двоичный`, `html`).
             (WindowKind::Viewer, "mode") => match self.viewer.as_ref() {
-                Some(viewer) if viewer.mode() != ViewerMode::Auto => viewer.mode().label().to_string(),
+                Some(viewer) if viewer.mode() != ViewerMode::Auto => {
+                    viewer.mode().label().to_string()
+                }
                 Some(viewer) if viewer.is_image() => "картинка".to_string(),
                 Some(viewer) if viewer.binary() => "hex".to_string(),
                 Some(viewer) if viewer.raw() => "исходник".to_string(),
@@ -480,6 +480,17 @@ impl Shell {
                     "включено".to_string()
                 } else {
                     "выключено".to_string()
+                }
+            }
+            (WindowKind::Viewer, "cursor") => {
+                if self
+                    .viewer
+                    .as_ref()
+                    .is_some_and(|viewer| viewer.cursor_on())
+                {
+                    "включён".to_string()
+                } else {
+                    "выключен".to_string()
                 }
             }
             (WindowKind::Editor, "check") => self

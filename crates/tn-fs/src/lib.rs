@@ -50,6 +50,6 @@ pub use textfile::{
     content_hash, decode_file_bytes, detect_encoding, file_content_hash, file_stamp,
     read_text_file, read_text_file_as, read_text_file_forced, write_text_file,
     write_text_file_checked, FileStamp,
-    LineEnding, TextEncoding, TextFile, WrittenText,
+    LineEnding, TextEncoding, TextFile, WrittenText, TEXT_LIMIT,
 };
 pub use watch::{DirStamp, WatchProbe};

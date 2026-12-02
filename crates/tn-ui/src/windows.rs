@@ -414,7 +414,7 @@ fn window_menu<V: MenuHost>(
 /// Выделение — фон роли `framework_selection`: та же роль, что у списков, литеральных цветов нет
 /// (I15). Строка режется на куски по границам выделения и каретки, и каждый кусок несёт ровно один
 /// фон — иначе пришлось бы рисовать два слоя друг над другом.
-fn editor_line_text(
+fn text_line(
     palette: Palette,
     text: &str,
     caret: Option<usize>,
@@ -431,15 +431,13 @@ fn editor_line_text(
     }
     // Курсор за концом строки рисуется пробелом — как было до выделения.
     let total = if caret == Some(len) { len + 1 } else { len };
-    let selected_at = |index: usize| selection.is_some_and(|(start, end)| index >= start && index < end);
+    let selected_at =
+        |index: usize| selection.is_some_and(|(start, end)| index >= start && index < end);
     let mut line = div().flex().flex_row();
     let mut index = 0;
     while index < total {
         let mut end = index + 1;
-        while end < total
-            && caret != Some(end)
-            && selected_at(end) == selected_at(index)
-        {
+        while end < total && caret != Some(end) && selected_at(end) == selected_at(index) {
             end += 1;
         }
         let mut chunk: String = chars[index.min(len)..end.min(len)].iter().collect();
@@ -672,7 +670,10 @@ impl ViewerWindow {
                         tn_core::winmenu::menus(kind)[shell.window_menu_section(kind)]
                             .entries
                             .get(item),
-                        Some(tn_core::winmenu::WindowEntry::Key { chord: "ctrl-f", .. })
+                        Some(tn_core::winmenu::WindowEntry::Key {
+                            chord: "ctrl-f",
+                            ..
+                        })
                     )
                 })
         };
@@ -792,9 +793,11 @@ impl Render for ViewerWindow {
         let raw = shell.viewer_raw_enabled();
         // Красивый рендер Markdown: `TextView` получает исходник целиком, а не
         // окно строк с номерами. Строки модели нужны исходнику и обычному тексту.
+        // С включённой кареткой (`F6`) разметка показывается строками модели:
+        // `TextView` не умеет выделять кусок, а `rows` уже отдаёт текст без маркеров.
         let markdown = shell
             .viewer()
-            .filter(|viewer| viewer.has_markup() && !viewer.raw())
+            .filter(|viewer| viewer.has_markup() && !viewer.raw() && !viewer.cursor_on())
             .map(|viewer| (viewer.path().to_path_buf(), viewer.raw_text()));
         let rows = if image.is_some() || markdown.is_some() {
             Vec::new()
@@ -803,10 +806,11 @@ impl Render for ViewerWindow {
         };
         // Сдвиг окна по горизонтали (`Alt+←`/`Alt+→`): модель помнит число, окно
         // срезает его с начала строки. При переносе сдвига нет.
-        let width_shift = shell
-            .viewer()
-            .map(|viewer| viewer.hscroll())
-            .unwrap_or(0);
+        let width_shift = shell.viewer().map(|viewer| viewer.hscroll()).unwrap_or(0);
+        // Каретка и выделение — из модели, одним форматом с правкой
+        // (`state.viewer.{cursor,selection}`); окно ничего не считает само.
+        let cursor = shell.viewer_cursor();
+        let selection = shell.viewer_selection();
         let (position, mode, line_count, scroll) = match shell.viewer() {
             Some(viewer) => (
                 (viewer.scroll() + 1).min(viewer.line_count().max(1)),
@@ -814,7 +818,7 @@ impl Render for ViewerWindow {
                     "картинка"
                 } else if viewer.binary() {
                     "hex"
-                } else if markdown.is_some() {
+                } else if markdown.is_some() || (viewer.has_markup() && !viewer.raw()) {
                     "разметка"
                 } else if viewer.has_markup() {
                     "исходник"
@@ -858,7 +862,11 @@ impl Render for ViewerWindow {
         } else {
             format!(
                 "{position_text} · {file_size} · {encoding_label} · {eol_label}{}{}",
-                if cut_short { " · показано начало" } else { "" },
+                if cut_short {
+                    " · показано начало"
+                } else {
+                    ""
+                },
                 if has_ansi && ansi { " · ANSI" } else { "" },
             )
         };
@@ -1026,43 +1034,75 @@ impl Render for ViewerWindow {
                         .font_family(mono)
                         .text_size(text_size)
                         .line_height(row_height);
-                    text_column = text_column.children(rows.iter().map(move |row| {
-                        let matched = hit.is_some_and(|line| row.number.trim() == line.to_string());
-                        let color = class_color(palette, row.class).unwrap_or(palette.text);
-                        let mut line = div().flex().flex_row().w_full().px_2();
-                        if wrap {
-                            // Перенос: высота строки свободная, иначе вторая
-                            // половина логической строки обрезалась бы.
-                            line = line.items_start().py_1();
-                        } else {
-                            line = line.h(row_height).items_center();
-                        }
-                        if matched {
-                            line = line.bg(fade(palette.accent, 0.7));
-                        }
-                        // Сдвиг по горизонтали: окно показывает строку с
-                        // `width_shift`-го знака, когда перенос выключен.
-                        let visible_text = shifted(&row.text, width_shift, wrap);
-                        let body = div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .overflow_hidden()
-                            .when(wrap, |this| this.whitespace_normal())
-                            .when(!wrap, |this| this.whitespace_nowrap())
-                            .text_color(color)
-                            // Цвета файла: модель отдаёт строку как есть, а куски
-                            // и оттенки раскладывает окно. Без этого
-                            // `Ctrl+Shift+A` показывал бы сырые `\x1b[31m`.
-                            .child(ansi_line(palette, &visible_text, wrap));
-                        line.child(
-                            div()
-                                .w(px(GUTTER_WIDTH))
-                                .flex_shrink_0()
-                                .text_color(palette.text_muted)
-                                .child(row.number.clone()),
-                        )
-                        .child(body)
-                    }));
+                    text_column =
+                        text_column.children(rows.iter().enumerate().map(move |(index, row)| {
+                            let matched =
+                                hit.is_some_and(|line| row.number.trim() == line.to_string());
+                            let color = class_color(palette, row.class).unwrap_or(palette.text);
+                            let mut line = div().flex().flex_row().w_full().px_2();
+                            if wrap {
+                                // Перенос: высота строки свободная, иначе вторая
+                                // половина логической строки обрезалась бы.
+                                line = line.items_start().py_1();
+                            } else {
+                                line = line.h(row_height).items_center();
+                            }
+                            if matched {
+                                line = line.bg(fade(palette.accent, 0.7));
+                            }
+                            // Сдвиг по горизонтали: окно показывает строку с
+                            // `width_shift`-го знака, когда перенос выключен.
+                            let visible_text = shifted(&row.text, width_shift, wrap);
+                            // Номер строки в файле: выделение и каретка живут в
+                            // координатах файла, а не окна.
+                            let row_abs = scroll + index;
+                            let visible_len = visible_text.chars().count();
+                            let caret = cursor.and_then(|(row, col)| {
+                                (row == row_abs && col >= width_shift)
+                                    .then_some((col - width_shift).min(visible_len))
+                            });
+                            let selected = selection.and_then(|selection| {
+                                if row_abs < selection.start.0 || row_abs > selection.end.0 {
+                                    return None;
+                                }
+                                let start = if row_abs == selection.start.0 {
+                                    selection.start.1
+                                } else {
+                                    0
+                                };
+                                let end = if row_abs == selection.end.0 {
+                                    selection.end.1
+                                } else {
+                                    row.text.chars().count()
+                                };
+                                let start = start.saturating_sub(width_shift).min(visible_len);
+                                let end = end.saturating_sub(width_shift).min(visible_len);
+                                (start < end).then_some((start, end))
+                            });
+                            let body = div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .when(wrap, |this| this.whitespace_normal())
+                                .when(!wrap, |this| this.whitespace_nowrap())
+                                .text_color(color)
+                                // Цвета файла: модель отдаёт строку как есть, а куски
+                                // и оттенки раскладывает окно. Без этого
+                                // `Ctrl+Shift+A` показывал бы сырые `\x1b[31m`.
+                                .child(if caret.is_some() || selected.is_some() {
+                                    text_line(palette, &visible_text, caret, selected)
+                                } else {
+                                    ansi_line(palette, &visible_text, wrap)
+                                });
+                            line.child(
+                                div()
+                                    .w(px(GUTTER_WIDTH))
+                                    .flex_shrink_0()
+                                    .text_color(palette.text_muted)
+                                    .child(row.number.clone()),
+                            )
+                            .child(body)
+                        }));
                     div()
                         .flex()
                         .flex_row()
@@ -1116,11 +1156,11 @@ impl Render for ViewerWindow {
                 search_bar(palette, radius_control, query, matches, current)
             }))
             // Нижняя строка: сведения о файле слева, клавиши и кегль справа.
-            .child(
-                status_bar(palette)
-                    .child(facts)
-                    .child(format!("{} · {} %", hint, zoom.percent())),
-            )
+            .child(status_bar(palette).child(facts).child(format!(
+                "{} · {} %",
+                hint,
+                zoom.percent()
+            )))
             // Раскрывашка меню и модальный диалог — поверх файла и футера.
             .children(menu_open)
             .children(dialog_open)
@@ -1188,7 +1228,10 @@ impl ViewerWindow {
             let section = root.shell().window_menu_section(kind);
             matches!(
                 tn_core::winmenu::menus(kind)[section].entries.get(item),
-                Some(tn_core::winmenu::WindowEntry::Key { chord: "ctrl-f", .. })
+                Some(tn_core::winmenu::WindowEntry::Key {
+                    chord: "ctrl-f",
+                    ..
+                })
             )
         };
         if !is_search {
@@ -1311,7 +1354,24 @@ impl EditorWindow {
     ) {
         let column = ((x - GUTTER_WIDTH - 8.0).max(0.0) / char_width).floor() as usize + h_offset;
         self.root.update(cx, |root, cx| {
-            root.editor_set_cursor(row, column);
+            root.editor_pointer_down(row, column);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    /// Протяжка мышью: та же точка текста, но якорь уже стоит — выделение тянется.
+    fn drag_text(
+        &mut self,
+        row: usize,
+        x: f32,
+        h_offset: usize,
+        char_width: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let column = ((x - GUTTER_WIDTH - 8.0).max(0.0) / char_width).floor() as usize + h_offset;
+        self.root.update(cx, |root, cx| {
+            root.editor_pointer_drag(row, column);
             cx.notify();
         });
         cx.notify();
@@ -1651,7 +1711,27 @@ impl Render for EditorWindow {
                                                 );
                                             },
                                         ),
-                                    );
+                                    )
+                                    // Протяжка с нажатой левой: выделение от якоря до
+                                    // точки под мышью. Без кнопки движение мыши ничего не делает.
+                                    .on_mouse_move(cx.listener(
+                                        move |this,
+                                              event: &gpui_kit::MouseMoveEvent,
+                                              _window,
+                                              cx| {
+                                            if event.pressed_button
+                                                == Some(gpui_kit::MouseButton::Left)
+                                            {
+                                                this.drag_text(
+                                                    number,
+                                                    f32::from(event.position.x),
+                                                    h_offset,
+                                                    char_width,
+                                                    cx,
+                                                );
+                                            }
+                                        },
+                                    ));
                                 if number == cursor_row {
                                     line = line.bg(fade(palette.accent, 0.55));
                                 }
@@ -1669,7 +1749,7 @@ impl Render for EditorWindow {
                                         .when(wrap, |this| this.whitespace_normal())
                                         .when(!wrap, |this| this.whitespace_nowrap())
                                         .text_color(color)
-                                        .child(editor_line_text(
+                                        .child(text_line(
                                     palette,
                                     &text,
                                     caret,

@@ -40,8 +40,10 @@ pub struct Viewer {
     image: Option<tn_fs::ImageInfo>,
     /// Двоичный файл: окно читается байтами, а не строками.
     paged: Option<tn_fs::PagedFile>,
-    /// Совпадения поиска: номера строк с единицы.
-    matches: Vec<usize>,
+    /// Совпадения поиска — вхождения `(строка, колонка)` с нуля, как `Buffer::find_matches`:
+    /// «3 совпадения» у `foo foo` — это два `foo` в первой строке и один в третьей, а не две
+    /// строки. Один смысл на оба окна (`F4-13`); по строке вхождения окно и прокручивается.
+    matches: Vec<(usize, usize)>,
     /// Где мы внутри `matches`.
     current: Option<usize>,
     /// Метка файла на момент чтения: по ней видно правку снаружи.
@@ -63,6 +65,12 @@ pub struct Viewer {
     /// Сдвиг по горизонтали в знаках, когда перенос выключен (`Alt+←`/`Alt+→`).
     /// Без него длинная строка уходит за правый край и её конец не достать.
     pub(super) hscroll: usize,
+    /// Текстовый курсор (`F6`, как в Lister): каретка стоит в тексте, стрелки двигают её.
+    cursor: bool,
+    /// Где стоит каретка: `(строка, колонка)` в символах показанного текста.
+    caret: (usize, usize),
+    /// Якорь выделения: `Shift` ставит его при первом движении и держит, пока не отпустят.
+    anchor: Option<(usize, usize)>,
     /// Справка вместо файла (`F1`): строки собраны в памяти, диска нет.
     /// `F5` собирает её заново, `Ctrl+N`/`Ctrl+P` и follow честно отказывают.
     builtin: Option<tn_core::help::Sheet>,
@@ -262,6 +270,9 @@ impl ViewerData {
             ansi_touched: false,
             has_ansi: self.has_ansi,
             hscroll: 0,
+            cursor: false,
+            caret: (0, 0),
+            anchor: None,
             builtin: None,
             stats,
             headings,
@@ -298,6 +309,9 @@ impl Viewer {
             ansi_touched: false,
             has_ansi: false,
             hscroll: 0,
+            cursor: false,
+            caret: (0, 0),
+            anchor: None,
             builtin: None,
             stats: tn_core::stats::TextStats::default(),
             headings: Vec::new(),
@@ -398,6 +412,191 @@ impl Viewer {
     /// Сдвиг по горизонтали в знаках — окно срезает его с начала строки.
     pub fn hscroll(&self) -> usize {
         self.hscroll
+    }
+
+    // ---- текстовый курсор и выделение ---------------------------------
+
+    /// Есть ли у этого показа текст, в котором можно поставить каретку.
+    /// Картинка — не текст, каретки там нет. Markdown с включённой кареткой окно
+    /// показывает строками модели (`rows` уже отдаёт текст без маркеров), hex и
+    /// «двоичный» — строки дампа: выделять можно везде, где есть строки.
+    pub fn can_have_cursor(&self) -> bool {
+        self.image.is_none()
+    }
+
+    /// Показывать ли каретку (`F6`, как в Lister).
+    pub fn cursor_on(&self) -> bool {
+        self.cursor
+    }
+
+    /// Где стоит каретка, когда она включена; `None` — курсора в окне нет.
+    pub fn cursor(&self) -> Option<(usize, usize)> {
+        self.cursor.then_some(self.caret)
+    }
+
+    fn line_width(&self, row: usize) -> usize {
+        self.shown_line(row)
+            .map(|line| line.chars().count())
+            .unwrap_or(0)
+    }
+
+    /// Строка в том виде, в каком она лежит в окне: текст, hex-дамп или строки
+    /// по 64 знака. По ней считаются каретка, выделение и буфер — то же, что видно.
+    fn shown_line(&self, row: usize) -> Option<String> {
+        if self.binary {
+            let shown = if self.mode == ViewerMode::Binary {
+                self.binary_row(row)
+            } else {
+                self.hex_row(row)
+            };
+            return shown.map(|row| row.text);
+        }
+        let line = self.lines.get(row)?;
+        Some(match self.markup.as_ref().filter(|_| !self.raw) {
+            Some(markup) => markup
+                .get(row)
+                .map(tn_core::markdown::render)
+                .map_or_else(String::new, |line| line.text),
+            None if self.ansi => line.clone(),
+            None => tn_core::highlight::strip_ansi(line),
+        })
+    }
+
+    /// Строки для выделения: от `start` до `end` включительно, в координатах окна.
+    fn shown_lines(&self, start: usize, end: usize) -> Option<Vec<String>> {
+        (start..=end).map(|row| self.shown_line(row)).collect()
+    }
+
+    /// Включить/выключить каретку. Выключение снимает и выделение: без курсора
+    /// непонятно, от чего оно тянется.
+    pub fn toggle_cursor(&mut self) -> bool {
+        if !self.can_have_cursor() {
+            return false;
+        }
+        self.cursor = !self.cursor;
+        if self.cursor {
+            // Каретка появляется в видном месте: верх окна, а не начало файла,
+            // если человек уже пролистал.
+            let row = self
+                .window
+                .scroll()
+                .min(self.line_count().saturating_sub(1));
+            self.caret = (row, self.caret.1.min(self.line_width(row)));
+        } else {
+            self.anchor = None;
+        }
+        true
+    }
+
+    /// Упорядоченное выделение для `state` и футера. `None` — не выделено ничего.
+    pub fn selection(&self) -> Option<tn_core::textwin::TextSelection> {
+        let text = self.selected_text()?;
+        tn_core::textwin::TextSelection::new(self.anchor?, self.caret, &text)
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.selection().is_some()
+    }
+
+    /// Выделенный текст как он ляжет в буфер; `None` — выделения нет.
+    pub fn selected_text(&self) -> Option<String> {
+        let anchor = self.anchor?;
+        if anchor == self.caret {
+            return None;
+        }
+        let start = anchor.min(self.caret);
+        let end = anchor.max(self.caret);
+        let lines = self.shown_lines(start.0, end.0)?;
+        // Строки собраны с `start.0`, поэтому в локальных координатах это с нуля.
+        let local_start = (0, start.1);
+        let local_end = (end.0 - start.0, end.1);
+        tn_core::textwin::selected_text(&lines, local_start, local_end)
+    }
+
+    /// Снять выделение, оставив каретку на месте. `false` — снимать было нечего.
+    pub fn clear_selection(&mut self) -> bool {
+        if self.anchor.is_none() {
+            return false;
+        }
+        self.anchor = None;
+        true
+    }
+
+    /// `Ctrl+A`: каретка в конце текста, якорь в начале. Пустой файл — выделения нет.
+    pub fn select_all(&mut self) -> bool {
+        let count = self.line_count();
+        if !self.can_have_cursor() || count == 0 {
+            return false;
+        }
+        self.cursor = true;
+        self.anchor = Some((0, 0));
+        let last = count - 1;
+        self.caret = (last, self.line_width(last));
+        self.caret != (0, 0)
+    }
+
+    /// Движение каретки: `up`/`down`/`left`/`right`/`home`/`end`/`pageup`/`pagedown`.
+    /// `false` — клавиша не про каретку (её обработает окно дальше).
+    fn move_caret(&mut self, key: &str, page: usize) -> bool {
+        if !self.cursor {
+            return false;
+        }
+        let last = self.line_count().saturating_sub(1);
+        let (row, col) = self.caret;
+        let next = match key {
+            "up" => (
+                row.saturating_sub(1),
+                col.min(self.line_width(row.saturating_sub(1))),
+            ),
+            "down" => {
+                let down = (row + 1).min(last);
+                (down, col.min(self.line_width(down)))
+            }
+            "left" => {
+                if col > 0 {
+                    (row, col - 1)
+                } else if row > 0 {
+                    (row - 1, self.line_width(row - 1))
+                } else {
+                    (row, col)
+                }
+            }
+            "right" => {
+                if col < self.line_width(row) {
+                    (row, col + 1)
+                } else if row < last {
+                    (row + 1, 0)
+                } else {
+                    (row, col)
+                }
+            }
+            "home" => (row, 0),
+            "end" => (row, self.line_width(row)),
+            "pageup" => {
+                let up = row.saturating_sub(page.max(1));
+                (up, col.min(self.line_width(up)))
+            }
+            "pagedown" => {
+                let down = (row + page.max(1)).min(last);
+                (down, col.min(self.line_width(down)))
+            }
+            _ => return false,
+        };
+        self.caret = next;
+        true
+    }
+
+    /// `Shift` ставит якорь при первом движении; повторное движение его не сдвигает.
+    fn start_selection(&mut self) {
+        if self.anchor.is_none() {
+            self.anchor = Some(self.caret);
+        }
+    }
+
+    /// Окно едет за кареткой, а не наоборот: та же арифметика, что у правки.
+    fn follow_cursor(&mut self, visible: usize) {
+        self.window
+            .scroll_to_cursor(self.caret.0, visible, self.line_count().max(1));
     }
 
     /// Сколько знаков в самой длинной строке: дальше сдвигать нечего.
@@ -504,6 +703,13 @@ impl Viewer {
     pub fn hit(&self) -> Option<usize> {
         self.current
             .and_then(|index| self.matches.get(index).copied())
+            .map(|(row, _)| row + 1)
+    }
+
+    /// Строка и колонка текущего совпадения с нуля.
+    pub fn hit_position(&self) -> Option<(usize, usize)> {
+        self.current
+            .and_then(|index| self.matches.get(index).copied())
     }
 
     /// Видимые строки. Окно задаёт модель (`window_rows`), а не вьюха.
@@ -581,54 +787,63 @@ impl Viewer {
         rows
     }
 
-    /// «Двоичный (фиксированная длина строки)»: те же окна байт, что у hex, но строка — 64
-    /// печатных знака (`.` на месте непечатных), без смещений и колонок.
-    fn binary_rows(&self, visible: usize) -> Vec<ViewerRow> {
-        let width = BINARY_ROW_BYTES as u64;
-        let offset = (self.window.scroll() as u64) * width;
-        let Some(paged) = self.paged.as_ref() else {
-            return Vec::new();
-        };
+    /// Одна строка «двоичного» вида: 64 печатных знака (`.` на месте непечатаемых).
+    fn binary_row(&self, index: usize) -> Option<ViewerRow> {
+        let offset = (index as u64) * BINARY_ROW_BYTES as u64;
+        let paged = self.paged.as_ref()?;
         let bytes = paged
-            .read_bytes(offset, visible * BINARY_ROW_BYTES)
-            .unwrap_or_default();
-        bytes
-            .chunks(BINARY_ROW_BYTES)
-            .map(|chunk| ViewerRow {
-                number: String::new(),
-                text: chunk
-                    .iter()
-                    .map(|byte| {
-                        if (0x20..=0x7E).contains(byte) {
-                            char::from(*byte)
-                        } else if byte.is_ascii_whitespace() {
-                            ' '
-                        } else {
-                            '.'
-                        }
-                    })
-                    .collect(),
-                class: tn_core::highlight::LineClass::Plain,
-                runs: Vec::new(),
-            })
+            .read_bytes(offset, BINARY_ROW_BYTES)
+            .ok()
+            .filter(|bytes| !bytes.is_empty())?;
+        Some(ViewerRow {
+            number: String::new(),
+            text: bytes
+                .iter()
+                .map(|byte| {
+                    if (0x20..=0x7E).contains(byte) {
+                        char::from(*byte)
+                    } else if byte.is_ascii_whitespace() {
+                        ' '
+                    } else {
+                        '.'
+                    }
+                })
+                .collect(),
+            class: tn_core::highlight::LineClass::Plain,
+            runs: Vec::new(),
+        })
+    }
+
+    /// Одна строка hex-дампа: смещение, байты и ASCII.
+    fn hex_row(&self, index: usize) -> Option<ViewerRow> {
+        let width = tn_core::preview::HEX_BYTES_PER_ROW;
+        let offset = (index as u64) * width as u64;
+        let paged = self.paged.as_ref()?;
+        let bytes = paged.read_bytes(offset, width).ok()?;
+        let row = tn_core::preview::format_hex_window(offset, &bytes)
+            .into_iter()
+            .next()?;
+        Some(ViewerRow {
+            number: String::new(),
+            text: row.label(),
+            class: tn_core::highlight::LineClass::Plain,
+            runs: Vec::new(),
+        })
+    }
+
+    /// «Двоичный (фиксированная длина строки)»: те же окна байт, что у hex, но строка — 64
+    /// печатных знака (`.` на месте непечатаемых), без смещений и колонок.
+    fn binary_rows(&self, visible: usize) -> Vec<ViewerRow> {
+        let scroll = self.window.scroll();
+        (scroll..scroll + visible)
+            .filter_map(|index| self.binary_row(index))
             .collect()
     }
 
     fn hex_rows(&self, visible: usize) -> Vec<ViewerRow> {
-        let offset = (self.window.scroll() as u64) * tn_core::preview::HEX_BYTES_PER_ROW as u64;
-        let Some(paged) = self.paged.as_ref() else {
-            return Vec::new();
-        };
-        let len = visible * tn_core::preview::HEX_BYTES_PER_ROW;
-        let bytes = paged.read_bytes(offset, len).unwrap_or_default();
-        tn_core::preview::format_hex_window(offset, &bytes)
-            .into_iter()
-            .map(|row| ViewerRow {
-                number: String::new(),
-                text: row.label(),
-                class: tn_core::highlight::LineClass::Plain,
-                runs: Vec::new(),
-            })
+        let scroll = self.window.scroll();
+        (scroll..scroll + visible)
+            .filter_map(|index| self.hex_row(index))
             .collect()
     }
 
@@ -648,7 +863,7 @@ impl Viewer {
     /// Ищет все совпадения и встаёт на первое. `None` — не нашлось.
     fn search(&mut self, query: &str) -> Option<usize> {
         self.window.set_query(query);
-        self.matches = tn_core::textwin::matching_lines(&self.lines, query);
+        self.matches = tn_core::textwin::match_positions(&self.lines, query);
         if self.matches.is_empty() {
             self.current = None;
             return None;
@@ -658,12 +873,13 @@ impl Viewer {
         Some(count)
     }
 
-    /// Следующее/предыдущее совпадение — `n`/`N` в просмотре.
+    /// Следующее/предыдущее совпадение — `n`/`N` в просмотре. Шаг идёт по списку
+    /// вхождений (`textwin::step_index`), окно центрируется на строке вхождения.
     fn step_match(&mut self, delta: isize, visible: usize) -> Option<usize> {
         let count = self.matches.len();
         let index = tn_core::textwin::step_index(self.current, delta, count)?;
         self.current = Some(index);
-        let line = self.matches[index];
+        let line = self.matches[index].0 + 1;
         self.scroll_to(line, visible);
         Some(line)
     }
@@ -1021,8 +1237,22 @@ impl Shell {
     }
 
     pub(super) fn press_in_viewer(&mut self, text: &str) -> Option<Outcome> {
+        // Каретка (`F6`) забирает стрелки и `Shift`-стрелки себе: без неё они, как
+        // раньше, листают окно. `Shift-…` включает каретку сам — иначе выделять нечего.
+        if self
+            .viewer
+            .as_ref()
+            .is_some_and(|viewer| viewer.cursor_on() || text.starts_with("shift-"))
+            && let Some(outcome) = self.viewer_press_cursor(text)
+        {
+            return Some(outcome);
+        }
         match text {
-            "escape" | "esc" | "ctrl-w" => Some(self.viewer_close()),
+            "escape" | "esc" | "ctrl-w" => Some(self.viewer_escape()),
+            // Текстовый курсор и выделение — как в Lister: `F6` включает каретку,
+            // `Ctrl+A` выделяет весь текст, `Ctrl+C` кладёт выделение в буфер ОС.
+            "f6" => Some(self.viewer_toggle_cursor()),
+            "ctrl-a" => Some(self.viewer_select_all()),
             "n" => Some(self.viewer_next_match(1)),
             "shift-n" => Some(self.viewer_next_match(-1)),
             "f8" => Some(self.viewer_next_problem(1)),
@@ -1100,9 +1330,7 @@ impl Shell {
         // Выбранная кодировка и выбранный вид — не свойства файла: в кэш их не кладём и из кэша
         // не берём, иначе авто-показ взял бы чужую кодировку, а выбор — авто-данные.
         let plain = self.viewer_encoding.is_none() && mode == ViewerMode::Auto;
-        let cached = plain
-            .then(|| self.preview_cache.get(&key))
-            .flatten();
+        let cached = plain.then(|| self.preview_cache.get(&key)).flatten();
         let data = match cached {
             Some(data) => data,
             None => match self.load_view_data(path, mode) {
@@ -1144,7 +1372,9 @@ impl Shell {
         }
         let read = match mode {
             // «Только текст»: двоичный файл читается как текст, NUL выбрасывается.
-            ViewerMode::Text => tn_fs::read_text_file_forced(path, VIEW_LIMIT, self.viewer_encoding),
+            ViewerMode::Text => {
+                tn_fs::read_text_file_forced(path, VIEW_LIMIT, self.viewer_encoding)
+            }
             _ => tn_fs::read_text_file_as(path, VIEW_LIMIT, self.viewer_encoding),
         };
         match read {
@@ -1159,7 +1389,7 @@ impl Shell {
                         .extension()
                         .map(|ext| matches!(ext.to_string_lossy().as_ref(), "diff" | "patch"))
                         .unwrap_or(false)
-                    && !html;
+                        && !html;
                 let mut lines: Vec<String> = file.text.split('\n').map(str::to_string).collect();
                 // «a\n» в просмотре — одна строка: последний пустой кусок это
                 // перевод строки в конце файла, а не отдельная строка.
@@ -1351,31 +1581,142 @@ impl Shell {
 
     /// Вид показа, который знает `state` и меню.
     pub fn viewer_mode(&self) -> ViewerMode {
-        self.viewer.as_ref().map_or(ViewerMode::Auto, |viewer| viewer.mode)
+        self.viewer
+            .as_ref()
+            .map_or(ViewerMode::Auto, |viewer| viewer.mode)
     }
 
-    /// «Копировать как текст» (`Ctrl+C` в просмотре): показанный текст — в системный буфер.
-    /// Текст — целиком, как прочитан (до предела просмотра); hex и «двоичный» — видимые строки
-    /// дампа (весь дамп большого файла в буфер не кладём); картинка и справка — их карточка.
+    /// «Копировать как текст» (`Ctrl+C` в просмотре): выделение — в системный буфер.
+    /// Без выделения копируется показанный текст целиком, как раньше (до предела просмотра);
+    /// hex и «двоичный» — видимые строки дампа (весь дамп большого файла в буфер не кладём);
+    /// картинка и справка — их карточка.
     pub fn viewer_copy_text(&mut self) -> Outcome {
         let Some(viewer) = self.viewer.as_ref() else {
             return Outcome::Error("no-viewer".to_string());
         };
-        let text = if viewer.binary() && viewer.image.is_none() {
-            let visible = self.viewer_rows_count();
-            viewer
-                .rows(visible)
-                .iter()
-                .map(|row| row.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n")
-        } else {
-            viewer.plain_text()
+        let text = match viewer.selected_text() {
+            Some(text) if !text.is_empty() => text,
+            _ if viewer.binary() && viewer.image.is_none() => {
+                let visible = self.viewer_rows_count();
+                viewer
+                    .rows(visible)
+                    .iter()
+                    .map(|row| row.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+            _ => viewer.plain_text(),
         };
         if text.is_empty() {
             return Outcome::Error("nothing-to-copy".to_string());
         }
         self.system_write("viewer-copy", 1, text)
+    }
+
+    /// `F6`: показать/убрать текстовый курсор (как в Lister). У разметки и hex курсора нет.
+    pub fn viewer_toggle_cursor(&mut self) -> Outcome {
+        // При переносе строки каретка и куски выделения разъезжаются с тем, что
+        // видно; честнее отказать, чем рисовать подсветку не там (как `Alt+→`).
+        // Выключить уже включённую каретку перенос не мешает.
+        let turning_off = self
+            .viewer
+            .as_ref()
+            .is_some_and(|viewer| viewer.cursor_on());
+        if self.text_wrap && !turning_off {
+            return Outcome::Error("wrap-on".to_string());
+        }
+        let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Viewer);
+        let Some(viewer) = self.viewer.as_mut() else {
+            return Outcome::Error("no-viewer".to_string());
+        };
+        if !viewer.toggle_cursor() {
+            return Outcome::Error("no-text-cursor".to_string());
+        }
+        viewer.follow_cursor(visible);
+        Outcome::Done
+    }
+
+    /// `Ctrl+A` в просмотре: выделить весь текст. Каретка включается сама — иначе
+    /// выделение было бы нечем снять и не от чего тянуть.
+    pub fn viewer_select_all(&mut self) -> Outcome {
+        if self.text_wrap {
+            return Outcome::Error("wrap-on".to_string());
+        }
+        let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Viewer);
+        let Some(viewer) = self.viewer.as_mut() else {
+            return Outcome::Error("no-viewer".to_string());
+        };
+        if !viewer.select_all() {
+            return Outcome::Error("no-text-cursor".to_string());
+        }
+        viewer.follow_cursor(visible);
+        Outcome::Done
+    }
+
+    /// Снять выделение в просмотре; `Esc` при выделении делает это, а не закрывает окно.
+    pub fn viewer_clear_selection(&mut self) -> Outcome {
+        let Some(viewer) = self.viewer.as_mut() else {
+            return Outcome::Error("no-viewer".to_string());
+        };
+        if !viewer.clear_selection() {
+            return Outcome::Error("nothing-selected".to_string());
+        }
+        Outcome::Done
+    }
+
+    /// Клавиши каретки просмотра: `Shift` тянет выделение, без `Shift` — просто движение.
+    fn viewer_press_cursor(&mut self, text: &str) -> Option<Outcome> {
+        let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Viewer);
+        let (extend, key) = match text.strip_prefix("shift-") {
+            Some(key) => (true, key),
+            None => (false, text),
+        };
+        // Только клавиши каретки: `Shift+F8`/`Shift+N` — поиск, а не повод
+        // включить курсор боком.
+        if !matches!(
+            key,
+            "up" | "down" | "left" | "right" | "home" | "end" | "pageup" | "pagedown"
+        ) {
+            return None;
+        }
+        let viewer = self.viewer.as_mut()?;
+        if extend && !viewer.cursor_on() {
+            // `Shift` включает каретку: выделять без неё нечего.
+            if !viewer.toggle_cursor() {
+                return None;
+            }
+        }
+        if extend {
+            viewer.start_selection();
+        }
+        if !viewer.move_caret(key, visible.max(1)) {
+            return None;
+        }
+        if !extend {
+            viewer.clear_selection();
+        }
+        viewer.follow_cursor(visible);
+        Some(Outcome::Done)
+    }
+
+    /// `Esc` в просмотре: сперва снимает выделение, потом выключает каретку и только
+    /// третьим нажатием закрывает окно — как в правке, где выделение старше закрытия.
+    fn viewer_escape(&mut self) -> Outcome {
+        if self
+            .viewer
+            .as_ref()
+            .is_some_and(|viewer| viewer.has_selection())
+        {
+            return self.viewer_clear_selection();
+        }
+        if self
+            .viewer
+            .as_ref()
+            .is_some_and(|viewer| viewer.cursor_on())
+        {
+            return self.viewer_toggle_cursor();
+        }
+        self.viewer_close()
     }
 
     /// «Переключить файл» (`F2`): список просмотренных файлов, последний — первым. Выбор —
@@ -1635,7 +1976,7 @@ impl Shell {
         }
         match viewer.search(query) {
             Some(_) => {
-                if let Some(line) = viewer.matches.first().copied() {
+                if let Some(line) = viewer.matches.first().map(|(row, _)| row + 1) {
                     viewer.scroll_to(line, visible);
                 }
                 Outcome::Done
@@ -2374,6 +2715,30 @@ mod tests {
         );
     }
 
+    /// Разметка тоже выделяется: при каретке окно показывает её строками модели,
+    /// и `Ctrl+C` копирует текст без маркеров — то, что видно.
+    #[test]
+    fn the_cursor_selects_rendered_markdown_lines() {
+        let dir = work_dir("viewer-md-cursor");
+        let file = dir.join("README.md");
+        std::fs::write(&file, b"# Title\n\nplain **text**\n").expect("файл");
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default())
+            .expect("оболочка")
+            .with_clipboard(Box::new(tn_core::clipboard::MemoryClipboard::new()));
+        shell.settle_scans();
+        assert!(matches!(shell.open_view_path(&file), Outcome::Done));
+        assert_eq!(shell.press("f6"), Outcome::Done);
+        assert_eq!(shell.press("shift-down"), Outcome::Done);
+        let selection = shell
+            .text_selection(tn_core::winmenu::WindowKind::Viewer)
+            .expect("выделение в разметке");
+        assert_eq!(selection.start, (0, 0));
+        assert_eq!(selection.end, (1, 0));
+        assert_eq!(shell.press("ctrl-c"), Outcome::Done);
+        assert_eq!(shell.last_clipboard(), Some("Title\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn raw_toggle_returns_the_markdown_source_without_losing_lines() {
         // Переключатель «Разметка / Исходник»: рендер скрывает маркеры, исходник
@@ -2558,6 +2923,45 @@ mod tests {
         );
     }
 
+    /// «Сколько» у просмотра значит то же, что у правки и у замены: вхождения, а не строки
+    /// (`F4-13`). Два `foo` в одной строке — два совпадения, и `n` останавливается на каждом.
+    #[test]
+    fn the_viewer_counts_occurrences_not_lines() {
+        let dir = work_dir("viewer-search-occurrences");
+        let file = dir.join("log.txt");
+        std::fs::write(&file, b"foo foo\nbar\nfoo\n").expect("файл");
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+        shell.settle_scans();
+        assert_eq!(shell.open_view_path(&file), Outcome::Done);
+
+        assert_eq!(shell.viewer_search("foo"), Outcome::Done);
+        let viewer = shell.viewer().expect("просмотр");
+        assert_eq!(viewer.matches(), 3, "три вхождения, а не две строки");
+        assert_eq!(viewer.current_match(), Some(1));
+        assert_eq!(viewer.hit(), Some(1));
+        assert_eq!(
+            viewer.hit_position(),
+            Some((0, 0)),
+            "вхождение знает и колонку"
+        );
+
+        assert_eq!(shell.viewer_next_match(1), Outcome::Done);
+        let viewer = shell.viewer().expect("просмотр");
+        assert_eq!(viewer.current_match(), Some(2));
+        assert_eq!(viewer.hit(), Some(1), "второе вхождение — в той же строке");
+        assert_eq!(viewer.hit_position(), Some((0, 4)));
+
+        assert_eq!(shell.viewer_next_match(1), Outcome::Done);
+        assert_eq!(shell.viewer().expect("просмотр").hit(), Some(3));
+        assert_eq!(shell.viewer_next_match(1), Outcome::Done);
+        assert_eq!(
+            shell.viewer().expect("просмотр").current_match(),
+            Some(1),
+            "с последнего — по кругу к первому"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_picture_in_the_viewer_is_a_card_not_a_hex_dump() {
         // `F3` на картинке: заголовок с форматом, карточка, и никакого hex.
@@ -2588,7 +2992,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // ---- Оглавление, статистика и справки (заход 91) -----------------------
+    // ---- Оглавление, статистика и справки (заход 32) -----------------------
 
     fn shell_with_note(name: &str) -> (Shell, PathBuf) {
         let dir = work_dir(name);
@@ -2814,7 +3218,10 @@ mod tests {
         );
         let shown = shell.render_viewer();
         assert!(shown.contains("йи"), "декодировано 1251: {shown}");
-        assert_eq!(shell.viewer_chosen_encoding(), Some(tn_fs::TextEncoding::Windows1251));
+        assert_eq!(
+            shell.viewer_chosen_encoding(),
+            Some(tn_fs::TextEncoding::Windows1251)
+        );
 
         // Соседний файл читается той же страницей — как кодовая страница в Lister.
         assert_eq!(shell.viewer_step_file(1), Outcome::Done);
@@ -2829,7 +3236,11 @@ mod tests {
         assert_eq!(shell.viewer_set_encoding("auto"), Outcome::Done);
         assert_eq!(shell.viewer_chosen_encoding(), None);
         // Кэш не подсовывает выбранную кодировку под авто: текст снова такой, как при первом показе.
-        assert_eq!(shell.viewer_step_file(-1), Outcome::Done, "обратно к первому файлу");
+        assert_eq!(
+            shell.viewer_step_file(-1),
+            Outcome::Done,
+            "обратно к первому файлу"
+        );
         assert_eq!(shell.render_viewer(), auto_text);
 
         assert_eq!(
@@ -2845,7 +3256,11 @@ mod tests {
             shell.viewer_set_encoding("KOI8-R"),
             Outcome::Error("help-not-a-file".to_string())
         );
-        assert_eq!(shell.viewer_chosen_encoding(), None, "отказ ничего не меняет");
+        assert_eq!(
+            shell.viewer_chosen_encoding(),
+            None,
+            "отказ ничего не меняет"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2883,10 +3298,12 @@ mod tests {
                 .iter()
                 .find(|menu| menu.id == "encoding")
                 .and_then(|menu| {
-                    menu.entries.iter().position(|entry| matches!(
-                        entry,
-                        WindowEntry::Radio { label: text, .. } if *text == label
-                    ))
+                    menu.entries.iter().position(|entry| {
+                        matches!(
+                            entry,
+                            WindowEntry::Radio { label: text, .. } if *text == label
+                        )
+                    })
                 })
                 .unwrap_or_else(|| panic!("в «Кодировке» нет пункта «{label}»"))
         };
@@ -2907,7 +3324,10 @@ mod tests {
         // Пока выбора не было — `●` у авто, и только один.
         assert_eq!(
             marks(&shell),
-            vec![format!("{}Настроенная для текущего шрифта", crate::windowmenu::RADIO_ON)]
+            vec![format!(
+                "{}Настроенная для текущего шрифта",
+                crate::windowmenu::RADIO_ON
+            )]
         );
         assert_eq!(
             shell.window_menu_choose(WindowKind::Viewer, "encoding", index("Кириллица Windows")),
@@ -2926,10 +3346,12 @@ mod tests {
             .iter()
             .find(|menu| menu.id == "encoding")
             .and_then(|menu| {
-                menu.entries.iter().position(|entry| matches!(
-                    entry,
-                    WindowEntry::Missing { label, .. } if *label == "Греческая"
-                ))
+                menu.entries.iter().position(|entry| {
+                    matches!(
+                        entry,
+                        WindowEntry::Missing { label, .. } if *label == "Греческая"
+                    )
+                })
             })
             .expect("✗ Греческая");
         assert_eq!(
@@ -2969,7 +3391,10 @@ mod tests {
         assert_eq!(shell.press("3"), Outcome::Done);
         assert_eq!(shell.viewer_mode(), ViewerMode::Hex);
         let shown = shell.render_viewer();
-        assert!(shown.contains("00000000  70 6C 61 69 6E"), "hex текстового: {shown}");
+        assert!(
+            shown.contains("00000000  70 6C 61 69 6E"),
+            "hex текстового: {shown}"
+        );
         // `2` — строки по 64 знака без смещений; перевод строки показан пробелом.
         assert_eq!(shell.press("2"), Outcome::Done);
         assert_eq!(shell.viewer_mode(), ViewerMode::Binary);
@@ -2978,11 +3403,18 @@ mod tests {
             shown.contains("plain text line ") && !shown.contains("00000000"),
             "двоичный вид: {shown}"
         );
-        assert_eq!(shell.viewer_goto("0x8"), Outcome::Done, "смещение в пределах файла");
+        assert_eq!(
+            shell.viewer_goto("0x8"),
+            Outcome::Done,
+            "смещение в пределах файла"
+        );
         // `4` на тексте — отказ, режим на месте; неизвестное имя — отказ.
         assert_eq!(
             shell.press("4"),
-            Outcome::Error(format!("not-an-image: {}", dir.join("a-note.txt").display()))
+            Outcome::Error(format!(
+                "not-an-image: {}",
+                dir.join("a-note.txt").display()
+            ))
         );
         assert_eq!(shell.viewer_mode(), ViewerMode::Binary);
         assert_eq!(
@@ -2996,10 +3428,12 @@ mod tests {
             .iter()
             .find(|menu| menu.id == "view")
             .and_then(|menu| {
-                menu.entries.iter().position(|entry| matches!(
-                    entry,
-                    WindowEntry::Radio { label, .. } if *label == "Шестнадцатеричный"
-                ))
+                menu.entries.iter().position(|entry| {
+                    matches!(
+                        entry,
+                        WindowEntry::Radio { label, .. } if *label == "Шестнадцатеричный"
+                    )
+                })
             })
             .expect("пункт «Шестнадцатеричный»");
         assert_eq!(
@@ -3044,8 +3478,14 @@ mod tests {
         assert_eq!(shell.press("5"), Outcome::Done);
         assert_eq!(shell.viewer_mode(), ViewerMode::Html);
         let shown = shell.render_viewer();
-        assert!(shown.contains("Привет & мир"), "мнемоника развёрнута: {shown}");
-        assert!(!shown.contains("<h1>") && !shown.contains("<br>"), "теги сняты: {shown}");
+        assert!(
+            shown.contains("Привет & мир"),
+            "мнемоника развёрнута: {shown}"
+        );
+        assert!(
+            !shown.contains("<h1>") && !shown.contains("<br>"),
+            "теги сняты: {shown}"
+        );
         assert!(shown.contains("второй"), "строка после <br>: {shown}");
         assert_eq!(shell.viewer().map(|viewer| viewer.line_count()), Some(3));
         // Авто снова: теги на месте, `●` в «Нашем» на «Режим: авто».
@@ -3093,7 +3533,11 @@ mod tests {
         for _ in 0..tn_fs::TextEncoding::ALL.len() {
             assert_eq!(shell.press("ctrl-e"), Outcome::Done);
         }
-        assert_eq!(shell.viewer_chosen_encoding(), None, "по кругу — снова авто");
+        assert_eq!(
+            shell.viewer_chosen_encoding(),
+            None,
+            "по кругу — снова авто"
+        );
 
         // Копия как текст: файл как он есть, с переводом строки в конце.
         assert_eq!(shell.press("ctrl-c"), Outcome::Done);
@@ -3153,7 +3597,106 @@ mod tests {
             std::fs::read_to_string(&target).expect("не затёрто"),
             "two\n"
         );
-        assert_eq!(shell.viewer_save_as(Path::new("")), Outcome::Error("bad-path: empty".to_string()));
+        assert_eq!(
+            shell.viewer_save_as(Path::new("")),
+            Outcome::Error("bad-path: empty".to_string())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Выделение просмотра живёт в модели: `F6` включает каретку, `Shift` тянет
+    /// выделение, `Ctrl+C` кладёт в системный буфер именно его, `Ctrl+A` — весь текст.
+    #[test]
+    fn the_viewer_cursor_selects_text_and_copies_it_through_the_model() {
+        use tn_core::winmenu::WindowKind;
+        let dir = work_dir("viewer-selection");
+        std::fs::write(dir.join("a.txt"), "one two\nthree\n").expect("файл");
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default())
+            .expect("оболочка")
+            .with_clipboard(Box::new(tn_core::clipboard::MemoryClipboard::new()));
+        shell.settle_scans();
+        assert!(matches!(
+            shell.open_view_path(&dir.join("a.txt")),
+            Outcome::Done
+        ));
+        assert_eq!(shell.viewer_cursor(), None, "без F6 каретки нет");
+
+        assert_eq!(shell.press("f6"), Outcome::Done);
+        assert_eq!(shell.viewer_cursor(), Some((0, 0)));
+        assert_eq!(shell.press("shift-down"), Outcome::Done);
+        let selection = shell
+            .text_selection(WindowKind::Viewer)
+            .expect("выделение есть");
+        assert_eq!(selection.start, (0, 0));
+        assert_eq!(selection.end, (1, 0));
+        assert_eq!(selection.chars, 8);
+        assert_eq!(selection.lines, 2);
+        assert_eq!(selection.words, 2);
+
+        assert_eq!(shell.press("ctrl-c"), Outcome::Done);
+        assert_eq!(shell.last_clipboard(), Some("one two\n"));
+
+        // `Esc` старше закрытия: сначала снимает выделение, потом гасит каретку.
+        assert_eq!(shell.press("escape"), Outcome::Done);
+        assert_eq!(shell.text_selection(WindowKind::Viewer), None);
+        assert_eq!(shell.press("escape"), Outcome::Done);
+        assert_eq!(shell.viewer_cursor(), None);
+        assert!(shell.viewer().is_some(), "окно ещё открыто");
+
+        // `Ctrl+A` — весь текст, числа те же, что у правки.
+        assert_eq!(shell.press("ctrl-a"), Outcome::Done);
+        let all = shell
+            .text_selection(WindowKind::Viewer)
+            .expect("выделен весь текст");
+        assert_eq!(all.start, (0, 0));
+        assert_eq!(all.end, (1, 5));
+        assert_eq!(all.chars, 13);
+        assert_eq!(all.lines, 2);
+        assert_eq!(all.words, 3);
+        assert_eq!(shell.press("ctrl-c"), Outcome::Done);
+        assert_eq!(shell.last_clipboard(), Some("one two\nthree"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Каретка работает и в дампе: hex и «двоичный» — такие же строки окна,
+    /// и `Ctrl+C` копирует выделенный кусок дампа, а не весь файл.
+    #[test]
+    fn the_viewer_cursor_selects_hex_and_binary_rows_too() {
+        use tn_core::winmenu::WindowKind;
+        let dir = work_dir("viewer-dump-cursor");
+        let path = dir.join("dump.bin");
+        std::fs::write(&path, (0u8..=63).collect::<Vec<_>>()).expect("файл");
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default())
+            .expect("оболочка")
+            .with_clipboard(Box::new(tn_core::clipboard::MemoryClipboard::new()));
+        shell.settle_scans();
+        assert!(matches!(shell.open_view_path(&path), Outcome::Done));
+        assert_eq!(shell.viewer_set_mode("hex"), Outcome::Done);
+        assert_eq!(shell.press("f6"), Outcome::Done);
+        assert_eq!(shell.press("shift-down"), Outcome::Done);
+        let selection = shell
+            .text_selection(WindowKind::Viewer)
+            .expect("выделение в hex");
+        assert!(selection.chars > 0);
+        assert_eq!(shell.press("ctrl-c"), Outcome::Done);
+        assert!(
+            shell
+                .last_clipboard()
+                .is_some_and(|text| text.contains("00000000")),
+            "выделенная строка дампа: {:?}",
+            shell.last_clipboard()
+        );
+
+        // «Двоичный» — строки по 64 знака, каретка и выделение те же.
+        assert_eq!(shell.viewer_set_mode("binary"), Outcome::Done);
+        assert_eq!(shell.press("f6"), Outcome::Done);
+        assert_eq!(shell.press("shift-end"), Outcome::Done);
+        let selection = shell
+            .text_selection(WindowKind::Viewer)
+            .expect("выделение в двоичном");
+        assert_eq!(selection.lines, 1);
+        assert_eq!(selection.chars, 64);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3173,7 +3716,10 @@ mod tests {
             shell.open_view_path(&dir.join("a.txt")),
             Outcome::Done
         ));
-        assert!(!shell.window_menu_is_open(WindowKind::Viewer), "окно открылось — меню скрыто");
+        assert!(
+            !shell.window_menu_is_open(WindowKind::Viewer),
+            "окно открылось — меню скрыто"
+        );
         assert_eq!(
             shell.press("down"),
             Outcome::Done,
@@ -3184,7 +3730,11 @@ mod tests {
         assert_eq!(shell.window_menu_item(WindowKind::Viewer), None);
         // «Файл»: 0 — `✗ Открыть…`, 1 — «Сохранить как…», 2 — «Следующий файл».
         assert_eq!(shell.press("down"), Outcome::Done);
-        assert_eq!(shell.window_menu_item(WindowKind::Viewer), Some(1), "мимо `✗`");
+        assert_eq!(
+            shell.window_menu_item(WindowKind::Viewer),
+            Some(1),
+            "мимо `✗`"
+        );
         assert_eq!(shell.press("down"), Outcome::Done);
         assert_eq!(shell.window_menu_item(WindowKind::Viewer), Some(2));
         // `Enter` жмёт «Следующий файл» и сворачивает меню.
@@ -3198,16 +3748,37 @@ mod tests {
         assert_eq!(shell.press("f10"), Outcome::Done);
         assert_eq!(shell.press("right"), Outcome::Done);
         let lines = shell.window_menu_lines(WindowKind::Viewer);
-        assert!(lines.iter().any(|line| line.title.contains("Копировать как текст")
-            && line.key.as_deref() == Some("Ctrl+C")
-            && line.item.is_some()), "{lines:?}");
-        let missing = lines.iter().find(|line| line.title.contains("Выделить всё")).expect("`✗`");
-        assert!(missing.missing && missing.item.is_none(), "{missing:?}");
-        assert!(lines.iter().any(|line| line.title.is_empty() && line.key.is_none() && !line.missing),
-            "разделитель — пустая строка без клавиши");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.title.contains("Копировать как текст")
+                    && line.key.as_deref() == Some("Ctrl+C")
+                    && line.item.is_some()),
+            "{lines:?}"
+        );
+        // «Выделить всё» больше не `✗`: каретка и выделение просмотра работают.
+        let select_all = lines
+            .iter()
+            .find(|line| line.title.contains("Выделить всё"))
+            .expect("пункт меню");
+        assert!(
+            !select_all.missing
+                && select_all.key.as_deref() == Some("Ctrl+A")
+                && select_all.item.is_some(),
+            "{select_all:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.title.is_empty() && line.key.is_none() && !line.missing),
+            "разделитель — пустая строка без клавиши"
+        );
         assert_eq!(shell.press("left"), Outcome::Done);
         // Мышь: наведение ставит курсор на выбираемую строку, на `✗` — отказ.
-        assert_eq!(shell.window_menu_select(WindowKind::Viewer, 2), Outcome::Done);
+        assert_eq!(
+            shell.window_menu_select(WindowKind::Viewer, 2),
+            Outcome::Done
+        );
         assert!(shell.window_menu_lines(WindowKind::Viewer)[2].selected);
         assert_eq!(
             shell.window_menu_select(WindowKind::Viewer, 4),
@@ -3221,7 +3792,11 @@ mod tests {
             shell.press("enter"),
             Outcome::Error("menu-no-selection".to_string())
         );
-        assert_eq!(shell.press("f10"), Outcome::Done, "повторный `F10` сворачивает");
+        assert_eq!(
+            shell.press("f10"),
+            Outcome::Done,
+            "повторный `F10` сворачивает"
+        );
         assert!(!shell.window_menu_is_open(WindowKind::Viewer));
         assert_eq!(
             shell.window_menu_run(WindowKind::Viewer),
@@ -3259,8 +3834,7 @@ mod tests {
                 .iter()
                 .find(|menu| menu.id == section)
                 .and_then(|menu| {
-                    menu
-                        .entries
+                    menu.entries
                         .iter()
                         .position(|entry| label_of(entry) == Some(label))
                 })
@@ -3299,7 +3873,14 @@ mod tests {
         let before = shell.text_wrap;
         let marked = format!("{}Переносить строки", crate::windowmenu::TOGGLE_ON);
         let unmarked = format!("{}Переносить строки", crate::windowmenu::TOGGLE_OFF);
-        assert_eq!(shown(&shell), if before { marked.clone() } else { unmarked.clone() });
+        assert_eq!(
+            shown(&shell),
+            if before {
+                marked.clone()
+            } else {
+                unmarked.clone()
+            }
+        );
         assert_eq!(
             shell.window_menu_choose(WindowKind::Viewer, "view", toggle),
             Outcome::Done

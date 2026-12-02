@@ -302,7 +302,7 @@ fn properties_on_the_parent_row_describe_the_current_directory() {
 #[cfg(unix)]
 #[test]
 fn attributes_are_edited_in_the_properties_window() {
-    // Контракт изменился в заходе 88: «Атрибуты» открывают **то же** окно, что
+    // Контракт изменился в заходе 29: «Атрибуты» открывают **то же** окно, что
     // и «Свойства», — отдельного текстового диалога прав больше нет (`UI.md` §6).
     // Проверяем главное: галочка в этом окне доходит до файла.
     use std::os::unix::fs::PermissionsExt as _;

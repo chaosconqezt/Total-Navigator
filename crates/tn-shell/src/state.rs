@@ -61,6 +61,16 @@ impl Shell {
             "viewer": self.viewer_state_json(),
             "editor": self.editor_state_json(),
             "search": self.search_state_json(),
+            // Пределы чтения и проверки — числами: на вопрос «почему не открылось/не
+            // проверилось» агент отвечает данными, а не догадкой (`FM-46`). Текст —
+            // одно число на показ и правку (`tn_fs::TEXT_LIMIT`).
+            "limits": json!({
+                "text": VIEW_LIMIT,
+                "check": CHECK_LIMIT,
+                "check_now": CHECK_NOW_LIMIT,
+                "search": tn_fs::search::LIMIT,
+                "search_content": tn_fs::search::CONTENT_LIMIT,
+            }),
             "keys_config": self.keys_path.display().to_string(),
             "keys_note": self.keys_note,
             "layout": {
@@ -346,6 +356,12 @@ impl Shell {
                 "builtin": viewer.builtin().map(|sheet| sheet.id()),
                 "lines": viewer.line_count(),
                 "scroll": viewer.scroll(),
+                // Каретка (`F6`) и выделение — из модели, одним форматом с правкой:
+                // `{start, end, chars, lines, words}` или `null`.
+                "cursor": viewer.cursor().map(|(row, col)| json!({"row": row, "col": col})),
+                "selection": self
+                    .text_selection(tn_core::winmenu::WindowKind::Viewer)
+                    .map(selection_json),
                 "bytes": viewer.bytes(),
                 "binary": viewer.binary(),
                 "truncated": viewer.truncated(),
@@ -425,33 +441,29 @@ impl Shell {
                     "col": col,
                     "dirty": editor.is_dirty(),
                     "encoding": editor.encoding().label(),
+                    // `true` — кодировку выбрал определитель, а не человек: одно поле
+                    // с `state.viewer.encoding_auto`, чтобы агент не гадал по метке.
+                    "encoding_auto": editor.encoding_auto(),
                     "line_ending": editor.line_ending().label(),
                     "truncated": editor.truncated(),
                     "check": check,
                     "external_change": editor.external_change,
                     "read_only": editor.readonly,
-                    // Выделение: две точки и число знаков. `null` — не выделено
-                    // ничего; именно по нему `Ctrl+C` отвечает `nothing-selected`.
-                    "selection": match editor.buffer().selection() {
-                        Some(((start_row, start_col), (end_row, end_col))) => json!({
-                            "start": [start_row, start_col],
-                            "end": [end_row, end_col],
-                            "chars": editor.buffer().selected_chars(),
-                            // Строк и слов — рядом: в блокноте это то же место
-                            // футера, и человек ждёт все три числа сразу.
-                            "lines": end_row - start_row + 1,
-                            "words": editor
-                                .buffer()
-                                .selected_text()
-                                .map(|text| text.split_whitespace().count())
-                                .unwrap_or(0),
-                        }),
-                        None => Value::Null,
-                    },
+                    // Выделение: две точки и числа знаков, строк и слов — тот же
+                    // формат, что у просмотра. `null` — не выделено ничего; именно
+                    // по нему `Ctrl+C` отвечает `nothing-selected`.
+                    "selection": self
+                        .text_selection(tn_core::winmenu::WindowKind::Editor)
+                        .map(selection_json),
                     "colors": colors,
                     "zoom": self.text_zoom,
                     "wrap": self.text_wrap,
                     "query": editor.query(),
+                    // Поиск правки: совпадения — вхождения (`F4-13`), как у замены.
+                    // `0` и `null` — «искали, не нашлось» или «не искали».
+                    "matches": editor.matches(),
+                    "current": editor.current_match(),
+                    "hit": editor.hit(),
                 })
             }
             None => Value::Null,
@@ -531,6 +543,17 @@ fn pane_json(
 }
 
 /// Запрошенный путь: строкой или `null` — один вид в двух блоках.
+/// Выделение окна текста для `state`: один формат у просмотра и правки.
+fn selection_json(selection: tn_core::textwin::TextSelection) -> Value {
+    json!({
+        "start": [selection.start.0, selection.start.1],
+        "end": [selection.end.0, selection.end.1],
+        "chars": selection.chars,
+        "lines": selection.lines,
+        "words": selection.words,
+    })
+}
+
 fn requested_path_json(requested: &Option<std::path::PathBuf>) -> Value {
     match requested {
         Some(path) => Value::String(path.display().to_string()),

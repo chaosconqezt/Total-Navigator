@@ -452,6 +452,88 @@ fn f4_opens_the_editor_and_f2_writes_the_file_back() {
     );
 }
 
+/// `editor encoding auto` и счёт поиска — двери протокола: `auto` возвращает определитель
+/// (`state.editor.encoding_auto`), а `edit search` говорит «сколько» через `state`, отвечая `ok`
+/// как раньше; совпадения — вхождения, как у замены (`F4-12`, `F4-13`).
+#[test]
+fn editor_encoding_auto_and_search_counts_are_visible_in_state() {
+    let dir = fixture();
+    let cp = dir.join("cp-edit.txt");
+    // cp1251 без BOM: выбор страницы руками и возврат к определителю.
+    std::fs::write(&cp, [0xE9, 0xE8, b'\n']).unwrap();
+    let open_cp = format!("edit open {}", cp.display());
+    let answers = run(
+        &[
+            open_cp.as_str(),
+            "state",
+            "editor encoding Windows-1251",
+            "state",
+            "editor encoding auto",
+            "state",
+            "editor encoding nonsense",
+            "quit",
+        ],
+        &dir,
+    );
+    assert_eq!(answers[0], "ok", "{}", answers[0]);
+    assert!(
+        answers[1].contains("\"encoding_auto\":true"),
+        "свежий файл — авто: {}",
+        answers[1]
+    );
+    assert_eq!(answers[2], "ok", "{}", answers[2]);
+    assert!(
+        answers[3].contains("\"encoding\":\"Windows-1251\"")
+            && answers[3].contains("\"encoding_auto\":false"),
+        "{}",
+        answers[3]
+    );
+    assert_eq!(answers[4], "ok", "`auto` принимается: {}", answers[4]);
+    assert!(
+        answers[5].contains("\"encoding_auto\":true"),
+        "{}",
+        answers[5]
+    );
+    assert_eq!(answers[6], "error: unknown-encoding: nonsense", "{}", answers[6]);
+
+    // Поиск: число живёт в состоянии, ответ — как был (`ok` / `error: no-match`).
+    let text = dir.join("count.txt");
+    std::fs::write(&text, b"foo foo\nbar\nfoo\n").unwrap();
+    let open_text = format!("edit open {}", text.display());
+    let answers = run(
+        &[
+            open_text.as_str(),
+            "edit search foo",
+            "state",
+            "edit next",
+            "state",
+            "edit search zzz",
+            "state",
+            "quit",
+        ],
+        &dir,
+    );
+    assert_eq!(answers[0], "ok", "{}", answers[0]);
+    assert_eq!(answers[1], "ok", "ответ тот же: {}", answers[1]);
+    assert!(
+        answers[2].contains("\"matches\":3") && answers[2].contains("\"current\":1"),
+        "три вхождения и первое текущее: {}",
+        answers[2]
+    );
+    assert_eq!(answers[3], "ok", "{}", answers[3]);
+    assert!(
+        answers[4].contains("\"current\":2"),
+        "шаг обновил текущее: {}",
+        answers[4]
+    );
+    assert_eq!(answers[5], "error: no-match", "{}", answers[5]);
+    assert!(
+        answers[6].contains("\"matches\":0") && answers[6].contains("\"current\":null"),
+        "промах не оставляет прошлого числа: {}",
+        answers[6]
+    );
+}
+
 #[test]
 fn the_editor_scrolls_the_window_without_moving_the_caret() {
     // Колесо в `F4` — та же дверь, что у окна: окно едет, каретка стоит.
@@ -1038,6 +1120,11 @@ fn name_mask_and_confirm_dialogs_do_their_job() {
     let answers = run(&script, &dir);
     assert!(answers[1].contains("question: Удалить"), "{}", answers[1]);
     assert!(answers[2].contains("prompt: Отправить в корзину"), "{}", answers[2]);
+    assert!(
+        answers[2].contains("a10.txt"),
+        "в вопросе есть имя удаляемого: {}",
+        answers[2]
+    );
     assert_eq!(answers[3], "ok");
     assert!(!dir.join("a10.txt").exists(), "после «Да» файл удалён");
 }
@@ -1570,6 +1657,39 @@ fn the_frame_holds_its_width_and_keeps_the_buttons_on_the_last_body_line() {
             "значения начинаются с разных столбцов: {columns:?}\n{frame}"
         );
     }
+}
+
+#[test]
+fn the_frame_cuts_a_long_dialog_to_the_window_and_keeps_the_buttons_last() {
+    // Свойства файла выше окна: раньше тело росло без предела, и полоса кнопок
+    // оказывалась за нижней границей — «кнопки последние» держалось только на
+    // коротких вопросах. Тело режется по высоте окна, выброшенное видно как `…`.
+    let dir = fixture();
+    let answers = run(
+        &["cursor 6", "key alt-enter", "frame 80", "quit"],
+        &dir,
+    );
+    let frame = &answers[2];
+    let lines: Vec<&str> = frame.lines().collect();
+    // 12 строк тела плюс рамка: `┌`, шапка, `├`, тело, `├`, статус, `└`.
+    assert!(
+        lines.len() <= 12 + 6,
+        "тело не длиннее окна, а строк {}:\n{frame}",
+        lines.len()
+    );
+    let bottom = lines
+        .iter()
+        .position(|line| line.starts_with('└'))
+        .expect("нижняя граница");
+    let buttons = lines[bottom - 3];
+    assert!(
+        buttons.contains("Отмена"),
+        "полоса кнопок осталась последней строкой тела: {buttons:?}\n{frame}"
+    );
+    assert!(
+        lines.iter().any(|line| line.starts_with("│ …")),
+        "выброшенные строки видны многоточием:\n{frame}"
+    );
 }
 
 #[test]

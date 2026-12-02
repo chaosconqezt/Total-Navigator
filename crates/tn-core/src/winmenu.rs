@@ -20,9 +20,15 @@ pub enum WindowEntry {
         chord: &'static str,
     },
     /// Работает, но без клавиши: дверь протокола (`id`, например `md bold`).
-    Action { label: &'static str, id: &'static str },
+    Action {
+        label: &'static str,
+        id: &'static str,
+    },
     /// Подпись собирается из состояния: `Кодировка: Windows-1251`.
-    State { title: &'static str, id: &'static str },
+    State {
+        title: &'static str,
+        id: &'static str,
+    },
     /// Пункт есть в блокнотах и в TC, а у нас пока ничего не делает: `✗`. Клавиша — та же
     /// запись, что у `Key` (`ctrl-p`), показывается через `chord_label`; цифра или номер
     /// кодовой страницы Lister (`3`, `(1251)`) проходят как есть.
@@ -448,7 +454,7 @@ pub const VIEWER_MENUS: &[WindowMenu] = &[
                 label: "Копировать как текст",
                 chord: "ctrl-c",
             },
-            WindowEntry::Missing {
+            WindowEntry::Key {
                 label: "Выделить всё",
                 chord: "ctrl-a",
             },
@@ -535,9 +541,10 @@ pub const VIEWER_MENUS: &[WindowMenu] = &[
                 chord: "alt-z",
                 id: "wrap",
             },
-            WindowEntry::Missing {
+            WindowEntry::Toggle {
                 label: "Показывать текстовый курсор",
                 chord: "f6",
+                id: "cursor",
             },
             WindowEntry::Separator,
             WindowEntry::Missing {
@@ -1014,7 +1021,10 @@ mod tests {
         // появится работающий пункт, он перестанет быть планом — его место в
         // соседнем разделе, и тест об этом скажет.
         let features = viewer_menu("features");
-        assert!(features.entries.len() >= 4, "список фич подозрительно короток");
+        assert!(
+            features.entries.len() >= 4,
+            "список фич подозрительно короток"
+        );
         for entry in features.entries {
             assert!(
                 matches!(entry, WindowEntry::Missing { .. }),
@@ -1027,9 +1037,25 @@ mod tests {
     fn the_viewer_menu_is_the_lister_map_then_ours() {
         // Разделы — как на скриншотах Lister (без «Плагинов»), затем «Наше», планы и справка.
         let ids: Vec<&str> = VIEWER_MENUS.iter().map(|menu| menu.id).collect();
-        assert_eq!(ids, ["file", "edit", "view", "encoding", "own", "features", "help"]);
+        assert_eq!(
+            ids,
+            [
+                "file", "edit", "view", "encoding", "own", "features", "help"
+            ]
+        );
         let titles: Vec<&str> = VIEWER_MENUS.iter().map(|menu| menu.title).collect();
-        assert_eq!(titles, ["Файл", "Правка", "Вид", "Кодировка", "Наше", "Фичи", "Справка"]);
+        assert_eq!(
+            titles,
+            [
+                "Файл",
+                "Правка",
+                "Вид",
+                "Кодировка",
+                "Наше",
+                "Фичи",
+                "Справка"
+            ]
+        );
     }
 
     #[test]
@@ -1041,7 +1067,9 @@ mod tests {
             let entry = menu
                 .entries
                 .iter()
-                .find(|entry| matches!(entry, WindowEntry::Key { label: text, .. } if *text == label))
+                .find(
+                    |entry| matches!(entry, WindowEntry::Key { label: text, .. } if *text == label),
+                )
                 .unwrap_or_else(|| panic!("в «{}» нет пункта «{label}»", menu.title));
             match entry {
                 WindowEntry::Key { chord, .. } => chord,
@@ -1063,8 +1091,6 @@ mod tests {
         for (section, label) in [
             ("file", "Открыть…"),
             ("file", "Печать…"),
-            ("edit", "Выделить всё"),
-            ("view", "Показывать текстовый курсор"),
             ("view", "Шрифт (кодировка) пользователя"),
             ("encoding", "Греческая"),
             ("encoding", "MacOS"),
@@ -1147,7 +1173,10 @@ mod tests {
             for menu in menus(kind) {
                 for entry in menu.entries {
                     if let WindowEntry::Toggle { id, chord, .. } = entry {
-                        assert!(["wrap", "follow", "ansi", "raw"].contains(id), "неизвестное состояние {id}");
+                        assert!(
+                            ["wrap", "follow", "ansi", "raw", "cursor"].contains(id),
+                            "неизвестное состояние {id}"
+                        );
                         assert!(!chord.is_empty(), "переключатель {id} без клавиши");
                     }
                 }
@@ -1158,10 +1187,16 @@ mod tests {
     #[test]
     fn both_windows_offer_their_own_modes_and_encoding() {
         let editor: Vec<&str> = EDITOR_MENUS.iter().map(|menu| menu.id).collect();
-        assert!(editor.contains(&"markdown"), "у правки есть раздел Markdown");
+        assert!(
+            editor.contains(&"markdown"),
+            "у правки есть раздел Markdown"
+        );
         assert!(editor.contains(&"encoding"), "у правки есть кодировка");
         let viewer: Vec<&str> = VIEWER_MENUS.iter().map(|menu| menu.id).collect();
-        assert!(viewer.contains(&"own"), "у просмотра есть «Наше» — переход и зум");
+        assert!(
+            viewer.contains(&"own"),
+            "у просмотра есть «Наше» — переход и зум"
+        );
         // Ни один пункт меню правки не встречается в меню просмотра дважды:
         // окна живут отдельно (это же проверяют тесты `tn-shell`).
         assert_ne!(EDITOR_MENUS.as_ptr(), VIEWER_MENUS.as_ptr());

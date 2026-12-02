@@ -35,6 +35,15 @@ pub struct Editor {
     /// Байты файла как они лежали на диске: по ним кодировка меняется без
     /// повторного чтения. После первой правки освобождаются: буфер уже свой.
     bytes: Vec<u8>,
+    /// Кодировка, которую выбрал человек: `None` — автоопределение при каждом чтении,
+    /// как у просмотра (`Shell::viewer_encoding`). Держится отдельно от `window.encoding()`:
+    /// там всегда лежит то, чем файл декодирован сейчас.
+    encoding_choice: Option<tn_fs::TextEncoding>,
+    /// Совпадения последнего поиска — вхождения `(строка, колонка)` с нуля, тот же смысл,
+    /// что у замены и у `Buffer::find_matches`. Просмотр листает их же (`textwin`).
+    matches: Vec<(usize, usize)>,
+    /// Где мы внутри `matches`: `None` — поиска не было или он не нашёл ничего.
+    current: Option<usize>,
     /// Режим «только чтение»: `F2` и смена концов строк отказывают.
     pub(super) readonly: bool,
     /// Метка, которую человек сознательно принял кнопкой «Игнорировать»:
@@ -57,6 +66,33 @@ impl Editor {
 
     pub fn encoding(&self) -> tn_fs::TextEncoding {
         self.window.encoding()
+    }
+
+    /// Кодировка, выбранная человеком: `None` — «определять автоматически».
+    pub fn encoding_choice(&self) -> Option<tn_fs::TextEncoding> {
+        self.encoding_choice
+    }
+
+    /// Кодировку выбирает автоопределитель, а не человек — как `state.viewer.encoding_auto`.
+    pub fn encoding_auto(&self) -> bool {
+        self.encoding_choice.is_none()
+    }
+
+    /// Сколько совпадений нашёл последний поиск (вхождения, а не строки).
+    pub fn matches(&self) -> usize {
+        self.matches.len()
+    }
+
+    /// Текущее совпадение с единицы — как `Viewer::current_match`.
+    pub fn current_match(&self) -> Option<usize> {
+        self.current.map(|index| index + 1)
+    }
+
+    /// Строка текущего совпадения с единицы — как `Viewer::hit`.
+    pub fn hit(&self) -> Option<usize> {
+        self.current
+            .and_then(|index| self.matches.get(index).copied())
+            .map(|(row, _)| row + 1)
     }
 
     pub fn line_ending(&self) -> tn_fs::LineEnding {
@@ -136,39 +172,66 @@ impl Editor {
     /// переезжает — иначе человек искал бы глазами то, что уже найдено.
     pub fn search(&mut self, query: &str, visible: usize) -> usize {
         self.window.set_query(query);
-        let matches = self.buffer.find_matches(self.window.query());
-        if let Some((row, col)) = matches.first().copied() {
-            self.buffer.set_cursor(row, col);
-            self.follow_cursor(visible);
+        self.matches = self.buffer.find_matches(self.window.query());
+        match self.matches.first().copied() {
+            Some((row, col)) => {
+                self.current = Some(0);
+                self.buffer.set_cursor(row, col);
+                self.follow_cursor(visible);
+            }
+            None => self.current = None,
         }
-        matches.len()
+        self.matches.len()
     }
 
     /// Следующее (`F3`, `delta = 1`) или предыдущее (`Shift+F3`) совпадение.
     /// `(строка, колонка, всего)` — с нуля, как в `cursor()`. Ход по кругу, как в просмотре:
     /// с последнего совпадения `n` возвращает к первому, а не упирается в конец.
     pub fn step_match(&mut self, delta: isize, visible: usize) -> Option<(usize, usize, usize)> {
-        let matches = self.buffer.find_matches(self.window.query());
-        if matches.is_empty() {
+        // Источник истины — буфер: между поиском и `F3` текст мог измениться, а список
+        // совпадений обязан говорить о том, что видно сейчас. Модель его запоминает, чтобы
+        // `state`, подсказка и окно считали по одному числу.
+        self.matches = self.buffer.find_matches(self.window.query());
+        if self.matches.is_empty() {
+            self.current = None;
             return None;
         }
-        let total = matches.len();
+        let total = self.matches.len();
         let cursor = self.buffer.cursor();
         let index = if delta >= 0 {
-            matches
+            self.matches
                 .iter()
                 .position(|(row, col)| (*row, *col) > cursor)
                 .unwrap_or(0)
         } else {
-            matches
+            self.matches
                 .iter()
                 .rposition(|(row, col)| (*row, *col) < cursor)
                 .unwrap_or(total - 1)
         };
-        let (row, col) = matches[index];
+        let (row, col) = self.matches[index];
+        self.current = Some(index);
         self.buffer.set_cursor(row, col);
         self.follow_cursor(visible);
         Some((row, col, total))
+    }
+
+    /// Список совпадений по запросу окна и текущее — ближайшее к каретке.
+    /// Так поиск переживает то, что текст пересобрали (смена кодировки, `F5`):
+    /// «найдено 3/7» не пропадает из подсказки, а указывает на то, что под кареткой.
+    fn refresh_matches(&mut self) {
+        self.matches = self.buffer.find_matches(self.window.query());
+        let cursor = self.buffer.cursor();
+        self.current = if self.matches.is_empty() {
+            None
+        } else {
+            Some(
+                self.matches
+                    .iter()
+                    .position(|position| *position >= cursor)
+                    .unwrap_or(self.matches.len() - 1),
+            )
+        };
     }
 
     /// Каретка всегда в поле зрения: окно подтягивается к ней, а не наоборот.
@@ -318,6 +381,11 @@ impl Shell {
                     external_change: false,
                     content_hash: tn_fs::content_hash(&file.bytes),
                     bytes: file.bytes,
+                    // Открытие — всегда автоопределение: страница, выбранная для
+                    // прошлого файла, к этому отношения не имеет.
+                    encoding_choice: None,
+                    matches: Vec::new(),
+                    current: None,
                     // Атрибут «только чтение» (бит файла на Windows, `mode & 0o222 == 0` на Unix)
                     // открывает файл в режиме «только чтение»: запись идёт через временное имя и
                     // иначе обошла бы атрибут молча (аудит 011, A3). Снять режим — явное решение
@@ -598,6 +666,31 @@ impl Shell {
         Outcome::Done
     }
 
+    /// Мышь нажата в тексте: каретка в точку, новый якорь там же. Пока тянут —
+    /// `editor_pointer_drag` двигает каретку, якорь стоит; отпустили — выделение готово.
+    pub fn editor_pointer_down(&mut self, row: usize, col: usize) -> Outcome {
+        let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Editor);
+        let Some(editor) = self.editor.as_mut() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        editor.buffer.set_cursor(row, col);
+        editor.buffer.clear_selection();
+        editor.buffer.start_selection();
+        editor.follow_cursor(visible);
+        Outcome::Done
+    }
+
+    /// Мышь тянут по тексту: каретка едет за ней, якорь не сдвигается.
+    pub fn editor_pointer_drag(&mut self, row: usize, col: usize) -> Outcome {
+        let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Editor);
+        let Some(editor) = self.editor.as_mut() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        editor.buffer.set_cursor(row, col);
+        editor.follow_cursor(visible);
+        Outcome::Done
+    }
+
     /// `F2`: записать файл той же кодировкой и теми же концами строк. Если файл изменили
     /// снаружи, запись не проходит: молча затереть чужую правку хуже, чем сказать о ней
     /// (`FS-SAFETY.md` §2).
@@ -858,8 +951,10 @@ impl Shell {
     /// Смена кодировки открытого файла — только на чистом буфере: после правки текст уже не те
     /// байты на диске, и «перекодировать» его значило бы выдумать содержимое. Байты берём из
     /// кэша чтения, а если он освобождён — перечитываем файл, но лишь пока он не изменён снаружи.
+    /// `auto` — такой же выбор, как кодовая страница: человек отменяет свою страницу и возвращает
+    /// автоопределитель (`view encoding auto`), а не ставит `UTF-8` руками.
     pub fn editor_set_encoding(&mut self, label: &str) -> Outcome {
-        let Some(target) = tn_fs::TextEncoding::from_label(label) else {
+        let Some(choice) = super::viewer::parse_encoding_choice(label) else {
             return Outcome::Error(format!("unknown-encoding: {label}"));
         };
         let Some(editor) = self.editor.as_ref() else {
@@ -868,7 +963,7 @@ impl Shell {
         if editor.window.truncated() {
             return Outcome::Error("truncated-file".to_string());
         }
-        if editor.window.encoding() == target {
+        if editor.encoding_choice == choice {
             return Outcome::Done;
         }
         if editor.is_dirty() {
@@ -885,34 +980,50 @@ impl Shell {
         } else {
             editor.bytes.clone()
         };
+        // Авто — это «спросить определитель», а не «оставить прежнюю страницу».
+        let target = choice.unwrap_or_else(|| tn_fs::detect_encoding(&bytes));
         let text = tn_fs::decode_file_bytes(&bytes, target);
+        let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Editor);
         if let Some(editor) = self.editor.as_mut() {
+            let cursor = editor.buffer.cursor();
             editor.buffer = tn_core::edit::Buffer::from_text(&text);
-            // Новая кодировка — тот же файл с кареткой в начале: окно тоже
-            // возвращаем к началу, иначе строка курсора осталась бы за экраном.
-            editor.window.set_scroll(0);
+            // Тот же файл в другой кодировке — каретка стоит там же, где стояла: смена
+            // кодировки не должна выбрасывать человека в начало файла (`Ctrl+E` в Lister).
+            editor.buffer.set_cursor(cursor.0, cursor.1);
             editor.window.set_encoding(target);
+            editor.encoding_choice = choice;
+            // Список совпадений считается по новому тексту: буфер заменён целиком,
+            // а «найдено 3/7» в подсказке остаётся правдой.
+            editor.refresh_matches();
             editor.bytes = bytes;
             editor.external_change = false;
+            editor.follow_cursor(visible);
         }
         self.refresh_editor_check();
         self.refresh_editor_colors();
         Outcome::Done
     }
 
-    /// Следующая кодировка по списку: компактная замена выпадающему списку
-    /// первой версии, где окно не рисует собственный дропдаун.
+    /// Следующая кодировка по кругу: компактная замена выпадающему списку первой версии,
+    /// где окно не рисует собственный дропдаун. После последней страницы — **авто**, как
+    /// у просмотра: `Ctrl+E` по кругу возвращает определитель, а не `UTF-8`.
     pub fn editor_cycle_encoding(&mut self) -> Outcome {
-        let Some(current) = self.editor.as_ref().map(|editor| editor.encoding()) else {
+        let Some(editor) = self.editor.as_ref() else {
             return Outcome::Error("no-editor".to_string());
         };
         let all = tn_fs::TextEncoding::ALL;
-        let index = all
-            .iter()
-            .position(|encoding| *encoding == current)
-            .unwrap_or(0);
-        let next = all[(index + 1) % all.len()];
-        self.editor_set_encoding(next.label())
+        // Точка отсчёта — выбор человека, а если его нет, то метка в шапке: смена
+        // кодировки без видимой смены («авто» → тот же `UTF-8`) выглядела бы поломкой.
+        let index = match editor.encoding_choice {
+            Some(current) => all.iter().position(|encoding| *encoding == current),
+            None => all
+                .iter()
+                .position(|encoding| *encoding == editor.encoding()),
+        };
+        match index.and_then(|index| all.get(index + 1)).copied() {
+            Some(encoding) => self.editor_set_encoding(encoding.label()),
+            None => self.editor_set_encoding("auto"),
+        }
     }
 
     /// Смена концов строк: файл переписывается только при `F2`, но буфер уже
@@ -987,8 +1098,11 @@ impl Shell {
         let cursor = editor.cursor();
         let readonly = editor.readonly;
         let query = editor.window.query().to_string();
+        let choice = editor.encoding_choice;
         let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Editor);
-        match tn_fs::read_text_file(&path, EDIT_LIMIT) {
+        // Выбранная человеком страница держится и после `F5`: перечитывание — не повод
+        // вернуться к автоопределению (у просмотра то же правило).
+        match tn_fs::read_text_file_as(&path, EDIT_LIMIT, choice) {
             Ok(file) => {
                 let mut window =
                     TextWindow::new(path, file.encoding, file.line_ending, file.truncated);
@@ -1004,6 +1118,9 @@ impl Shell {
                     external_change: false,
                     content_hash: tn_fs::content_hash(&file.bytes),
                     bytes: file.bytes,
+                    encoding_choice: choice,
+                    matches: Vec::new(),
+                    current: None,
                     readonly,
                     ignored_stamp: None,
                     last_check: Instant::now(),
@@ -1011,6 +1128,9 @@ impl Shell {
                 });
                 if let Some(editor) = self.editor.as_mut() {
                     editor.buffer.set_cursor(cursor.0, cursor.1);
+                    // «3/7» — часть состояния поиска, а не файла: список совпадений
+                    // пересобирается по тому же запросу, текущее — ближайшее к каретке.
+                    editor.refresh_matches();
                     editor.follow_cursor(visible);
                 }
                 self.refresh_editor_check();
@@ -1376,6 +1496,9 @@ impl Shell {
             "ctrl-e" => Some(EditorPress::Return(self.editor_cycle_encoding())),
             "ctrl-shift-e" => Some(EditorPress::Return(self.editor_toggle_line_ending())),
             "ctrl-r" => Some(EditorPress::Return(self.editor_toggle_read_only())),
+            // Каретка правки есть всегда: `F6` (каретка просмотра) не должна
+            // проваливаться в окно под правкой, когда открыты оба.
+            "f6" => Some(EditorPress::Return(Outcome::Done)),
             "f5" => Some(EditorPress::Return(self.editor_reload())),
             // `F10` — меню этого окна (свернуть/раскрыть); стрелки и `Enter` — слою меню.
             "f10" => Some(EditorPress::Return(
@@ -1494,11 +1617,21 @@ impl Shell {
             })
             .collect();
         let check = editor.check_label();
-        let footer = if check.is_empty() {
-            format!("-- курсор {row}:{col} · F2 записать · Esc закрыть")
-        } else {
-            format!("-- курсор {row}:{col} · {check} · F2 записать · Esc закрыть")
+        // Подсказка называет счёт поиска так же, как шапка просмотра: «найдено 3/7» —
+        // вхождения, и «строка 2 из 9» — где сейчас каретка.
+        let mut footer = match editor.hit() {
+            Some(hit) => format!(
+                "-- найдено {}/{} · строка {hit} из {}",
+                editor.current_match().unwrap_or(0),
+                editor.matches(),
+                editor.buffer().line_count()
+            ),
+            None => format!("-- курсор {row}:{col}"),
         };
+        if !check.is_empty() {
+            footer.push_str(&format!(" · {check}"));
+        }
+        footer.push_str(" · F2 записать · Esc закрыть");
         self.render_screen(TextScreen {
             title: self.editor_title(),
             kind: tn_core::winmenu::WindowKind::Editor,
@@ -1512,6 +1645,137 @@ impl Shell {
 mod tests {
     use super::*;
     use crate::tests::{shell_with_editor, work_dir};
+
+    /// `auto` — такое же решение, как кодовая страница: правка возвращает определитель и
+    /// говорит об этом `state.editor.encoding_auto`, а `Ctrl+E` по кругу заканчивается авто,
+    /// как в просмотре (`F4-12`).
+    #[test]
+    fn encoding_auto_returns_the_detector_and_the_cycle_ends_with_auto() {
+        // cp1251 без BOM: «йи» в автоопределителе читается как cp1251, но проверять
+        // будем не догадку, а выбор человека.
+        let (mut shell, _path) = shell_with_editor("encoding-auto", &[0xE9, 0xE8, b'\n']);
+        assert!(
+            shell.editor().expect("правка").encoding_auto(),
+            "открытие — авто"
+        );
+
+        assert_eq!(
+            shell.editor_set_encoding("Windows-1251"),
+            Outcome::Done,
+            "страница выбирается руками"
+        );
+        let editor = shell.editor().expect("правка");
+        assert_eq!(editor.encoding().label(), "Windows-1251");
+        assert!(!editor.encoding_auto(), "выбор человека виден в `state`");
+        assert!(
+            shell.state_json().contains("\"encoding_auto\":false"),
+            "{}",
+            shell.state_json()
+        );
+
+        assert_eq!(
+            shell.editor_set_encoding("auto"),
+            Outcome::Done,
+            "`auto` принимается, а не `unknown-encoding`"
+        );
+        let editor = shell.editor().expect("правка");
+        assert!(editor.encoding_auto());
+        assert!(
+            shell.state_json().contains("\"encoding_auto\":true"),
+            "{}",
+            shell.state_json()
+        );
+        assert_eq!(
+            shell.editor_set_encoding("nonsense"),
+            Outcome::Error("unknown-encoding: nonsense".to_string()),
+            "неизвестное имя — честный отказ"
+        );
+
+        // Полный круг `Ctrl+E`: от авто через все страницы — и снова авто.
+        let last = *tn_fs::TextEncoding::ALL.last().expect("список не пуст");
+        assert_eq!(shell.editor_set_encoding(last.label()), Outcome::Done);
+        assert_eq!(
+            shell.editor_cycle_encoding(),
+            Outcome::Done,
+            "после последней страницы — авто"
+        );
+        assert!(shell.editor().expect("правка").encoding_auto());
+    }
+
+    /// Смена кодировки — тот же файл: каретка стоит там же, запрос поиска на месте, окно
+    /// подтянуто к каретке, а не к началу файла (`F4-12`, пункт 4).
+    #[test]
+    fn changing_the_encoding_keeps_the_caret_and_the_query() {
+        let (mut shell, _path) = shell_with_editor("encoding-caret", b"one\ntwo\nthree\nfour\n");
+        assert_eq!(shell.editor_goto_line(3), Outcome::Done);
+        assert_eq!(shell.editor_search("o"), Outcome::Done);
+        let before = shell.editor().expect("правка").cursor();
+        assert_eq!(shell.editor_set_encoding("Windows-1251"), Outcome::Done);
+        let editor = shell.editor().expect("правка");
+        assert_eq!(editor.cursor(), before, "каретка не уехала в начало");
+        assert_eq!(editor.query(), "o", "запрос поиска на месте");
+        assert!(
+            editor.matches() > 0,
+            "счёт совпадений переживает смену страницы"
+        );
+        assert!(editor.current_match().is_some(), "и текущее осталось");
+        assert_eq!(editor.encoding().label(), "Windows-1251");
+    }
+
+    /// Поиск правки говорит «сколько»: вхождения, а не строки, и текущее из них. То же
+    /// число видно в подсказке окна и в `state.editor` (`F4-13`).
+    #[test]
+    fn search_counts_occurrences_and_names_the_current_one() {
+        let (mut shell, _path) = shell_with_editor("editor-search-count", b"foo foo\nbar\nfoo\n");
+        assert_eq!(shell.editor_search("foo"), Outcome::Done);
+        let editor = shell.editor().expect("правка");
+        assert_eq!(editor.matches(), 3, "три вхождения, а не две строки");
+        assert_eq!(editor.current_match(), Some(1));
+        assert_eq!(editor.hit(), Some(1));
+        assert_eq!(editor.cursor(), (0, 0), "каретка на первом совпадении");
+
+        let screen = shell.render_editor();
+        assert!(
+            screen.contains("-- найдено 1/3 · строка 1 из 4"),
+            "{screen}"
+        );
+
+        assert_eq!(shell.editor_next_match(1), Outcome::Done);
+        let editor = shell.editor().expect("правка");
+        assert_eq!(
+            editor.cursor(),
+            (0, 4),
+            "второе вхождение — в той же строке"
+        );
+        assert_eq!(editor.current_match(), Some(2));
+        assert_eq!(shell.editor_next_match(1), Outcome::Done);
+        assert_eq!(
+            shell.editor().expect("правка").hit(),
+            Some(3),
+            "третье вхождение — в третьей строке"
+        );
+        assert_eq!(shell.editor_next_match(1), Outcome::Done);
+        assert_eq!(
+            shell.editor().expect("правка").current_match(),
+            Some(1),
+            "с последнего — по кругу к первому"
+        );
+
+        let state: serde_json::Value =
+            serde_json::from_str(&shell.state_json()).expect("state — JSON");
+        assert_eq!(state["editor"]["matches"], 3);
+        assert_eq!(state["editor"]["current"], 1);
+
+        // Поиск без совпадений: `0` и `null`, а не прошлое число.
+        assert_eq!(
+            shell.editor_search("нет-такого"),
+            Outcome::Error("no-match".to_string())
+        );
+        let state: serde_json::Value =
+            serde_json::from_str(&shell.state_json()).expect("state — JSON");
+        assert_eq!(state["editor"]["matches"], 0);
+        assert!(state["editor"]["current"].is_null());
+    }
 
     /// `F5` на грязном буфере спрашивает, а не отказывает кодом в пустоту; по умолчанию выбран
     /// отказ — `Enter` не должен терять правку случайно (`EDITOR_roadmap.md`).
@@ -2056,6 +2320,20 @@ mod tests {
         assert_eq!(shell.press("f2"), Outcome::Done);
         assert_eq!(std::fs::read(&file).expect("байты"), b"one\ntwo\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Мышь: нажатие ставит якорь, протяжка двигает каретку — выделение живёт в буфере.
+    #[test]
+    fn a_mouse_drag_selects_text_from_the_press_point() {
+        let (mut shell, _path) = shell_with_editor("mouse-selection", b"one two\nthree\n");
+        assert_eq!(shell.editor_pointer_down(0, 0), Outcome::Done);
+        assert_eq!(shell.editor_pointer_drag(0, 3), Outcome::Done);
+        assert_eq!(shell.editor_selection(), Some(((0, 0), (0, 3))));
+        assert_eq!(shell.editor_pointer_drag(1, 5), Outcome::Done);
+        assert_eq!(shell.editor_selection(), Some(((0, 0), (1, 5))));
+        // Новое нажатие сбрасывает старый якорь и начинает выделение заново.
+        assert_eq!(shell.editor_pointer_down(1, 2), Outcome::Done);
+        assert_eq!(shell.editor_selection(), None);
     }
 
     /// Ответ «Сохранить» в вопросе о закрытии, когда файл успели изменить снаружи. Два вопроса
@@ -2684,12 +2962,19 @@ mod tests {
         let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
         shell.settle_scans();
         assert_eq!(shell.open_edit_path(&file), Outcome::Done);
-        assert!(shell.editor_read_only(), "атрибут файла не прочитан при открытии");
+        assert!(
+            shell.editor_read_only(),
+            "атрибут файла не прочитан при открытии"
+        );
 
         let denied = Outcome::Error("read-only".to_string());
         assert_eq!(shell.editor_type("Q"), denied.clone());
         assert_eq!(shell.editor_save(), denied);
-        assert_eq!(std::fs::read_to_string(&file).expect("текст"), "one\n", "файл с битом изменён");
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("текст"),
+            "one\n",
+            "файл с битом изменён"
+        );
 
         // Явное решение человека — снять режим и записать: атрибут при этом остаётся на месте.
         assert_eq!(shell.editor_set_read_only(false), Outcome::Done);
@@ -2698,9 +2983,16 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).expect("текст"), "Qone\n");
         let mode = {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::metadata(&file).expect("метаданные").permissions().mode() & 0o777
+            std::fs::metadata(&file)
+                .expect("метаданные")
+                .permissions()
+                .mode()
+                & 0o777
         };
-        assert!(mode & 0o222 == 0, "атрибут «только чтение» потерян: {mode:o}");
+        assert!(
+            mode & 0o222 == 0,
+            "атрибут «только чтение» потерян: {mode:o}"
+        );
     }
 
     /// Аудит 011, A2: файл удалили снаружи, человек подтвердил «Заменить на диске» — и получал

@@ -106,3 +106,35 @@ impl TextWindow {
         self.scroll = self.scroll.min(last);
     }
 }
+
+impl Shell {
+    /// Выделение окна текста — одно на просмотр и правку, в одном формате:
+    /// `start`/`end` `(строка, колонка)` в символах, плюс `chars`, `lines`, `words`.
+    /// Окно и `state` читают отсюда; второй арифметики нет.
+    pub fn text_selection(
+        &self,
+        kind: tn_core::winmenu::WindowKind,
+    ) -> Option<tn_core::textwin::TextSelection> {
+        match kind {
+            tn_core::winmenu::WindowKind::Editor => {
+                let editor = self.editor.as_ref()?;
+                let (start, end) = editor.buffer().selection()?;
+                let text = editor.buffer().selected_text()?;
+                tn_core::textwin::TextSelection::new(start, end, &text)
+            }
+            tn_core::winmenu::WindowKind::Viewer => {
+                self.viewer.as_ref().and_then(|viewer| viewer.selection())
+            }
+        }
+    }
+
+    /// Выделение просмотра — та же дверь, что `text_selection(Viewer)`.
+    pub fn viewer_selection(&self) -> Option<tn_core::textwin::TextSelection> {
+        self.text_selection(tn_core::winmenu::WindowKind::Viewer)
+    }
+
+    /// Где стоит каретка просмотра; `None` — текстовый курсор выключен (`F6`).
+    pub fn viewer_cursor(&self) -> Option<(usize, usize)> {
+        self.viewer.as_ref().and_then(|viewer| viewer.cursor())
+    }
+}

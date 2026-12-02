@@ -195,10 +195,7 @@ fn row_element(
     // Эскизы: миниатюра слева от имени. Рисуем только там, где модель уже
     // посчитала эскиз (`row.thumb`), — значит, файл точно картинка, и строка
     // не ждёт ни декодера, ни отказа. Уменьшает картинку GPU (`ScaleDown`).
-    if thumbnails
-        && row.thumb.is_some()
-        && row.kind == tn_core::entry::EntryKind::File
-    {
+    if thumbnails && row.thumb.is_some() && row.kind == tn_core::entry::EntryKind::File {
         row_div = row_div.child(
             img(std::path::Path::new(&row.path))
                 .id(SharedString::from(format!("thumb-{id}")))
@@ -266,7 +263,9 @@ fn pane_header(pane: &Pane, palette: Palette) -> impl IntoElement {
         .text_color(title_color)
         // Активная — мягкий тент акцента под текстом, пассивная — без заливки
         // и без подчёркивания: высота одинакова, ничего не скачет при `Tab`.
-        .when(pane.active, |this| this.bg(fade(palette.accent, PANE_HEADER_TINT)))
+        .when(pane.active, |this| {
+            this.bg(fade(palette.accent, PANE_HEADER_TINT))
+        })
         .child(pane.path.clone())
         .child(crate::view::summary(pane))
 }
@@ -393,53 +392,52 @@ pub struct NavigatorRoot {
 }
 
 impl NavigatorRoot {
-
-/// Выпадающее меню панелей: строки — из модели (`menu_view`), позиция — под своим разделом
-/// (позиция раздела измерена отрисовкой, работает и для мыши, и для `F9`; клик — запасной путь),
-/// наведение ставит выбор, клик запускает. Рисует его общий компонент `dropdown` — тот же, что меню
-/// окон `F3`/`F4`.
-fn menu_panel(
-    &self,
-    palette: Palette,
-    viewport_width: f32,
-    cx: &mut Context<Self>,
-) -> Option<gpui_kit::Div> {
-    self.shell.menu()?;
-    let lines: Vec<menu::MenuLine> = self.shell.menu_view();
-    let open_section = self.shell.menu().map(|state| state.section);
-    let measured = open_section.and_then(|index| {
-        self.section_x
-            .borrow()
-            .iter()
-            .find(|(slot, _)| *slot == index)
-            .map(|(_, x)| *x)
-    });
-    let anchor = measured
-        .unwrap_or(self.menu_anchor)
-        .min((viewport_width - MENU_MIN_WIDTH).max(0.0));
-    Some(dropdown(
-        lines,
-        anchor,
-        MENU_BAR_HEIGHT,
-        palette,
-        cx,
-        // Только если меню открыто и выбор ещё не здесь: иначе каждый кадр
-        // перерисовывал бы одно и то же.
-        |this, item, cx| {
-            let current = this.shell.menu().map(|state| state.item);
-            if current != Some(item) {
+    /// Выпадающее меню панелей: строки — из модели (`menu_view`), позиция — под своим разделом
+    /// (позиция раздела измерена отрисовкой, работает и для мыши, и для `F9`; клик — запасной путь),
+    /// наведение ставит выбор, клик запускает. Рисует его общий компонент `dropdown` — тот же, что меню
+    /// окон `F3`/`F4`.
+    fn menu_panel(
+        &self,
+        palette: Palette,
+        viewport_width: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::Div> {
+        self.shell.menu()?;
+        let lines: Vec<menu::MenuLine> = self.shell.menu_view();
+        let open_section = self.shell.menu().map(|state| state.section);
+        let measured = open_section.and_then(|index| {
+            self.section_x
+                .borrow()
+                .iter()
+                .find(|(slot, _)| *slot == index)
+                .map(|(_, x)| *x)
+        });
+        let anchor = measured
+            .unwrap_or(self.menu_anchor)
+            .min((viewport_width - MENU_MIN_WIDTH).max(0.0));
+        Some(dropdown(
+            lines,
+            anchor,
+            MENU_BAR_HEIGHT,
+            palette,
+            cx,
+            // Только если меню открыто и выбор ещё не здесь: иначе каждый кадр
+            // перерисовывал бы одно и то же.
+            |this, item, cx| {
+                let current = this.shell.menu().map(|state| state.item);
+                if current != Some(item) {
+                    let _ = this.shell.menu_select(item);
+                    cx.notify();
+                }
+            },
+            |this, item, _window, cx| {
                 let _ = this.shell.menu_select(item);
+                let outcome = this.shell.menu_run();
+                this.status = status_text(&outcome);
                 cx.notify();
-            }
-        },
-        |this, item, _window, cx| {
-            let _ = this.shell.menu_select(item);
-            let outcome = this.shell.menu_run();
-            this.status = status_text(&outcome);
-            cx.notify();
-        },
-    ))
-}
+            },
+        ))
+    }
     pub fn new(shell: Shell, cx: &mut Context<Self>) -> Self {
         // `Tab` перехватывается **до привязок**, а не в `on_key_down`.
         // `Root` из `gpui-base` вешает `tab`/`shift-tab` на переход фокуса, и событие, которое разобрала
@@ -525,11 +523,7 @@ fn menu_panel(
     fn quick_element(&self, palette: Palette) -> gpui_kit::AnyElement {
         let (title, note, lines) = match self.shell.quick_view() {
             Some(view) => (view.title(), view.note.clone(), view.lines.clone()),
-            None => (
-                "Быстрый просмотр".to_string(),
-                "…".to_string(),
-                Vec::new(),
-            ),
+            None => ("Быстрый просмотр".to_string(), "…".to_string(), Vec::new()),
         };
         let mut column = div()
             .flex()
@@ -539,12 +533,7 @@ fn menu_panel(
             .p_1()
             .gap_1()
             .bg(palette.content)
-            .child(
-                div()
-                    .flex_none()
-                    .text_color(palette.accent)
-                    .child(title),
-            )
+            .child(div().flex_none().text_color(palette.accent).child(title))
             .child(
                 div()
                     .flex_none()
@@ -641,91 +630,95 @@ fn menu_panel(
             .when(model.active, |this| this.bg(palette.content))
             .on_mouse_down(
                 gpui_kit::MouseButton::Left,
-                cx.listener(move |this: &mut Self, event: &gpui_kit::MouseDownEvent, _w, cx| {
-                    if this.shell.active() != side {
-                        this.shell.dispatch_switch(side);
-                    }
-                    // В панели быстрого просмотра нет списка: клик только делает
-                    // её активной, строку под мышью искать негде.
-                    if quick_here {
-                        this.status = "ok".to_string();
-                        cx.notify();
-                        return;
-                    }
-                    // Строка под мышью: от верха списка, который записала
-                    // отрисовка, шагами по высоте строки. Клик по заголовку
-                    // панели строку не двигает — там списка ещё нет.
-                    let Some(list_top) = top.get() else {
-                        cx.notify();
-                        return;
-                    };
-                    let y = f32::from(event.position.y - list_top);
-                    if y < 0.0 {
-                        this.status = "ok".to_string();
-                        cx.notify();
-                        return;
-                    }
-                    let Some(row) = crate::input::click_row(
-                        y,
-                        ROW_HEIGHT,
-                        first_visible,
-                        rows_visible,
-                        total,
-                    ) else {
-                        cx.notify();
-                        return;
-                    };
-                    if debug_input() {
-                        eprintln!(
-                            "tn: клик {side:?} x={} y={} -> строка {}",
-                            f32::from(event.position.x),
-                            f32::from(event.position.y),
-                            row + 1
+                cx.listener(
+                    move |this: &mut Self, event: &gpui_kit::MouseDownEvent, _w, cx| {
+                        if this.shell.active() != side {
+                            this.shell.dispatch_switch(side);
+                        }
+                        // В панели быстрого просмотра нет списка: клик только делает
+                        // её активной, строку под мышью искать негде.
+                        if quick_here {
+                            this.status = "ok".to_string();
+                            cx.notify();
+                            return;
+                        }
+                        // Строка под мышью: от верха списка, который записала
+                        // отрисовка, шагами по высоте строки. Клик по заголовку
+                        // панели строку не двигает — там списка ещё нет.
+                        let Some(list_top) = top.get() else {
+                            cx.notify();
+                            return;
+                        };
+                        let y = f32::from(event.position.y - list_top);
+                        if y < 0.0 {
+                            this.status = "ok".to_string();
+                            cx.notify();
+                            return;
+                        }
+                        let Some(row) = crate::input::click_row(
+                            y,
+                            ROW_HEIGHT,
+                            first_visible,
+                            rows_visible,
+                            total,
+                        ) else {
+                            cx.notify();
+                            return;
+                        };
+                        if debug_input() {
+                            eprintln!(
+                                "tn: клик {side:?} x={} y={} -> строка {}",
+                                f32::from(event.position.x),
+                                f32::from(event.position.y),
+                                row + 1
+                            );
+                        }
+                        // `click_row` считает с нуля, протокол — с единицы.
+                        let (outcome, allow_double_click) = click_row_with_modifiers(
+                            &mut this.shell,
+                            side,
+                            row + 1,
+                            event.modifiers,
                         );
-                    }
-                    // `click_row` считает с нуля, протокол — с единицы.
-                    let (outcome, allow_double_click) = click_row_with_modifiers(
-                        &mut this.shell,
-                        side,
-                        row + 1,
-                        event.modifiers,
-                    );
-                    this.status = status_text(&outcome);
-                    if !allow_double_click {
-                        this.last_click = None;
+                        this.status = status_text(&outcome);
+                        if !allow_double_click {
+                            this.last_click = None;
+                            cx.notify();
+                            return;
+                        }
+                        // Второй клик по той же строке — «открыть»: каталог входит внутрь,
+                        // `..` поднимается выше, файл честно отвечает «просмотр не сделан».
+                        // Раньше двойного клика не было вовсе: папка не открывалась.
+                        let now = Instant::now();
+                        let previous = this.last_click.and_then(|(last_side, last_row, at)| {
+                            (last_side == side)
+                                .then(|| (last_row, now.duration_since(at).as_millis() as u64))
+                        });
+                        let previous_row = previous.map(|(last_row, _)| last_row);
+                        let elapsed = previous.map_or(u64::MAX, |(_, elapsed)| elapsed);
+                        if crate::input::is_double_click(previous_row, row, elapsed) {
+                            this.last_click = None;
+                            let opened = this.shell.press("enter");
+                            this.status = status_text(&opened);
+                        } else {
+                            this.last_click = Some((side, row, now));
+                        }
                         cx.notify();
-                        return;
-                    }
-                    // Второй клик по той же строке — «открыть»: каталог входит внутрь,
-                    // `..` поднимается выше, файл честно отвечает «просмотр не сделан».
-                    // Раньше двойного клика не было вовсе: папка не открывалась.
-                    let now = Instant::now();
-                    let previous = this.last_click.and_then(|(last_side, last_row, at)| {
-                        (last_side == side).then(|| {
-                            (last_row, now.duration_since(at).as_millis() as u64)
-                        })
-                    });
-                    let previous_row = previous.map(|(last_row, _)| last_row);
-                    let elapsed = previous.map_or(u64::MAX, |(_, elapsed)| elapsed);
-                    if crate::input::is_double_click(previous_row, row, elapsed) {
-                        this.last_click = None;
-                        let opened = this.shell.press("enter");
-                        this.status = status_text(&opened);
-                    } else {
-                        this.last_click = Some((side, row, now));
-                    }
-                    cx.notify();
-                }),
+                    },
+                ),
             )
             .child(pane_header(&model, palette))
             .child(content)
             // Колесо идёт тем же путём, что `wheel down 3` в протоколе: считает
             // строки панель, а не вьюха, поэтому окно у TUI и окна одно и то же.
-            .on_scroll(
-                cx.listener(move |this: &mut Self, event: &gpui_kit::ScrollEvent, _window, cx| {
+            .on_scroll(cx.listener(
+                move |this: &mut Self, event: &gpui_kit::ScrollEvent, _window, cx| {
                     let rows = wheel_rows(event);
                     if debug_input() {
-                        eprintln!("tn: колесо {side:?} дельта={:?} -> строк {}", event.delta, rows);
+                        eprintln!(
+                            "tn: колесо {side:?} дельта={:?} -> строк {}",
+                            event.delta, rows
+                        );
                     }
                     if rows == 0 {
                         return;
@@ -736,8 +729,8 @@ fn menu_panel(
                     this.shell.scroll(rows);
                     this.status = "ok".to_string();
                     cx.notify();
-                }),
-            )
+                },
+            ))
     }
 
     /// Любое действие мыши в диалоге идёт через модель (`tn-shell`), без второго состояния во вьюхе.
@@ -946,9 +939,15 @@ fn menu_panel(
         self.status = status_text(&outcome);
     }
 
-    /// Клик по тексту: каретка на строку и колонку, обе с нуля.
-    pub(crate) fn editor_set_cursor(&mut self, row: usize, col: usize) {
-        let outcome = self.shell.editor_set_cursor(row, col);
+    /// Нажатие мышью в тексте: новый якорь выделения.
+    pub(crate) fn editor_pointer_down(&mut self, row: usize, col: usize) {
+        let outcome = self.shell.editor_pointer_down(row, col);
+        self.status = status_text(&outcome);
+    }
+
+    /// Протяжка мышью: каретка едет, якорь стоит.
+    pub(crate) fn editor_pointer_drag(&mut self, row: usize, col: usize) {
+        let outcome = self.shell.editor_pointer_drag(row, col);
         self.status = status_text(&outcome);
     }
 
@@ -1115,8 +1114,7 @@ fn menu_panel(
         ))
         .or_else(|| {
             if self.shell.dialog().is_some() && !modifiers.control && !modifiers.alt {
-                crate::input::typed_char(&keystroke.key, modifiers.shift)
-                    .map(|ch| ch.to_string())
+                crate::input::typed_char(&keystroke.key, modifiers.shift).map(|ch| ch.to_string())
             } else {
                 None
             }
@@ -1169,7 +1167,10 @@ fn apply_windows(
         }
     } else if viewer_window.is_none() && !viewer_failed {
         viewer_window = crate::windows::open_viewer(cx, root.clone(), parent);
-        eprintln!("tn: apply_windows viewer opened = {:?}", viewer_window.is_some());
+        eprintln!(
+            "tn: apply_windows viewer opened = {:?}",
+            viewer_window.is_some()
+        );
         if viewer_window.is_none() {
             viewer_failed = true;
             status = Some("окно просмотра не открылось".to_string());
@@ -1202,7 +1203,6 @@ fn apply_windows(
 
 impl Render for NavigatorRoot {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-
         // Фокус просим не «один раз при первом кадре», а всякий раз, когда его
         // нет: окно могло открыться ещё не активным, и тогда первый запрос
         // пропадал — клавиатура молчала, хотя мышь работала.
@@ -1254,12 +1254,7 @@ impl Render for NavigatorRoot {
             .flex_1()
             .min_h(px(0.))
             .child(self.pane_element(Side::Left, rows_visible, palette, cx))
-            .child(
-                div()
-                    .w(px(1.))
-                    .h_full()
-                    .bg(palette.text_muted),
-            )
+            .child(div().w(px(1.)).h_full().bg(palette.text_muted))
             .child(self.pane_element(Side::Right, rows_visible, palette, cx));
         let menu = self.menu_bar(palette, cx);
         let toolbar = self.toolbar(palette, cx);
@@ -1344,23 +1339,25 @@ impl Render for NavigatorRoot {
             // rem зависит от темы, а нужен предсказуемый шаг.
             .text_size(px(FONT_SIZE))
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, _window, cx| {
-                // `Tab` уже разобран перехватом (`new`): здесь он был бы вторым
-                // переключением панели — «нажал, и ничего не произошло».
-                let modifiers = event.keystroke.modifiers;
-                if crate::input::is_pane_switch(
-                    &event.keystroke.key,
-                    modifiers.control,
-                    modifiers.alt,
-                    modifiers.shift,
-                    modifiers.platform,
-                ) {
-                    return;
-                }
-                if this.handle_press(&event.keystroke).is_some() {
-                    cx.notify();
-                }
-            }))
+            .on_key_down(
+                cx.listener(|this, event: &gpui_kit::KeyDownEvent, _window, cx| {
+                    // `Tab` уже разобран перехватом (`new`): здесь он был бы вторым
+                    // переключением панели — «нажал, и ничего не произошло».
+                    let modifiers = event.keystroke.modifiers;
+                    if crate::input::is_pane_switch(
+                        &event.keystroke.key,
+                        modifiers.control,
+                        modifiers.alt,
+                        modifiers.shift,
+                        modifiers.platform,
+                    ) {
+                        return;
+                    }
+                    if this.handle_press(&event.keystroke).is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
             .child(menu)
             .child(toolbar)
             .child(panes)
@@ -1433,7 +1430,11 @@ mod tests {
         // деление колеса вверх, `-3` — вниз. Значит, умножать нечего, только
         // перевернуть знак: вниз по списку — плюс.
         let up = scroll_event(gpui_kit::ScrollDelta::Lines(gpui_kit::point(0., 3.)));
-        assert_eq!(wheel_rows(&up), -3, "колесо вверх — три строки вверх по списку");
+        assert_eq!(
+            wheel_rows(&up),
+            -3,
+            "колесо вверх — три строки вверх по списку"
+        );
         let down = scroll_event(gpui_kit::ScrollDelta::Lines(gpui_kit::point(0., -3.)));
         assert_eq!(wheel_rows(&down), 3, "колесо вниз — три строки вниз");
         let one = scroll_event(gpui_kit::ScrollDelta::Lines(gpui_kit::point(0., -1.)));
@@ -1444,7 +1445,11 @@ mod tests {
             gpui_kit::px(0.),
             gpui_kit::px(-40.),
         )));
-        assert_eq!(wheel_rows(&pixels_down), 2, "40 пикселей вниз — две строки вниз");
+        assert_eq!(
+            wheel_rows(&pixels_down),
+            2,
+            "40 пикселей вниз — две строки вниз"
+        );
         let tiny = scroll_event(gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
             gpui_kit::px(0.),
             gpui_kit::px(-5.),
@@ -1458,18 +1463,29 @@ mod tests {
         assert_eq!(percent_of(2, 5), Some(40));
         assert_eq!(percent_of(5, 5), Some(100));
         assert_eq!(percent_of(7, 5), Some(100), "больше ста не бывает");
-        assert_eq!(percent_of(u64::MAX, 3), Some(100), "переполнение не паникует");
+        assert_eq!(
+            percent_of(u64::MAX, 3),
+            Some(100),
+            "переполнение не паникует"
+        );
     }
 
     #[test]
     fn the_visible_row_count_comes_from_the_window_height() {
         // Высокое окно показывает больше строк, низкое — меньше, но никогда ноль:
         // пустой список без причины хуже, чем одна строка и прокрутка.
-        assert_eq!(visible_rows(200.0), 3, "низкое окно всё равно что-то показывает");
+        assert_eq!(
+            visible_rows(200.0),
+            3,
+            "низкое окно всё равно что-то показывает"
+        );
         let small = visible_rows(600.0);
         let large = visible_rows(1000.0);
         assert!(small >= 20, "{small}");
-        assert!(large > small, "высокое окно вмещает больше: {large} > {small}");
+        assert!(
+            large > small,
+            "высокое окно вмещает больше: {large} > {small}"
+        );
         assert_eq!(
             large,
             ((1000.0 - CHROME_HEIGHT) / ROW_HEIGHT).floor() as usize,
@@ -1511,7 +1527,11 @@ mod tests {
         // реализации в оболочке больше нет, поэтому этот путь и есть заглушка
         // на будущее, а не ответ для `F4` или `Alt+Enter`.
         let outcome = Outcome::NotImplemented(tn_core::command::Command::View);
-        assert!(status_text(&outcome).contains("не реализовано"), "{}", status_text(&outcome));
+        assert!(
+            status_text(&outcome).contains("не реализовано"),
+            "{}",
+            status_text(&outcome)
+        );
         let question = Outcome::Question("Новый каталог".to_string());
         assert!(status_text(&question).contains("Новый каталог"));
         let error = Outcome::Error("bad-name".to_string());

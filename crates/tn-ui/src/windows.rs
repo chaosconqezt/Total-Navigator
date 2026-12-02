@@ -4,6 +4,8 @@
 //! модели: содержимое и клавиши решает `tn-shell`. Окна, а не слои: слой спорит за место с панелями
 //! и закрывает их, а окно можно отодвинуть и смотреть рядом, как в TC.
 
+use gpui_kit::component::Selectable as _;
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::theme::ActiveTheme;
@@ -13,6 +15,7 @@ use gpui_kit::{
     Window, WindowBounds, WindowOptions, div, img, px, size,
 };
 
+use crate::dialog::{dialog_layer, theme_button};
 use crate::dropdown::{dropdown, menu_bar};
 use crate::gui::{
     MENU_BAR_HEIGHT, MENU_MIN_WIDTH, NavigatorRoot, Palette, ansi_color, class_color, fade,
@@ -35,6 +38,7 @@ fn shifted(text: &str, offset: usize, wrap: bool) -> String {
 /// главного окна: диалог живёт в главном окне, и при открытом `F3` его пришлось бы искать за спиной.
 fn search_bar(
     palette: Palette,
+    radius_control: gpui_kit::Pixels,
     query: &str,
     matches: usize,
     current: Option<usize>,
@@ -70,6 +74,11 @@ fn search_bar(
             div()
                 .flex_1()
                 .min_w(px(0.))
+                .px_1p5()
+                .rounded(radius_control)
+                .bg(palette.content)
+                .border_1()
+                .border_color(palette.accent)
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_color(palette.text)
@@ -147,7 +156,7 @@ fn scroll_bar(
                 .top(px(thumb_top))
                 .w(px(6.))
                 .h(px(thumb_height))
-                .rounded(px(3.))
+                .rounded(px(gpui_kit_theme::RADIUS_CONTROL))
                 .bg(palette.text_muted),
         )
 }
@@ -169,8 +178,6 @@ const SCROLLBAR_WIDTH: f32 = 10.0;
 /// Доля кегля, которую занимает моноширинный знак: нужна только для оценки
 /// горизонтального сдвига и колонки под мышью, а не для вёрстки.
 const MONO_ADVANCE: f32 = 0.6;
-/// Ховер кнопки шапки: слабее строки списка, чтобы не спорить с текстом.
-const CHROME_HOVER: f32 = 0.08;
 /// Пределы кегля: те же, что у таблицы шагов в модели (`tn-shell`,
 /// `TEXT_ZOOM_STEPS`). Окно их не выбирает — оно только не рисует за ними,
 /// если число пришло откуда-то ещё.
@@ -265,30 +272,6 @@ fn chrome_muted(palette: Palette, text: impl Into<SharedString>) -> gpui_kit::Di
         .flex_none()
         .text_color(palette.text_muted)
         .child(text.into())
-}
-
-/// Кликабельный переключатель: включённый — цветом папки, выключенный — немой.
-fn chrome_toggle(palette: Palette, text: &str, active: bool) -> gpui_kit::Div {
-    div()
-        .flex_none()
-        .px_2()
-        .text_color(if active {
-            palette.folder
-        } else {
-            palette.text_muted
-        })
-        .hover(move |this| this.bg(fade(palette.text, CHROME_HOVER)))
-        .child(text.to_string())
-}
-
-/// Кликабельная команда шапки (`F2`, `Esc`): тот же ритм, что у переключателя.
-/// Цвет наследуется от полосы: в шапке это текст, в баннере — предупреждение.
-fn chrome_action(palette: Palette, text: &str) -> gpui_kit::Div {
-    div()
-        .flex_none()
-        .px_2()
-        .hover(move |this| this.bg(fade(palette.text, CHROME_HOVER)))
-        .child(text.to_string())
 }
 
 /// Баннер «файл изменён снаружи»: текст и три выхода добавляет окно.
@@ -479,18 +462,63 @@ fn editor_line_text(
 }
 
 /// Геометрия окна: своё окно на весь экран не нужно, но и крошечным его делать
-/// незачем — в первой версии окна просмотра и правки были примерно такими.
-fn open_options(width: f32, height: f32, title: &str, cx: &mut gpui_kit::App) -> WindowOptions {
+/// Базовый размер отдельных окон просмотра (`F3`) и правки (`F4`). Если родительское окно
+/// компактнее, дочернее поджимается к его рамке (`view::centered_in_parent`).
+const CHILD_WINDOW_WIDTH: f32 = 900.0;
+const CHILD_WINDOW_HEIGHT: f32 = 620.0;
+
+/// Геометрия и монитор родительского окна (`Window::bounds()` + `Window::display()`), чтобы
+/// дочерние окна `F3`/`F4` открывались строго по центру родителя на его мониторе, а не на
+/// основном экране ОС.
+#[derive(Clone, Copy, Debug)]
+pub struct ParentWindow {
+    pub bounds: Bounds<gpui_kit::Pixels>,
+    pub display_id: Option<gpui_kit::DisplayId>,
+}
+
+impl ParentWindow {
+    pub fn of(window: &Window, cx: &gpui_kit::App) -> Self {
+        Self {
+            bounds: window.bounds(),
+            display_id: window.display(cx).map(|display| display.id()),
+        }
+    }
+}
+
+fn open_options(
+    parent: ParentWindow,
+    width: f32,
+    height: f32,
+    title: &str,
+    cx: &mut gpui_kit::App,
+) -> WindowOptions {
+    let parent_width = f32::from(parent.bounds.size.width);
+    let parent_height = f32::from(parent.bounds.size.height);
+    let bounds = if parent_width > 0.0 && parent_height > 0.0 {
+        let rect = crate::view::centered_in_parent(
+            crate::view::WindowRect {
+                x: f32::from(parent.bounds.origin.x),
+                y: f32::from(parent.bounds.origin.y),
+                width: parent_width,
+                height: parent_height,
+            },
+            width,
+            height,
+        );
+        Bounds {
+            origin: gpui_kit::point(px(rect.x), px(rect.y)),
+            size: size(px(rect.width), px(rect.height)),
+        }
+    } else {
+        Bounds::centered(parent.display_id, size(px(width), px(height)), cx)
+    };
     WindowOptions {
         titlebar: Some(TitlebarOptions {
             title: Some(title.into()),
             ..Default::default()
         }),
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-            None,
-            size(px(width), px(height)),
-            cx,
-        ))),
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        display_id: parent.display_id,
         ..WindowOptions::default()
     }
 }
@@ -714,6 +742,17 @@ impl Render for ViewerWindow {
         // а `root.read` ниже занимает `cx` до конца кадра. Полоса разделов и раскрывашка —
         // общий компонент меню (`dropdown`): подписи, клавиши и `✗` считает модель.
         let viewport_width = f32::from(window.viewport_size().width);
+        let radius_control = cx.theme().radius;
+        let active_dialog = self.root.read(cx).shell().dialog().cloned();
+        let dialog_open = active_dialog.as_ref().map(|dialog| {
+            dialog_layer(dialog, palette, cx, |this: &mut Self, action, cx| {
+                this.root.update(cx, |root, cx| {
+                    root.apply_dialog_action(action);
+                    cx.notify();
+                });
+                cx.notify();
+            })
+        });
         let (menu_bar, menu_open) = {
             let state = WindowMenuState::read(
                 tn_core::winmenu::WindowKind::Viewer,
@@ -872,77 +911,68 @@ impl Render for ViewerWindow {
                     cx.notify();
                 }),
             )
-            // Шапка: название, режим, зум и кнопки — как в первой версии.
+            // Шапка: название, режим и штатные кнопки `gpui-kit` размера `CONTROL_SIZE`.
             .child(
                 chrome_bar(palette)
                     .child(chrome_title(palette, title, false))
-                    // Чип режима: текст / hex / разметка / картинка — что именно
-                    // открыто, видно до чтения футера.
                     .child(chrome_muted(palette, mode))
-                    // Поиск в самом окне: диалог главного окна остался бы за
-                    // спиной просмотра.
                     .children((image.is_none()).then(|| {
-                        chrome_action(palette, "найти").on_mouse_down(
-                            gpui_kit::MouseButton::Left,
-                            cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
+                        theme_button("viewer-search", "найти")
+                            .ghost()
+                            .on_click(cx.listener(|this, _, _window, cx| {
                                 this.search = Some(String::new());
                                 cx.notify();
-                            }),
-                        )
+                            }))
                     }))
-                    // Разметка ↔ исходник: только у `.md`, подпись — из общего
-                    // реестра, цвет говорит, какой режим включён сейчас.
                     .children(has_markup.then(|| {
-                        chrome_toggle(
-                            palette,
+                        theme_button(
+                            "viewer-raw",
                             tn_core::menu::bottom_title(Command::ToggleViewerRaw),
-                            raw,
                         )
-                        .on_mouse_down(
-                            gpui_kit::MouseButton::Left,
-                            cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
+                        .ghost()
+                        .selected(raw)
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.root.update(cx, |root, cx| {
+                                root.viewer_toggle_raw();
+                                cx.notify();
+                            });
+                            cx.notify();
+                        }))
+                    }))
+                    .child(
+                        theme_button("viewer-wrap", "перенос")
+                            .ghost()
+                            .selected(wrap)
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.wrap_toggle(cx);
+                            })),
+                    )
+                    .children(has_ansi.then(|| {
+                        theme_button("viewer-ansi", if ansi { "ANSI" } else { "без ANSI" })
+                            .ghost()
+                            .selected(ansi)
+                            .on_click(cx.listener(|this, _, _window, cx| {
                                 this.root.update(cx, |root, cx| {
-                                    root.viewer_toggle_raw();
+                                    root.viewer_toggle_ansi();
                                     cx.notify();
                                 });
                                 cx.notify();
-                            }),
-                        )
+                            }))
                     }))
-                    .child(chrome_toggle(palette, "перенос", wrap).on_mouse_down(
-                        gpui_kit::MouseButton::Left,
-                        cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
-                            this.wrap_toggle(cx);
-                        }),
-                    ))
-                    .children(has_ansi.then(|| {
-                        chrome_toggle(palette, if ansi { "ANSI" } else { "без ANSI" }, ansi)
-                            .on_mouse_down(
-                                gpui_kit::MouseButton::Left,
-                                cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
-                                    this.root.update(cx, |root, cx| {
-                                        root.viewer_toggle_ansi();
-                                        cx.notify();
-                                    });
+                    .child(
+                        theme_button("viewer-close", "Esc")
+                            .ghost()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let closed = this.root.update(cx, |root, cx| {
+                                    root.send_key("escape");
                                     cx.notify();
-                                }),
-                            )
-                    }))
-                    .child(chrome_action(palette, "Esc").on_mouse_down(
-                        gpui_kit::MouseButton::Left,
-                        cx.listener(|this, _: &gpui_kit::MouseDownEvent, window, cx| {
-                            // Кнопка и клавиша идут одним путём: окно убираем
-                            // только если модель действительно закрыла просмотр.
-                            let closed = this.root.update(cx, |root, cx| {
-                                root.send_key("escape");
-                                cx.notify();
-                                root.shell().viewer().is_none()
-                            });
-                            if closed {
-                                window.remove_window();
-                            }
-                        }),
-                    )),
+                                    root.shell().viewer().is_none()
+                                });
+                                if closed {
+                                    window.remove_window();
+                                }
+                            })),
+                    ),
             )
             // Меню под заголовком: названия разделов; пункты открытого раздела —
             // раскрывашкой поверх файла (последним ребёнком, как меню панелей).
@@ -950,16 +980,15 @@ impl Render for ViewerWindow {
             // Файл изменили снаружи: показываем это до `F5`, а не после.
             .children(external.then(|| {
                 external_banner(palette).child(
-                    chrome_action(palette, "Перечитать (F5)").on_mouse_down(
-                        gpui_kit::MouseButton::Left,
-                        cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
+                    theme_button("viewer-reload", "Перечитать (F5)")
+                        .outline()
+                        .on_click(cx.listener(|this, _, _window, cx| {
                             this.root.update(cx, |root, cx| {
                                 root.viewer_reload();
                                 cx.notify();
                             });
                             cx.notify();
-                        }),
-                    ),
+                        })),
                 )
             }))
             // Рендер Markdown — один прокручиваемый документ без колонки номеров.
@@ -1084,7 +1113,7 @@ impl Render for ViewerWindow {
                     .viewer()
                     .map(|viewer| (viewer.matches(), viewer.current_match()))
                     .unwrap_or((0, None));
-                search_bar(palette, query, matches, current)
+                search_bar(palette, radius_control, query, matches, current)
             }))
             // Нижняя строка: сведения о файле слева, клавиши и кегль справа.
             .child(
@@ -1092,9 +1121,9 @@ impl Render for ViewerWindow {
                     .child(facts)
                     .child(format!("{} · {} %", hint, zoom.percent())),
             )
-            // Раскрывашка меню лежит поверх файла и футера: последний ребёнок корня,
-            // как `menu_panel` в главном окне.
+            // Раскрывашка меню и модальный диалог — поверх файла и футера.
             .children(menu_open)
+            .children(dialog_open)
     }
 }
 
@@ -1349,6 +1378,16 @@ impl Render for EditorWindow {
         // а `root.read` ниже занимает `cx` до конца кадра. Полоса разделов и раскрывашка —
         // тот же компонент, что у просмотра и у панелей: подписи, клавиши и `✗` считает модель.
         let viewport_width = f32::from(window.viewport_size().width);
+        let active_dialog = self.root.read(cx).shell().dialog().cloned();
+        let dialog_open = active_dialog.as_ref().map(|dialog| {
+            dialog_layer(dialog, palette, cx, |this: &mut Self, action, cx| {
+                this.root.update(cx, |root, cx| {
+                    root.apply_dialog_action(action);
+                    cx.notify();
+                });
+                cx.notify();
+            })
+        });
         let (menu_bar, menu_open) = {
             let state = WindowMenuState::read(
                 tn_core::winmenu::WindowKind::Editor,
@@ -1463,59 +1502,44 @@ impl Render for EditorWindow {
             )
             .child(
                 chrome_bar(palette)
-                    // Шапка — только действия: сведения о файле (кодировка,
-                    // концы строк, размер, проверка) живут в футере. Так у
-                    // просмотра и правки одна и та же раскладка полос.
                     .child(chrome_title(palette, title, dirty))
-                    // Режим «только чтение»: красный `RO`, пока запись запрещена.
+                    .child({
+                        let button =
+                            theme_button("editor-readonly", if read_only { "RO" } else { "RW" })
+                                .ghost()
+                                .selected(read_only);
+                        let button = if read_only { button.danger() } else { button };
+                        button.on_click(cx.listener(|this, _, _window, cx| {
+                            this.root.update(cx, |root, cx| {
+                                root.editor_toggle_read_only();
+                                cx.notify();
+                            });
+                            cx.notify();
+                        }))
+                    })
                     .child(
-                        div()
-                            .flex_none()
-                            .px_2()
-                            .text_color(if read_only {
-                                palette.danger
-                            } else {
-                                palette.text_muted
-                            })
-                            .hover(move |this| this.bg(fade(palette.text, CHROME_HOVER)))
-                            .child(if read_only { "RO" } else { "RW" })
-                            .on_mouse_down(
-                                gpui_kit::MouseButton::Left,
-                                cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
-                                    this.root.update(cx, |root, cx| {
-                                        root.editor_toggle_read_only();
-                                        cx.notify();
-                                    });
-                                    cx.notify();
-                                }),
-                            ),
+                        theme_button("editor-wrap", "перенос")
+                            .ghost()
+                            .selected(wrap)
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.wrap_toggle(cx);
+                            })),
                     )
-                    // Перенос строк — та же кнопка, что в просмотре: `Alt+Z`
-                    // и клик делают одно и то же действие модели.
-                    .child(chrome_toggle(palette, "перенос", wrap).on_mouse_down(
-                        gpui_kit::MouseButton::Left,
-                        cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
-                            this.wrap_toggle(cx);
-                        }),
-                    ))
                     .child(
-                        chrome_action(palette, "F2").on_mouse_down(
-                            gpui_kit::MouseButton::Left,
-                            cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
+                        theme_button("editor-save", "F2")
+                            .ghost()
+                            .on_click(cx.listener(|this, _, _window, cx| {
                                 this.root.update(cx, |root, cx| {
                                     root.send_key("f2");
                                     cx.notify();
                                 });
                                 cx.notify();
-                            }),
-                        ),
+                            })),
                     )
                     .child(
-                        chrome_action(palette, "Esc").on_mouse_down(
-                            gpui_kit::MouseButton::Left,
-                            cx.listener(|this, _: &gpui_kit::MouseDownEvent, window, cx| {
-                                // Кнопка — тот же `escape`, что у клавиши: грязный
-                                // буфер модель не закрывает, и окно остаётся.
+                        theme_button("editor-close", "Esc")
+                            .ghost()
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 let closed = this.root.update(cx, |root, cx| {
                                     root.send_key("escape");
                                     cx.notify();
@@ -1524,52 +1548,47 @@ impl Render for EditorWindow {
                                 if closed {
                                     window.remove_window();
                                 }
-                            }),
-                        ),
+                            })),
                     ),
             )
             // Меню под заголовком: разделы и пункты открытого раздела.
             .child(menu_bar)
-            // Баннер внешней правки: те же три выхода, что у окна первой версии.
+            // Баннер внешней правки: те же три выхода, но штатными кнопками темы.
             .children(external.then(|| {
                 external_banner(palette)
                     .child(
-                        chrome_action(palette, "Перечитать").on_mouse_down(
-                            gpui_kit::MouseButton::Left,
-                            cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
+                        theme_button("editor-ext-reload", "Перечитать")
+                            .outline()
+                            .on_click(cx.listener(|this, _, _window, cx| {
                                 this.root.update(cx, |root, cx| {
                                     root.editor_reload(true);
                                     cx.notify();
                                 });
                                 cx.notify();
-                            }),
-                        ),
+                            })),
                     )
                     .child(
-                        chrome_action(palette, "Перезаписать")
-                            .text_color(palette.danger)
-                            .on_mouse_down(
-                                gpui_kit::MouseButton::Left,
-                                cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
-                                    this.root.update(cx, |root, cx| {
-                                        root.editor_overwrite();
-                                        cx.notify();
-                                    });
+                        theme_button("editor-ext-overwrite", "Перезаписать")
+                            .danger()
+                            .outline()
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.root.update(cx, |root, cx| {
+                                    root.editor_overwrite();
                                     cx.notify();
-                                }),
-                            ),
+                                });
+                                cx.notify();
+                            })),
                     )
                     .child(
-                        chrome_action(palette, "Игнорировать").on_mouse_down(
-                            gpui_kit::MouseButton::Left,
-                            cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
+                        theme_button("editor-ext-ignore", "Игнорировать")
+                            .outline()
+                            .on_click(cx.listener(|this, _, _window, cx| {
                                 this.root.update(cx, |root, cx| {
                                     root.editor_ignore_external_change();
                                     cx.notify();
                                 });
                                 cx.notify();
-                            }),
-                        ),
+                            })),
                     )
             }))
             .child(
@@ -1691,30 +1710,26 @@ impl Render for EditorWindow {
                         if read_only { " · только чтение" } else { "" }
                     ))
                     .child(
-                        chrome_muted(palette, encoding)
-                            .on_mouse_down(
-                                gpui_kit::MouseButton::Left,
-                                cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
-                                    this.root.update(cx, |root, cx| {
-                                        root.editor_cycle_encoding();
-                                        cx.notify();
-                                    });
+                        theme_button("editor-encoding", encoding)
+                            .ghost()
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.root.update(cx, |root, cx| {
+                                    root.editor_cycle_encoding();
                                     cx.notify();
-                                }),
-                            ),
+                                });
+                                cx.notify();
+                            })),
                     )
                     .child(
-                        chrome_muted(palette, line_ending)
-                            .on_mouse_down(
-                                gpui_kit::MouseButton::Left,
-                                cx.listener(|this, _: &gpui_kit::MouseDownEvent, _window, cx| {
-                                    this.root.update(cx, |root, cx| {
-                                        root.editor_toggle_line_ending();
-                                        cx.notify();
-                                    });
+                        theme_button("editor-eol", line_ending)
+                            .ghost()
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.root.update(cx, |root, cx| {
+                                    root.editor_toggle_line_ending();
                                     cx.notify();
-                                }),
-                            ),
+                                });
+                                cx.notify();
+                            })),
                     )
                     .children(check.map(|label| {
                         div()
@@ -1738,8 +1753,9 @@ impl Render for EditorWindow {
                         zoom.percent()
                     )),
             )
-            // Раскрывашка меню — поверх текста и футера, как в просмотре.
+            // Раскрывашка меню и модальный диалог — поверх текста и футера.
             .children(menu_open)
+            .children(dialog_open)
     }
 }
 
@@ -1820,8 +1836,15 @@ fn color_strip(
 pub fn open_viewer(
     cx: &mut gpui_kit::App,
     root: gpui_kit::Entity<NavigatorRoot>,
+    parent: ParentWindow,
 ) -> Option<AnyWindowHandle> {
-    let options = open_options(900.0, 620.0, "Total Navigator — просмотр", cx);
+    let options = open_options(
+        parent,
+        CHILD_WINDOW_WIDTH,
+        CHILD_WINDOW_HEIGHT,
+        "Total Navigator — просмотр",
+        cx,
+    );
     gpui_kit::open_window(options, cx, move |window, cx| {
         // Окно открывается после главного, тему заново никто не ставит:
         // нативный заголовок Windows рисует из настроек персонализации, поэтому
@@ -1837,8 +1860,15 @@ pub fn open_viewer(
 pub fn open_editor(
     cx: &mut gpui_kit::App,
     root: gpui_kit::Entity<NavigatorRoot>,
+    parent: ParentWindow,
 ) -> Option<AnyWindowHandle> {
-    let options = open_options(900.0, 620.0, "Total Navigator — правка", cx);
+    let options = open_options(
+        parent,
+        CHILD_WINDOW_WIDTH,
+        CHILD_WINDOW_HEIGHT,
+        "Total Navigator — правка",
+        cx,
+    );
     gpui_kit::open_window(options, cx, move |window, cx| {
         // То же, что у окна просмотра: нативный заголовок иначе остаётся серым.
         gpui_kit_theme::style_title_bar(window, cx);

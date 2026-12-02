@@ -129,6 +129,30 @@ impl Shell {
         }
     }
 
+    /// Поставить курсор таблицы свойств на строку (клик по полю даты в окне).
+    pub fn dialog_focus_row(&mut self, index: usize) -> Outcome {
+        let Some(dialog) = self.dialog.as_mut() else {
+            return Outcome::Error("dialog-closed".to_string());
+        };
+        if dialog.focus_row(index) {
+            Outcome::Done
+        } else {
+            Outcome::Error("no-row".to_string())
+        }
+    }
+
+    /// Переключить конкретную галочку свойств по номеру строки (клик по `Checkbox`).
+    pub fn dialog_toggle_row_at(&mut self, index: usize) -> Outcome {
+        let Some(dialog) = self.dialog.as_mut() else {
+            return Outcome::Error("dialog-closed".to_string());
+        };
+        if dialog.toggle_row_at(index) {
+            Outcome::Done
+        } else {
+            Outcome::Error("no-row".to_string())
+        }
+    }
+
     /// Переключить галочку под курсором. `Space` в свойствах — это она; на строке
     /// сведения не меняется ничего, и это не ошибка.
     pub fn dialog_toggle_row(&mut self) -> Outcome {

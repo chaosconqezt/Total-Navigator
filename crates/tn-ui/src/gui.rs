@@ -9,14 +9,17 @@
 
 use std::time::Instant;
 
-use gpui_kit::component::{Icon, IconName};
+use gpui_kit::component::button::ButtonVariants as _;
+use gpui_kit::component::{Disableable as _, Icon, IconName, Selectable as _};
 use gpui_kit::prelude::*;
 use gpui_kit::{Hsla, IntoElement, Keystroke, ObjectFit, SharedString, Window, div, img, px};
 
-use tn_core::dialog::{Choice, Dialog, RowValue};
 use tn_core::menu;
 use tn_shell::{Outcome, Shell, Side};
 
+use crate::dialog::{
+    DialogAction, dialog_layer, keys_layer, palette_layer, theme_flex_button, theme_icon_button,
+};
 use crate::dropdown::{dropdown, menu_bar};
 use crate::input::{Press, chord_text};
 use crate::roles::{Background, DIM_OPACITY, NameColor};
@@ -37,12 +40,6 @@ pub(crate) const MENU_BAR_HEIGHT: f32 = 22.0;
 /// граница — столько, чтобы длинные подписи TC («Декодировать (MIME, UUE, XXE, BinHex, yEnc)…»)
 /// не переносились.
 pub(crate) const MENU_MIN_WIDTH: f32 = 360.0;
-
-/// Ширина диалога: не меньше — иначе короткое «Ок?» повисает в пустой панели,
-/// не больше — иначе подпись и значение уезжают друг от друга. Оба числа названы:
-/// литерал в разметке значит «так вышло однажды», а не «так решено».
-const DIALOG_MIN_WIDTH: f32 = 360.0;
-const DIALOG_MAX_WIDTH: f32 = 620.0;
 
 /// Кегль окна. Один на всё окно: меню, панели, статус, диалоги — всё одним
 /// размером. 13 px — на пункт меньше предыдущего шага (14) и на три меньше
@@ -274,62 +271,6 @@ fn pane_header(pane: &Pane, palette: Palette) -> impl IntoElement {
         .child(crate::view::summary(pane))
 }
 
-// ---- Оверлеи -----------------------------------------------------------
-
-fn overlay(palette: Palette) -> gpui_kit::Div {
-    div()
-        .absolute()
-        .top(px(24.))
-        .left(px(24.))
-        .w(px(560.))
-        .p_2()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .bg(palette.panel)
-        .border_1()
-        .border_color(palette.border)
-}
-
-/// Слой диалога: во всё окно и по центру родителя.
-/// `gpui` центрирует окна по экрану (`Bounds::centered` берёт `DisplayId`), а диалог живёт внутри
-/// окна — значит центр считаем раскладкой: слой занимает всё окно, панель стоит посередине. Ширина
-/// по содержимому в пределах `DIALOG_MIN_WIDTH`…`DIALOG_MAX_WIDTH` (скилл §5: одна ширина «как приклеено»).
-fn centered_dialog(panel: gpui_kit::Div) -> gpui_kit::Div {
-    div()
-        .absolute()
-        .inset_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(panel)
-}
-
-/// Панель диалога: та же поверхность и рамка, что у плавающей панели, но без
-/// привязки к углу — место ей даёт `centered_dialog`.
-fn dialog_overlay(palette: Palette) -> gpui_kit::Div {
-    div()
-        .min_w(px(DIALOG_MIN_WIDTH))
-        .max_w(px(DIALOG_MAX_WIDTH))
-        .p_2()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .bg(palette.panel)
-        .border_1()
-        .border_color(palette.border)
-}
-
-fn line(palette: Palette, text: impl Into<String>, strong: bool) -> gpui_kit::Div {
-    let color = if strong {
-        palette.text
-    } else {
-        palette.text_muted
-    };
-    div().text_color(color).child(text.into())
-}
-
-
 /// Цвет тона строки: лог-уровни и diff — из ролей темы, не из литералов.
 /// Модель (`tn_core::highlight`) говорит тон, семейная тема даёт цвета: без этого просмотр лога был
 /// бы стеной текста. Оттенок ANSI — так же: `parse_ansi` говорит «красный», тема говорит, каким.
@@ -365,205 +306,6 @@ pub(crate) fn class_color(palette: Palette, class: tn_core::highlight::LineClass
         LineClass::Heading(_) => Some(palette.folder),
         LineClass::Quote | LineClass::Code | LineClass::Rule => Some(palette.text_muted),
     }
-}
-
-fn palette_panel(shell: &Shell, palette: Palette) -> Option<gpui_kit::Div> {
-    let state = shell.palette()?;
-    let matches = shell.palette_matches();
-    let mut panel = overlay(palette).child(line(
-        palette,
-        format!("палитра: {}", state.query),
-        true,
-    ));
-    for (index, item) in matches.iter().take(12).enumerate() {
-        panel = panel.child(line(
-            palette,
-            format!("{}. {}", index + 1, item.title),
-            index == 0,
-        ));
-    }
-    Some(panel)
-}
-
-fn keys_panel(shell: &Shell, palette: Palette) -> Option<gpui_kit::Div> {
-    let state = shell.keys_screen()?;
-    let rows = shell.keys_rows();
-    let mut panel = overlay(palette).child(line(
-        palette,
-        if state.capturing {
-            "нажмите новую клавишу (Esc — отмена)".to_string()
-        } else {
-            format!("клавиши: {}", state.query)
-        },
-        true,
-    ));
-    for (index, row) in rows.iter().skip(state.selected).take(12).enumerate() {
-        let label = row
-            .chord
-            .map(|chord| chord.label())
-            .unwrap_or_else(|| "—".to_string());
-        panel = panel.child(line(
-            palette,
-            format!("{}  {label}  {}", row.title, if row.is_default { "" } else { "(изм.)" }),
-            index == 0,
-        ));
-    }
-    if let Some(message) = &state.message {
-        panel = panel.child(line(palette, message.clone(), false));
-    }
-    Some(panel)
-}
-
-fn dialog_body(dialog: &Dialog, palette: Palette) -> gpui_kit::Div {
-    // Шапка — своя полоса: она отделена от тела линией `border`, а не отступом.
-    // Так диалог читается тремя полосами (скилл §6, `UI.md` §4), а не потоком строк.
-    let mut panel = dialog_overlay(palette).child(
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .w_full()
-            .px_1()
-            .border_b_1()
-            .border_color(palette.border)
-            .child(line(palette, dialog.title.clone(), true)),
-    );
-    // Вопрос диалога бывает многострочным: у свойств каждая строка — отдельный факт, и склеенная в
-    // одну она нечитаема. Пустой `prompt` — не строка, а её отсутствие: у карточки свойств содержимое
-    // живёт в таблице строк, и пустая строка над ней была бы дыркой.
-    for text in dialog.prompt.split('\n').filter(|text| !text.is_empty()) {
-        panel = panel.child(line(palette, text.to_string(), false));
-    }
-    if dialog.is_form() {
-        // Форма: подпись и значение каждого поля; активное — кареткой, как поле
-        // ввода. Без этого `Tab` двигал бы невидимый фокус.
-        let fields = dialog.fields();
-        for (index, (label, value)) in dialog
-            .field_labels()
-            .iter()
-            .zip(fields.iter())
-            .enumerate()
-        {
-            let active = index == dialog.active_field();
-            let text = if active {
-                format!("{label}: {value}_")
-            } else {
-                format!("{label}: {value}")
-            };
-            panel = panel.child(line(palette, text, active));
-        }
-    } else if dialog.has_input() {
-        // Каретка стоит там, где она в модели: иначе стрелки в поле двигали бы
-        // невидимую позицию, и вставка «не туда» выглядела бы поломкой.
-        let at = dialog.caret().min(dialog.text.len());
-        let (head, tail) = dialog.text.split_at(at);
-        // Поле ввода — контрол, а не строка с кареткой: заливка `control` и рамка
-        // `border` в покое, рамка акцентом в фокусе. Без рамки поле растворяется
-        // в теле диалога и не читается как поле (скилл §3, §8; `UI.md` §16).
-        panel = panel.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .w_full()
-                .px_1()
-                .bg(palette.control)
-                .border_1()
-                .border_color(palette.accent)
-                .child(
-                    div()
-                        .text_color(palette.text)
-                        .child(format!("{head}_{tail}")),
-                ),
-        );
-    }
-    if dialog.has_rows() {
-        // Таблица `свойство / значение`: заголовок группы отдельной полосой, затем
-        // строки в две колонки — подпись слева, значение справа (`UI.md` §6, §10).
-        // Группы не сливаются: у заголовка своя ступень и своя линия.
-        let mut group = None;
-        for (index, row) in dialog.rows().iter().enumerate() {
-            if group != Some(row.group) {
-                let first = group.is_none();
-                group = Some(row.group);
-                panel = panel.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .w_full()
-                        .items_center()
-                        .px_1()
-                        .when(!first, |this| this.border_t_1().border_color(palette.border))
-                        .child(
-                            div()
-                                .px_1()
-                                .text_color(palette.text_muted)
-                                .child(row.group.title().to_string()),
-                        ),
-                );
-            }
-            let cursor = index == dialog.row_cursor();
-            // Значение и есть контрол: у галочки значение — её глиф, отдельной
-            // второй колонки с тем же значением нет (`UI.md` §5).
-            let (left, right) = match &row.value {
-                RowValue::Check { value, .. } => (
-                    format!("{} {}", value.glyph(), row.label_with_letter()),
-                    if row.touched() {
-                        "изм.".to_string()
-                    } else {
-                        String::new()
-                    },
-                ),
-                RowValue::Date { text, .. } => (
-                    row.label.clone(),
-                    if row.touched() {
-                        format!("{text}  изм.")
-                    } else {
-                        text.clone()
-                    },
-                ),
-                RowValue::Text(value) => (row.label.clone(), value.clone()),
-            };
-            // Значение — по правому краю колонки: единица измерения и дата
-            // читаются столбцом, а не вразнобой (`UI.md` §10).
-            let value_cell = div()
-                .flex_1()
-                .min_w(px(0.))
-                .flex()
-                .justify_end()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_color(palette.text);
-            panel = panel.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .w_full()
-                    .items_center()
-                    .px_1()
-                    .gap_2()
-                    .when(cursor, |this| this.bg(fade(palette.accent, SOFT_ACCENT_FILL)))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(palette.text_muted)
-                            .child(if cursor { ">" } else { " " }),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(if cursor {
-                                palette.text
-                            } else {
-                                palette.text_muted
-                            })
-                            .child(left),
-                    )
-                    .child(value_cell.child(right)),
-            );
-        }
-    }
-    panel
 }
 
 /// Прогресс задачи для строки состояния: «copy 2/5 · 40%». Считается по байтам,
@@ -764,6 +506,14 @@ fn menu_panel(
         &self.shell
     }
 
+    /// Панель, в которой сейчас рисуется быстрый просмотр. `None` — просмотр выключен.
+    /// Нужно и рендеру, и тесту окна: третьей колонки у него нет.
+    pub fn quick_pane(&self) -> Option<Side> {
+        self.shell
+            .quick_is_on()
+            .then(|| crate::view::quick_pane(self.shell.active()))
+    }
+
     /// Прокрутить очередь и чтение каталогов тем же путём, что кадр окна. Нужно тестам окна: они ходят
     /// по диску как живое окно и не должны зависеть от расписания кадров.
     pub fn drain(&mut self) -> bool {
@@ -827,32 +577,38 @@ fn menu_panel(
         let model = pane_of(&self.shell.snapshot(side));
         let window = model.window(rows_visible);
         let first_visible = window.start;
+        // Быстрый просмотр живёт в неактивной панели: активная остаётся списком,
+        // а третьей колонки нет.
+        let quick_here =
+            self.shell.quick_is_on() && side == crate::view::quick_pane(self.shell.active());
 
         let mut rows: Vec<gpui_kit::AnyElement> = Vec::new();
-        for offset in 0..window.len() {
-            // Идентификатор — по индексу файла в каталоге, а не по месту на
-            // экране: иначе ховер «переезжает» на соседнюю строку при прокрутке.
-            let file = first_visible + offset;
-            rows.push(row_element(
-                palette,
-                &model.rows[window.start + offset],
-                model.active,
-                model.brief,
-                model.thumbnails,
-                format!("{side:?}-row-{file}"),
-            ));
-        }
-        if model.rows.is_empty() {
-            // Пустой каталог — это факт, а не пустое место: без строки человек
-            // гадает, дочитался ли список или окно замерло.
-            rows.push(
-                div()
-                    .px_2()
-                    .py_1()
-                    .text_color(fade(palette.text_muted, DIM_OPACITY))
-                    .child("каталог пуст")
-                    .into_any_element(),
-            );
+        if !quick_here {
+            for offset in 0..window.len() {
+                // Идентификатор — по индексу файла в каталоге, а не по месту на
+                // экране: иначе ховер «переезжает» на соседнюю строку при прокрутке.
+                let file = first_visible + offset;
+                rows.push(row_element(
+                    palette,
+                    &model.rows[window.start + offset],
+                    model.active,
+                    model.brief,
+                    model.thumbnails,
+                    format!("{side:?}-row-{file}"),
+                ));
+            }
+            if model.rows.is_empty() {
+                // Пустой каталог — это факт, а не пустое место: без строки человек
+                // гадает, дочитался ли список или окно замерло.
+                rows.push(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_color(fade(palette.text_muted, DIM_OPACITY))
+                        .child("каталог пуст")
+                        .into_any_element(),
+                );
+            }
         }
 
         let index = match side {
@@ -862,6 +618,20 @@ fn menu_panel(
         let top = std::rc::Rc::clone(&self.list_top[index]);
         let list_top = std::rc::Rc::clone(&self.list_top[index]);
         let total = model.rows.len();
+        let content = if quick_here {
+            self.quick_element(palette)
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                // Свои границы знает только отрисовка: запоминаем верх первой
+                // строки, чтобы клик считался от него, а не от окна.
+                .on_children_prepainted(move |bounds, _window, _cx| {
+                    list_top.set(bounds.first().map(|bounds| bounds.origin.y));
+                })
+                .children(rows)
+                .into_any_element()
+        };
 
         div()
             .flex()
@@ -874,6 +644,13 @@ fn menu_panel(
                 cx.listener(move |this: &mut Self, event: &gpui_kit::MouseDownEvent, _w, cx| {
                     if this.shell.active() != side {
                         this.shell.dispatch_switch(side);
+                    }
+                    // В панели быстрого просмотра нет списка: клик только делает
+                    // её активной, строку под мышью искать негде.
+                    if quick_here {
+                        this.status = "ok".to_string();
+                        cx.notify();
+                        return;
                     }
                     // Строка под мышью: от верха списка, который записала
                     // отрисовка, шагами по высоте строки. Клик по заголовку
@@ -941,17 +718,7 @@ fn menu_panel(
                 }),
             )
             .child(pane_header(&model, palette))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    // Свои границы знает только отрисовка: запоминаем верх первой
-                    // строки, чтобы клик считался от него, а не от окна.
-                    .on_children_prepainted(move |bounds, _window, _cx| {
-                        list_top.set(bounds.first().map(|bounds| bounds.origin.y));
-                    })
-                    .children(rows),
-            )
+            .child(content)
             // Колесо идёт тем же путём, что `wheel down 3` в протоколе: считает
             // строки панель, а не вьюха, поэтому окно у TUI и окна одно и то же.
             .on_scroll(
@@ -973,14 +740,24 @@ fn menu_panel(
             )
     }
 
-    /// Клик по кнопке диалога — тот же путь, что `answer <id>` в протоколе.
-    fn choose(&mut self, id: &str) {
-        let outcome = self.shell.click_choice(id);
+    /// Любое действие мыши в диалоге идёт через модель (`tn-shell`), без второго состояния во вьюхе.
+    pub(crate) fn apply_dialog_action(&mut self, action: DialogAction) {
+        let outcome = match action {
+            DialogAction::Choose(choice) => self.shell.dialog_choose(choice),
+            DialogAction::Cancel => self.shell.dialog_cancel(),
+            DialogAction::FocusField(index) => self.shell.dialog_focus_field(index),
+            DialogAction::FocusRow(index) => self.shell.dialog_focus_row(index),
+            DialogAction::ToggleRow(index) => self.shell.dialog_toggle_row_at(index),
+            DialogAction::DateNow(id) => self.shell.dialog_set_date(&id, "now"),
+            DialogAction::PickAccept(index) => {
+                self.shell.dialog_pick_to(index);
+                self.shell.dialog_accept()
+            }
+        };
         self.status = status_text(&outcome);
     }
 
-    /// Меню-бар: клик по разделу открывает меню на нём — то же, что `F9` + стрелки.
-    /// Тулбар с квадратными кнопками-иконками под строкой меню.
+    /// Тулбар с кнопками-иконками из `gpui-kit` под строкой меню.
     fn toolbar(&self, palette: Palette, cx: &mut Context<Self>) -> gpui_kit::Div {
         use tn_core::command::Command;
         const BUTTONS: &[(Command, IconName)] = &[
@@ -1001,8 +778,6 @@ fn menu_panel(
         let can_forward = pane.history_index() + 1 < pane.history().len();
         let show_hidden = pane.show_hidden();
         let quick_view = self.shell.quick_view().is_some();
-        let hover_bg = fade(palette.text, HOVER_TEXT);
-        let active_bg = fade(palette.accent, PANE_HEADER_TINT);
 
         let mut bar = div()
             .flex()
@@ -1028,35 +803,16 @@ fn menu_panel(
                 Command::QuickView => quick_view,
                 _ => false,
             };
-            let color = if !enabled {
-                fade(palette.text_muted, DIM_OPACITY)
-            } else if toggled {
-                palette.accent
-            } else {
-                palette.text_muted
-            };
-            let mut button = div()
-                .id(SharedString::from(format!("toolbar-{index}")))
-                .flex()
-                .items_center()
-                .justify_center()
-                .w(px(24.))
-                .h(px(24.))
-                .rounded(px(4.))
-                .text_color(color)
-                .when(toggled, |this| this.bg(active_bg))
-                .child(Icon::new(icon.clone()));
+            let mut button = theme_icon_button(format!("toolbar-{index}"), icon.clone())
+                .ghost()
+                .selected(toggled)
+                .disabled(!enabled);
             if enabled {
-                button = button
-                    .hover(move |this| this.bg(hover_bg).text_color(palette.text))
-                    .on_mouse_down(
-                        gpui_kit::MouseButton::Left,
-                        cx.listener(move |this: &mut Self, _: &gpui_kit::MouseDownEvent, _w, cx| {
-                            let outcome = this.shell.dispatch(command);
-                            this.status = status_text(&outcome);
-                            cx.notify();
-                        }),
-                    );
+                button = button.on_click(cx.listener(move |this: &mut Self, _, _w, cx| {
+                    let outcome = this.shell.dispatch(command);
+                    this.status = status_text(&outcome);
+                    cx.notify();
+                }));
             }
             bar = bar.child(button);
         }
@@ -1101,116 +857,17 @@ fn menu_panel(
         )
     }
 
-    /// Диалог с кликабельными кнопками. Клавиатура работает независимо: `Tab`/`Enter`.
+    /// Диалог главного окна: рисуется общим модулем `dialog` из компонентов `gpui-kit` и темы.
+    /// Если открыто отдельное окно `F3`/`F4`, диалог рисуется поверх него, а не за его спиной.
     fn dialog_panel(&self, palette: Palette, cx: &mut Context<Self>) -> Option<gpui_kit::Div> {
-        let dialog = self.shell.dialog()?;
-        let selected = dialog.selected_choice().map(|choice| choice.id().to_string());
-        let buttons: Vec<gpui_kit::AnyElement> = dialog
-            .choices
-            .iter()
-            .map(|choice| {
-                let id = choice.id();
-                let active = selected.as_deref() == Some(id);
-                // «Применить» недоступна, пока применять нечего: приглушённый цвет
-                // и никакого нажатия — как недоступная кнопка (`UI.md` §4).
-                let disabled = *choice == Choice::Apply && !dialog.dirty();
-                let color = if disabled {
-                    palette.text_muted
-                } else if active {
-                    palette.folder
-                } else {
-                    palette.text
-                };
-                let id_owned = id.to_string();
-                let button = div().px_1().text_color(color).child(choice.title());
-                if disabled {
-                    button.into_any_element()
-                } else {
-                    button
-                        .on_mouse_down(
-                            gpui_kit::MouseButton::Left,
-                            cx.listener(
-                                move |this: &mut Self, _: &gpui_kit::MouseDownEvent, _w, cx| {
-                                    this.choose(&id_owned);
-                                    cx.notify();
-                                },
-                            ),
-                        )
-                        .into_any_element()
-                }
-            })
-            .collect();
-        // Список выбора (`DialogKind::Pick`): история `Alt+↓`, избранное, цепочки, попадания поиска;
-        // `Outline` — то же, только заголовки документа (`Ctrl+J`). Без него окно показывало заголовок и две
-        // кнопки — выбирать было не из чего, хотя протокол список печатал.
-        let picks: Vec<(usize, String, bool)> = if matches!(
-            dialog.kind,
-            tn_core::dialog::DialogKind::Pick | tn_core::dialog::DialogKind::Outline
-        ) {
-            dialog
-                .pick_items()
-                .iter()
-                .enumerate()
-                .map(|(index, item)| (index, item.clone(), index == dialog.pick_index()))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let mut body = dialog_body(dialog, palette);
-        if !picks.is_empty() {
-            for (index, item, current) in picks {
-                let color = if current {
-                    palette.accent
-                } else {
-                    palette.text
-                };
-                let row = div()
-                    .id(SharedString::from(format!("pick-{index}")))
-                    .flex()
-                    .flex_row()
-                    .w_full()
-                    .px_1()
-                    .gap_2()
-                    .text_color(color)
-                    .when(current, |this| this.bg(fade(palette.accent, SOFT_ACCENT_FILL)))
-                    .hover(move |this| this.bg(fade(palette.text, HOVER_TEXT)))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(palette.text_muted)
-                            .child(if index < 9 {
-                                format!("{}.", index + 1)
-                            } else {
-                                "  ".to_string()
-                            }),
-                    )
-                    .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().child(item));
-                // Клик по строке — выбор и сразу `Enter`: то же, что цифра в TUI.
-                body = body.child(row.on_mouse_down(
-                    gpui_kit::MouseButton::Left,
-                    cx.listener(move |this: &mut Self, _: &gpui_kit::MouseDownEvent, _w, cx| {
-                        this.shell.dialog_pick_to(index);
-                        let outcome = this.shell.dialog_accept();
-                        this.status = status_text(&outcome);
-                        cx.notify();
-                    }),
-                ));
-            }
+        if self.viewer_window.is_some() || self.editor_window.is_some() {
+            return None;
         }
-        // Кнопки — отдельной полосой под телом, прижаты вправо (скилл §6).
-        Some(centered_dialog(
-            body.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .w_full()
-                    .justify_end()
-                    .gap_3()
-                    .border_t_1()
-                    .border_color(palette.border)
-                    .children(buttons),
-            ),
-        ))
+        let dialog = self.shell.dialog()?;
+        Some(dialog_layer(dialog, palette, cx, |this, action, cx| {
+            this.apply_dialog_action(action);
+            cx.notify();
+        }))
     }
 
     /// Клик по HEX-палитре в окне правки: та же команда, что у протокола.
@@ -1418,7 +1075,7 @@ fn menu_panel(
     /// Здесь **ничего не открываем и не закрываем**: `render` не обновляет модель, иначе закрытие окна
     /// из его же `on_window_should_close` снова входит в `NavigatorRoot` и паника «cannot update … while
     /// it is already being updated» неизбежна. Расхождение замечается, эффект ставится одним `defer`.
-    fn sync_windows(&mut self, cx: &mut Context<Self>) {
+    fn sync_windows(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.shell.viewer().is_none() {
             self.viewer_window_failed = false;
         }
@@ -1443,17 +1100,27 @@ fn menu_panel(
         if std::env::var_os("TN_AUTOKEY").is_some() {
             eprintln!("tn: sync_windows queue apply");
         }
+        let parent = crate::windows::ParentWindow::of(window, cx);
         let root = cx.entity();
-        cx.defer(move |cx| apply_windows(&root, cx));
+        cx.defer(move |cx| apply_windows(&root, parent, cx));
     }
 
     pub fn handle_press(&mut self, keystroke: &Keystroke) -> Option<String> {
+        let modifiers = keystroke.modifiers;
         let text = chord_text(Press::new(
             &keystroke.key,
-            keystroke.modifiers.control,
-            keystroke.modifiers.alt,
-            keystroke.modifiers.shift,
-        ))?;
+            modifiers.control,
+            modifiers.alt,
+            modifiers.shift,
+        ))
+        .or_else(|| {
+            if self.shell.dialog().is_some() && !modifiers.control && !modifiers.alt {
+                crate::input::typed_char(&keystroke.key, modifiers.shift)
+                    .map(|ch| ch.to_string())
+            } else {
+                None
+            }
+        })?;
         if debug_input() {
             eprintln!("tn: клавиша {text}");
         }
@@ -1467,7 +1134,11 @@ fn menu_panel(
 /// Внутри обновления модели нельзя ни открывать окно (`gpui_kit::open_window` сразу рисует его, а
 /// рендер читает `NavigatorRoot`), ни закрывать (сторож окна может обновить модель). Поэтому решаем
 /// по снимку, делаем окна с `App`, и только потом складываем ручки и флаги обратно в модель.
-fn apply_windows(root: &gpui_kit::Entity<NavigatorRoot>, cx: &mut gpui_kit::App) {
+fn apply_windows(
+    root: &gpui_kit::Entity<NavigatorRoot>,
+    parent: crate::windows::ParentWindow,
+    cx: &mut gpui_kit::App,
+) {
     if std::env::var_os("TN_AUTOKEY").is_some() {
         eprintln!("tn: apply_windows enter");
     }
@@ -1497,7 +1168,7 @@ fn apply_windows(root: &gpui_kit::Entity<NavigatorRoot>, cx: &mut gpui_kit::App)
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
     } else if viewer_window.is_none() && !viewer_failed {
-        viewer_window = crate::windows::open_viewer(cx, root.clone());
+        viewer_window = crate::windows::open_viewer(cx, root.clone(), parent);
         eprintln!("tn: apply_windows viewer opened = {:?}", viewer_window.is_some());
         if viewer_window.is_none() {
             viewer_failed = true;
@@ -1510,7 +1181,7 @@ fn apply_windows(root: &gpui_kit::Entity<NavigatorRoot>, cx: &mut gpui_kit::App)
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
     } else if editor_window.is_none() && !editor_failed {
-        editor_window = crate::windows::open_editor(cx, root.clone());
+        editor_window = crate::windows::open_editor(cx, root.clone(), parent);
         if editor_window.is_none() {
             editor_failed = true;
             status = Some("окно правки не открылось".to_string());
@@ -1563,7 +1234,7 @@ impl Render for NavigatorRoot {
         let job_progress = job_progress_text(&self.shell);
         // Слои `F3`/`F4` открываются своими окнами — синхронизируем до раскладки,
         // чтобы кадр и окна не расходились.
-        self.sync_windows(cx);
+        self.sync_windows(window, cx);
         // Высота окна — тоже отложенным эффектом и только когда она изменилась:
         // `set_window_rows` двигает прокрутку панелей, а это правка модели.
         let rows_visible = visible_rows(f32::from(window.viewport_size().height));
@@ -1589,19 +1260,11 @@ impl Render for NavigatorRoot {
                     .h_full()
                     .bg(palette.text_muted),
             )
-            .child(self.pane_element(Side::Right, rows_visible, palette, cx))
-            // Быстрый просмотр (`Ctrl+Q`) — третья колонка справа, как в TC:
-            // панель под курсором не меняется, а содержимое видно рядом.
-            .when(self.shell.quick_is_on(), |this| {
-                this.child(div().w(px(1.)).h_full().bg(palette.text_muted))
-                    .child(self.quick_element(palette))
-            });
+            .child(self.pane_element(Side::Right, rows_visible, palette, cx));
         let menu = self.menu_bar(palette, cx);
         let toolbar = self.toolbar(palette, cx);
-        // Нижняя полоса клавиш — как в TC (скриншот round 57): ячейки одинаковой
-        // ширины на всю строку, с тонкими разделителями, а не строка слева с
-        // точками. Flex распределяет остаток ширины между ячейками сам.
-        let bottom_hover = fade(palette.text, HOVER_TEXT);
+        // Нижняя полоса клавиш — штатные flex-кнопки `gpui-kit` одинаковой доли
+        // ширины на всю строку с центрированной подписью и тонкими разделителями.
         let bottom_cells: Vec<gpui_kit::AnyElement> = self
             .shell
             .bottom_bar()
@@ -1609,28 +1272,15 @@ impl Render for NavigatorRoot {
             .zip(menu::bottom_bar_commands().iter().copied())
             .enumerate()
             .map(|(index, (hint, command))| {
-                div()
-                    .id(SharedString::from(format!("fbar-{index}")))
-                    .flex_1()
-                    .min_w(px(0.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .px_2()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
+                theme_flex_button(format!("fbar-{index}"), hint)
                     .border_r_1()
                     .border_color(palette.border)
-                    .hover(move |this| this.bg(bottom_hover))
-                    .on_mouse_down(
-                        gpui_kit::MouseButton::Left,
-                        cx.listener(move |this: &mut Self, _: &gpui_kit::MouseDownEvent, _w, cx| {
-                            let outcome = this.shell.dispatch(command);
-                            this.status = status_text(&outcome);
-                            cx.notify();
-                        }),
-                    )
-                    .child(hint)
+                    .text_color(palette.folder)
+                    .on_click(cx.listener(move |this: &mut Self, _, _w, cx| {
+                        let outcome = this.shell.dispatch(command);
+                        this.status = status_text(&outcome);
+                        cx.notify();
+                    }))
                     .into_any_element()
             })
             .collect();
@@ -1679,8 +1329,8 @@ impl Render for NavigatorRoot {
                     .child(summary_text(&self.shell, Side::Right)),
             );
         let menu_open = self.menu_panel(palette, viewport, cx);
-        let palette_open = palette_panel(&self.shell, palette);
-        let keys_open = keys_panel(&self.shell, palette);
+        let palette_open = palette_layer(&self.shell, palette, cx);
+        let keys_open = keys_layer(&self.shell, palette, cx);
         let dialog_open = self.dialog_panel(palette, cx);
 
         div()

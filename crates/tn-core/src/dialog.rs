@@ -77,8 +77,7 @@ pub enum DialogKind {
     Path,
     /// Свойства элемента: таблица `свойство / значение` и кнопка «Применить».
     /// Строки собирает оболочка, диалог их держит и возвращает тронутые, а запись делает оболочка
-    /// через `tn-fs`: одно окно на показ и на правку атрибутов и дат
-    /// (`tasks/svoystva-fayla-pravka-atributov-i-dat-v.md`).
+    /// через `tn-fs`: одно окно на показ и на правку атрибутов и дат.
     Properties,
     /// Поиск по открытому тексту (`Ctrl+F` в просмотре и правке): одно поле —
     /// запрос. `Enter` находит первое совпадение; дальше по совпадениям ходят
@@ -86,9 +85,7 @@ pub enum DialogKind {
     FindText,
     /// Переход к строке (`Ctrl+G`): одно поле — номер строки с единицы.
     GotoLine,
-    /// «Сохранить как…» в просмотре (`Файл → Сохранить как…`): одно поле — путь нового файла,
-    /// открыто с путём текущего. `Enter` пишет показанный текст (или байты файла: hex, картинка)
-    /// под новым именем; существующий файл не затирается.
+    /// «Сохранить как…» в просмотре (`Файл → Сохранить как…`): одно поле — путь нового файла.
     SaveViewAs,
     /// Замена в правке (`Ctrl+Shift+F`): форма из двух полей. `Enter` — заменить
     /// все вхождения одной записью отмены, как в HEX-палитре.
@@ -473,8 +470,15 @@ impl Dialog {
                 // Номер строки: как у «Путь» и поиска — открылся с готовым значением,
                 // значит его видно выделенным, а не спрятанным за кареткой.
                 | DialogKind::GotoLine => dialog.select_all(),
-                // «Сохранить как…» открыто с текущим путём: выделено имя, путь остаётся.
-                | DialogKind::SaveViewAs => dialog.select_name(),
+                DialogKind::SaveViewAs => {
+                    let start = dialog
+                        .text
+                        .rfind(['/', '\\'])
+                        .map(|sep| sep + 1)
+                        .unwrap_or(0);
+                    dialog.caret = dialog.text.len();
+                    dialog.selection = (start < dialog.text.len()).then_some((start, dialog.text.len()));
+                }
                 DialogKind::Search => {}
                 DialogKind::Confirm(_)
                 | DialogKind::Conflict
@@ -533,28 +537,45 @@ impl Dialog {
         )
     }
 
-    pub fn confirm(action: ConfirmAction, count: usize) -> Self {
-        let (title, prompt, keep) = match action {
+    /// Текст вопроса об удалении: имя одного элемента или первые пять имён пачки.
+    fn confirm_prompt(prefix: &str, items: &[String]) -> String {
+        match items {
+            [] => format!("{prefix}: 0 эл.?"),
+            [name] => format!("{prefix} «{name}»?"),
+            _ => {
+                let mut text = format!("{prefix} выбранные файлы ({} шт.)?", items.len());
+                for name in items.iter().take(5) {
+                    text.push('\n');
+                    text.push_str(name);
+                }
+                if items.len() > 5 {
+                    text.push_str("\n…");
+                }
+                text
+            }
+        }
+    }
+
+    /// Вопрос об удалении: одно имя называется прямо, у пачки показываются первые пять
+    /// и `…` — как в TC. Счётчик берётся из того же списка, поэтому число и имена
+    /// не могут разойтись.
+    pub fn confirm(action: ConfirmAction, items: &[String]) -> Self {
+        let (title, prompt) = match action {
             ConfirmAction::TrashDelete => (
                 "Удалить",
-                format!("Отправить в корзину: {count} эл.?"),
-                "В корзину",
+                Self::confirm_prompt("Отправить в корзину", items),
             ),
             ConfirmAction::PermanentDelete => (
                 "Удалить окончательно",
-                format!("Удалить безвозвратно: {count} эл.?"),
-                "Удалить",
+                Self::confirm_prompt("Удалить безвозвратно", items),
             ),
             // У вопросов правки свои конструкторы (`editor_save`, `editor_overwrite`):
             // здесь они не строятся, но молчать о них нельзя — компилятор прав.
-            ConfirmAction::EditorSave => ("Сохранить изменения?", String::new(), "Сохранить"),
-            ConfirmAction::EditorOverwrite => {
-                ("Файл изменён снаружи", String::new(), "Заменить")
-            }
-            ConfirmAction::EditorReload => ("Перечитать с диска?", String::new(), "Перечитать"),
-            ConfirmAction::LowSpace => ("Мало места на диске", String::new(), "Продолжить"),
+            ConfirmAction::EditorSave => ("Сохранить изменения?", String::new()),
+            ConfirmAction::EditorOverwrite => ("Файл изменён снаружи", String::new()),
+            ConfirmAction::EditorReload => ("Перечитать с диска?", String::new()),
+            ConfirmAction::LowSpace => ("Мало места на диске", String::new()),
         };
-        let _ = keep;
         Self::build(
             DialogKind::Confirm(action),
             title,
@@ -565,6 +586,35 @@ impl Dialog {
             // «не да/нет, а ещё и отмена»).
             vec![Choice::Yes, Choice::No, Choice::Cancel],
             None,
+        )
+    }
+
+    /// Предупреждение перед копированием/переносом, когда на целевом томе свободно меньше байт,
+    /// чем суммарный объём источников (`FM-38`). Выбор по умолчанию — `Cancel`: слепой `Enter`
+    /// отменяет операцию до записи первого байта.
+    pub fn low_space(volume: &str, needed: &str, available: &str) -> Self {
+        let mut dialog = Self::build(
+            DialogKind::Confirm(ConfirmAction::LowSpace),
+            "Мало места на диске",
+            format!("Том: {volume}\nНужно: {needed} · свободно: {available}\nПродолжить всё равно?"),
+            String::new(),
+            vec![Choice::Yes, Choice::Cancel],
+            Some(volume.to_string()),
+        );
+        dialog.selected = 1;
+        dialog
+    }
+
+    /// «Сохранить как…» в просмотре (`F3`): путь нового файла открывается с путём текущего.
+    pub fn save_view_as(path: &std::path::Path) -> Self {
+        let initial = path.to_string_lossy().into_owned();
+        Self::build(
+            DialogKind::SaveViewAs,
+            "Сохранить как",
+            "Путь нового файла (существующий файл не затирается):".to_string(),
+            initial.clone(),
+            vec![Choice::Ok, Choice::Cancel],
+            Some(initial),
         )
     }
 
@@ -622,24 +672,6 @@ impl Dialog {
             Some(name.to_string()),
         );
         // Отказ по умолчанию: `Enter` — «Отмена».
-        if let Some(index) = dialog.choices.iter().position(|choice| *choice == Choice::Cancel) {
-            dialog.selected = index;
-        }
-        dialog
-    }
-
-    /// «Мало места на диске» — перед копированием или межтомным переносом, когда объём источников
-    /// превышает свободное место целевого тома. По умолчанию выбрана «Отмена», а «Да» позволяет
-    /// принудительно продолжить (сжатые ФС, разрежённые файлы, перезапись существующих целей).
-    pub fn low_space(volume: &str, needed: &str, available: &str) -> Self {
-        let mut dialog = Self::build(
-            DialogKind::Confirm(ConfirmAction::LowSpace),
-            "Мало места на диске",
-            format!("На томе {volume} свободно {available}, нужно {needed}. Всё равно продолжить?"),
-            String::new(),
-            vec![Choice::Yes, Choice::No, Choice::Cancel],
-            Some(volume.to_string()),
-        );
         if let Some(index) = dialog.choices.iter().position(|choice| *choice == Choice::Cancel) {
             dialog.selected = index;
         }
@@ -882,18 +914,6 @@ impl Dialog {
         )
     }
 
-    /// «Сохранить как…» в просмотре: путь нового файла, открыто с текущим.
-    pub fn save_view_as(current: &std::path::Path) -> Self {
-        Self::build(
-            DialogKind::SaveViewAs,
-            "Сохранить как",
-            "Новый путь; существующий файл не затирается".to_string(),
-            current.display().to_string(),
-            vec![Choice::Ok, Choice::Cancel],
-            None,
-        )
-    }
-
     /// Оглавление: заголовки списком, курсор — на первом. Вложенность видна отступом в два пробела
     /// на уровень; подпись — то, что человек видит в документе, плюс номер строки для `Ctrl+G`.
     pub fn goto_heading(headings: &[crate::markdown::Heading]) -> Self {
@@ -1039,18 +1059,6 @@ impl Dialog {
     }
 
     /// `Ctrl+A` в поле: выделить всё. Выделение живёт до первого изменения текста.
-    /// Выделить имя файла в пути — последний компонент после `/` или `\`: «Сохранить как…»
-    /// открывается с путём текущего файла, и печатать сразу значит менять имя, а не дописывать в конец.
-    pub fn select_name(&mut self) {
-        let start = self
-            .text
-            .rfind(['/', '\\'])
-            .map(|at| at + 1)
-            .unwrap_or(0);
-        self.caret = self.text.len();
-        self.selection = (start < self.text.len()).then_some((start, self.text.len()));
-    }
-
     pub fn select_all(&mut self) {
         self.caret = self.text.len();
         self.selection = if self.text.is_empty() {
@@ -1117,8 +1125,8 @@ impl Dialog {
                 | DialogKind::Search
                 | DialogKind::FindText
                 | DialogKind::GotoLine
-                | DialogKind::ReplaceText
                 | DialogKind::SaveViewAs
+                | DialogKind::ReplaceText
         )
     }
 
@@ -1158,6 +1166,59 @@ impl Dialog {
         let last = self.rows.len() - 1;
         let next = self.row_cursor as isize + delta;
         self.row_cursor = next.clamp(0, last as isize) as usize;
+    }
+
+    /// Поставить курсор на конкретную строку таблицы свойств (клик мышью по контролу).
+    pub fn focus_row(&mut self, index: usize) -> bool {
+        if index < self.rows.len() {
+            self.row_cursor = index;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Переключить галочку на конкретной строке (клик по `Checkbox` в окне).
+    pub fn toggle_row_at(&mut self, index: usize) -> bool {
+        if !self.focus_row(index) {
+            return false;
+        }
+        self.toggle_row()
+    }
+
+    /// Стереть последний знак в редактируемой дате под курсором.
+    pub fn backspace_row_date(&mut self) -> bool {
+        let Some(RowValue::Date { text, .. }) =
+            self.rows.get_mut(self.row_cursor).map(|row| &mut row.value)
+        else {
+            return false;
+        };
+        text.pop();
+        true
+    }
+
+    /// Очистить редактируемую дату под курсором (`Ctrl+A` перед вводом новой).
+    pub fn clear_row_date(&mut self) -> bool {
+        let Some(RowValue::Date { text, .. }) =
+            self.rows.get_mut(self.row_cursor).map(|row| &mut row.value)
+        else {
+            return false;
+        };
+        text.clear();
+        true
+    }
+
+    /// Дописать знак формата `ГГГГ-ММ-ДД ЧЧ:ММ` в строку даты под курсором.
+    pub fn append_row_date(&mut self, ch: char) -> bool {
+        let Some(RowValue::Date { text, .. }) =
+            self.rows.get_mut(self.row_cursor).map(|row| &mut row.value)
+        else {
+            return false;
+        };
+        if text.chars().count() < 16 {
+            text.push(ch);
+        }
+        true
     }
 
     /// Переключить галочку под курсором. Сведение не переключается: у него нет
@@ -1268,15 +1329,54 @@ mod tests {
         dialog.backspace();
         assert_eq!(dialog.text, "новое.tx");
         assert!(dialog.has_input());
-        assert!(!Dialog::confirm(ConfirmAction::TrashDelete, 2).has_input());
+        let names = vec!["one.txt".to_string(), "two.txt".to_string()];
+        assert!(!Dialog::confirm(ConfirmAction::TrashDelete, &names).has_input());
         assert_eq!(
-            Dialog::confirm(ConfirmAction::TrashDelete, 2).selected_choice(),
+            Dialog::confirm(ConfirmAction::TrashDelete, &names).selected_choice(),
             Some(Choice::Yes)
         );
         dialog.move_choice(1);
         assert_eq!(dialog.selected_choice(), Some(Choice::Cancel));
         dialog.move_choice(1);
         assert_eq!(dialog.selected_choice(), Some(Choice::Ok), "выбор идёт по кругу");
+    }
+
+    #[test]
+    fn delete_question_names_one_item_and_takes_five_names_then_ellipsis() {
+        let empty: Vec<String> = Vec::new();
+        assert_eq!(
+            Dialog::confirm(ConfirmAction::TrashDelete, &empty).prompt,
+            "Отправить в корзину: 0 эл.?"
+        );
+
+        let one = vec!["one.txt".to_string()];
+        let prompt = Dialog::confirm(ConfirmAction::TrashDelete, &one).prompt;
+        assert!(prompt.contains("one.txt"), "{prompt}");
+        assert!(!prompt.contains("1 шт."), "одно имя называется прямо: {prompt}");
+
+        let two = vec!["one.txt".to_string(), "two.txt".to_string()];
+        let prompt = Dialog::confirm(ConfirmAction::TrashDelete, &two).prompt;
+        assert!(prompt.contains("2 шт."), "{prompt}");
+        assert!(prompt.contains("one.txt") && prompt.contains("two.txt"), "{prompt}");
+
+        let five: Vec<String> = (1..=5).map(|n| format!("file-{n}.txt")).collect();
+        let prompt = Dialog::confirm(ConfirmAction::TrashDelete, &five).prompt;
+        assert!(prompt.contains("5 шт."), "{prompt}");
+        for name in &five {
+            assert!(prompt.contains(name), "{name} потерялось: {prompt}");
+        }
+        assert!(!prompt.contains('…'), "ровно пять имён — без многоточия: {prompt}");
+
+        let six: Vec<String> = (1..=6).map(|n| format!("file-{n}.txt")).collect();
+        let prompt = Dialog::confirm(ConfirmAction::TrashDelete, &six).prompt;
+        assert!(prompt.contains("6 шт."), "{prompt}");
+        assert!(prompt.contains("file-5.txt"), "{prompt}");
+        assert!(!prompt.contains("file-6.txt"), "шестое имя скрыто: {prompt}");
+        assert!(prompt.ends_with("\n…"), "переполнение помечено: {prompt}");
+
+        let permanent = Dialog::confirm(ConfirmAction::PermanentDelete, &one).prompt;
+        assert!(permanent.contains("Удалить безвозвратно"), "{permanent}");
+        assert!(permanent.contains("one.txt"), "{permanent}");
     }
 
     #[test]

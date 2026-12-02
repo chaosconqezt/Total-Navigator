@@ -433,3 +433,115 @@ fn batch_properties_show_shared_owner_and_mixed_symlink_targets() {
     assert_eq!(find_val("marked").as_deref(), Some("да"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn properties_dialog_supports_row_click_toggle_and_direct_date_typing() {
+    let dir = work_dir("props-gui-controls");
+    std::fs::write(dir.join("note.txt"), b"hello").expect("файл");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    cursor_to(&mut shell, "note.txt");
+
+    assert!(matches!(
+        shell.dispatch(Command::Properties),
+        Outcome::Question(_)
+    ));
+    let dialog = shell.dialog().expect("карточка свойств открыта");
+    assert!(!dialog.dirty(), "до правки кнопка Применить недоступна");
+
+    let check_index = dialog
+        .rows()
+        .iter()
+        .position(tn_core::dialog::CheckRow::is_check)
+        .expect("есть строка-галочка");
+    let date_index = dialog
+        .rows()
+        .iter()
+        .position(tn_core::dialog::CheckRow::is_date)
+        .expect("есть редактируемая строка даты");
+
+    assert_eq!(shell.dialog_toggle_row_at(check_index), Outcome::Done);
+    assert!(
+        shell.dialog().expect("открыт").dirty(),
+        "клик по Checkbox отмечает изменение и включает Применить"
+    );
+    // Повторный клик возвращает исходное состояние — `dirty` снова снимается.
+    assert_eq!(shell.dialog_toggle_row_at(check_index), Outcome::Done);
+    assert!(!shell.dialog().expect("открыт").dirty());
+
+    // Клик по полю даты и прямой ввод новой местной даты с клавиатуры.
+    assert_eq!(shell.dialog_focus_row(date_index), Outcome::Done);
+    assert_eq!(shell.press("ctrl-a"), Outcome::Done);
+    for key in [
+        "2", "0", "2", "6", "-", "0", "5", "-", "1", "9", "space", "0", "8", ":", "4", "5",
+    ] {
+        assert_eq!(shell.press(key), Outcome::Done, "клавиша {key}");
+    }
+    assert_eq!(
+        shell.dialog().expect("открыт").rows()[date_index].date_text(),
+        Some("2026-05-19 08:45")
+    );
+    assert!(shell.dialog().expect("открыт").dirty());
+    assert!(matches!(
+        shell.dialog_choose(tn_core::dialog::Choice::Apply),
+        Outcome::Question(_)
+    ));
+    assert!(
+        !shell.dialog().expect("свойства перечитаны с диска").dirty(),
+        "после Применить правка записана, dirty снят"
+    );
+    let saved_date = shell
+        .dialog()
+        .and_then(|d| d.rows().iter().find(|r| r.id == "modified"))
+        .and_then(tn_core::dialog::CheckRow::date_text)
+        .map(str::to_string);
+    assert_eq!(saved_date.as_deref(), Some("2026-05-19 08:45"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn delete_question_shows_the_names_of_the_selected_items() {
+    let dir = work_dir("delete-names");
+    for index in 1..=6 {
+        std::fs::write(dir.join(format!("file-{index}.txt")), b"x").expect("файл");
+    }
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+
+    // Одна строка под курсором — вопрос называет её по имени.
+    shell
+        .pane_mut(Side::Left)
+        .set_cursor_to_path(&dir.join("file-1.txt"));
+    assert!(matches!(shell.dispatch(Command::Delete), Outcome::Question(_)));
+    let prompt = shell.dialog().expect("вопрос удаления").prompt.clone();
+    assert!(prompt.contains("file-1.txt"), "{prompt}");
+    assert!(!prompt.contains("1 шт."), "{prompt}");
+
+    // Пачка: до пяти имён, шестое скрыто за многоточием.
+    assert!(matches!(shell.dialog_cancel(), Outcome::Done));
+    for index in 1..=6 {
+        shell
+            .pane_mut(Side::Left)
+            .toggle_mark_path(&dir.join(format!("file-{index}.txt")));
+    }
+    assert!(matches!(
+        shell.dispatch(Command::DeletePermanent),
+        Outcome::Question(_)
+    ));
+    let dialog = shell.dialog().expect("вопрос окончательного удаления");
+    assert!(dialog.prompt.contains("6 шт."), "{}", dialog.prompt);
+    for index in 1..=5 {
+        assert!(
+            dialog.prompt.contains(&format!("file-{index}.txt")),
+            "имя {index} потерялось: {}",
+            dialog.prompt
+        );
+    }
+    assert!(
+        !dialog.prompt.contains("file-6.txt"),
+        "шестое имя скрыто: {}",
+        dialog.prompt
+    );
+    assert!(dialog.prompt.ends_with("\n…"), "{}", dialog.prompt);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -71,6 +71,19 @@ impl Shell {
             .as_ref()
             .map(|dialog| dialog.kind == DialogKind::Properties && dialog.has_rows())
             .unwrap_or(false);
+        let is_date_row = is_properties
+            && self
+                .dialog
+                .as_ref()
+                .and_then(|dialog| dialog.rows().get(dialog.row_cursor()))
+                .is_some_and(tn_core::dialog::CheckRow::is_date);
+        let date_needs_space = is_date_row
+            && self
+                .dialog
+                .as_ref()
+                .and_then(|dialog| dialog.rows().get(dialog.row_cursor()))
+                .and_then(tn_core::dialog::CheckRow::date_text)
+                .is_some_and(|date| !date.is_empty() && !date.contains(' ') && date.len() < 16);
         let has_changes = self
             .dialog
             .as_ref()
@@ -83,12 +96,30 @@ impl Shell {
             // Цифра в списке (история `Alt+↓`, избранное, цепочки) — сразу
             // переход на эту строку, как в TC. Номер видно и в протоколе, и в окне.
             _ if is_pick && is_digit_key(text) => Some(self.dialog_pick_number(text)),
-            // Свойства: стрелки по строкам, `Space` — галочка. `Enter` нажимает
-            // «Применить» только когда есть что применять: у недоступной кнопки
+            // Свойства: стрелки по строкам, `Space` — галочка или пробел между датой и временем.
+            // `Enter` нажимает «Применить» только когда есть что применять: у недоступной кнопки
             // нажатие ничего не делает (`UI.md` §4), и окно остаётся открытым.
             "up" if is_properties => Some(self.dialog_row_step(-1)),
             "down" if is_properties => Some(self.dialog_row_step(1)),
+            "space" if date_needs_space => {
+                if let Some(dialog) = self.dialog.as_mut() {
+                    dialog.append_row_date(' ');
+                }
+                Some(Outcome::Done)
+            }
             "space" if is_properties => Some(self.dialog_toggle_row()),
+            "backspace" if is_date_row => {
+                if let Some(dialog) = self.dialog.as_mut() {
+                    dialog.backspace_row_date();
+                }
+                Some(Outcome::Done)
+            }
+            "ctrl-a" | "ctrl-shift-a" if is_date_row => {
+                if let Some(dialog) = self.dialog.as_mut() {
+                    dialog.clear_row_date();
+                }
+                Some(Outcome::Done)
+            }
             "enter" if is_properties && !has_changes => Some(Outcome::Done),
             "escape" => Some(self.dialog_cancel()),
             "enter" => Some(self.dialog_accept()),
@@ -111,12 +142,52 @@ impl Shell {
             // В поле `Ctrl+A` — это «выделить всё», а не «отметить всё» в панели.
             "ctrl-a" | "ctrl-shift-a" if has_input => Some(self.dialog_select_all()),
             other => {
+                if is_date_row {
+                    match other {
+                        "-" | "num-" => {
+                            if let Some(dialog) = self.dialog.as_mut() {
+                                dialog.append_row_date('-');
+                            }
+                            return Some(Outcome::Done);
+                        }
+                        ":" | "shift-:" | "shift-;" => {
+                            if let Some(dialog) = self.dialog.as_mut() {
+                                dialog.append_row_date(':');
+                            }
+                            return Some(Outcome::Done);
+                        }
+                        _ => {}
+                    }
+                }
+                if has_input {
+                    match other {
+                        "-" | "num-" => return Some(self.dialog_type("-")),
+                        "+" | "num+" => return Some(self.dialog_type("+")),
+                        "*" | "num*" => return Some(self.dialog_type("*")),
+                        "/" | "num/" => return Some(self.dialog_type("/")),
+                        ":" | "shift-:" => return Some(self.dialog_type(":")),
+                        _ => {}
+                    }
+                }
                 let chord = Chord::parse(other)?;
                 match chord.key {
                     tn_core::keys::Key::Char(ch)
+                        if is_date_row && (ch.is_ascii_digit() || matches!(ch, '-' | ':')) =>
+                    {
+                        if let Some(dialog) = self.dialog.as_mut() {
+                            dialog.append_row_date(ch);
+                        }
+                        Some(Outcome::Done)
+                    }
+                    tn_core::keys::Key::Char(ch)
                         if has_input && (ch.is_alphanumeric() || " ._-*?;".contains(ch)) =>
                     {
-                        Some(self.dialog_type(&ch.to_string()))
+                        let typed = if chord.shift {
+                            ch.to_uppercase().to_string()
+                        } else {
+                            ch.to_string()
+                        };
+                        Some(self.dialog_type(&typed))
                     }
                     _ => None,
                 }

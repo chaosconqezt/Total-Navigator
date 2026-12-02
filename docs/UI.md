@@ -86,18 +86,20 @@ hex-литералов нет (I15). Числа — только именами 
 touched_rows}`; дверь `answer apply` отвечает `error: nothing-to-apply` на нетронутую форму;
 `state.dialog.rows/row/dirty` показывает то же без окна.
 
-**У нас про центр:** диалог центрируется раскладкой — `centered_dialog` в
-`crates/tn-ui/src/gui.rs` (слой на всё окно, панель посередине), ширина по содержимому в пределах
-`DIALOG_MIN_WIDTH`…`DIALOG_MAX_WIDTH`; строка `top(24)`/`left(24)`/`w(560)` из разметки ушла
-(заход 88). Поле ввода — контрол с рамкой и заливкой `control`, а не строка с кареткой.
+**У нас про центр:** модальный диалог центрируется раскладкой — `dialog_layer` в
+`crates/tn-ui/src/dialog.rs` (слой `theme.overlay` на всё окно, карточка посередине), ширина — одна
+константа `DIALOG_WIDTH`, не авто-размер от содержимого. Опциональный текст (`изм.`, длинное имя)
+занимает заранее отведённое место (`MARKER_WIDTH`) и обрезается внутри, поэтому соседние контролы
+и футер не сдвигаются. Отдельные окна `F3`/`F4` центрируются
+по прямоугольнику и монитору родительского окна — `ParentWindow::of` + `view::centered_in_parent` в
+`crates/tn-ui/src/windows.rs` (`open_options`), с поджатием к рамке родителя, если он меньше
+`CHILD_WINDOW_WIDTH`×`CHILD_WINDOW_HEIGHT`, и передачей `display_id` в `WindowOptions`.
 
-**У нас про центр (долг):** окна `F3`/`F4` открываются `Bounds::centered(None, …)` в
-`crates/tn-ui/src/windows.rs` (`open_options`): в этой версии `gpui` первый аргумент —
-`Option<DisplayId>`, то есть **экран**, а не родитель; рамка родителя приходит из `Window::bounds()`,
-и центр по ней считается `Bounds::centered_at`. Карточка — `tasks/vid-svoystv-i-centr-okon.md`.
-
-**Проверка:** `protocol` (`answer apply`, `toggle`), смотрит человек — «можно ли нажать главное
-действие, когда делать нечего» и «куда вернулся фокус после `Esc`».
+**Проверка:** `ui_rules::child_windows_center_on_parent_not_primary_display`,
+`view::tests::child_window_rect_centers_on_parent_and_clamps_inside_smaller_parent`,
+`dialog_width::the_card_has_one_fixed_width_and_the_changed_marker_slot_is_reserved`, `protocol`
+(`answer apply`, `toggle`), смотрит человек — «можно ли нажать главное действие, когда делать
+нечего», «не прыгает ли окно от `изм.`» и «куда вернулся фокус после `Esc`».
 
 ## 5. Список и значение: значение — это контрол
 
@@ -160,11 +162,23 @@ touched_rows}`; дверь `answer apply` отвечает `error: nothing-to-ap
 отличается **рамкой** `palette.border`, а не только заливкой: `control` рядом с `panel` почти не
 читается (скилл §3).
 
-**У нас:** в протоколе то же состояние видно символами — `( Применить )` недоступна,
-`[ Применить ]` после правки (`render_frame`), дверь `frame`.
+**У нас:** все кнопки в приложении — штатные `gpui_kit::component::button::Button` размера
+`CONTROL_SIZE` из `crates/tn-ui/src/dialog.rs`:
+- все кнопки диалогов и все текстовые кнопки окон (`theme_button`) имеют **строго одну фиксированную
+  ширину** `BUTTON_WIDTH` (`.w` / `.min_w` / `.max_w` + `.flex_none()` + `.overflow_hidden()`),
+  центрированный текст (`.justify_center()`) и обрезку многоточием внутри `Button` — длинная подпись
+  никогда не расширяет кнопку;
+- иконочные кнопки шапок и тулбара (`theme_icon_button`) имеют фиксированный квадрат `ICON_BUTTON_SIZE`;
+- единственное исключение с `.flex_1()` — нижняя панель клавиш `F1..F10` (`theme_flex_button`), где
+  те же штатные `Button` делят строку поровну с центрированным текстом и обрезкой;
+- галочки свойств — `Checkbox` (`.checked(...)`, `.indeterminate(...)`), полоса кнопок диалога —
+  `DialogFooter::new()`. В протоколе то же состояние видно символами — `( Применить )` недоступна,
+  `[ Применить ]` после правки (`render_frame`), дверь `frame`.
 
-**Проверка:** `protocol::the_frame_shows_a_disabled_apply_in_round_brackets`; смотрит человек — «на
-одном ли месте полоса кнопок в диалоге имени и в свойствах».
+**Проверка:** `ui_rules::dialogs_controls_and_buttons_come_strictly_from_gpui_kit_and_theme`,
+`ui_rules::all_buttons_have_strict_fixed_equal_width_centered_label_and_never_expand`,
+`protocol::the_frame_shows_a_disabled_apply_in_round_brackets`; смотрит человек — «на одном ли месте
+полоса кнопок в диалоге имени и в свойствах, и одинакова ли ширина всех кнопок диалога».
 
 ## 9. Иконки, значки, эмодзи
 
@@ -243,21 +257,17 @@ touched_rows}`; дверь `answer apply` отвечает `error: nothing-to-ap
 **У нас:** порядок перехвата — `dispatch` и I20; рама окна укладывает слои в один кадр —
 `Shell::render_frame`, дверь `frame`.
 
-Слой виден **рамкой**, а не тенью: плавающая панель строится `overlay()` в
-`crates/tn-ui/src/gui.rs` — `bg(palette.panel)` плюс `border_1()` цветом `palette.border`, то есть
-по всему периметру. Внешний край окна — роль `window_border` темы: её ставит `apply` вместе с
+Слой виден **затемнением и рамкой**, а не тенью: все модальные диалоги, палитра команд и экран клавиш
+строятся модулем `crates/tn-ui/src/dialog.rs` — подложка во всё окно `theme.overlay`, карточка
+`bg(palette.panel)` со скруглением `theme.radius_lg`, шапка `DialogHeader` на ступени `palette.chrome`,
+рамка `border_1()` цветом `palette.border` по всему периметру и однострочные поля ввода в рамке
+`theme.input` (`palette.accent` в фокусе). Меню и выпадающие списки (`dropdown.rs`) затемнение
+`overlay` не получают. Внешний край окна — роль `window_border` темы: её ставит `apply` вместе с
 заголовком через DWM (`DWMWA_BORDER_COLOR`), окна открываются `TitlebarOptions` в
 `crates/tn-app/src/main.rs` и `crates/tn-ui/src/windows.rs`.
 
-**Долги (правило есть, кода нет):**
-
-- затемнения под модальным диалогом нет: роль `overlay` темы не используется, диалог отличает только
-  рамка. Нужен слой `palette.overlay` под модалью — карточка
-  `tasks/zatemnenie-pod-modalnym-dialogom.md`;
-- поле ввода рисуется строкой с кареткой (`dialog_body`), без рамки и без заливки `input`: рядом с
-  `panel` оно не читается как поле — карточка `tasks/pole-vvoda-bez-ramki-v-dialogah.md`.
-
-**Проверка:** смотрит человек — «что перехватывает `Esc`» и «видно ли, что слой сверху, без тени».
+**Проверка:** `ui_rules::dialogs_controls_and_buttons_come_strictly_from_gpui_kit_and_theme` +
+смотрит человек — «что перехватывает `Esc`» и «видно ли, что слой сверху, без тени».
 
 ## 16. Частые поломки
 

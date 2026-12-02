@@ -142,7 +142,7 @@
 | `Shift+F4` | имя нового файла (`create-file`) |
 | `F2` | переименование, поле предзаполнено (`rename`); `Shift+F6` — тоже |
 | `Num +` / `Num -` | маска отметки (`mark-mask` / `unmark-mask`) |
-| `F8` / `Shift+Delete` | подтверждение удаления в корзину / окончательного (`confirm-delete` / `confirm-delete-permanent`): кнопки `yes` / `no` / `cancel` |
+| `F8` / `Shift+Delete` | подтверждение удаления в корзину / окончательного (`confirm-delete` / `confirm-delete-permanent`): в `prompt` — имя одного элемента или до пяти имён пачки и `…`, кнопки `yes` / `no` / `cancel` |
 | `F5`/`F6` с занятым именем | конфликт (`conflict`) |
 | Вопрос при закрытии правки с несохранёнными изменениями (`Esc`) | «Сохранить изменения?» (`confirm-editor-save`): кнопки `save` / `discard` / `cancel` |
 | Вопрос при перечитывании правки с несохранёнными изменениями (`F5`) | «Перечитать с диска?» (`confirm-editor-reload`): кнопки `reload` / `cancel`, по умолчанию выбран `cancel` |

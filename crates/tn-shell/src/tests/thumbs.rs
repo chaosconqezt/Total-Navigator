@@ -40,6 +40,18 @@ fn thumbnails_view_loads_real_miniatures_and_names_refusals() {
 }
 
 #[test]
+fn thumbnails_key_toggles_the_active_panel() {
+    // Не только команда, но и клавиша: `Ctrl+Shift+F1` обязана дойти до той же
+    // команды через карту привязок, иначе окно и протокол расходятся.
+    let (mut shell, dir) = media_shell("thumbs-key");
+    assert!(matches!(shell.press("ctrl-shift-f1"), Outcome::Done));
+    assert_eq!(shell.pane(Side::Left).view().id(), "thumbnails");
+    assert!(matches!(shell.press("ctrl-shift-f1"), Outcome::Done));
+    assert_eq!(shell.pane(Side::Left).view().id(), "detailed");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn thumbnails_refresh_re_reads_selected_rows() {
     let (mut shell, dir) = media_shell("thumbs-refresh");
     shell.dispatch(Command::ViewThumbnails);

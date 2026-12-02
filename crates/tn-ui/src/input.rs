@@ -222,6 +222,15 @@ mod tests {
             command_for(Press::new("f10", false, false, true)),
             Some(Command::ContextMenu)
         );
+        // `Ctrl+Shift+F1` — эскизы, а не краткий вид: Shift обязан дойти до карты.
+        assert_eq!(
+            command_for(Press::new("f1", true, false, true)),
+            Some(Command::ViewThumbnails)
+        );
+        assert_eq!(
+            command_for(Press::new("f1", true, false, false)),
+            Some(Command::ViewBrief)
+        );
     }
 
     #[test]

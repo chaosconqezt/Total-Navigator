@@ -516,19 +516,19 @@ impl Shell {
                 }
             }
             Command::Delete => {
-                let count = self.selection(side).len();
-                if count == 0 {
+                let names = selection_names(&self.selection(side));
+                if names.is_empty() {
                     Outcome::Error("nothing-selected".to_string())
                 } else {
-                    self.dialog_open(Dialog::confirm(ConfirmAction::TrashDelete, count))
+                    self.dialog_open(Dialog::confirm(ConfirmAction::TrashDelete, &names))
                 }
             }
             Command::DeletePermanent => {
-                let count = self.selection(side).len();
-                if count == 0 {
+                let names = selection_names(&self.selection(side));
+                if names.is_empty() {
                     Outcome::Error("nothing-selected".to_string())
                 } else {
-                    self.dialog_open(Dialog::confirm(ConfirmAction::PermanentDelete, count))
+                    self.dialog_open(Dialog::confirm(ConfirmAction::PermanentDelete, &names))
                 }
             }
             Command::Undo => self.undo(),
@@ -653,4 +653,15 @@ impl Shell {
             self.pane_mut(side).ensure_visible(rows);
         }
     }
+}
+
+/// Имена выбранных элементов для вопроса об удалении: только имя, без полного пути.
+fn selection_names(sources: &[PathBuf]) -> Vec<String> {
+    sources
+        .iter()
+        .map(|path| match path.file_name() {
+            Some(name) => name.to_string_lossy().into_owned(),
+            None => path.display().to_string(),
+        })
+        .collect()
 }

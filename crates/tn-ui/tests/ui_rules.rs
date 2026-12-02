@@ -356,3 +356,386 @@ fn the_pointer_stays_an_arrow() {
         );
     }
 }
+
+/// Кнопки, чекбоксы, поля и диалоги — строго из `gpui-kit` и токенов `gpui-kit-theme`.
+///
+/// Скриншот с живой машины (`/home/user/uploads/image-7.png`): в окне свойств галочки были
+/// нарисованы символами протокола `> [ ]` / `[x]`, дата без рамки поля ввода, шапки и
+/// затемнения `overlay` не было, а кнопки «Применить»/«Отмена» собирались голыми `div`-ами.
+/// Тест сторожит три вещи одновременно:
+/// 1) все кнопки идут через `theme_button` (`Button::new(...).with_size(CONTROL_SIZE)`),
+///    все галочки — через `Checkbox::new(...)`, все диалоги — через `dialog.rs` (`DialogHeader`,
+///    `DialogFooter`, `theme.overlay`, `theme.input`, `theme.radius`, `theme.radius_lg`);
+/// 2) нигде в `crates/tn-ui/src/*.rs` нет символьных суррогатов TUI (`.glyph()`, `"[ ]"`,
+///    `"[x]"`, `"[-]"`, `if cursor { ">" }`), литеральных скруглений `.rounded(px(число))` и
+///    самодельных `div`-кнопок (`chrome_action`, `chrome_toggle`, `let button = div(`);
+/// 3) число сырых `.on_mouse_down(` в каждом файле жёстко ограничено только строками списков и
+///    холстом текста — любая попытка слепить кликабельный `div` вместо `Button`/`Checkbox`
+///    немедленно краснит сборку.
+#[test]
+fn dialogs_controls_and_buttons_come_strictly_from_gpui_kit_and_theme() {
+    const FORBIDDEN_SURROGATES: &[(&str, &str)] = &[
+        (".glyph()", "глифы `[x]`/`[ ]` принадлежат текстовому протоколу, в GUI — `Checkbox`"),
+        ("\"[ ]\"", "символьная галочка TUI вместо `Checkbox` из `gpui-kit`"),
+        ("\"[x]\"", "символьная галочка TUI вместо `Checkbox` из `gpui-kit`"),
+        ("\"[-]\"", "символьная галочка TUI вместо `Checkbox::indeterminate`"),
+        ("if cursor { \">\" }", "текстовый маркер курсора `>` вместо подсветки строки темы"),
+        ("fn chrome_action(", "самодельная `div`-кнопка шапки вместо `theme_button`"),
+        ("fn chrome_toggle(", "самодельный `div`-тумблер шапки вместо `theme_button`"),
+        ("fn dialog_body(", "ручная вёрстка диалога мимо `dialog.rs`"),
+        ("fn dialog_overlay(", "ручная карточка диалога мимо `dialog.rs`"),
+        ("fn centered_dialog(", "центровка диалога без `theme.overlay` мимо `dialog.rs`"),
+        ("fn overlay(", "угловая плашка `top(24)/left(24)` вместо модального слоя темы"),
+        ("let button = div(", "самодельная кнопка из `div()` вместо `gpui_kit::Button`"),
+        ("let mut button = div(", "самодельная кнопка из `div()` вместо `gpui_kit::Button`"),
+    ];
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let read = |file: &str| -> String {
+        fs::read_to_string(root.join(file)).unwrap_or_else(|_| panic!("{file} читается"))
+    };
+
+    let dialog = read("dialog.rs");
+    for required in [
+        "pub(crate) fn theme_button(",
+        "pub(crate) fn theme_icon_button(",
+        "pub(crate) fn theme_flex_button(",
+        ".with_size(CONTROL_SIZE)",
+        "Checkbox::new(",
+        ".indeterminate(",
+        "DialogHeader::new()",
+        "DialogFooter::new()",
+        "theme.overlay",
+        "theme.input",
+        "theme.radius",
+        "theme.radius_lg",
+        ".primary()",
+        ".outline()",
+        ".danger()",
+        ".disabled(",
+    ] {
+        assert!(
+            dialog.contains(required),
+            "`dialog.rs` обязан использовать `{required}` из `gpui-kit` / `gpui-kit-theme`"
+        );
+    }
+
+    let gui = read("gui.rs");
+    let windows = read("windows.rs");
+    assert!(
+        gui.contains("dialog_layer(")
+            && gui.contains("theme_icon_button(")
+            && gui.contains("theme_flex_button("),
+        "`gui.rs` обязан рендерить диалоги через `dialog_layer` и кнопки через `theme_*_button`"
+    );
+    assert!(
+        windows.contains("dialog_layer(") && windows.contains("theme_button("),
+        "`windows.rs` обязан рендерить диалоги через `dialog_layer` и кнопки через `theme_button`"
+    );
+
+    let mut violations: Vec<String> = Vec::new();
+    for path in sources() {
+        let name = path
+            .strip_prefix(&root)
+            .unwrap_or(&path)
+            .display()
+            .to_string();
+        let source = fs::read_to_string(&path).expect("исходник читается");
+        let mut mouse_downs = 0usize;
+
+        for (index, line) in source.lines().enumerate() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            let at = format!("{name}:{}", index + 1);
+            for (needle, reason) in FORBIDDEN_SURROGATES {
+                if line.contains(needle) {
+                    violations.push(format!("{at}: `{needle}` — {reason}"));
+                }
+            }
+            if name != "dialog.rs" && line.contains("Button::new(") {
+                violations.push(format!(
+                    "{at}: прямой `Button::new(` вне `dialog.rs` — используйте `theme_button` (единый `CONTROL_SIZE`)"
+                ));
+            }
+            if has_numeric_px_radius(line) {
+                violations.push(format!(
+                    "{at}: числовой радиус `.rounded(px(...))` — берите `theme.radius` / `theme.radius_lg` / `RADIUS_*`"
+                ));
+            }
+            mouse_downs += line.matches(".on_mouse_down(").count();
+        }
+
+        // Разрешённые `.on_mouse_down(` — только строки списков и холст текста (даже F1..F10 — `Button`).
+        let allowed_mouse_downs = match name.as_str() {
+            "dialog.rs" => 3,   // фокус поля формы, строка Pick/Outline, фокус поля даты
+            "dropdown.rs" => 2, // раздел полосы меню и строка выпадающего списка
+            "gui.rs" => 1,      // только список файлов панели (нижняя полоса F1..F10 — штатный Button)
+            "windows.rs" => 2,  // холст строк редактора и строка палитры HEX-цветов
+            _ => 0,
+        };
+        if mouse_downs > allowed_mouse_downs {
+            violations.push(format!(
+                "{name}: `.on_mouse_down(` встретился {mouse_downs} раз (разрешено не более {allowed_mouse_downs}) — кнопки и галочки делаются компонентами `Button`/`Checkbox`, а не `div`"
+            ));
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Нелегитимные UI-объекты мимо `gpui-kit` и `gpui-kit-theme`:\n{}",
+        violations.join("\n")
+    );
+}
+
+/// Проверяет, есть ли в строке литеральное скругление вида `.rounded(px(4.))`.
+fn has_numeric_px_radius(line: &str) -> bool {
+    let Some(pos) = line.find(".rounded(px(") else {
+        return false;
+    };
+    line[pos + ".rounded(px(".len()..]
+        .bytes()
+        .next()
+        .is_some_and(|byte| byte.is_ascii_digit())
+}
+
+#[test]
+fn child_windows_center_on_parent_not_primary_display() {
+    // `.agents/skills/ui/SKILL.md` §5 и карточка `FM-21`: отдельные окна `F3`/`F4` открываются
+    // строго над родительским окном на его мониторе (`ParentWindow`, `centered_in_parent`),
+    // а не `Bounds::centered(None, …)` посередине основного монитора системы.
+    for path in sources() {
+        let source = fs::read_to_string(&path).expect("исходник окна читается");
+        assert!(
+            !source.contains("Bounds::centered(\n            None")
+                && !source.contains("Bounds::centered(None"),
+            "в `{}` дочернее окно центрируется по основному монитору (`Bounds::centered(None, …)`), а не по родителю",
+            path.display()
+        );
+    }
+    let windows = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/windows.rs"))
+        .expect("windows.rs читается");
+    assert!(
+        windows.contains("centered_in_parent(") && windows.contains("ParentWindow"),
+        "windows.rs обязан считать место `F3`/`F4` от рамки и монитора родительского окна"
+    );
+}
+
+/// Вырезает тело функции `fn <name>` от открывающей `{` до парной закрывающей `}`.
+fn fn_body<'a>(source: &'a str, signature: &str) -> &'a str {
+    let start = source
+        .find(signature)
+        .unwrap_or_else(|| panic!("не найдена сигнатура `{signature}`"));
+    let rest = &source[start..];
+    let open = rest
+        .find('{')
+        .unwrap_or_else(|| panic!("у `{signature}` нет тела"));
+    let mut depth = 0usize;
+    for (offset, ch) in rest[open..].char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &rest[open..=open + offset];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("незакрытое тело функции `{signature}`");
+}
+
+/// Все кнопки — штатные `Button` из семейного `gpui-kit`:
+/// - все кнопки диалогов и все текстовые кнопки строго одной фиксированной ширины (`BUTTON_WIDTH`),
+///   текст внутри центрирован (`.justify_center()`), а при нехватке места обрезается внутри кнопки
+///   (`.max_w(px(BUTTON_WIDTH))` + `.flex_none()` + `.overflow_hidden()`) и никогда её не расширяет;
+/// - иконочные кнопки фиксированы квадратом `ICON_BUTTON_SIZE`;
+/// - `.flex_1()` разрешён исключительно кнопкам нижней панели функциональных клавиш `F1..F10`
+///   (`theme_flex_button` на `fbar-*` в `gui.rs`).
+#[test]
+fn all_buttons_have_strict_fixed_equal_width_centered_label_and_never_expand() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let dialog = fs::read_to_string(root.join("dialog.rs")).expect("dialog.rs читается");
+
+    // 1. Ровно три конструктора `Button::new(` на весь крейт — в `dialog.rs`.
+    let kit_new_calls = dialog
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .map(|line| line.matches("Button::new(").count())
+        .sum::<usize>();
+    assert_eq!(
+        kit_new_calls, 3,
+        "в `dialog.rs` должно быть ровно 3 вызова `Button::new(` (`theme_button`, `theme_icon_button`, `theme_flex_button`), найдено {kit_new_calls}"
+    );
+
+    // 2. Текстовая кнопка (включая все кнопки всех диалогов): фиксированная ширина, центр, обрезка.
+    let text_btn = fn_body(&dialog, "pub(crate) fn theme_button(");
+    for required in [
+        "Button::new(",
+        ".with_size(CONTROL_SIZE)",
+        ".w(px(BUTTON_WIDTH))",
+        ".min_w(px(BUTTON_WIDTH))",
+        ".max_w(px(BUTTON_WIDTH))",
+        ".flex_none()",
+        ".overflow_hidden()",
+        ".justify_center()",
+        ".label(label)",
+    ] {
+        assert!(
+            text_btn.contains(required),
+            "`theme_button` обязан содержать `{required}`, чтобы все кнопки были одной ширины, с центрированным текстом и не расширялись от длинной подписи:\n{text_btn}"
+        );
+    }
+    for forbidden in [".flex_1(", ".flex_grow(", ".flex_auto(", ".w_full("] {
+        assert!(
+            !text_btn.contains(forbidden),
+            "`theme_button` не имеет права растягиваться (`{forbidden}`)"
+        );
+    }
+
+    // 3. Иконочная кнопка: фиксированный размер и центрирование.
+    let icon_btn = fn_body(&dialog, "pub(crate) fn theme_icon_button(");
+    for required in [
+        "Button::new(",
+        ".with_size(CONTROL_SIZE)",
+        ".w(px(ICON_BUTTON_SIZE))",
+        ".min_w(px(ICON_BUTTON_SIZE))",
+        ".max_w(px(ICON_BUTTON_SIZE))",
+        ".h(px(ICON_BUTTON_SIZE))",
+        ".flex_none()",
+        ".overflow_hidden()",
+        ".justify_center()",
+        ".icon(icon)",
+    ] {
+        assert!(
+            icon_btn.contains(required),
+            "`theme_icon_button` обязан содержать `{required}`:\n{icon_btn}"
+        );
+    }
+
+    // 4. Flex-кнопка нижней панели F1..F10: тот же штатный `Button` с центром и обрезкой.
+    let flex_btn = fn_body(&dialog, "pub(crate) fn theme_flex_button(");
+    for required in [
+        "Button::new(",
+        ".with_size(CONTROL_SIZE)",
+        ".flex_1()",
+        ".min_w(px(0.))",
+        ".overflow_hidden()",
+        ".justify_center()",
+        ".label(label)",
+    ] {
+        assert!(
+            flex_btn.contains(required),
+            "`theme_flex_button` обязан содержать `{required}`:\n{flex_btn}"
+        );
+    }
+
+    // 5. Кнопки подвала диалога строятся строго через `theme_button`, а `theme_flex_button`
+    //    вызывается только один раз во всём проекте — на нижней полосе `fbar-` в `gui.rs`.
+    assert!(
+        dialog.contains("theme_button(\n                format!(\"dialog-choice-{}\"")
+            || dialog.contains("theme_button(format!(\"dialog-choice-{}\""),
+        "все кнопки диалогов (`dialog-choice-*`) обязаны строиться через фиксированный `theme_button`"
+    );
+
+    const WIDTH_OR_ALIGN_OVERRIDES: &[&str] = &[
+        ".w(",
+        ".min_w(",
+        ".max_w(",
+        ".w_full(",
+        ".size_full(",
+        ".flex_1(",
+        ".flex_auto(",
+        ".flex_grow(",
+        ".justify_start(",
+        ".justify_end(",
+        ".justify_between(",
+    ];
+
+    let mut flex_usages: Vec<String> = Vec::new();
+    for path in sources() {
+        let name = path
+            .strip_prefix(&root)
+            .unwrap_or(&path)
+            .display()
+            .to_string();
+        let source = fs::read_to_string(&path).expect("исходник читается");
+
+        for (index, line) in source.lines().enumerate() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("//") || trimmed.starts_with("use ") {
+                continue;
+            }
+            if line.contains("theme_flex_button(") && !trimmed.starts_with("pub(crate) fn ") {
+                flex_usages.push(format!("{name}:{}: {}", index + 1, trimmed));
+            }
+        }
+
+        // Проверяем цепочки вызовов на каждом месте использования `theme_button(` и
+        // `theme_icon_button(` (вне их объявления в `dialog.rs`): ни один вызывающий код не
+        // имеет права переопределить ширину, flex или выравнивание отдельной кнопки.
+        for ctor in ["theme_button(", "theme_icon_button("] {
+            let mut search_from = 0usize;
+            while let Some(rel) = source[search_from..].find(ctor) {
+                let pos = search_from + rel;
+                search_from = pos + ctor.len();
+                let line_start = source[..pos].rfind('\n').map_or(0, |n| n + 1);
+                let prefix = source[line_start..pos].trim_start();
+                if prefix.starts_with("//")
+                    || prefix.starts_with("pub(crate) fn ")
+                    || prefix.starts_with("use ")
+                {
+                    continue;
+                }
+                // Цепочка билдера кнопки заканчивается `;` либо концом родительского `.child(...)`.
+                let tail = &source[pos..];
+                let end = tail.find(';').unwrap_or(tail.len().min(600)).min(600);
+                let snippet = &tail[..end];
+                for bad in WIDTH_OR_ALIGN_OVERRIDES {
+                    assert!(
+                        !snippet.contains(bad),
+                        "в `{name}` вызов `{ctor}` переопределяет геометрию/выравнивание через `{bad}` — все кнопки обязаны оставаться строго одной ширины с текстом по центру:\n{snippet}"
+                    );
+                }
+            }
+        }
+    }
+
+    assert_eq!(
+        flex_usages.len(),
+        1,
+        "`theme_flex_button` разрешён ровно в одном месте (нижняя панель F1..F10), найдено: {flex_usages:?}"
+    );
+    assert!(
+        flex_usages[0].starts_with("gui.rs:") && flex_usages[0].contains("fbar-"),
+        "`theme_flex_button` разрешён только для нижней панели `fbar-*` в `gui.rs`, найдено: {}",
+        flex_usages[0]
+    );
+}
+
+#[test]
+fn quick_view_is_drawn_inside_the_inactive_pane_and_not_as_a_third_column() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/gui.rs");
+    let source = fs::read_to_string(&path).expect("исходник окна читается");
+
+    let start = source.find("let panes = div()").expect("раскладка панелей");
+    let end = source[start..]
+        .find("let menu = self.menu_bar")
+        .map(|offset| start + offset)
+        .expect("конец раскладки панелей");
+    let panes = &source[start..end];
+    assert!(
+        !panes.contains("quick_element"),
+        "быстрый просмотр не третья колонка: он живёт внутри панели"
+    );
+    assert!(
+        source.contains("crate::view::quick_pane(self.shell.active())"),
+        "панель быстрого просмотра выбирает модель, а не порядок отрисовки"
+    );
+    assert!(
+        source.contains("if quick_here"),
+        "содержимое панели подменяется быстрым просмотром по одному признаку"
+    );
+}

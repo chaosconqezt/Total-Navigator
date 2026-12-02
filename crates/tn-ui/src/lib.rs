@@ -23,3 +23,6 @@ pub mod windows;
 /// Выпадающее меню — один компонент для меню панелей и меню окон `F3`/`F4`.
 #[cfg(feature = "gui")]
 pub(crate) mod dropdown;
+/// Модальные диалоги и кнопки из темы — один компонент для панелей и окон `F3`/`F4`.
+#[cfg(feature = "gui")]
+pub(crate) mod dialog;

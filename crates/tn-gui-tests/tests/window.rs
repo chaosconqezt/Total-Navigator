@@ -895,3 +895,94 @@ fn the_viewer_menu_is_a_dropdown_with_hover_and_help_on_the_right(cx: &mut TestA
     assert!(viewer_open, "сам просмотр при этом остаётся открытым");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[gpui_kit::test]
+fn ctrl_shift_f1_toggles_thumbnails_from_the_window(cx: &mut TestAppContext) {
+    // Живая машина: `Ctrl+Shift+F1` не переключал активную панель в эскизы.
+    // Клавиша должна дойти до оболочки тем же путём, что в протоколе.
+    let dir = fixture("thumbs-key", 2);
+    init(cx);
+    let (root, mut cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    cx.run_until_parked();
+
+    let before = cx.read(|app| root.read(app).shell().pane(Side::Left).view().id());
+    assert_eq!(before, "detailed", "по умолчанию вид подробный");
+
+    cx.simulate_keystrokes("ctrl-shift-f1");
+    settle(&mut cx, &root);
+    cx.run_until_parked();
+    let mode = cx.read(|app| root.read(app).shell().pane(Side::Left).view().id());
+    assert_eq!(mode, "thumbnails", "окно довело Ctrl+Shift+F1 до оболочки");
+
+    cx.simulate_keystrokes("ctrl-shift-f1");
+    settle(&mut cx, &root);
+    cx.run_until_parked();
+    let mode = cx.read(|app| root.read(app).shell().pane(Side::Left).view().id());
+    assert_eq!(mode, "detailed", "повторное нажатие возвращает подробный вид");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
+fn ctrl_shift_f1_loads_a_thumbnail_in_the_window(cx: &mut TestAppContext) {
+    // Не только режим: после `Ctrl+Shift+F1` миниатюра должна доехать из
+    // очереди задач до снимка панели, иначе строка остаётся значком.
+    const PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+        0x44, 0x52, 0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x14, 0x08, 0x02, 0x00, 0x00,
+        0x00, 0x70, 0x24, 0xE8, 0xEC, 0x00, 0x00, 0x00, 0x3A, 0x49, 0x44, 0x41, 0x54, 0x78,
+        0x9C, 0xED, 0xCD, 0xB1, 0x11, 0x00, 0x20, 0x0C, 0xC3, 0x40, 0xE3, 0x82, 0x21, 0x33,
+        0x31, 0x63, 0x51, 0x87, 0x01, 0x94, 0x02, 0xEB, 0xD4, 0xFF, 0x52, 0x9D, 0x2D, 0xF1,
+        0x5B, 0x43, 0x39, 0x30, 0x95, 0x31, 0xE9, 0x29, 0x30, 0x96, 0x39, 0xAA, 0x17, 0x18,
+        0xCB, 0x1C, 0xD5, 0x0B, 0x8C, 0x65, 0x8E, 0xD2, 0xE7, 0xF0, 0x05, 0xE6, 0x43, 0x02,
+        0x34, 0x94, 0x4A, 0x62, 0x35, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+        0x42, 0x60, 0x82,
+    ];
+    let dir = fixture("thumbs-picture", 0);
+    std::fs::write(dir.join("picture.png"), PNG).expect("картинка");
+    init(cx);
+    let (root, mut cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes("down");
+    cx.simulate_keystrokes("ctrl-shift-f1");
+    settle(&mut cx, &root);
+    cx.run_until_parked();
+
+    let thumb = cx.read(|app| {
+        root.read(app)
+            .shell()
+            .snapshot(Side::Left)
+            .rows
+            .iter()
+            .find(|row| row.name == "picture.png")
+            .and_then(|row| row.thumb.clone())
+    });
+    assert!(thumb.is_some(), "миниатюра посчитана: {thumb:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
+fn ctrl_q_opens_quick_view_in_the_inactive_pane(cx: &mut TestAppContext) {
+    let dir = fixture("quick-pane", 2);
+    init(cx);
+    let (root, mut cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes("down");
+    cx.simulate_keystrokes("ctrl-q");
+    settle(&mut cx, &root);
+    cx.run_until_parked();
+
+    let (on, active, quick_pane) = cx.read(|app| {
+        let root = root.read(app);
+        let shell = root.shell();
+        (shell.quick_is_on(), shell.active(), root.quick_pane())
+    });
+    assert!(on, "окно довело Ctrl+Q до оболочки");
+    assert_eq!(
+        quick_pane,
+        Some(active.other()),
+        "быстрый просмотр идёт в неактивную панель, а не третьей колонкой"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -887,6 +887,21 @@ fn one_entry_hooked(
     let candidate = destination_dir.join(&name);
     let mut out = OpReport::default();
 
+    // Ответ «заменить» относится к увиденной записи. Если она уже исчезла,
+    // продолжаем как при свободном имени, но без права замены: новая запись,
+    // появившаяся позже, должна вызвать вопрос или отказ, а не быть затёртой.
+    // Другие ошибки чтения метаданных не означают, что имя свободно.
+    let (policy, seen) = match (policy, seen) {
+        (ConflictPolicy::Overwrite, Some(previous)) if previous.path == candidate => {
+            match snapshot(&candidate) {
+                Err(FsError::NotFound { .. }) => (ConflictPolicy::Ask, None),
+                Err(error) => return Err(error),
+                Ok(_) => (policy, seen),
+            }
+        }
+        _ => (policy, seen),
+    };
+
     let target = if same_entry(&shot, &candidate) {
         // Копирование элемента в его же каталог: ничего не делаем.
         out.skipped.push(source.to_path_buf());
@@ -949,8 +964,8 @@ fn one_entry_hooked(
         });
     }
 
-    // Даже если увиденное назначение исчезло, ответ «заменить» не разрешает молча
-    // продолжить перенос по изменившемуся пути через быстрый rename.
+    // Если увиденное назначение осталось по пути, сверяем его перед быстрым переносом.
+    // Исчезнувшее до старта переведено выше в режим без перезаписи.
     if policy == ConflictPolicy::Overwrite
         && let Some(seen) = seen
         && seen.path == target
@@ -3235,6 +3250,187 @@ mod tests {
         assert!(result.error.is_none(), "{result:?}");
         assert_eq!(std::fs::read(destination.join("source/file")).unwrap(), b"original");
         assert!(!source.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_confirmed_target_missing_before_copy_is_created_without_replacement() {
+        let dir = temp_dir("missing-confirmed-copy");
+        let left = dir.join("left");
+        let right = dir.join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        let source = left.join("file");
+        let target = right.join("file");
+        std::fs::write(&source, b"source").unwrap();
+        std::fs::write(&target, b"old").unwrap();
+        let seen = snapshot(&target).unwrap();
+        std::fs::remove_file(&target).unwrap();
+        let report = copy_seen(&[source.clone()], &right, ConflictPolicy::Overwrite, &CancelToken::new(), Some(&seen)).expect("копия");
+        assert!(report.error.is_none() && report.pending.is_none(), "{report:?}");
+        assert!(report.created.contains(&target), "создание названо: {report:?}");
+        assert!(report.overwritten.is_empty(), "не выдаём создание за замену");
+        assert_eq!(std::fs::read(&source).unwrap(), b"source");
+        assert_eq!(std::fs::read(&target).unwrap(), b"source");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_confirmed_target_missing_before_move_does_not_block_it() {
+        let dir = temp_dir("missing-confirmed-move");
+        let left = dir.join("left");
+        let right = dir.join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        let source = left.join("file");
+        let target = right.join("file");
+        std::fs::write(&source, b"source").unwrap();
+        std::fs::write(&target, b"old").unwrap();
+        let seen = snapshot(&target).unwrap();
+        std::fs::remove_file(&target).unwrap();
+        let report = move_seen(&[source.clone()], &right, ConflictPolicy::Overwrite, &CancelToken::new(), Some(&seen)).expect("перенос");
+        assert!(report.error.is_none() && report.pending.is_none(), "{report:?}");
+        assert!(report.moved.contains(&(source.clone(), target.clone())));
+        assert!(report.overwritten.is_empty());
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(&target).unwrap(), b"source");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_new_target_after_the_confirmed_one_disappeared_is_not_replaced() {
+        struct PlantTarget { path: PathBuf, done: AtomicBool }
+        impl Control for PlantTarget {
+            fn is_cancelled(&self) -> bool { false }
+            fn add_bytes(&self, _: u64) {
+                if !self.done.swap(true, Ordering::SeqCst) {
+                    std::fs::write(&self.path, b"foreign").unwrap();
+                }
+            }
+        }
+        let dir = temp_dir("missing-confirmed-new-target");
+        let left = dir.join("left");
+        let right = dir.join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        let source = left.join("file");
+        let target = right.join("file");
+        std::fs::write(&source, b"source").unwrap();
+        std::fs::write(&target, b"old").unwrap();
+        let seen = snapshot(&target).unwrap();
+        std::fs::remove_file(&target).unwrap();
+        let control = PlantTarget { path: target.clone(), done: AtomicBool::new(false) };
+        let outcome = copy_seen(&[source.clone()], &right, ConflictPolicy::Overwrite, &control, Some(&seen));
+        match outcome {
+            Err(FsError::AlreadyExists { .. }) => {},
+            Ok(report) => {
+                assert!(matches!(report.error, Some(FsError::AlreadyExists { .. })), "{report:?}");
+                assert!(!report.parts_left.is_empty(), "часть не потеряна: {report:?}");
+            }
+            other => panic!("ожидали конфликт: {other:?}"),
+        }
+        assert_eq!(std::fs::read(&target).unwrap(), b"foreign");
+        assert_eq!(std::fs::read(&source).unwrap(), b"source");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn target_that_disappears_during_copy_still_stops_for_now() {
+        struct RemoveDuringCopy { path: PathBuf, done: AtomicBool }
+        impl Control for RemoveDuringCopy {
+            fn is_cancelled(&self) -> bool { false }
+            fn add_bytes(&self, _: u64) {
+                if !self.done.swap(true, Ordering::SeqCst) {
+                    std::fs::remove_file(&self.path).unwrap();
+                }
+            }
+        }
+        let dir = temp_dir("confirmed-disappears-during-copy");
+        let left = dir.join("left");
+        let right = dir.join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        let source = left.join("file");
+        let target = right.join("file");
+        std::fs::write(&source, b"source").unwrap();
+        std::fs::write(&target, b"old").unwrap();
+        let seen = snapshot(&target).unwrap();
+        let control = RemoveDuringCopy { path: target.clone(), done: AtomicBool::new(false) };
+        let outcome = copy_seen(&[source.clone()], &right, ConflictPolicy::Overwrite, &control, Some(&seen));
+        assert!(matches!(outcome, Err(FsError::ElementChanged { .. })), "{outcome:?}");
+        assert_eq!(std::fs::read(&source).unwrap(), b"source");
+        assert!(!target.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn missing_confirmed_target_does_not_stop_other_files_in_the_batch() {
+        let dir = temp_dir("missing-confirmed-batch");
+        let left = dir.join("left");
+        let right = dir.join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        let first = left.join("first");
+        let second = left.join("second");
+        let first_target = right.join("first");
+        std::fs::write(&first, b"first").unwrap();
+        std::fs::write(&second, b"second").unwrap();
+        std::fs::write(&first_target, b"old").unwrap();
+        let seen = snapshot(&first_target).unwrap();
+        std::fs::remove_file(&first_target).unwrap();
+        let report = copy_seen(&[first, second], &right, ConflictPolicy::Overwrite, &CancelToken::new(), Some(&seen)).expect("пакет");
+        assert!(report.error.is_none() && report.pending.is_none(), "{report:?}");
+        assert_eq!(std::fs::read(&first_target).unwrap(), b"first");
+        assert_eq!(std::fs::read(right.join("second")).unwrap(), b"second");
+        assert_eq!(report.created.len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_new_directory_after_the_confirmed_one_disappeared_requires_a_new_answer() {
+        let dir = temp_dir("missing-confirmed-new-dir");
+        let source = dir.join("left/tree");
+        let destination = dir.join("right");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&destination).unwrap();
+        std::fs::write(source.join("ours"), b"ours").unwrap();
+        let target = destination.join("tree");
+        std::fs::create_dir(&target).unwrap();
+        let seen = snapshot(&target).unwrap();
+        std::fs::remove_dir(&target).unwrap();
+        let mut outer = OpReport::default();
+        let report = one_entry_hooked(&source, &destination, ConflictPolicy::Overwrite,
+            &CancelToken::new(), false, Some(&seen), &mut outer, None, &|| {
+                std::fs::create_dir(&target).unwrap();
+                std::fs::write(target.join("foreign"), b"foreign").unwrap();
+            }, VerifyMode::Off).expect("вопрос");
+        assert!(report.pending.is_some(), "нужен новый ответ: {report:?}");
+        assert_eq!(std::fs::read(target.join("foreign")).unwrap(), b"foreign");
+        assert!(!target.join("ours").exists());
+        assert_eq!(std::fs::read(source.join("ours")).unwrap(), b"ours");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_after_confirmation_is_not_mistaken_for_an_empty_name() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_dir("missing-confirmed-link");
+        let left = dir.join("left");
+        let right = dir.join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        let source = left.join("file");
+        let target = right.join("file");
+        std::fs::write(&source, b"source").unwrap();
+        std::fs::write(&target, b"old").unwrap();
+        let seen = snapshot(&target).unwrap();
+        std::fs::remove_file(&target).unwrap();
+        symlink("missing-target", &target).unwrap();
+        let result = move_seen(&[source.clone()], &right, ConflictPolicy::Overwrite, &CancelToken::new(), Some(&seen));
+        assert!(result.is_err(), "подмена назначения запрещена: {result:?}");
+        assert_eq!(std::fs::read_link(&target).unwrap(), PathBuf::from("missing-target"));
+        assert_eq!(std::fs::read(&source).unwrap(), b"source");
         let _ = std::fs::remove_dir_all(dir);
     }
 

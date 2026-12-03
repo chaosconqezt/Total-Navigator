@@ -168,6 +168,31 @@ impl TextKind {
     }
 }
 
+/// Заголовки окна правки: несохранённый буфер и внешнее изменение — разные факты.
+/// Маркер `•` живёт и в шапке окна, и в заголовке ОС; внешнее изменение только в шапке.
+pub fn editor_window_titles(name: &str, dirty: bool, external: bool) -> (String, String) {
+    let name = if dirty { format!("• {name}") } else { name.to_string() };
+    let header = if external { format!("{name} · изменён на диске") } else { name.clone() };
+    (header, format!("{name} — Total Navigator — правка"))
+}
+
+#[cfg(test)]
+mod editor_window_title_tests {
+    use super::editor_window_titles;
+
+    #[test]
+    fn unsaved_and_external_changes_are_distinct_in_both_titles() {
+        assert_eq!(editor_window_titles("заметки.txt", false, false),
+            ("заметки.txt".to_string(), "заметки.txt — Total Navigator — правка".to_string()));
+        assert_eq!(editor_window_titles("заметки.txt", true, false),
+            ("• заметки.txt".to_string(), "• заметки.txt — Total Navigator — правка".to_string()));
+        assert_eq!(editor_window_titles("заметки.txt", true, true),
+            ("• заметки.txt · изменён на диске".to_string(), "• заметки.txt — Total Navigator — правка".to_string()));
+        assert_eq!(editor_window_titles("заметки.txt", false, true),
+            ("заметки.txt · изменён на диске".to_string(), "заметки.txt — Total Navigator — правка".to_string()));
+    }
+}
+
 /// Выделение в тексте: две точки в символах (не в байтах) и сколько это строк и слов.
 /// Заполняет тот, кто владеет выделением; до его кода снимок отдаёт `None`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

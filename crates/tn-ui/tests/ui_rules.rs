@@ -470,7 +470,7 @@ fn dialogs_controls_and_buttons_come_strictly_from_gpui_kit_and_theme() {
         // Разрешённые `.on_mouse_down(` — только строки списков и холст текста (даже F1..F10 — `Button`).
         let allowed_mouse_downs = match name.as_str() {
             "dialog.rs" => 3,   // фокус поля формы, строка Pick/Outline, фокус поля даты
-            "dropdown.rs" => 2, // раздел полосы меню и строка выпадающего списка
+            "dropdown.rs" => 3, // раздел, строка меню и подложка закрытия по клику вне
             "gui.rs" => 1,      // только список файлов панели (нижняя полоса F1..F10 — штатный Button)
             // Холсты текста: строки редактора, строки просмотра (выделение мышью 1x/2x/3x
             // в `F3`, заход 59) и строка палитры HEX-цветов.
@@ -854,4 +854,18 @@ fn text_and_markdown_share_one_line_component_with_caret_and_selection() {
         !windows.contains("cursor_pointer"),
         "курсор в окнах — стрелка: рука обещает ссылку, которой нет (`UI.md` §7а)"
     );
+}
+
+/// Подложка меню — не кнопка: она закрывает меню и не пропускает клик/колесо к содержимому.
+#[test]
+fn dropdown_backdrop_blocks_input_and_closes_the_menu() {
+    let source = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/dropdown.rs")).unwrap();
+    let layer = source.split("pub(crate) fn dropdown_layer").nth(1).unwrap()
+        .split("pub(crate) fn dropdown<").next().unwrap();
+    assert!(layer.contains(".occlude()"));
+    assert!(layer.contains(".on_mouse_down("));
+    assert!(layer.contains("on_close(this, cx)"));
+    assert!(layer.contains(".on_scroll("));
+    assert!(layer.matches("cx.stop_propagation()").count() >= 2);
+    assert!(layer.contains(".child(content)"));
 }

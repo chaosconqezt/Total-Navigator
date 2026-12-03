@@ -16,7 +16,7 @@ use gpui_kit::{
 };
 
 use crate::dialog::{dialog_layer, theme_button, theme_icon_button};
-use crate::dropdown::{dropdown, menu_bar};
+use crate::dropdown::{dropdown, dropdown_layer, menu_bar};
 use crate::gui::{
     MENU_BAR_HEIGHT, MENU_MIN_WIDTH, NavigatorRoot, Palette, ansi_color, class_color, fade,
     hex_color, wheel_rows,
@@ -526,7 +526,7 @@ fn window_menu<V: MenuHost>(
             .map(|(_, x)| *x)
             .unwrap_or(0.0)
             .min((viewport_width - MENU_MIN_WIDTH).max(0.0));
-        dropdown(
+        let content = dropdown(
             lines.clone(),
             anchor,
             // Под полосой меню: шапка окна (с иконочными кнопками) + сама полоса.
@@ -537,7 +537,10 @@ fn window_menu<V: MenuHost>(
             |this: &mut V, item: usize, window: &mut Window, cx: &mut Context<V>| {
                 this.menu_run_item(item, window, cx);
             },
-        )
+        );
+        dropdown_layer(CHROME_BAR_HEIGHT + MENU_BAR_HEIGHT, content, cx, |this: &mut V, cx| {
+            this.menu_close(cx);
+        })
     });
     (bar, menu_open)
 }
@@ -1699,12 +1702,13 @@ impl Render for EditorWindow {
             .and_then(|editor| editor.path().file_name())
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "правка".to_string());
-        let title = if shell.editor_external_change() {
-            format!("{file_name} · изменён на диске")
-        } else {
-            file_name.clone()
-        };
-        window.set_window_title(&format!("{file_name} — Total Navigator — правка"));
+        let dirty = shell.editor().is_some_and(|editor| editor.is_dirty());
+        let (title, os_title) = tn_core::textwin::editor_window_titles(
+            &file_name,
+            dirty,
+            shell.editor_external_change(),
+        );
+        window.set_window_title(&os_title);
         let rows = shell.editor_rows();
         let top = shell.editor_window_top();
         // Выделение — из модели: те же границы, что видит протокол
@@ -1723,18 +1727,17 @@ impl Render for EditorWindow {
             .map(|editor| editor.line_ending().label())
             .unwrap_or("—");
         let read_only = shell.editor_read_only();
-        let (cursor_row, cursor_col, dirty, total, editor_size) = match shell.editor() {
+        let (cursor_row, cursor_col, total, editor_size) = match shell.editor() {
             Some(editor) => {
                 let (row, col) = editor.cursor();
                 (
                     row,
                     col,
-                    editor.is_dirty(),
                     editor.buffer().line_count(),
                     editor.buffer().byte_len() as u64,
                 )
             }
-            None => (0, 0, false, 0, 0),
+            None => (0, 0, 0, 0),
         };
         // Горизонтальный сдвиг за кареткой: строки сдвигаются на одинаковое
         // число знаков, иначе конец длинной строки уходил бы за край вслепую.

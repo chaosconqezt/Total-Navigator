@@ -32,7 +32,7 @@
 - [ ] **FM-17** Экран «старт невозможен» вместо диалога поверх пустого окна — `tasks/fm-017-ekran-start-nevozmozhen-vmesto-dialoga-p.md`
 - [ ] **FM-18** Меню по правой кнопке (ПКМ) — там, где мышь, и для того, на чём она стоит — `tasks/fm-018-menu-po-pravoy-knopke.md`
 - [ ] **FM-43** диалог копирования/перемещения и прогресс — `tasks/fm-043-dialog-kopirovaniya-peremeshcheniya-progress.md`
-- [ ] **FM-49** окна `F3`/`F4` — мышь в полосе прокрутки, маркеры и вид текста — `tasks/fm-049-f3-f4-mysh-polosa-i-vid.md`
+- [~] **FM-49** окна `F3`/`F4` — мышь в полосе прокрутки, маркеры и вид текста — `tasks/fm-049-f3-f4-mysh-polosa-i-vid.md`
 - [ ] **FM-51** панели, вкладки и фильтр — мышь там, где её ждут — `tasks/fm-051-paneli-mysh-vkladki-i-filtry.md`
 - [~] **FM-52** диалоги, история ввода и нижняя панель — `tasks/fm-052-dialogi-istoriya-i-nizhnyaya-panel.md`
 - [ ] **FM-59** окно — паритет с протоколом, фокус и масштаб — `tasks/fm-059-okno-paritet-i-dostupnost.md`

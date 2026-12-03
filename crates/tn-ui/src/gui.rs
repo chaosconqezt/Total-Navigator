@@ -21,7 +21,7 @@ use tn_shell::{Outcome, Shell, Side};
 use crate::dialog::{
     DialogAction, dialog_layer, keys_layer, palette_layer, theme_flex_button, theme_icon_button,
 };
-use crate::dropdown::{dropdown, menu_bar};
+use crate::dropdown::{dropdown, dropdown_layer, menu_bar};
 use crate::input::{Press, chord_text};
 use crate::roles::{Background, DIM_OPACITY, NameColor};
 use crate::view::{Pane, Row, pane_of};
@@ -450,7 +450,7 @@ fn menu_panel(
     let anchor = measured
         .unwrap_or(self.menu_anchor)
         .min((viewport_width - MENU_MIN_WIDTH).max(0.0));
-    Some(dropdown(
+    let content = dropdown(
         lines,
         anchor,
         MENU_BAR_HEIGHT,
@@ -474,7 +474,12 @@ fn menu_panel(
     )
     // Раздел «Файлы» длинный: без прокрутки «Выход» может оказаться за краем окна.
     .max_h(px((viewport_height - MENU_BAR_HEIGHT).max(0.0)))
-    .overflow_y_scrollbar())
+    .overflow_y_scrollbar();
+    Some(dropdown_layer(MENU_BAR_HEIGHT, content, cx, |this, cx| {
+        let outcome = this.shell.menu_close();
+        this.status = status_text(&outcome);
+        cx.notify();
+    }))
 }
     pub fn new(shell: Shell, cx: &mut Context<Self>) -> Self {
         // `Tab` перехватывается **до привязок**, а не в `on_key_down`.

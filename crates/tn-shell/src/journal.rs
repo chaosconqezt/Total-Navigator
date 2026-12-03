@@ -14,6 +14,7 @@
 //! не пишется никогда. Запись идёт через `write_all` + `sync_data`: без `fsync` «журнал на диске» —
 //! обещание без доказательства, а плата — один `sync` на операцию, не на файл.
 
+use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -26,10 +27,66 @@ pub(crate) const JOURNAL_LIMIT: u64 = 1024 * 1024;
 /// Предел возраста в секундах: записи старше не разбираются.
 pub(crate) const JOURNAL_AGE: u64 = 30 * 24 * 60 * 60;
 
+/// Случайный ключ новых намерений. Номер виден пользователю, полный токен связывает итог.
+/// Коллизия 128 случайных битов маловероятна, но не является математическим доказательством.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Key {
+    pub id: u64,
+    nonce: [u8; 16],
+}
+
+impl Key {
+    pub(crate) fn generate() -> Option<Self> {
+        Self::generate_with(|bytes| getrandom::fill(bytes).is_ok())
+    }
+
+    fn generate_with(fill: impl FnOnce(&mut [u8]) -> bool) -> Option<Self> {
+        let mut nonce = [0u8; 16];
+        if !fill(&mut nonce) { return None; }
+        let mut id_bytes = [0u8; 8];
+        id_bytes.copy_from_slice(&nonce[..8]);
+        Some(Self { id: u64::from_le_bytes(id_bytes) & ((1u64 << 53) - 1), nonce })
+    }
+
+    pub(crate) fn token(self) -> String {
+        self.nonce.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+}
+
+/// Некорректный токен сохраняется в отчёте, но никогда не связывается с результатом.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Token {
+    Legacy,
+    Tagged(String),
+    Invalid(Value),
+}
+
+fn parse_token(value: &Value) -> Token {
+    match value.get("token") {
+        None => Token::Legacy,
+        Some(Value::String(text)) if text.len() == 32 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) => Token::Tagged(text.clone()),
+        Some(other) => Token::Invalid(other.clone()),
+    }
+}
+
+fn result_state(value: &Value) -> Option<&str> {
+    value["state"].as_str().filter(|state| !state.is_empty() && *state != "dismissed")
+}
+
+fn matches_result(id: u64, token: &Token, value: &Value) -> bool {
+    if value["id"].as_u64() != Some(id) { return false; }
+    match (token, parse_token(value)) {
+        (Token::Legacy, Token::Legacy) => true,
+        (Token::Tagged(a), Token::Tagged(b)) => *a == b,
+        _ => false,
+    }
+}
+
 /// Запись «собираюсь делать». Пишется **до** первого байта операции.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Intent {
     pub id: u64,
+    pub token: Token,
     pub op: String,
     pub sources: Vec<PathBuf>,
     pub destination: Option<PathBuf>,
@@ -90,6 +147,7 @@ pub(crate) struct Known {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HistoryEntry {
     pub id: u64,
+    pub token: Token,
     pub op: String,
     pub sources: Vec<PathBuf>,
     pub destination: Option<PathBuf>,
@@ -184,43 +242,48 @@ impl Journal {
     /// Записать намерение. `false` — записать не удалось; операция из-за этого не отменяется:
     /// отсутствие журнала не должно мешать человеку работать.
     pub(crate) fn intent(&self, intent: &Intent) -> bool {
-        self.append(json!({
-            "kind": "intent",
-            "id": intent.id,
-            "op": intent.op,
-            "sources": intent.sources.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
-            "destination": intent.destination.as_ref().map(|path| path.display().to_string()),
-            "trash": intent.trash,
-            "at": intent.at,
-            "pid": intent.pid,
-        }))
+        let mut value = intent_value(intent);
+        value["kind"] = json!("intent");
+        self.append(value)
     }
 
     /// Записать итог: операция закончилась (успехом, отказом или отменой — это видно по `state`).
+    #[cfg(test)]
     pub(crate) fn result(&self, id: u64, state: &str) -> bool {
         self.append(json!({"kind": "result", "id": id, "state": state, "at": now()}))
+    }
+
+    pub(crate) fn result_key(&self, key: Key, state: &str) -> bool {
+        self.append(json!({"kind":"result", "id":key.id, "token":key.token(), "state":state, "at":now()}))
     }
 
     /// Неоконченные намерения, включая скрытые: скрытие не должно менять сопоставление итогов.
     fn unresolved_text(text: &str) -> Vec<(Intent, bool)> {
         let mut open: Vec<(Intent, bool)> = Vec::new();
+        let mut legacy_seen: HashMap<u64, usize> = HashMap::new();
         for line in text.lines() {
             let Ok(value) = serde_json::from_str::<Value>(line) else { continue; };
             match value["kind"].as_str() {
                 Some("intent") => {
-                    if let Some(intent) = parse_intent(&value)
-                        && now().saturating_sub(intent.at) <= JOURNAL_AGE
-                    {
-                        open.push((intent, false));
+                    if let Some(intent) = parse_intent(&value) {
+                        if intent.token == Token::Legacy {
+                            *legacy_seen.entry(intent.id).or_default() += 1;
+                        }
+                        if now().saturating_sub(intent.at) <= JOURNAL_AGE {
+                            open.push((intent, false));
+                        }
                     }
                 }
-                Some("result") if value["state"].as_str() != Some("pending") => {
-                    if let Some(id) = value["id"].as_u64() {
-                        let candidates: Vec<usize> = open.iter().enumerate()
-                            .filter_map(|(index, (intent, _))| (intent.id == id).then_some(index))
-                            .collect();
-                        if candidates.len() == 1 { open.remove(candidates[0]); }
-                    }
+                Some("result") if result_state(&value).is_some_and(|state| state != "pending") => {
+                    // После повторного старого ID итог мог прийти от предыдущей операции,
+                    // даже если она уже закрыта. Лучше оставить исход неизвестным.
+                    if matches!(parse_token(&value), Token::Legacy)
+                        && value["id"].as_u64().is_some_and(|id| legacy_seen.get(&id).copied().unwrap_or(0) > 1)
+                    { continue; }
+                    let candidates: Vec<usize> = open.iter().enumerate()
+                        .filter_map(|(index, (intent, _))| matches_result(intent.id, &intent.token, &value).then_some(index))
+                        .collect();
+                    if candidates.len() == 1 { open.remove(candidates[0]); }
                 }
                 Some("dismiss") => {
                     if let Some(target) = parse_dismiss_target(&value["target"]) {
@@ -289,6 +352,7 @@ impl Journal {
     pub(crate) fn history(&self) -> std::io::Result<Vec<HistoryEntry>> {
         let text = self.read()?;
         let mut entries: Vec<HistoryEntry> = Vec::new();
+        let mut legacy_seen: HashMap<u64, usize> = HashMap::new();
         for line in text.lines() {
             let Ok(value) = serde_json::from_str::<Value>(line) else {
                 continue;
@@ -297,7 +361,7 @@ impl Journal {
                 if let Some(target) = parse_dismiss_target(&value["target"]) {
                     let matches: Vec<usize> = entries.iter().enumerate()
                         .filter_map(|(index, entry)| (entry.awaits_result()
-                            && entry.id == target.id && entry.pid == target.pid && entry.at == target.at
+                            && entry.id == target.id && entry.token == target.token && entry.pid == target.pid && entry.at == target.at
                             && entry.op == target.op && entry.sources == target.sources
                             && entry.destination == target.destination && entry.trash == target.trash)
                             .then_some(index))
@@ -309,12 +373,16 @@ impl Journal {
             let Some(id) = value["id"].as_u64() else { continue; };
             match value["kind"].as_str() {
                 Some("intent") => {
+                    if parse_token(&value) == Token::Legacy {
+                        *legacy_seen.entry(id).or_default() += 1;
+                    }
                     let age = now().saturating_sub(value["at"].as_u64().unwrap_or(0));
                     if age > JOURNAL_AGE {
                         continue;
                     }
                     entries.push(HistoryEntry {
                         id,
+                        token: parse_token(&value),
                         op: value["op"].as_str().unwrap_or("?").to_string(),
                         sources: value["sources"]
                             .as_array()
@@ -333,10 +401,13 @@ impl Journal {
                         state: None,
                     });
                 }
-                Some("result") => {
+                Some("result") if result_state(&value).is_some() => {
+                    if matches!(parse_token(&value), Token::Legacy)
+                        && legacy_seen.get(&id).copied().unwrap_or(0) > 1
+                    { continue; }
                     let candidates: Vec<usize> = entries.iter().enumerate()
                         .filter_map(|(index, entry)| {
-                            (entry.id == id && entry.awaits_result()).then_some(index)
+                            (entry.awaits_result() && matches_result(entry.id, &entry.token, &value)).then_some(index)
                         })
                         .collect();
                     if candidates.len() == 1 {
@@ -488,10 +559,16 @@ impl Journal {
 
 /// Один формат ссылки на намерение для записи и проверки отметки скрытия.
 fn intent_value(intent: &Intent) -> Value {
-    json!({"id":intent.id, "op":intent.op,
+    let mut value = json!({"id":intent.id, "op":intent.op,
         "sources":intent.sources.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
         "destination":intent.destination.as_ref().map(|p| p.display().to_string()),
-        "trash":intent.trash, "at":intent.at, "pid":intent.pid})
+        "trash":intent.trash, "at":intent.at, "pid":intent.pid});
+    match &intent.token {
+        Token::Legacy => {}
+        Token::Tagged(token) => value["token"] = json!(token),
+        Token::Invalid(token) => value["token"] = token.clone(),
+    }
+    value
 }
 
 fn parse_dismiss_target(value: &Value) -> Option<Intent> {
@@ -503,6 +580,7 @@ fn parse_dismiss_target(value: &Value) -> Option<Intent> {
 fn parse_intent(value: &Value) -> Option<Intent> {
     Some(Intent {
         id: value["id"].as_u64()?,
+        token: parse_token(value),
         op: value["op"].as_str().unwrap_or("?").to_string(),
         sources: value["sources"].as_array().map(|items| items.iter()
             .filter_map(|item| item.as_str()).map(PathBuf::from).collect()).unwrap_or_default(),
@@ -535,6 +613,7 @@ mod tests {
     fn intent(id: u64, sources: Vec<PathBuf>) -> Intent {
         Intent {
             id,
+            token: Token::Legacy,
             op: "copy".to_string(),
             sources,
             destination: None,
@@ -617,6 +696,167 @@ mod tests {
         assert_eq!(journal.interrupted().expect("чтение журнала").len(), 2, "неизвестно, к какому намерению относится итог");
         assert!(journal.history().expect("чтение журнала").iter().all(|entry| entry.state.is_none()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repeated_legacy_id_keeps_the_later_outcome_unknown() {
+        let dir = dir("legacy-late-result");
+        let journal = Journal::at(dir.join(JOURNAL_NAME));
+        assert!(journal.intent(&intent(1, vec![dir.join("old")])));
+        assert!(journal.result(1, "done"));
+        assert!(journal.intent(&intent(1, vec![dir.join("new")])));
+        assert!(journal.result(1, "done")); // может относиться и к прежней операции
+        let open = journal.interrupted().expect("журнал");
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].intent.sources, vec![dir.join("new")]);
+        let history = journal.history().expect("история");
+        assert!(history.iter().any(|entry| entry.sources == vec![dir.join("new")] && entry.interrupted()));
+        assert!(history.iter().any(|entry| entry.sources == vec![dir.join("old")] && entry.state.as_deref() == Some("done")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn random_key_generation_refuses_entropy_failure() {
+        assert!(Key::generate_with(|_| false).is_none());
+        let key = Key::generate_with(|bytes| { bytes.fill(255); true }).expect("токен");
+        assert_eq!(key.id, (1u64 << 53) - 1, "число точно представимо в JSON клиентах");
+        assert_eq!(key.token(), "f".repeat(32));
+        assert!(Key::generate().is_some(), "источник случайности доступен на испытанной ОС");
+    }
+
+    #[test]
+    fn tagged_results_close_only_the_exact_key_even_when_ids_collide() {
+        let dir = dir("tagged-collision");
+        let journal = Journal::at(dir.join(JOURNAL_NAME));
+        let first_key = Key { id: 9, nonce: [1; 16] };
+        let second_key = Key { id: 9, nonce: [2; 16] };
+        let mut first = intent(9, vec![dir.join("first")]);
+        first.token = Token::Tagged(first_key.token());
+        let mut second = intent(9, vec![dir.join("second")]);
+        second.token = Token::Tagged(second_key.token());
+        let legacy = intent(9, vec![dir.join("legacy")]);
+        assert!(journal.intent(&first));
+        assert!(journal.intent(&second));
+        assert!(journal.intent(&legacy));
+        assert!(journal.result_key(first_key, "done"));
+        assert!(journal.result_key(first_key, "done")); // поздний повтор не относится к другим
+        let open = journal.interrupted().expect("журнал");
+        assert_eq!(open.iter().map(|i| &i.intent).collect::<Vec<_>>(), vec![&second, &legacy]);
+        assert!(journal.result(9, "failed"));
+        assert_eq!(journal.interrupted().expect("журнал")[0].intent, second);
+        assert!(journal.result_key(second_key, "done"));
+        assert!(journal.interrupted().expect("журнал").is_empty());
+        let history = journal.history().expect("история");
+        assert!(history.iter().any(|e| e.sources == first.sources && e.state.as_deref() == Some("done")));
+        assert!(history.iter().any(|e| e.sources == second.sources && e.state.as_deref() == Some("done")));
+        assert!(history.iter().any(|e| e.sources == legacy.sources && e.state.as_deref() == Some("failed")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_late_repeated_result_cannot_close_a_later_operation_with_the_same_id() {
+        let dir = dir("tagged-late-result");
+        let journal = Journal::at(dir.join(JOURNAL_NAME));
+        let old_key = Key { id: 19, nonce: [5; 16] };
+        let new_key = Key { id: 19, nonce: [6; 16] };
+        let mut old = intent(19, vec![dir.join("old")]);
+        old.token = Token::Tagged(old_key.token());
+        let mut new = intent(19, vec![dir.join("new")]);
+        new.token = Token::Tagged(new_key.token());
+        assert!(journal.intent(&old));
+        assert!(journal.result_key(old_key, "done"));
+        assert!(journal.intent(&new));
+        assert!(journal.result_key(old_key, "done"));
+        assert!(journal.result(19, "done"));
+        let open = journal.interrupted().expect("журнал");
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].intent, new);
+        let history = journal.history().expect("история");
+        assert!(history.iter().any(|e| e.sources == new.sources && e.interrupted()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dismiss_targets_the_complete_tagged_identity() {
+        let dir = dir("dismiss-tagged");
+        let journal = Journal::at(dir.join(JOURNAL_NAME));
+        let key = Key { id: 20, nonce: [7; 16] };
+        let mut item = intent(20, vec![dir.join("source")]);
+        item.token = Token::Tagged(key.token());
+        assert!(journal.intent(&item));
+        let (visible, shown) = journal.dismiss_view().expect("снимок");
+        assert_eq!(visible[0].intent, item);
+        assert_eq!(journal.dismiss(&item, &shown), Ok(()));
+        assert!(journal.interrupted().expect("журнал").is_empty());
+        assert_eq!(journal.history().expect("история")[0].state.as_deref(), Some("dismissed"));
+        assert!(journal.result_key(key, "done"));
+        assert_eq!(journal.history().expect("история")[0].state.as_deref(), Some("done"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_or_malformed_results_do_not_close_a_tagged_intent() {
+        let dir = dir("tagged-corrupt");
+        let journal = Journal::at(dir.join(JOURNAL_NAME));
+        let key = Key { id: 10, nonce: [3; 16] };
+        let mut tagged = intent(10, vec![dir.join("tagged")]);
+        tagged.token = Token::Tagged(key.token());
+        assert!(journal.intent(&tagged));
+        assert!(journal.result(10, "done"));
+        assert!(journal.append(json!({"kind":"result", "id":10, "token": null, "state":"done", "at":now()})));
+        assert!(journal.append(json!({"kind":"result", "id":10, "token": key.token(), "at":now()})));
+        assert!(journal.append(json!({"kind":"result", "id":10, "token": key.token(), "state":"dismissed", "at":now()})));
+        assert_eq!(journal.interrupted().expect("журнал")[0].intent, tagged);
+        assert!(journal.history().expect("история")[0].state.is_none());
+        assert!(journal.result_key(key, "done"));
+        assert!(journal.interrupted().expect("журнал").is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_incomplete_legacy_result_is_not_treated_as_an_outcome() {
+        let dir = dir("legacy-malformed-result");
+        let journal = Journal::at(dir.join(JOURNAL_NAME));
+        assert!(journal.intent(&intent(99, vec![dir.join("source")])));
+        for value in [
+            json!({"kind":"result", "id":99, "at":now()}),
+            json!({"kind":"result", "id":99, "state":null, "at":now()}),
+            json!({"kind":"result", "id":99, "state":"", "at":now()}),
+        ] { assert!(journal.append(value)); }
+        assert_eq!(journal.interrupted().expect("журнал").len(), 1);
+        assert!(journal.history().expect("история")[0].interrupted());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn malformed_tagged_intent_remains_visible_and_cannot_match_a_result() {
+        let dir = dir("tagged-invalid-intent");
+        let journal = Journal::at(dir.join(JOURNAL_NAME));
+        assert!(journal.append(json!({"kind":"intent", "id":11, "token":null, "at":now(), "pid":1})));
+        assert!(journal.result(11, "done"));
+        assert!(journal.append(json!({"kind":"result", "id":11, "token":null, "state":"done", "at":now()})));
+        let open = journal.interrupted().expect("журнал");
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].intent.token, Token::Invalid(Value::Null));
+        assert!(journal.history().expect("история")[0].interrupted());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn duplicate_tagged_keys_are_not_guessed() {
+        let dir = dir("tagged-duplicate-key");
+        let journal = Journal::at(dir.join(JOURNAL_NAME));
+        let key = Key { id: 12, nonce: [4; 16] };
+        let mut first = intent(12, vec![dir.join("first")]);
+        first.token = Token::Tagged(key.token());
+        let mut second = first.clone();
+        second.sources = vec![dir.join("second")];
+        assert!(journal.intent(&first));
+        assert!(journal.intent(&second));
+        assert!(journal.result_key(key, "done"));
+        assert_eq!(journal.interrupted().expect("журнал").len(), 2);
+        assert!(journal.history().expect("история").iter().all(HistoryEntry::interrupted));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

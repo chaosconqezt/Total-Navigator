@@ -17,11 +17,14 @@ impl Shell {
         sources: &[PathBuf],
         destination: Option<&Path>,
         trash: bool,
-    ) -> Option<u64> {
-        self.journal_seq += 1;
-        let id = self.journal_seq;
+    ) -> Option<journal::Key> {
+        let Some(key) = journal::Key::generate() else {
+            self.warn_journal_write();
+            return None;
+        };
         let written = self.journal.intent(&journal::Intent {
-            id,
+            id: key.id,
+            token: journal::Token::Tagged(key.token()),
             op: op.to_string(),
             sources: sources.to_vec(),
             destination: destination.map(Path::to_path_buf),
@@ -30,7 +33,7 @@ impl Shell {
             pid: std::process::id(),
         });
         if written {
-            Some(id)
+            Some(key)
         } else {
             self.warn_journal_write();
             None
@@ -47,8 +50,8 @@ impl Shell {
     }
 
     /// Закрыть только записанное намерение: чужой старый ID нельзя закрывать после сбоя записи.
-    pub(crate) fn journal_result(&mut self, id: Option<u64>, state: &str) {
-        if let Some(id) = id && !self.journal.result(id, state) {
+    pub(crate) fn journal_result(&mut self, id: Option<journal::Key>, state: &str) {
+        if let Some(id) = id && !self.journal.result_key(id, state) {
             self.warn_journal_write();
         }
     }
@@ -284,7 +287,7 @@ impl Shell {
     }
 
     /// Запомнить связь только при подтверждённой записи намерения.
-    pub(crate) fn link_journal(&mut self, job: u64, id: Option<u64>) {
+    pub(crate) fn link_journal(&mut self, job: u64, id: Option<journal::Key>) {
         if let Some(id) = id {
             self.journal_of_job.insert(job, id);
         }

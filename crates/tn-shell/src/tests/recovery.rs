@@ -55,7 +55,7 @@ fn a_failed_intent_does_not_close_an_older_operation_with_the_same_id() {
     let journal = journal::Journal::at(path);
     assert!(journal.intent(&journal::Intent {
         id: 1, op: "move".to_string(), sources: vec![dir.join("old")],
-        destination: None, trash: false, at: journal::now(), pid: 123,
+        destination: None, trash: false, at: journal::now(), pid: 123, token: journal::Token::Legacy,
     }));
     shell.journal_result(id, "done");
     shell.link_journal(42, id);
@@ -98,7 +98,7 @@ fn a_new_operation_after_a_torn_journal_tail_remains_visible() {
     let journal = journal::Journal::at(path.clone());
     assert!(journal.intent(&journal::Intent {
         id: 77, op: "copy".to_string(), sources: vec![dir.join("old")],
-        destination: None, trash: false, at: journal::now(), pid: 123,
+        destination: None, trash: false, at: journal::now(), pid: 123, token: journal::Token::Legacy,
     }));
     let mut file = std::fs::OpenOptions::new().append(true).open(&path).expect("журнал");
     file.write_all(b"{\"kind\":\"result\",\"id\":77,\"sta").expect("обрывок");
@@ -114,6 +114,30 @@ fn a_new_operation_after_a_torn_journal_tail_remains_visible() {
     let items = shell.recovery_items().expect("журнал");
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].0.intent.sources, vec![dir.join("old")]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn separate_shells_write_matching_tokens_and_do_not_close_each_other() {
+    let dir = work_dir("recovery-two-sessions");
+    let path = dir.join("operations.jsonl");
+    let mut first = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    let mut second = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    first.journal = journal::Journal::at(path.clone());
+    second.journal = journal::Journal::at(path.clone());
+    let one = first.journal_intent("copy", &[dir.join("a")], None, false);
+    let two = second.journal_intent("move", &[dir.join("b")], None, false);
+    assert!(one.is_some() && two.is_some());
+    first.journal_result(one, "done");
+    let entries = lines(&path);
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0]["token"], entries[2]["token"]);
+    assert_ne!(entries[0]["token"], entries[1]["token"]);
+    let open = first.recovery_items().expect("журнал");
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].0.intent.sources, vec![dir.join("b")]);
+    second.journal_result(two, "done");
+    assert!(first.recovery_items().expect("журнал").is_empty());
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -168,7 +192,7 @@ fn an_interrupted_operation_is_reported_with_paths_and_time() {
         destination: Some(dir.clone()),
         trash: false,
         at: journal::now(),
-        pid: 4242,
+        pid: 4242, token: journal::Token::Legacy,
     };
     assert!(journal.intent(&entry), "запись сделана");
 
@@ -200,7 +224,7 @@ fn state_shows_the_report_until_it_is_resolved() {
         destination: Some(dir.clone()),
         trash: false,
         at: journal::now(),
-        pid: 1,
+        pid: 1, token: journal::Token::Legacy,
     });
 
     let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
@@ -228,7 +252,7 @@ fn restore_refuses_instead_of_pretending() {
         destination: Some(dir.clone()),
         trash: false,
         at: journal::now(),
-        pid: 1,
+        pid: 1, token: journal::Token::Legacy,
     });
     let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
     shell.journal = journal::Journal::at(path);
@@ -257,7 +281,7 @@ fn cleaning_parts_asks_first_and_removes_only_after_yes() {
         destination: Some(dir.clone()),
         trash: false,
         at: journal::now(),
-        pid: 1,
+        pid: 1, token: journal::Token::Legacy,
     });
     let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
     shell.journal = journal::Journal::at(path.clone());
@@ -291,7 +315,7 @@ fn recovery_cleanup_refuses_a_part_replaced_after_the_question() {
         destination: Some(dir.clone()),
         trash: false,
         at: journal::now(),
-        pid: 1,
+        pid: 1, token: journal::Token::Legacy,
     });
     let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
     shell.journal = journal::Journal::at(path);
@@ -314,7 +338,7 @@ fn dismiss_requires_confirmation_preserves_files_and_survives_restart() {
     std::fs::write(&part, b"part").expect("остаток");
     let path = dir.join("operations.jsonl");
     let item = journal::Intent { id: 91, op: "move".to_string(), sources: vec![source.clone()],
-        destination: Some(dir.clone()), trash: false, at: journal::now(), pid: 1 };
+        destination: Some(dir.clone()), trash: false, at: journal::now(), pid: 1, token: journal::Token::Legacy};
     assert!(journal::Journal::at(path.clone()).intent(&item));
     let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
     shell.journal = journal::Journal::at(path.clone());
@@ -348,7 +372,7 @@ fn dismiss_rechecks_the_selected_intent_after_the_question() {
     let path = dir.join("operations.jsonl");
     let journal = journal::Journal::at(path.clone());
     let item = journal::Intent { id: 92, op: "copy".to_string(), sources: vec![dir.join("source")],
-        destination: None, trash: false, at: journal::now(), pid: 1 };
+        destination: None, trash: false, at: journal::now(), pid: 1, token: journal::Token::Legacy};
     assert!(journal.intent(&item));
     let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
     shell.journal = journal::Journal::at(path);
@@ -366,7 +390,7 @@ fn dismiss_refuses_a_current_process_or_an_ambiguous_selector() {
     let path = dir.join("operations.jsonl");
     let journal = journal::Journal::at(path.clone());
     let item = journal::Intent { id: 93, op: "copy".to_string(), sources: vec![dir.join("a")],
-        destination: None, trash: false, at: journal::now(), pid: 1 };
+        destination: None, trash: false, at: journal::now(), pid: 1, token: journal::Token::Legacy};
     let mut other = item.clone();
     other.sources = vec![dir.join("b")];
     let mut current = item.clone();

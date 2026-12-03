@@ -40,7 +40,7 @@ fn a_long_unicode_operation_in_the_journal_cannot_crash_history() {
     // Первый байт 100-го символа — 199-й: позиция 200 внутри буквы.
     assert!(shell.journal.intent(&journal::Intent {
         id: 1, op: format!("x{}", "я".repeat(120)), sources: Vec::new(),
-        destination: None, trash: false, at: journal::now(), pid: 1,
+        destination: None, trash: false, at: journal::now(), pid: 1, token: journal::Token::Legacy,
     }));
     let text = shell.history_text();
     assert!(text.contains("незавершённое"), "{text}");
@@ -99,7 +99,7 @@ fn an_interrupted_operation_goes_first_and_is_not_called_a_success() {
         destination: Some(dir.join("to")),
         trash: false,
         at: journal::now(),
-        pid: 1,
+        pid: 1, token: journal::Token::Legacy,
     });
     journal.result(1, "done");
     journal.intent(&journal::Intent {
@@ -109,7 +109,7 @@ fn an_interrupted_operation_goes_first_and_is_not_called_a_success() {
         destination: Some(dir.join("right")),
         trash: false,
         at: journal::now(),
-        pid: 1,
+        pid: 1, token: journal::Token::Legacy,
     });
 
     let text = shell.history_text();
@@ -148,7 +148,7 @@ fn the_history_command_changes_nothing_on_disk() {
         destination: Some(dir.join("sub")),
         trash: false,
         at: journal::now(),
-        pid: 1,
+        pid: 1, token: journal::Token::Legacy,
     });
     let before = walk(&dir);
     let journal_before = std::fs::read(&journal).expect("журнал");

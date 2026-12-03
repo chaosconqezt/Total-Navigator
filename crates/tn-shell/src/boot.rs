@@ -38,7 +38,6 @@ impl Shell {
             scan_failed: [None, None],
             saved_selection: Vec::new(),
             journal,
-            journal_seq: 0,
             journal_warning: None,
             journal_of_job: HashMap::new(),
             recovery_pending_parts: Vec::new(),

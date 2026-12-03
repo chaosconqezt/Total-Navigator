@@ -7,7 +7,7 @@
 
 **Статус:** [~]
 **Переоткрыта:** аудит 017 — уборка без снимка, путаница ID и неверный итог журнала. Исправления и тесты: `recovery.rs`, `journal.rs`, `boot.rs`, `queue.rs`, `lib.rs`, `tests/recovery.rs`, `tests/history.rs`; прежний тест закрытия уборкой меняет контракт: уборка не доказывает завершение операции.
-**На слово:** нет `cargo`; закрытие только после прогона тестов.
+**На слово:** полный workspace-прогон блокирует отсутствующая path-зависимость `gpui-kit-theme`; карточка остаётся открытой.
 
 **Заход:** слова человека 02.12 — третья из трёх функций. Не путать с `FM-10` («вкладки-сессии и
 восстановление **сессии**» — про панели и открытые каталоги) и с `FM-56` (отказы внутри работающего
@@ -24,6 +24,7 @@
 | Файл | Что смотреть | Строки |
 |---|---|---|
 | `crates/tn-shell/src/lib.rs` | `undo_log: Vec<UndoPlan>`, `UNDO_DEPTH` — что сегодня живёт только в памяти | ~604 |
+| `Cargo.lock` `crates/tn-shell/Cargo.toml` `crates/tn-shell/src/tests/history.rs` | системная случайность для ключей журнала; совместимость старой истории | — |
 | `crates/tn-core/src/dialog.rs` `crates/tn-shell/src/journal.rs` `crates/tn-shell/src/recovery.rs` `crates/tn-shell/src/history.rs` `crates/tn-shell/src/dialogs.rs` `crates/tn-shell/src/boot.rs` `crates/tn-shell/src/tests/recovery.rs` `crates/tn-tui/src/protocol/mod.rs` `crates/tn-tui/src/protocol/ops.rs` `crates/tn-tui/tests/protocol.rs` | скрытие только после вопроса, повторная проверка снимка журнала, история и протокол; тесты новой двери | — |
 | `crates/tn-shell/src/{dialogs.rs,queue.rs,boot.rs}` | где журнал пополняется и где сессия начинается | ~230, 238, 633, 79 |
 | `crates/tn-fs/src/ops.rs` | `UndoPlan` (что нужно для отмены), `leftover_parts`, `undo`, `Snapshot` | ~1610–1770, 1263 |
@@ -146,4 +147,4 @@ cargo test -q -p tn-tui --test docs
 - `docs/HEADLESS.md` — блок `state.recovery`.
 - `docs/FS-SAFETY.md` §1.5 — остатки теперь имеют действие, а не только видимость (без новых гарантий).
 
-**Осталось:** уникальные ID, связь ожидания и продолжений; предупреждения не переживают перезапуск, части не привязаны к операциям. `recovery dismiss` скрывает выбранное только по подтверждению, не записывает итог и не меняет файлы; собственный PID отказывает, чужой процесс человек проверяет сам. Код: `tn-core/src/dialog.rs`, `tn-shell/src/{journal,recovery,history,dialogs,boot,lib}.rs`, `tn-tui/src/protocol/{ops,mod}.rs`; тесты: `journal.rs`, `tn-shell/src/tests/recovery.rs`, `tn-tui/tests/protocol.rs`. Полный `cargo test` заблокирован отсутствующей темой.
+**Осталось:** связь ожидания и продолжений, риск путаницы старых записей без токена; предупреждения не переживают перезапуск, части не привязаны к операциям. `recovery dismiss` скрывает выбранное только по подтверждению, не записывает итог и не меняет файлы; собственный PID отказывает, чужой процесс человек проверяет сам. Код: `tn-core/src/dialog.rs`, `tn-shell/src/{journal,recovery,history,dialogs,boot,lib}.rs`, `tn-tui/src/protocol/{ops,mod}.rs`; тесты: `journal.rs`, `tn-shell/src/tests/recovery.rs`, `tn-tui/tests/protocol.rs`. Новые записи связываются случайным токеном ОС; коллизия маловероятна, сбой случайности — предупреждение и работа без записи. Полный `cargo test` заблокирован отсутствующей темой.

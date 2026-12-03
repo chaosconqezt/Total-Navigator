@@ -14,6 +14,16 @@ pub(super) fn handle(
 ) -> Option<Control> {
     match command {
         "key" => {
+            // `key @viewer down` — клавиша названному окну (`FM-48`): при двух открытых
+            // окнах порядок «правка, потом просмотр» иначе решает за человека.
+            let (window, rest) = match rest.strip_prefix('@') {
+                Some(tail) => {
+                    let mut parts = tail.splitn(2, char::is_whitespace);
+                    let name = parts.next().unwrap_or("");
+                    (Some(name), parts.next().unwrap_or("").trim_start())
+                }
+                None => (None, rest),
+            };
             let mut parts = rest.split_whitespace();
             let code = parts.next().unwrap_or("");
             // Повтор — до тысячи: `key down 100000000` крутил цикл до конца
@@ -23,11 +33,23 @@ pub(super) fn handle(
                 .and_then(|n| n.parse::<usize>().ok())
                 .unwrap_or(1)
                 .clamp(1, 1000);
+            let kind = match window {
+                None => None,
+                Some("viewer") => Some(tn_core::winmenu::WindowKind::Viewer),
+                Some("editor") => Some(tn_core::winmenu::WindowKind::Editor),
+                Some(other) => {
+                    let _ = writeln!(out, "error: unknown-window: {other}");
+                    return Some(Control::Continue);
+                }
+            };
             if code.is_empty() {
-                let _ = writeln!(out, "error: usage: key <chord> [repeat]");
+                let _ = writeln!(out, "error: usage: key [@viewer|@editor] <chord> [repeat]");
             } else {
                 for _ in 0..repeat {
-                    report(&mut out, shell.press(code));
+                    match kind {
+                        Some(kind) => report(&mut out, shell.press_in(kind, code)),
+                        None => report(&mut out, shell.press(code)),
+                    }
                     if shell.has_quit() {
                         break;
                     }

@@ -148,3 +148,214 @@ fn line_endings_switch_marks_dirty_and_survives_a_save() {
         Outcome::Error(ref message) if message.starts_with("unknown-line-ending")
     ));
 }
+
+// ---- Заход 49: усечённый файл и смешанные концы строк (`F4-16`, `F4-17`) ----
+
+/// Файл больше `EDIT_LIMIT` открывается началом и сразу «только для чтения»: правка
+/// ушла бы в начало, а хвост потерялся бы молча (`F4-16`).
+#[test]
+fn a_truncated_file_opens_read_only_and_says_so() {
+    let dir = work_dir("truncated-open");
+    let path = dir.join("big.txt");
+    let line = "0123456789abcdef\n";
+    let mut text = String::new();
+    while text.len() as u64 <= crate::EDIT_LIMIT + 4096 {
+        text.push_str(line);
+    }
+    std::fs::write(&path, text.as_bytes()).expect("большой файл");
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    assert!(matches!(shell.open_edit_path(&path), Outcome::Done));
+
+    let editor = shell.editor().expect("правка открыта");
+    assert!(editor.truncated(), "усечение видно в модели");
+    assert!(shell.editor_read_only(), "усечённый файл — только чтение");
+    // Число строк названо правдой: прочитанное, а всего — `null`, а не догадка.
+    assert_eq!(editor.lines_total(), None, "целого числа строк не знает никто");
+    assert_eq!(
+        shell.editor_type("X"),
+        Outcome::Error("read-only".to_string()),
+        "правка в усечённый файл запрещена"
+    );
+    assert!(
+        matches!(
+            shell.editor_set_read_only(false),
+            Outcome::Error(ref code) if code.starts_with("truncated-file")
+        ),
+        "снять «только чтение» у усечённого файла нельзя"
+    );
+    // Файл на диске цел: ни одна дверь не записала половину.
+    assert_eq!(
+        std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0),
+        text.len() as u64
+    );
+    // В контракте `state` — то же, что видит окно.
+    let state = shell.state_json();
+    assert!(state.contains("\"truncated\":true"), "{state}");
+    assert!(state.contains("\"lines_total\":null"), "{state}");
+}
+
+/// Маленький файл — без предупреждений: открывается правимым, концы строк обычные.
+#[test]
+fn a_small_file_opens_without_warnings() {
+    let (shell, _) = shell_with_editor("small-plain", b"one\ntwo\n");
+    let editor = shell.editor().expect("правка");
+    assert!(!editor.truncated());
+    assert!(!shell.editor_read_only());
+    assert_eq!(editor.lines_total(), Some(3), "все строки прочитаны");
+    assert!(!editor.mixed(), "концы строк одинаковые");
+    let state = shell.state_json();
+    assert!(state.contains("\"lines_total\":3"), "{state}");
+    assert!(state.contains("\"mixed\":false"), "{state}");
+}
+
+/// `CRLF` и `LF` в одном файле: подпись «CRLF+LF», `F2` спрашивает, «Отмена» не пишет
+/// ничего, «Оставить как было» пишет файл как есть (`F4-17`).
+#[test]
+fn mixed_line_endings_are_named_and_asked_about_on_save() {
+    let contents = b"one\r\ntwo\nthree\r\n";
+    let (mut shell, path) = shell_with_editor("mixed-eol", contents);
+    let editor = shell.editor().expect("правка");
+    assert!(editor.mixed(), "смешанные концы строк видны модели");
+    assert_eq!(editor.line_ending_label(), "CRLF+LF");
+    assert_eq!(editor.line_ending_id(), "mixed");
+    let state = shell.state_json();
+    assert!(state.contains("\"mixed\":true"), "{state}");
+
+    shell.editor_type("X");
+    // `F2` не пишет молча: сперва вопрос с видимой «Отменой».
+    assert!(matches!(shell.editor_save(), Outcome::Question(_)));
+    let dialog = shell.dialog().expect("вопрос");
+    assert!(matches!(
+        dialog.kind,
+        tn_core::dialog::DialogKind::Confirm(tn_core::dialog::ConfirmAction::EditorMixedEol)
+    ));
+    assert_eq!(dialog.choices.len(), 3, "у вопроса есть «Отмена» кнопкой");
+    // «Отмена» — ничего не записано.
+    assert!(matches!(shell.dialog_cancel(), Outcome::Done));
+    assert_eq!(std::fs::read(&path).expect("файл"), contents, "файл не тронут");
+
+    // «Оставить как было» — запись теми же концами строк, что были в файле, по строкам:
+    // смесь остаётся смесью, файл не переписан одним стилем молча.
+    assert!(matches!(shell.editor_save(), Outcome::Question(_)));
+    assert!(matches!(
+        shell.dialog_choose(tn_core::dialog::Choice::KeepAsIs),
+        Outcome::Done
+    ));
+    assert_eq!(
+        std::fs::read(&path).expect("файл"),
+        b"Xone\r\ntwo\nthree\r\n",
+        "концы строк каждой строки остались прежними"
+    );
+    assert!(
+        shell.editor().map(|editor| editor.mixed()).unwrap_or(false),
+        "файл по-прежнему смешанный — и окно об этом знает"
+    );
+    // Такой файл снова спросит: ответ «как было» не отменяет вопроса на будущее.
+    assert!(matches!(shell.editor_save(), Outcome::Question(_)));
+
+    // «Привести к LF» — файл становится однородным, и вопрос больше не задаётся.
+    assert!(matches!(
+        shell.dialog_choose(tn_core::dialog::Choice::ConvertLf),
+        Outcome::Done
+    ));
+    assert_eq!(
+        std::fs::read(&path).expect("файл"),
+        b"Xone\ntwo\nthree\n",
+        "все концы строк приведены к LF"
+    );
+    assert!(!shell.editor().map(|editor| editor.mixed()).unwrap_or(true));
+    assert!(matches!(shell.editor_save(), Outcome::Done), "повторный `F2` без вопроса");
+}
+
+/// «Сохранить как…» пишет буфер в новый путь, существующий не затирает и переезжает
+/// окном на новый файл — иначе первая же `F2` писала бы в старый (`F4-17`).
+#[test]
+fn save_as_writes_a_new_file_and_never_overwrites() {
+    let (mut shell, path) = shell_with_editor("editor-save-as", b"one\ntwo\n");
+    let dir = path.parent().expect("каталог").to_path_buf();
+    shell.editor_type("X");
+
+    assert_eq!(
+        shell.editor_save_as(Path::new("")),
+        Outcome::Error("bad-path: empty".to_string())
+    );
+    let busy = dir.join("busy.txt");
+    std::fs::write(&busy, b"keep\n").expect("файл");
+    assert!(matches!(
+        shell.editor_save_as(&busy),
+        Outcome::Error(ref code) if code.starts_with("already-exists")
+    ));
+    assert_eq!(std::fs::read(&busy).expect("файл"), b"keep\n", "чужой файл цел");
+
+    let target = dir.join("copy.txt");
+    assert!(matches!(shell.editor_save_as(&target), Outcome::Done));
+    assert_eq!(std::fs::read(&target).expect("новый файл"), b"Xone\ntwo\n");
+    assert_eq!(
+        std::fs::read(&path).expect("исходный файл"),
+        b"one\ntwo\n",
+        "исходный файл не тронут"
+    );
+    // Окно переехало: путь в состоянии и в модели — новый, буфер чист.
+    assert_eq!(
+        shell.editor().map(|editor| editor.path().to_path_buf()),
+        Some(target.clone())
+    );
+    assert!(shell.state_json().contains("copy.txt"));
+    assert!(!shell.editor().map(|editor| editor.is_dirty()).unwrap_or(true));
+    // Диалог пути у пункта меню — тот же самый.
+    assert!(matches!(shell.open_editor_save_as(), Outcome::Question(_)));
+    assert!(matches!(
+        shell.dialog().map(|dialog| dialog.kind),
+        Some(tn_core::dialog::DialogKind::SaveEditorAs)
+    ));
+}
+
+/// `F4-11`: выделение снимается, как только каретка идёт без `Shift`, — и остаётся, пока
+/// тянут мышью. Одна пара «якорь + каретка» на клавиши и на мышь, без второй копии.
+#[test]
+fn a_plain_move_drops_the_selection_while_the_mouse_drag_keeps_it() {
+    let (mut shell, _path) = shell_with_editor("f4-11", b"alpha beta\ngamma\n");
+    assert!(matches!(shell.editor_select_all(), Outcome::Done));
+    assert!(shell.editor_selection().is_some(), "Ctrl+A выделил всё");
+
+    // Обычная стрелка — движение без `Shift`: выделение снимается, каретка едет (`F4-11`).
+    assert_eq!(
+        shell.press_in(tn_core::winmenu::WindowKind::Editor, "right"),
+        Outcome::Done
+    );
+    assert!(
+        shell.editor_selection().is_none(),
+        "движение без Shift снимает выделение"
+    );
+
+    // Мышь: нажатие ставит якорь, протяжка тянет выделение до новой точки.
+    assert!(matches!(shell.editor_pointer_down(0, 2), Outcome::Done));
+    assert!(
+        shell.editor_selection().is_none(),
+        "одно нажатие без протяжки — каретка без выделения"
+    );
+    assert!(matches!(shell.editor_pointer_drag(1, 3), Outcome::Done));
+    assert_eq!(
+        shell.editor_selection(),
+        Some(((0, 2), (1, 3))),
+        "протяжка мышью — то же выделение, что у Shift+стрелок"
+    );
+    assert_eq!(
+        shell
+            .editor()
+            .and_then(|editor| editor.buffer().selected_text())
+            .as_deref(),
+        Some("pha beta\ngam"),
+        "в буфер ляжет ровно подсвеченное"
+    );
+
+    // Второе нажатие без протяжки — новый якорь: старое выделение заменено, а не продлено.
+    assert!(matches!(shell.editor_pointer_down(1, 0), Outcome::Done));
+    assert!(shell.editor_selection().is_none(), "клик начинает выделение заново");
+    // Снимать нечего — дверь так и отвечает, а не молчит `ok` (`select clear`).
+    assert_eq!(
+        shell.editor_clear_selection(),
+        Outcome::Error("nothing-selected".to_string())
+    );
+}
+

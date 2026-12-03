@@ -142,3 +142,30 @@ fn a_root_that_cannot_be_read_is_an_error_not_an_empty_branch() {
     }
     let _ = fs::remove_dir_all(&root);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_directory_that_cannot_be_searched_is_named_as_unread_instead_of_empty() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tree("noperm");
+    let locked = root.join("locked");
+    fs::create_dir_all(&locked).unwrap();
+    fs::write(locked.join("hidden.txt"), b"inside").unwrap();
+    // Право на чтение есть, права «искать» (x) нет: `read_dir` отдаёт имена, а метаданные
+    // элементов не читаются. Раньше такие элементы молча выпадали, и список выглядел полным.
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o400)).unwrap();
+
+    let scan = scan_branch(&root).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(!scan.is_complete(), "обход неполон, и это видно");
+    assert!(
+        scan.failed
+            .iter()
+            .any(|(path, reason)| path.starts_with("locked") && reason.contains("метаданные")),
+        "причина названа путём от корня: {:?}",
+        scan.failed
+    );
+    let _ = fs::remove_dir_all(&root);
+}

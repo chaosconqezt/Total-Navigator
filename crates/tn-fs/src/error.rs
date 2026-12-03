@@ -13,6 +13,10 @@ pub enum FsError {
     IsADirectory { path: PathBuf },
     /// В файле NUL в первых килобайтах: текстом он не открывается, только hex.
     NotText { path: PathBuf },
+    /// Ряд частей порван: часть с номером выше есть, а `index` нет. Сборка отказывает **до**
+    /// записи — половина файла с дыркой посередине хуже, чем отказ, а «файл собран» человек
+    /// прочитал бы как «можно удалять части».
+    MissingPart { path: PathBuf, index: usize },
     /// Не обычный файл: FIFO, сокет или устройство. `File::open` на таком блокировал бы поток
     /// без отмены (а очередь однозадачная), поэтому отказ — до открытия, по `metadata`.
     SpecialFile { path: PathBuf },
@@ -66,6 +70,7 @@ impl FsError {
             FsError::NotADirectory { .. } => "not-a-directory",
             FsError::IsADirectory { .. } => "is-a-directory",
             FsError::NotText { .. } => "not-text",
+            FsError::MissingPart { .. } => "missing-part",
             FsError::SpecialFile { .. } => "special-file",
             FsError::BadName { .. } => "bad-name",
             FsError::Unsupported { .. } => "unsupported",
@@ -85,6 +90,7 @@ impl FsError {
             | FsError::IsADirectory { path }
             | FsError::NotText { path }
             | FsError::SpecialFile { path }
+            | FsError::MissingPart { path, .. }
             | FsError::ChangedOnDisk { path } => Some(path),
             FsError::Io { path, .. } => path.as_deref(),
             FsError::BadName { .. }
@@ -104,6 +110,11 @@ impl fmt::Display for FsError {
             FsError::NotADirectory { path } => write!(f, "не каталог: {}", path.display()),
             FsError::IsADirectory { path } => write!(f, "это каталог, а не файл: {}", path.display()),
             FsError::NotText { path } => write!(f, "двоичный файл: {}", path.display()),
+            FsError::MissingPart { path, index } => write!(
+                f,
+                "ряд частей порван: нет части №{index} ({})",
+                path.display()
+            ),
             FsError::SpecialFile { path } => write!(
                 f,
                 "не обычный файл (FIFO, сокет или устройство): {}",

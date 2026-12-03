@@ -195,3 +195,38 @@ mod audit_filter {
         assert!(text.contains("secret.txt"), "нарушитель должен быть назван: {text}");
     }
 }
+
+/// Таймер на каждый шаг и один повтор после таймаута — правило песочницы
+/// (`docs/SANDBOX.md`). Без повтора холодная сборка окна (~7 минут) каждый раз
+/// выглядела бы красной, а без таймера — вешала прогон.
+#[test]
+fn the_check_script_puts_a_timer_on_every_step_and_retries_a_timeout() {
+    let path = workspace_root().join("scripts/check.sh");
+    let text = std::fs::read_to_string(&path).expect("check.sh читается");
+
+    assert!(
+        text.contains("TN_TIMEOUT"),
+        "предел шага должен быть настраиваемым (TN_TIMEOUT)"
+    );
+    assert!(
+        text.contains("timeout \"$TN_TIMEOUT\" \"$@\""),
+        "каждый шаг идёт под таймером, а не «как получится»"
+    );
+    assert!(
+        text.contains("-eq 124"),
+        "срезанный таймером шаг (124) отличается от ошибки сборки"
+    );
+    assert!(
+        text.contains("RETRY"),
+        "после таймаута шаг повторяется: второй прогон идёт по горячему кэшу"
+    );
+    assert!(
+        text.contains("не проверено"),
+        "два таймаута подряд — «не проверено», а не «зелёное»"
+    );
+    assert!(
+        text.contains("docs/SANDBOX.md"),
+        "правило названо документом, а не только кодом"
+    );
+}
+

@@ -145,8 +145,22 @@ fn walk_branch(
             return Ok(());
         }
     };
-    for item in read.flatten() {
+    for item in read {
+        // Ошибка перечисления и непрочитанные метаданные — не «этого файла нет»: имя есть,
+        // а панель его не покажет. Молча выпавшая запись — это «файлов нет», хотя они есть,
+        // поэтому причина идёт в `failed` рядом с непрочитанными каталогами.
+        let item = match item {
+            Ok(item) => item,
+            Err(error) => {
+                out.failed.push((branch_path(relative), FsError::from_io(&error, root).to_string()));
+                continue;
+            }
+        };
         let Some(entry) = entry_of(&item) else {
+            out.failed.push((
+                branch_path(&relative.join(item.file_name())),
+                "метаданные не прочитались".to_string(),
+            ));
             continue;
         };
         let name = entry.name().to_string_lossy().into_owned();

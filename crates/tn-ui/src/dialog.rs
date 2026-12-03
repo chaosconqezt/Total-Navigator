@@ -52,8 +52,10 @@ pub(crate) enum DialogAction {
 /// `gpui-kit::Button` и никогда не расширяет кнопку.
 pub(crate) const BUTTON_WIDTH: f32 = 104.0;
 
-/// Фиксированный размер квадратной иконочной кнопки (шаг сетки 4: `6 × 4 = 24`).
-pub(crate) const ICON_BUTTON_SIZE: f32 = 24.0;
+/// Фиксированный размер квадратной иконочной кнопки — **квадрат 32 px** на всё приложение
+/// (шаг сетки 4: `8 × 4 = 32`; `FM-42`). Один размер у тулбара, шапок окон `F3`/`F4` и у закрытия
+/// диалога: кнопки одного вида не должны отличаться между окнами.
+pub(crate) const ICON_BUTTON_SIZE: f32 = 32.0;
 
 /// Штатная текстовая кнопка фиксированной ширины из `gpui-kit` и `gpui-kit-theme`:
 /// все кнопки диалогов и панелей строго одной ширины (`BUTTON_WIDTH`), текст по центру,
@@ -171,6 +173,9 @@ fn header_bar<V: 'static>(
         row = row.child(
             theme_icon_button("dialog-close", IconName::Close)
                 .ghost()
+                // Подсказка — из модели, как у кнопок тулбара и шапок: название действия и
+                // клавиша отмены. Литералов в окне нет (`FM-42`).
+                .tooltip(tn_core::menu::tooltip("Закрыть", Some(tn_core::menu::CLOSE_KEY)))
                 .on_click(cx.listener(move |this, _, _window, cx| {
                     close(this, cx);
                 })),

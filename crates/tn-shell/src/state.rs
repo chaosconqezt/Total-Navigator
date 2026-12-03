@@ -58,6 +58,11 @@ impl Shell {
             "last_op": self.last_op_json(),
             "undo": self.undo_json(),
             "jobs": self.jobs_json(),
+            // Куда уйдёт клавиша без приставки: `viewer`, `editor` или `null` (`FM-48`).
+            // Поле читают агент и тесты: `key @viewer …` не должен быть догадкой.
+            "text": json!({
+                "focus": self.text_focus().map(|kind| kind.id()),
+            }),
             "viewer": self.viewer_state_json(),
             "editor": self.editor_state_json(),
             "search": self.search_state_json(),
@@ -112,6 +117,9 @@ impl Shell {
                 "title": dialog.title,
                 "prompt": dialog.prompt,
                 "text": dialog.text,
+                // Выделение в поле — байтами `[начало, конец]`: переименование открывается с
+                // выделенной основой, а `Shift+F6` прыгает «основа ↔ всё имя» (`FM-52`).
+                "selection": dialog.selection(),
                 // Поля формы (у массового переименования) — чтобы протокол видел
                 // правило целиком, а не только активное поле.
                 "fields": dialog.pick_items(),
@@ -347,127 +355,176 @@ impl Shell {
         })
     }
 
-    /// Блок `viewer` контракта `state`.
-    fn viewer_state_json(&self) -> Value {
-        match &self.viewer {
-            Some(viewer) => json!({
-                // У справки пути нет: в `path` — её название, в `builtin` — кто это.
-                "path": viewer.label(),
-                "builtin": viewer.builtin().map(|sheet| sheet.id()),
-                "lines": viewer.line_count(),
-                "scroll": viewer.scroll(),
-                // Каретка (`F6`) и выделение — из модели, одним форматом с правкой:
-                // `{start, end, chars, lines, words}` или `null`.
-                "cursor": viewer.cursor().map(|(row, col)| json!({"row": row, "col": col})),
-                "selection": self
-                    .text_selection(tn_core::winmenu::WindowKind::Viewer)
-                    .map(selection_json),
-                "bytes": viewer.bytes(),
-                "binary": viewer.binary(),
-                "truncated": viewer.truncated(),
-                "encoding": viewer.encoding().label(),
-                // Кодировку выбрал человек (`view encoding`, меню «Кодировка»), а не автоопределитель.
-                "encoding_auto": self.viewer_encoding.is_none(),
-                // Вид показа: `auto` (текст, hex или картинка — как определила модель) или `text`,
-                // `binary`, `hex`, `image`, `html` («Вид → 1…5», `view mode`).
-                "mode": viewer.mode().id(),
-                "line_ending": viewer.line_ending().label(),
-                "query": viewer.query(),
-                "matches": viewer.matches(),
-                "current": viewer.current_match(),
-                "hit": viewer.hit(),
-                "ansi": viewer.ansi(),
-                "has_ansi": viewer.has_ansi(),
-                "markup": viewer.has_markup(),
-                "raw": viewer.raw(),
-                "external_change": viewer.external_change,
-                "image": viewer.image_info().map(|info| info.label()),
-                "zoom": self.text_zoom,
-                "wrap": self.text_wrap,
-                // Дочитывание хвоста — режим модели, а не окна (I16).
-                "follow": self.viewer_follow,
-                // Статистика документа и оглавление: считаются при открытии.
-                "stats": {
-                    "lines": viewer.stats().lines,
-                    "words": viewer.stats().words,
-                    "chars": viewer.stats().chars,
-                    "label": viewer.stats().label(),
-                },
-                "headings": viewer.headings().len(),
-            }),
-            None => Value::Null,
+    /// Общая часть блоков `viewer` и `editor` — из одного снимка шапки (`F4-19`).
+    ///
+    /// Набор полей у обоих окон **один**: агент не должен различать окна по форме ответа,
+    /// различие видно только в значениях (`mode: "text"` у правки, `dirty: false` у просмотра
+    /// и так далее). Считает это одна функция, поэтому поля не могут разъехаться.
+    fn text_common_json(&self, kind: tn_core::winmenu::WindowKind) -> Option<Value> {
+        let header = self.text_header(kind)?;
+        Some(json!({
+            // У справки пути нет: в `path` — её название, в `builtin` — кто это.
+            "path": header.name,
+            "builtin": header.builtin,
+            "lines": header.lines,
+            // Все строки файла — только если он прочитан целиком; у усечённого
+            // половина не выдаётся за целое (`null`, `F4-16`).
+            "lines_total": header.lines_total,
+            "bytes": header.bytes,
+            "scroll": self.text_scroll(kind),
+            // Координаты в `state` — с нуля, как `row`/`col` в `selection`: у снимка
+            // место считается с единицы, потому что его читает человек.
+            "row": header.row.saturating_sub(1),
+            "col": header.col,
+            "dirty": header.dirty,
+            "encoding": header.encoding,
+            // `true` — кодировку выбрал определитель, а не человек.
+            "encoding_auto": header.encoding_auto,
+            // Метка стиля или `mixed`, когда в файле и CRLF, и LF (`F4-17`).
+            "line_ending": header.line_ending,
+            "mixed": header.line_ending == "mixed",
+            // Вид показа: `auto`, `text`, `binary`, `hex`, `image`, `html`.
+            "mode": header.mode,
+            "markup": header.markup,
+            "raw": header.raw,
+            "binary": header.binary,
+            "truncated": header.truncated,
+            "read_only": header.read_only,
+            "external_change": header.external_change,
+            "zoom": header.zoom,
+            "wrap": header.wrap,
+            // Показ невидимых символов: `·`, `→`, `¶` (`F4-19`).
+            "specials": header.specials,
+            "query": self.text_query(kind),
+            // Поиск: совпадения — вхождения (`F4-13`), `0` и `null` — «не искали» или «не нашли».
+            "matches": header.matches,
+            "current": header.current,
+            "hit": header.hit,
+            // Каретка: у просмотра она включается `F6` и может быть выключена (`null`),
+            // у правки есть всегда. Форма одна на два окна — как у `selection`.
+            "cursor": match kind {
+                tn_core::winmenu::WindowKind::Viewer => self
+                    .viewer_cursor()
+                    .map(|(row, col)| json!({"row": row, "col": col})),
+                tn_core::winmenu::WindowKind::Editor => header
+                    .col
+                    .map(|col| json!({"row": header.row.saturating_sub(1), "col": col})),
+            },
+            // Выделение: две точки и число знаков — один формат у обоих окон (`F3-13`).
+            "selection": header.selection.map(|selection| json!({
+                "start": [selection.start.0, selection.start.1],
+                "end": [selection.end.0, selection.end.1],
+                "chars": selection.chars,
+                "lines": selection.lines,
+                "words": selection.words,
+            })),
+            "image": header.image,
+        }))
+    }
+
+    /// Прокрутка окна: своя у каждого, но спрашивается одним именем.
+    fn text_scroll(&self, kind: tn_core::winmenu::WindowKind) -> usize {
+        match kind {
+            tn_core::winmenu::WindowKind::Viewer => {
+                self.viewer.as_ref().map(|viewer| viewer.scroll()).unwrap_or(0)
+            }
+            tn_core::winmenu::WindowKind::Editor => {
+                self.editor.as_ref().map(|editor| editor.scroll()).unwrap_or(0)
+            }
         }
     }
 
-    /// Блок `editor` контракта `state`.
-    fn editor_state_json(&self) -> Value {
-        match &self.editor {
-            Some(editor) => {
-                let (row, col) = editor.cursor();
-                let check = match editor.check() {
-                    tn_core::check::CheckStatus::Unsupported => Value::Null,
-                    tn_core::check::CheckStatus::Valid(kind) => {
-                        json!({"kind": kind.id(), "status": "valid"})
-                    }
-                    // «Проверяю…» и «файл велик» — это не «ошибок нет»: агент
-                    // должен видеть разницу, иначе он поверит молчанию футера.
-                    tn_core::check::CheckStatus::Checking(kind) => {
-                        json!({"kind": kind.id(), "status": "checking"})
-                    }
-                    tn_core::check::CheckStatus::TooLarge(kind) => json!({
-                        "kind": kind.id(),
-                        "status": "too-large",
-                        "limit": CHECK_LIMIT,
-                    }),
-                    tn_core::check::CheckStatus::Invalid { kind, error } => json!({
-                        "kind": kind.id(),
-                        "status": "invalid",
-                        "line": error.line,
-                        "column": error.column,
-                        "message": error.message,
-                    }),
-                };
-                // Палитра — те же данные, что видит окно: цвет и число вхождений.
-                let colors: Vec<Value> = editor
-                    .colors
-                    .iter()
-                    .map(|color| json!({"hex": color.hex, "count": color.count()}))
-                    .collect();
-                json!({
-                    "path": editor.path().display().to_string(),
-                    "lines": editor.buffer().line_count(),
-                    "scroll": editor.scroll(),
-                    "row": row,
-                    "col": col,
-                    "dirty": editor.is_dirty(),
-                    "encoding": editor.encoding().label(),
-                    // `true` — кодировку выбрал определитель, а не человек: одно поле
-                    // с `state.viewer.encoding_auto`, чтобы агент не гадал по метке.
-                    "encoding_auto": editor.encoding_auto(),
-                    "line_ending": editor.line_ending().label(),
-                    "truncated": editor.truncated(),
-                    "check": check,
-                    "external_change": editor.external_change,
-                    "read_only": editor.readonly,
-                    // Выделение: две точки и числа знаков, строк и слов — тот же
-                    // формат, что у просмотра. `null` — не выделено ничего; именно
-                    // по нему `Ctrl+C` отвечает `nothing-selected`.
-                    "selection": self
-                        .text_selection(tn_core::winmenu::WindowKind::Editor)
-                        .map(selection_json),
-                    "colors": colors,
-                    "zoom": self.text_zoom,
-                    "wrap": self.text_wrap,
-                    "query": editor.query(),
-                    // Поиск правки: совпадения — вхождения (`F4-13`), как у замены.
-                    // `0` и `null` — «искали, не нашлось» или «не искали».
-                    "matches": editor.matches(),
-                    "current": editor.current_match(),
-                    "hit": editor.hit(),
-                })
-            }
-            None => Value::Null,
+    /// Запрос поиска окна: у каждого свой, но поле в `state` одно.
+    fn text_query(&self, kind: tn_core::winmenu::WindowKind) -> String {
+        match kind {
+            tn_core::winmenu::WindowKind::Viewer => self
+                .viewer
+                .as_ref()
+                .map(|viewer| viewer.query().to_string())
+                .unwrap_or_default(),
+            tn_core::winmenu::WindowKind::Editor => self
+                .editor
+                .as_ref()
+                .map(|editor| editor.query().to_string())
+                .unwrap_or_default(),
         }
+    }
+
+    /// Блок `viewer` контракта `state`: общий набор полей плюс своё у просмотра.
+    fn viewer_state_json(&self) -> Value {
+        let Some(mut common) = self.text_common_json(tn_core::winmenu::WindowKind::Viewer) else {
+            return Value::Null;
+        };
+        let Some(viewer) = self.viewer.as_ref() else {
+            return Value::Null;
+        };
+        let Some(map) = common.as_object_mut() else {
+            return common;
+        };
+        // Дальше — только то, что есть у просмотра: цвета лога, разметка, дочитывание
+        // хвоста, статистика документа и оглавление.
+        map.insert("ansi".to_string(), json!(viewer.ansi()));
+        map.insert("has_ansi".to_string(), json!(viewer.has_ansi()));
+        // Дочитывание хвоста — режим модели, а не окна (I16).
+        map.insert("follow".to_string(), json!(self.viewer_follow));
+        map.insert(
+            "stats".to_string(),
+            json!({
+                "lines": viewer.stats().lines,
+                "words": viewer.stats().words,
+                "chars": viewer.stats().chars,
+                "label": viewer.stats().label(),
+            }),
+        );
+        map.insert("headings".to_string(), json!(viewer.headings().len()));
+        // По чему искали: `shown` — по показанному тексту (разметка маркеров не показывает),
+        // `source` — по исходнику (`F3-23`). Без этого поля `no-match` выглядит ошибкой модели.
+        map.insert("search_in".to_string(), json!(viewer.search_in()));
+        common
+    }
+
+    /// Блок `editor` контракта `state`: общий набор полей плюс своё у правки.
+    fn editor_state_json(&self) -> Value {
+        let Some(mut common) = self.text_common_json(tn_core::winmenu::WindowKind::Editor) else {
+            return Value::Null;
+        };
+        let Some(editor) = self.editor.as_ref() else {
+            return Value::Null;
+        };
+        let check = match editor.check() {
+            tn_core::check::CheckStatus::Unsupported => Value::Null,
+            tn_core::check::CheckStatus::Valid(kind) => {
+                json!({"kind": kind.id(), "status": "valid"})
+            }
+            // «Проверяю…» и «файл велик» — это не «ошибок нет»: агент
+            // должен видеть разницу, иначе он поверит молчанию футера.
+            tn_core::check::CheckStatus::Checking(kind) => {
+                json!({"kind": kind.id(), "status": "checking"})
+            }
+            tn_core::check::CheckStatus::TooLarge(kind) => json!({
+                "kind": kind.id(),
+                "status": "too-large",
+                "limit": CHECK_LIMIT,
+            }),
+            tn_core::check::CheckStatus::Invalid { kind, error } => json!({
+                "kind": kind.id(),
+                "status": "invalid",
+                "line": error.line,
+                "column": error.column,
+                "message": error.message,
+            }),
+        };
+        // Палитра — те же данные, что видит окно: цвет и число вхождений.
+        let colors: Vec<Value> = editor
+            .colors
+            .iter()
+            .map(|color| json!({"hex": color.hex, "count": color.count()}))
+            .collect();
+        if let Some(map) = common.as_object_mut() {
+            map.insert("check".to_string(), check);
+            map.insert("colors".to_string(), json!(colors));
+        }
+        common
     }
 
     /// Блок `search` контракта `state`.
@@ -543,17 +600,6 @@ fn pane_json(
 }
 
 /// Запрошенный путь: строкой или `null` — один вид в двух блоках.
-/// Выделение окна текста для `state`: один формат у просмотра и правки.
-fn selection_json(selection: tn_core::textwin::TextSelection) -> Value {
-    json!({
-        "start": [selection.start.0, selection.start.1],
-        "end": [selection.end.0, selection.end.1],
-        "chars": selection.chars,
-        "lines": selection.lines,
-        "words": selection.words,
-    })
-}
-
 fn requested_path_json(requested: &Option<std::path::PathBuf>) -> Value {
     match requested {
         Some(path) => Value::String(path.display().to_string()),

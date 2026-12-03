@@ -415,6 +415,29 @@ pub fn bottom_title(command: Command) -> &'static str {
     }
 }
 
+/// Клавиша отмены и закрытия слоя — одна на всё приложение (`docs/UI.md` §4, `I20`).
+/// Подпись живёт в модели, чтобы кнопка «Закрыть» в диалоге и в окнах `F3`/`F4` не писала
+/// свою строку в трёх местах и не разошлась с картой клавиш.
+pub const CLOSE_KEY: &str = "Esc";
+
+/// Клавиша записи файла в окне правки. `F2` разбирает само окно (`tn-shell::editor`), а не команда
+/// реестра, поэтому карта её не знает — но обработчик и подсказка кнопки обязаны называть одну
+/// клавишу, иначе подсказка «Записать файл» со временем начнёт врать.
+pub const SAVE_KEY: &str = "F2";
+
+/// Подпись подсказки кнопки: «название (клавиша)» — одной строкой, из модели.
+///
+/// Подсказка кнопки — такая же подпись, как пункт меню, поэтому собирается здесь, а не в окне:
+/// название даёт [`title`], клавишу — эффективная карта (`KeyMap::primary_label`). Нет клавиши
+/// (или она оказалась пустой) — подсказка без хвоста: висящего `·`, пустых скобок и «()» не бывает,
+/// иначе переназначение клавиши в `Ctrl+Shift+K` оставляло бы на кнопке мусор.
+pub fn tooltip(title: &str, key: Option<&str>) -> String {
+    match key.map(str::trim).filter(|key| !key.is_empty()) {
+        Some(key) => format!("{title} ({key})"),
+        None => title.to_string(),
+    }
+}
+
 /// Название пункта меню для команды. Текст живёт здесь, а не в вьюхе.
 pub fn title(command: Command) -> &'static str {
     match command {
@@ -1153,5 +1176,42 @@ mod tests {
         assert_eq!(by_id[0].command, Command::ToggleMark);
         assert_eq!(by_id[0].key.as_deref(), Some("Insert"));
         assert_eq!(palette(&map, "").len(), Command::ALL.len(), "пустой запрос — весь реестр");
+    }
+
+    #[test]
+    fn a_tooltip_is_the_title_and_the_key_from_the_effective_map() {
+        // Название — из `title`, клавиша — из карты: кнопка и меню говорят одним текстом.
+        let map = KeyMap::default_map();
+        let label = map.primary_label(Command::Refresh);
+        assert_eq!(
+            tooltip(title(Command::Refresh), label.as_deref()),
+            "Обновить содержимое панели (Ctrl+R)",
+            "название — из `title`, клавиша — из карты, а не из литерала в окне"
+        );
+
+        // Переназначение видно сразу: подсказка собирается на каждый кадр из той же карты.
+        let mut remapped = KeyMap::default_map();
+        remapped.rebind(
+            Command::Refresh,
+            crate::keys::Chord::parse("ctrl-shift-r").expect("клавиша разбирается"),
+        );
+        let label = remapped.primary_label(Command::Refresh);
+        assert_eq!(
+            tooltip(title(Command::Refresh), label.as_deref()),
+            "Обновить содержимое панели (Ctrl+Shift+R)",
+            "новая клавиша доходит до подсказки без перезапуска"
+        );
+    }
+
+    #[test]
+    fn a_tooltip_without_a_key_has_no_dangling_tail() {
+        // Клавиши нет — ни скобок, ни висящего разделителя: так выглядят кнопки без привязки.
+        assert_eq!(tooltip("Обновить", None), "Обновить");
+        assert_eq!(tooltip("Обновить", Some("")), "Обновить", "пустая подпись — нет клавиши");
+        assert_eq!(tooltip("Обновить", Some("   ")), "Обновить", "пробелы — тоже пусто");
+        assert!(!tooltip("Обновить", None).contains('('), "пустых скобок не бывает");
+        assert!(!tooltip("Обновить", None).ends_with('·'), "висящего разделителя не бывает");
+        // Кнопка без клавиши в карте — ровно название, без хвоста.
+        assert_eq!(tooltip(title(Command::ToggleHidden), None), title(Command::ToggleHidden));
     }
 }

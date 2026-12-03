@@ -79,6 +79,63 @@ fn is_word_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }
 
+/// К какому разряду относится знак: слово, пробелы или пунктуация. Двойной клик выделяет
+/// **разряд целиком** — по нему же строится протяжка после него.
+fn char_class(ch: char) -> u8 {
+    if is_word_char(ch) {
+        0
+    } else if ch.is_whitespace() {
+        1
+    } else {
+        2
+    }
+}
+
+/// Границы разряда под колонкой `col`: `(начало, конец)` в знаках, конец — за последним
+/// знаком разряда. Клик за концом строки зажимается к последнему знаку: выделять «пустоту»
+/// после строки незачем, а падать на `col == len` нельзя. Пустая строка даёт `(0, 0)`.
+pub fn word_bounds(line: &str, col: usize) -> (usize, usize) {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.is_empty() {
+        return (0, 0);
+    }
+    let at = col.min(chars.len() - 1);
+    let class = char_class(chars[at]);
+    let mut start = at;
+    while start > 0 && char_class(chars[start - 1]) == class {
+        start -= 1;
+    }
+    let mut end = at + 1;
+    while end < chars.len() && char_class(chars[end]) == class {
+        end += 1;
+    }
+    (start, end)
+}
+
+/// Как тянется выделение мышью: по знакам (один клик), по разрядам (два), по строкам (три).
+/// Число кликов приходит из события окна и живёт в модели — окно ничего не решает.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Granularity {
+    /// Каретка под курсором, протяжка — по знакам.
+    #[default]
+    Char,
+    /// Слово под курсором, протяжка — по разрядам.
+    Word,
+    /// Логическая строка целиком, протяжка — по строкам.
+    Line,
+}
+
+impl Granularity {
+    /// Разряд по числу кликов: второй клик — слово, третий и дальше — строка.
+    pub fn from_clicks(clicks: usize) -> Self {
+        match clicks {
+            2 => Self::Word,
+            clicks if clicks >= 3 => Self::Line,
+            _ => Self::Char,
+        }
+    }
+}
+
 /// Одна ступенька отступа — та же, что у строки: табуляция остаётся табуляцией.
 fn indent_unit(indent: &str) -> &'static str {
     if indent.starts_with('\t') { "\t" } else { "    " }
@@ -251,6 +308,94 @@ impl Buffer {
         let last = self.lines.len().saturating_sub(1);
         self.row = last;
         self.col = self.line_width();
+    }
+
+    /// Клик мышью с числом кликов: `1` — каретка и якорь под курсором, `2` — слово под ним,
+    /// `3` — строка целиком. Одна дверь на окно и на модель: окно присылает `click_count`,
+    /// а что это значит, решает буфер.
+    pub fn pointer_down(&mut self, row: usize, col: usize, granularity: Granularity) {
+        match granularity {
+            Granularity::Char => {
+                self.clear_selection();
+                self.set_cursor(row, col);
+                self.start_selection();
+            }
+            Granularity::Word => {
+                self.select_word_at(row, col);
+            }
+            Granularity::Line => {
+                self.select_line_at(row);
+            }
+        }
+    }
+
+    /// Протяжка мышью: тот же разряд, что у нажатия. После двойного клика выделение растёт
+    /// по словам, после тройного — по строкам; иначе тянется по знакам, как обычно.
+    pub fn pointer_drag(&mut self, row: usize, col: usize, granularity: Granularity) {
+        match granularity {
+            Granularity::Char => self.set_cursor(row, col),
+            Granularity::Word => self.extend_to_word(row, col),
+            Granularity::Line => self.extend_to_line(row),
+        }
+    }
+
+    /// Двойной клик: слово (или разряд пунктуации, или пробелы) под `(row, col)` в выделение.
+    /// Возвращает `false`, если выделять нечего — пустая строка под курсором.
+    pub fn select_word_at(&mut self, row: usize, col: usize) -> bool {
+        let row = row.min(self.lines.len().saturating_sub(1));
+        let (start, end) = word_bounds(&self.lines[row], col);
+        self.anchor = Some((row, start));
+        self.row = row;
+        self.col = end;
+        self.has_selection()
+    }
+
+    /// Тройной клик: вся логическая строка от колонки `0`. Перевод строки входит в выделение,
+    /// если строка не последняя, — так строку можно вырезать и вставить целиком.
+    pub fn select_line_at(&mut self, row: usize) -> bool {
+        let row = row.min(self.lines.len().saturating_sub(1));
+        self.anchor = Some((row, 0));
+        if row + 1 < self.lines.len() {
+            self.row = row + 1;
+            self.col = 0;
+        } else {
+            self.row = row;
+            self.col = self.lines[row].chars().count();
+        }
+        self.has_selection()
+    }
+
+    /// Протяжка после двойного клика: якорь на месте слова, каретка — на краю разряда под
+    /// курсором, ближайшем к якорю. Границы считаются от курсора, поэтому тянуть можно в обе
+    /// стороны, не теряя уже выделенное.
+    pub fn extend_to_word(&mut self, row: usize, col: usize) {
+        let row = row.min(self.lines.len().saturating_sub(1));
+        let (start, end) = word_bounds(&self.lines[row], col);
+        let anchor = self.anchor.unwrap_or((self.row, self.col));
+        if (row, start) < anchor {
+            self.row = row;
+            self.col = start;
+        } else {
+            self.row = row;
+            self.col = end;
+        }
+    }
+
+    /// Протяжка после тройного клика: строки целиком, включая перевод строки у всех, кроме
+    /// последней. Тянем вверх — до начала строки, вниз — до начала следующей.
+    pub fn extend_to_line(&mut self, row: usize) {
+        let row = row.min(self.lines.len().saturating_sub(1));
+        let anchor = self.anchor.unwrap_or((self.row, self.col));
+        if (row, 0) < anchor {
+            self.row = row;
+            self.col = 0;
+        } else if row + 1 < self.lines.len() {
+            self.row = row + 1;
+            self.col = 0;
+        } else {
+            self.row = row;
+            self.col = self.lines[row].chars().count();
+        }
     }
 
     /// `Ctrl+X`: убрать выделенное одной записью отмены.
@@ -1485,6 +1630,110 @@ mod tests {
         assert!(!buffer.can_undo(), "пустая замена не пишет журнал");
         assert_eq!(buffer.replace_all("", "x"), 0);
         assert_eq!(buffer.replace_all("нет", "нет"), 0);
+    }
+
+    // ---- выделение мышью: один, два и три клика ------------------------
+
+    #[test]
+    fn a_double_click_takes_the_word_under_the_pointer() {
+        // Латиница, кириллица и цифры — одно слово: разряд знака, а не алфавит.
+        assert_eq!(word_bounds("git commit -m fix", 5), (4, 10), "слово `commit`");
+        assert_eq!(word_bounds("строка вторая", 3), (0, 6), "кириллица");
+        assert_eq!(word_bounds("value_1 = 2", 2), (0, 7), "подчёркивание — часть слова");
+        // Пунктуация — свой разряд: двойной клик по `-` берёт ровно дефис.
+        assert_eq!(word_bounds("git commit -m fix", 11), (11, 12), "дефис");
+        // Пробелы — тоже разряд: так выделяется отступ, а не соседнее слово.
+        assert_eq!(word_bounds("a   b", 2), (1, 4), "пробелы");
+    }
+
+    #[test]
+    fn a_double_click_past_the_end_of_a_line_stays_in_the_line() {
+        // Клик за концом строки не выдумывает слово и не паникует: берётся последний разряд.
+        assert_eq!(word_bounds("abc", 99), (0, 3));
+        assert_eq!(word_bounds("", 0), (0, 0), "пустая строка");
+        assert_eq!(word_bounds("   ", 2), (0, 3), "строка из пробелов");
+        let mut buffer = Buffer::from_text("one\ntwo\n");
+        buffer.select_word_at(0, 100);
+        assert_eq!(buffer.selected_text().as_deref(), Some("one"));
+        assert!(buffer.select_word_at(2, 0) == false, "пустая строка — не выделение");
+    }
+
+    #[test]
+    fn a_triple_click_takes_the_whole_logical_line() {
+        let mut buffer = Buffer::from_text("первая\nвторая\nтретья");
+        assert!(buffer.select_line_at(1));
+        assert_eq!(buffer.selection(), Some(((1, 0), (2, 0))));
+        assert_eq!(
+            buffer.selected_text().as_deref(),
+            Some("вторая\n"),
+            "перевод строки входит: строку вырезают целиком"
+        );
+        // Последняя строка перевода не имеет — выделение до конца строки.
+        assert!(buffer.select_line_at(2));
+        assert_eq!(buffer.selection(), Some(((2, 0), (2, 6))));
+        assert_eq!(buffer.selected_text().as_deref(), Some("третья"));
+    }
+
+    #[test]
+    fn a_drag_after_a_double_click_grows_by_words() {
+        let mut buffer = Buffer::from_text("alpha beta gamma\n");
+        buffer.pointer_down(0, 7, Granularity::Word);
+        assert_eq!(buffer.selected_text().as_deref(), Some("beta"));
+        buffer.pointer_drag(0, 13, Granularity::Word);
+        assert_eq!(
+            buffer.selected_text().as_deref(),
+            Some("beta gamma"),
+            "протяжка прибавляет слово, а не знак"
+        );
+        // Назад — выделение снова сужается до целого слова, а не скачет через якорь.
+        buffer.pointer_drag(0, 1, Granularity::Word);
+        assert_eq!(
+            buffer.selection(),
+            Some(((0, 0), (0, 6))),
+            "alpha и пробел: якорь стоит на начале прошлого слова"
+        );
+    }
+
+    #[test]
+    fn a_drag_after_a_triple_click_grows_by_lines() {
+        let mut buffer = Buffer::from_text("one\ntwo\nthree\nfour");
+        buffer.pointer_down(1, 2, Granularity::Line);
+        assert_eq!(buffer.selected_text().as_deref(), Some("two\n"));
+        buffer.pointer_drag(3, 1, Granularity::Line);
+        assert_eq!(
+            buffer.selected_text().as_deref(),
+            Some("two\nthree\nfour"),
+            "тянем вниз — строки целиком, последняя без перевода"
+        );
+        buffer.pointer_drag(0, 1, Granularity::Line);
+        assert_eq!(
+            buffer.selected_text().as_deref(),
+            Some("one\n"),
+            "вверх от якоря — до начала первой строки"
+        );
+    }
+
+    #[test]
+    fn a_single_click_drops_the_old_selection_and_puts_the_anchor() {
+        let mut buffer = Buffer::from_text("alpha beta\n");
+        buffer.select_word_at(0, 1);
+        assert!(buffer.has_selection());
+        buffer.pointer_down(0, 3, Granularity::Char);
+        assert_eq!(buffer.cursor(), (0, 3));
+        assert!(!buffer.has_selection(), "клик снимает прошлое выделение");
+        assert_eq!(buffer.anchor(), Some((0, 3)), "и ставит якорь для протяжки");
+    }
+
+    #[test]
+    fn click_counts_become_text_granularity() {
+        assert_eq!(Granularity::from_clicks(1), Granularity::Char);
+        assert_eq!(Granularity::from_clicks(2), Granularity::Word);
+        assert_eq!(Granularity::from_clicks(3), Granularity::Line);
+        assert_eq!(
+            Granularity::from_clicks(9),
+            Granularity::Line,
+            "четыре и больше — та же строка: считать дальше нечего"
+        );
     }
 
 }

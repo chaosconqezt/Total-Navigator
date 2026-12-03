@@ -72,10 +72,7 @@ pub(super) fn handle(
             "refresh" => report(&mut out, shell.dispatch(Command::ThumbsRefresh)),
             "wait" => {
                 // Миниатюры считает очередь задач: ждём её, потом показываем.
-                report(
-                    &mut out,
-                    shell.wait_jobs(std::time::Duration::from_secs(30)),
-                );
+                report(&mut out, shell.wait_jobs(std::time::Duration::from_secs(30)));
                 for (path, label) in shell.thumbs_labels() {
                     let _ = writeln!(out, "{path}\t{label}");
                 }
@@ -93,11 +90,16 @@ pub(super) fn handle(
                 "reload" => shell.editor_reload(),
                 "reload-force" => shell.editor_reload_force(),
                 "save" => shell.editor_save(),
+                // «Сохранить как…»: без пути — диалог, с путём — запись сразу. Путь берётся
+                // из `arg` целиком: в нём бывают пробелы.
+                "save-as" if !arg.is_empty() => shell.editor_save_as(Path::new(arg)),
                 "overwrite" => shell.editor_overwrite(),
-                "goto" => match arg.parse::<usize>() {
-                    Ok(line) => shell.editor_goto_line(line),
-                    Err(_) => Outcome::Error(format!("bad-line: {arg}")),
-                },
+                // Один переход к строке на два окна (`FM-48`): `0x…` в правке — честный
+                // отказ `not-hex-view`, у просмотра — смещение в hex-виде.
+                "goto" if !arg.is_empty() => {
+                    shell.goto_text(tn_core::winmenu::WindowKind::Editor, arg)
+                }
+                "goto" => Outcome::Error("bad-line: empty".to_string()),
                 "encoding" => shell.editor_set_encoding(arg),
                 // Следующая кодировка по списку: то, что делает клик в шапке.
                 "encoding-next" => shell.editor_cycle_encoding(),
@@ -133,6 +135,13 @@ pub(super) fn handle(
                     "off" => shell.editor_set_read_only(false),
                     "toggle" | "" => shell.editor_toggle_read_only(),
                     other => Outcome::Error(format!("bad-readonly: {other}")),
+                },
+                // Показ невидимых символов: одно состояние на оба окна (`F4-19`).
+                "specials" => match arg {
+                    "on" => shell.specials_set(true),
+                    "off" => shell.specials_set(false),
+                    "toggle" | "" => shell.specials_toggle(),
+                    other => Outcome::Error(format!("bad-specials: {other}")),
                 },
                 "ignore-change" => shell.editor_ignore_external_change(),
                 // Преобразования текста и разметка Markdown — те же двери, что
@@ -187,7 +196,7 @@ pub(super) fn handle(
                 }
                 // Отказ — той же формы, что у `view`: агент видит, что можно.
                 _ => Outcome::Error(
-                    "usage: editor [reload|reload-force|save|overwrite|goto <строка>|scroll up|down [строк]|encoding <метка>|encoding-next|eol <метка>|toggle-eol|copy|cut|paste|select all|clear|readonly on|off|toggle|ignore-change|watch]"
+                    "usage: editor [reload|reload-force|save|save-as <путь>|overwrite|goto <строка>|specials on|off|toggle|scroll up|down [строк]|encoding <метка>|encoding-next|eol <метка>|toggle-eol|copy|cut|paste|select all|clear|readonly on|off|toggle|ignore-change|watch]"
                         .to_string(),
                 ),
             };
@@ -237,7 +246,7 @@ pub(super) fn handle(
                                 );
                             }
                         },
-                    },
+                    }
                 },
             },
         },
@@ -265,7 +274,14 @@ pub(super) fn handle(
                     report(&mut out, Outcome::Done);
                 }
                 // Строка или смещение: в hex-виде поле принимает `0x1A40`.
-                "goto" => report(&mut out, shell.viewer_goto(arg)),
+                // Разбор тот же, что у `Ctrl+G` и у правки (`FM-48`).
+                "goto" => report(
+                    &mut out,
+                    shell.goto_text(tn_core::winmenu::WindowKind::Viewer, arg),
+                ),
+                // «Игнорировать» в баннере внешней правки — без окна (`FM-48`):
+                // метка на диске становится точкой отсчёта, баннер гаснет.
+                "ignore-change" => report(&mut out, shell.viewer_ignore_external_change()),
                 // К заголовку разметки: номер из `view outline` или часть
                 // названия. Оглавление без аргумента печатается выше.
                 "heading" => report(&mut out, shell.viewer_goto_heading(arg)),
@@ -391,33 +407,19 @@ pub(super) fn handle(
                         report(&mut out, shell.viewer_set_mode(arg));
                     }
                 }
-                // «Копировать как текст»: выделение (если есть) — в системный буфер;
-                // без выделения копируется показанный текст целиком (без сессии — `no-clipboard`).
+                // «Копировать как текст»: выделение, а без него — показанный текст
+                // (без сессии — `no-clipboard`).
                 "copy" => report(&mut out, shell.viewer_copy_text()),
-                // Текстовый курсор (`F6`, как в Lister) и выделение `Ctrl+A`: та же
-                // дверь, что у клавиш окна; `selection` в `state` читается после.
+                // Каретка просмотра (`F6`, как в Lister): без неё выделять нечего.
                 "cursor" => match arg {
-                    "" | "toggle" => report(&mut out, shell.viewer_toggle_cursor()),
-                    "on" => {
-                        let outcome = if shell.viewer_cursor().is_some() {
-                            Outcome::Done
-                        } else {
-                            shell.viewer_toggle_cursor()
-                        };
-                        report(&mut out, outcome);
-                    }
-                    "off" => {
-                        let outcome = if shell.viewer_cursor().is_some() {
-                            shell.viewer_toggle_cursor()
-                        } else {
-                            Outcome::Done
-                        };
-                        report(&mut out, outcome);
-                    }
+                    "on" => report(&mut out, shell.viewer_set_cursor(true)),
+                    "off" => report(&mut out, shell.viewer_set_cursor(false)),
+                    "toggle" | "" => report(&mut out, shell.viewer_toggle_cursor()),
                     other => {
                         let _ = writeln!(out, "error: bad-cursor: {other}");
                     }
                 },
+                // Выделение: `all` — весь текст (`Ctrl+A`), `clear` — снять (`Esc`).
                 "select" => match arg {
                     "all" | "" => report(&mut out, shell.viewer_select_all()),
                     "clear" => report(&mut out, shell.viewer_clear_selection()),
@@ -442,6 +444,15 @@ pub(super) fn handle(
                         let _ = writeln!(out, "error: bad-raw: {other}");
                     }
                 },
+                // Показ невидимых символов — то же состояние модели, что у правки (`F4-19`).
+                "specials" => match arg {
+                    "on" => report(&mut out, shell.specials_set(true)),
+                    "off" => report(&mut out, shell.specials_set(false)),
+                    "toggle" | "" => report(&mut out, shell.specials_toggle()),
+                    other => {
+                        let _ = writeln!(out, "error: bad-specials: {other}");
+                    }
+                },
                 // Путь и запрос берутся из `arg`: в них бывают пробелы.
                 "open" if !arg.is_empty() => {
                     report(&mut out, shell.open_view_path(Path::new(arg)))
@@ -450,7 +461,7 @@ pub(super) fn handle(
                 _ => report(
                     &mut out,
                     Outcome::Error(
-                        "usage: view [open <путь>|close|next|prev|problem|next-file|prev-file|goto <строка>|heading <номер|текст>|outline|stats|search <текст>|help [markdown|keys]|encoding [имя|auto]|mode [auto|text|binary|hex|image|html]|copy|cursor [on|off|toggle]|select [all|clear]|switch-file|save|save-as <путь>|ansi on|off|toggle|raw on|off|toggle|reload|follow on|off|toggle|watch|menu [open <номер>|раздел <номер>]]"
+                        "usage: view [open <путь>|close|next|prev|problem|next-file|prev-file|goto <строка>|heading <номер|текст>|outline|stats|search <текст>|help [markdown|keys]|encoding [имя|auto]|mode [auto|text|binary|hex|image|html]|specials on|off|toggle|copy|switch-file|save|save-as <путь>|ansi on|off|toggle|raw on|off|toggle|reload|follow on|off|toggle|watch|menu [open <номер>|раздел <номер>]]"
                             .to_string(),
                     ),
                 ),

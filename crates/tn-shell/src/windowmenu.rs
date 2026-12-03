@@ -58,9 +58,12 @@ impl Shell {
                             separator: false,
                             state: false,
                         },
-                        WindowEntry::Action { label, id } => WindowMenuItem {
+                        // Дверь (`md bold`, `saveas`) — не клавиша: в колонке клавиши её нет.
+                        // Раньше сюда клали `id`, и пункт «Сохранить как…» печатал `SAVEAS`:
+                        // `chord_label` вычищает только подписи с пробелом, а `saveas` — одно слово.
+                        WindowEntry::Action { label, .. } => WindowMenuItem {
                             label: label.to_string(),
-                            chord: id.to_string(),
+                            chord: String::new(),
                             missing: false,
                             separator: false,
                             state: false,
@@ -232,8 +235,7 @@ impl Shell {
             return Outcome::Error("menu-closed".to_string());
         }
         let count = tn_core::winmenu::menus(kind).len();
-        let next =
-            (self.window_menu_section(kind) as isize + delta).rem_euclid(count as isize) as usize;
+        let next = (self.window_menu_section(kind) as isize + delta).rem_euclid(count as isize) as usize;
         self.window_menu_open_section(kind, next)
     }
 
@@ -327,7 +329,12 @@ impl Shell {
 
     /// Нажать пункт меню окна: раздел по имени, пункт по номеру в разделе. Номер считается по всем
     /// строкам раздела, включая разделители — ровно так, как их видит человек в меню.
-    pub fn window_menu_choose(&mut self, kind: WindowKind, section: &str, index: usize) -> Outcome {
+    pub fn window_menu_choose(
+        &mut self,
+        kind: WindowKind,
+        section: &str,
+        index: usize,
+    ) -> Outcome {
         let Some(menu) = tn_core::winmenu::menus(kind)
             .iter()
             .find(|menu| menu.id == section)
@@ -343,14 +350,16 @@ impl Shell {
         match *entry {
             // Клавиша — та же дверь, что у человека: никакой второй логики.
             WindowEntry::Key { chord, .. } => self.press(chord),
-            WindowEntry::Action { id, .. } => self.window_action(id),
+            WindowEntry::Action { id, .. } => self.window_action_for(kind, id),
             // Пункт-состояние только показывает: нажимать в нём нечего.
             WindowEntry::State { .. } => Outcome::Done,
             // Переключатель — та же клавиша, что у человека; отметку подпись возьмёт при показе.
             WindowEntry::Toggle { chord, .. } => self.press(chord),
             // «Один из нескольких» — дверь протокола; отметку подпись берёт из состояния.
             WindowEntry::Radio { id, .. } => self.window_action(id),
-            WindowEntry::Missing { label, .. } => Outcome::Error(format!("menu-missing: {label}")),
+            WindowEntry::Missing { label, .. } => {
+                Outcome::Error(format!("menu-missing: {label}"))
+            }
             WindowEntry::Separator => Outcome::Error("menu-separator".to_string()),
         }
     }
@@ -362,6 +371,7 @@ impl Shell {
             (WindowKind::Viewer, "follow") => self.viewer_follow,
             (WindowKind::Viewer, "ansi") => self.viewer_ansi_enabled(),
             (WindowKind::Viewer, "raw") => self.viewer_raw_enabled(),
+            // `F6`: текстовый курсор просмотра — пункт с `✓`, когда каретка включена.
             (WindowKind::Viewer, "cursor") => self
                 .viewer
                 .as_ref()
@@ -387,6 +397,15 @@ impl Shell {
             Some(None) => self.viewer_encoding.is_none(),
             Some(Some(encoding)) => self.viewer_encoding == Some(encoding),
             None => false,
+        }
+    }
+
+    /// Пункт меню в конкретном окне: у `saveas` два адресата, и окно знает своё.
+    pub fn window_action_for(&mut self, kind: WindowKind, id: &str) -> Outcome {
+        match (kind, id) {
+            (WindowKind::Editor, "saveas") => self.open_editor_save_as(),
+            (WindowKind::Viewer, "saveas") => self.open_save_view_as(),
+            _ => self.window_action(id),
         }
     }
 
@@ -454,9 +473,7 @@ impl Shell {
             }
             // Авто называет то, что показано; выбранный из «Вида» — себя (`hex`, `двоичный`, `html`).
             (WindowKind::Viewer, "mode") => match self.viewer.as_ref() {
-                Some(viewer) if viewer.mode() != ViewerMode::Auto => {
-                    viewer.mode().label().to_string()
-                }
+                Some(viewer) if viewer.mode() != ViewerMode::Auto => viewer.mode().label().to_string(),
                 Some(viewer) if viewer.is_image() => "картинка".to_string(),
                 Some(viewer) if viewer.binary() => "hex".to_string(),
                 Some(viewer) if viewer.raw() => "исходник".to_string(),
@@ -480,17 +497,6 @@ impl Shell {
                     "включено".to_string()
                 } else {
                     "выключено".to_string()
-                }
-            }
-            (WindowKind::Viewer, "cursor") => {
-                if self
-                    .viewer
-                    .as_ref()
-                    .is_some_and(|viewer| viewer.cursor_on())
-                {
-                    "включён".to_string()
-                } else {
-                    "выключен".to_string()
                 }
             }
             (WindowKind::Editor, "check") => self
@@ -614,7 +620,7 @@ pub(crate) fn chord_label(chord: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::chord_label;
+    use super::{WindowKind, chord_label};
 
     #[test]
     fn a_chord_is_shown_the_way_people_write_it() {
@@ -628,5 +634,32 @@ mod tests {
         // Дверь без клавиши подписи не имеет: пустая колонка, а не `TRANSFORM SORT`.
         assert_eq!(chord_label("transform sort"), "");
         assert_eq!(chord_label(""), "");
+    }
+
+    /// Дверь протокола не притворяется клавишей: в колонке клавиши вправе стоять только подписи
+    /// вида `F2`, `Ctrl+Shift+K`, `Esc`, `↑`, `1`. Дверь (`saveas`, `transform sort`) — пустая.
+    #[test]
+    fn a_menu_door_is_not_printed_as_a_key() {
+        let (shell, _path) = crate::tests::shell_with_editor("winmenu-door", b"b\n");
+        for kind in [WindowKind::Editor, WindowKind::Viewer] {
+            let text = shell.window_menu_text(kind);
+            assert!(
+                !text.contains("SAVEAS"),
+                "в меню окна дверь притворяется клавишей:\n{text}"
+            );
+            for line in text.lines() {
+                let Some(token) = line.split_whitespace().next_back() else {
+                    continue;
+                };
+                // Настоящая подпись — короче, с цифрой, с `+` или со стрелкой. Слово из одних
+                // латинских заглавных букв — это `id` двери, вылезший в колонку клавиши.
+                let looks_like_door =
+                    token.len() >= 3 && token.chars().all(|c| c.is_ascii_uppercase());
+                assert!(
+                    !looks_like_door,
+                    "дверь в колонке клавиши: {line:?} — в меню окна {kind:?}"
+                );
+            }
+        }
     }
 }

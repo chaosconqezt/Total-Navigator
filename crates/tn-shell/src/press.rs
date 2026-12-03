@@ -9,6 +9,15 @@ impl Shell {
     /// просмотре», но не для двух окон GPUI: `n` в окне просмотра правило бы буфер правки под ним.
     /// Диалоги, меню, палитра и настройка клавиш принадлежат оболочке, поэтому забирают клавишу и здесь.
     pub fn press_in(&mut self, kind: tn_core::winmenu::WindowKind, text: &str) -> Outcome {
+        // Клавиша, назвавшая окно, оставляет фокус там: `state.text.focus` не гадает,
+        // куда уйдёт следующая (`FM-48`).
+        let open = match kind {
+            tn_core::winmenu::WindowKind::Viewer => self.viewer.is_some(),
+            tn_core::winmenu::WindowKind::Editor => self.editor.is_some(),
+        };
+        if open {
+            self.set_text_focus(Some(kind));
+        }
         if let Some(outcome) = self.press_over_windows(text) {
             return outcome;
         }
@@ -89,6 +98,11 @@ impl Shell {
             .as_ref()
             .map(|dialog| dialog.dirty())
             .unwrap_or(false);
+        // Переименование: второй `Shift+F6` не открывает диалог заново, а прыгает выделением.
+        let is_rename = self
+            .dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.kind == DialogKind::Name(tn_core::dialog::NameAction::Rename));
         match text {
             // Список выбора: стрелки ходят по строкам, а не по кнопкам.
             "up" if is_pick => Some(self.dialog_pick_step(-1)),
@@ -121,6 +135,9 @@ impl Shell {
                 Some(Outcome::Done)
             }
             "enter" if is_properties && !has_changes => Some(Outcome::Done),
+            // Переименование (`FM-52`): `Shift+F6` при открытом окне переключает выделение
+            // «основа ↔ всё имя». Диалог забирает клавишу сам (I20) — до панели она не доходит.
+            "shift-f6" if is_rename => Some(self.dialog_toggle_rename_selection()),
             "escape" => Some(self.dialog_cancel()),
             "enter" => Some(self.dialog_accept()),
             // В свойствах `Tab` ходит по строкам таблицы: кнопок две, и доскакать
@@ -192,6 +209,18 @@ impl Shell {
                     _ => None,
                 }
             }
+        }
+    }
+
+    /// Выделение в поле переименования: основа ↔ всё имя (`Shift+F6`).
+    fn dialog_toggle_rename_selection(&mut self) -> Outcome {
+        let Some(dialog) = self.dialog.as_mut() else {
+            return Outcome::Error("no-dialog".to_string());
+        };
+        if dialog.toggle_rename_selection() {
+            Outcome::Done
+        } else {
+            Outcome::Error("no-rename".to_string())
         }
     }
 

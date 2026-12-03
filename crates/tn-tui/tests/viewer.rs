@@ -274,3 +274,92 @@ fn the_outline_the_stats_and_the_help_are_reachable_from_the_protocol() {
     assert_eq!(replies[6], "ok");
     assert_eq!(replies[7], "error: unknown-sheet: nonsense");
 }
+
+/// `F3-13`: выделение в просмотре — то же, что в правке. Двери `cursor` и `select`
+/// работают словами (`on`/`off`, `all`/`clear`), а `state.viewer` показывает каретку
+/// и границы выделения в одной форме с `state.editor`.
+#[test]
+fn the_viewer_cursor_and_selection_are_the_same_shape_as_the_editors() {
+    let f = Fixture::new();
+    f.write("left/file.txt", b"alpha beta\ngamma delta\nomega\n");
+    let mut script = OPEN.to_vec();
+    script.extend([
+        // Без каретки выделять нечего: `F6` включает её, и тогда каретка видна в `state`.
+        "view cursor on",
+        "state",
+        // `Ctrl+A` — весь текст: три строки, каретка в конце (строка 2, колонка 5).
+        "view select all",
+        "state",
+        "view select clear",
+        "state",
+        // Выключенная каретка — `null`, а не «нулевая позиция».
+        "view cursor off",
+        "state",
+        "quit",
+    ]);
+    let replies = f.run(&script);
+    assert_eq!(replies[2], "ok", "{:?}", replies);
+    let on = &replies[3];
+    assert!(on.contains("\"cursor\":{\"row\":0,\"col\":0}"), "каретка просмотра: {on}");
+    assert!(on.contains("\"selection\":null"), "выделения ещё нет: {on}");
+    assert_eq!(replies[4], "ok");
+    let all = &replies[5];
+    assert!(
+        all.contains("\"start\":[0,0]") && all.contains("\"end\":[2,5]"),
+        "выделен весь текст: {all}"
+    );
+    assert!(all.contains("\"lines\":3"), "три строки в выделении: {all}");
+    assert!(all.contains("\"cursor\":{\"row\":2,\"col\":5}"), "каретка в конце: {all}");
+    assert_eq!(replies[6], "ok");
+    assert!(replies[7].contains("\"selection\":null"), "снятое выделение: {}", replies[7]);
+    assert_eq!(replies[8], "ok");
+    assert!(
+        replies[9].contains("\"cursor\":null"),
+        "каретка выключена — `null`: {}",
+        replies[9]
+    );
+}
+
+/// Каретка просмотра двигается теми же клавишами, что в правке (`Shift` тянет выделение),
+/// и `Esc` снимает выделение прежде, чем выключить каретку и закрыть окно.
+#[test]
+fn shift_arrows_extend_the_viewer_selection_and_escape_takes_it_back_step_by_step() {
+    let f = Fixture::new();
+    f.write("left/file.txt", b"alpha beta\ngamma delta\n");
+    let mut script = OPEN.to_vec();
+    script.extend([
+        "view cursor on",
+        "key @viewer shift-right",
+        "state",
+        // `Esc` №1 — только выделение: окно и каретка на месте.
+        "key escape",
+        "state",
+        // `Esc` №2 — каретка выключена.
+        "key escape",
+        "state",
+        // `Esc` №3 — окно закрыто.
+        "key escape",
+        "state",
+        "quit",
+    ]);
+    let replies = f.run(&script);
+    assert_eq!(replies[2], "ok", "{:?}", replies);
+    assert_eq!(replies[3], "ok");
+    let shifted = &replies[4];
+    assert!(
+        shifted.contains("\"selection\":{\"start\":[0,0],\"end\":[0,1]"),
+        "`Shift+→` тянет выделение от каретки: {shifted}"
+    );
+    assert!(shifted.contains("\"cursor\":{\"row\":0,\"col\":1}"), "{shifted}");
+    assert_eq!(replies[5], "ok");
+    let cleared = &replies[6];
+    assert!(cleared.contains("\"selection\":null"), "выделение снято: {cleared}");
+    assert!(cleared.contains("\"cursor\":{\"row\":0,\"col\":1}"), "каретка осталась: {cleared}");
+    assert_eq!(replies[7], "ok");
+    assert!(replies[8].contains("\"cursor\":null"), "каретка выключена: {}", replies[8]);
+    assert!(
+        replies[10].contains("\"viewer\":null"),
+        "третий `Esc` закрывает окно: {}",
+        replies[10]
+    );
+}

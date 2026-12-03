@@ -9,34 +9,23 @@ impl Shell {
     /// чтобы каждая читалась отдельно.
     pub(crate) fn dispatch_command(&mut self, command: Command) -> Outcome {
         let side = self.active;
-        // Открытый просмотр забирает навигацию: стрелки и страницы листают файл,
-        // а курсор панели стоит там, где его оставили (I20).
-        if self.editor.is_some() {
-            let key = match command {
-                Command::CursorUp => Some("up"),
-                Command::CursorDown => Some("down"),
-                Command::PageUp => Some("pageup"),
-                Command::PageDown => Some("pagedown"),
-                Command::CursorFirst => Some("home"),
-                Command::CursorLast => Some("end"),
-                _ => None,
-            };
-            if let Some(key) = key
-                && let Some(outcome) = self.editor_press(key)
-            {
+        // Открытое окно текста забирает навигацию: стрелки и страницы листают файл,
+        // а курсор панели стоит там, где его оставили (I20). Какое из двух окон —
+        // решает фокус (`state.text.focus`, `FM-48`): раньше порядок был зашит как
+        // «правка, потом просмотр», и стрелка при двух окнах всегда уходила правке.
+        let order = match self.text_focus() {
+            Some(tn_core::winmenu::WindowKind::Viewer) => [
+                tn_core::winmenu::WindowKind::Viewer,
+                tn_core::winmenu::WindowKind::Editor,
+            ],
+            _ => [
+                tn_core::winmenu::WindowKind::Editor,
+                tn_core::winmenu::WindowKind::Viewer,
+            ],
+        };
+        for kind in order {
+            if let Some(outcome) = self.text_window_command(kind, command) {
                 return outcome;
-            }
-        }
-        if self.viewer.is_some() {
-            let page = self.text_rows_count(tn_core::winmenu::WindowKind::Viewer) as isize;
-            match command {
-                Command::CursorUp => return self.viewer_scroll(-1),
-                Command::CursorDown => return self.viewer_scroll(1),
-                Command::PageUp => return self.viewer_scroll(-page),
-                Command::PageDown => return self.viewer_scroll(page),
-                Command::CursorFirst => return self.viewer_scroll(isize::MIN / 4),
-                Command::CursorLast => return self.viewer_scroll(isize::MAX / 4),
-                _ => {}
             }
         }
         if let Some(outcome) = self.dispatch_panes(command, side) {
@@ -60,6 +49,47 @@ impl Shell {
         // Сюда попасть нельзя: семьи покрывают весь `Command`. Если попало —
         // значит, у новой команды нет руки, и это лучше видно, чем тихое «ok».
         Outcome::Error("unknown-command".to_string())
+    }
+
+    /// Навигация окна текста одной рукой: `Some` — клавиша была его, окно открыто.
+    /// Одно правило на оба окна, чтобы порядок не расходился с фокусом (`FM-48`).
+    fn text_window_command(
+        &mut self,
+        kind: tn_core::winmenu::WindowKind,
+        command: Command,
+    ) -> Option<Outcome> {
+        match kind {
+            tn_core::winmenu::WindowKind::Editor => {
+                if self.editor.is_none() {
+                    return None;
+                }
+                let key = match command {
+                    Command::CursorUp => Some("up"),
+                    Command::CursorDown => Some("down"),
+                    Command::PageUp => Some("pageup"),
+                    Command::PageDown => Some("pagedown"),
+                    Command::CursorFirst => Some("home"),
+                    Command::CursorLast => Some("end"),
+                    _ => None,
+                };
+                self.editor_press(key?)
+            }
+            tn_core::winmenu::WindowKind::Viewer => {
+                if self.viewer.is_none() {
+                    return None;
+                }
+                let page = self.text_rows_count(tn_core::winmenu::WindowKind::Viewer) as isize;
+                match command {
+                    Command::CursorUp => Some(self.viewer_scroll(-1)),
+                    Command::CursorDown => Some(self.viewer_scroll(1)),
+                    Command::PageUp => Some(self.viewer_scroll(-page)),
+                    Command::PageDown => Some(self.viewer_scroll(page)),
+                    Command::CursorFirst => Some(self.viewer_scroll(isize::MIN / 4)),
+                    Command::CursorLast => Some(self.viewer_scroll(isize::MAX / 4)),
+                    _ => None,
+                }
+            }
+        }
     }
 
     /// Панель: курсор, вкладки, раскладка, вид и сортировка.

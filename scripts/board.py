@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import html as html_mod
 import json
 import os
@@ -56,6 +57,7 @@ AREAS: dict[str, dict[str, str]] = {
 
 PROCESS_DOCS = {
     "AGENTS.md",
+    "docs/START.md",
     "docs/INDEX.md",
     "docs/PLAN.md",
     "docs/SKILLS.md",
@@ -63,6 +65,7 @@ PROCESS_DOCS = {
     "docs/PORT.md",
     "docs/PORT-BACKLOG.md",
     "docs/REFERENCES.md",
+    "docs/SANDBOX.md",
     "docs/tasks/decided.md",
     "docs/tasks/_TEMPLATE.md",
 }
@@ -874,6 +877,12 @@ class BoardHandler(BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(parsed.query)
 
         try:
+            if route == "/favicon.ico":
+                self.send_response(HTTPStatus.NO_CONTENT)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+
             if route in {"/", "/index.html", "/board.html"}:
                 if not HTML_FILE.is_file():
                     msg = f"<h1>Не найден {html_mod.escape(str(HTML_FILE))}</h1>".encode("utf-8")
@@ -996,18 +1005,36 @@ class BoardHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
 
 
+def bind_server(host: str, port: int, tries: int = 10) -> tuple[ThreadingHTTPServer, int]:
+    """Слушает порт; если он занят — берёт следующий, а не падает трейсбеком."""
+    last: OSError | None = None
+    for candidate in range(port, port + tries):
+        try:
+            return ThreadingHTTPServer((host, candidate), BoardHandler), candidate
+        except OSError as exc:
+            if exc.errno not in {errno.EADDRINUSE, errno.EACCES}:
+                raise
+            last = exc
+            print(f"Порт {candidate} занят — пробую {candidate + 1}", flush=True)
+    raise SystemExit(f"Не удалось занять ни один порт из {port}..{port + tries - 1}: {last}")
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Локальная веб-панель задач и документации Total Navigator")
+    parser = argparse.ArgumentParser(
+        description="Локальная веб-панель задач и документации Total Navigator",
+        epilog="Клавиши в панели: Ctrl+K — палитра, / — поиск, s — статус, u — промпт, ? — справка.",
+    )
     parser.add_argument("--host", default="127.0.0.1", help="Адрес прослушивания (по умолчанию 127.0.0.1)")
-    parser.add_argument("--port", type=int, default=8787, help="TCP-порт (по умолчанию 8787)")
+    parser.add_argument("--port", type=int, default=8787, help="TCP-порт; занят — возьмёт следующий (по умолчанию 8787)")
     parser.add_argument("--open", action="store_true", help="Открыть панель в браузере после старта")
     args = parser.parse_args()
 
-    httpd = ThreadingHTTPServer((args.host, args.port), BoardHandler)
+    httpd, port = bind_server(args.host, args.port)
     shown_host = "127.0.0.1" if args.host == "0.0.0.0" else args.host
-    url = f"http://{shown_host}:{args.port}/"
+    url = f"http://{shown_host}:{port}/"
     print(f"Total Navigator — панель задач и документации: {url}", flush=True)
     print(f"Корень репозитория: {REPO_ROOT}", flush=True)
+    print("Ctrl+K — палитра, / — поиск, ? — справка. Ctrl+C — остановить.", flush=True)
 
     if args.open:
         threading.Timer(0.25, lambda: webbrowser.open(url)).start()

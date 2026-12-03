@@ -6,7 +6,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 use tn_fs::{
-    ops::{self, CancelToken, ConflictPolicy, Control, UndoPlan},
+    ops::{self, CancelToken, ConflictPolicy, Control, DeleteMode, UndoPlan},
     split,
 };
 
@@ -172,6 +172,82 @@ fn partial_copy_keeps_completed_items_and_the_error() {
     );
     assert!(!f.path("right/a").exists());
 }
+/// Отмена после `files` опубликованных файлов: детерминированно, без гонок на времени.
+struct CancelAfter {
+    files: AtomicUsize,
+    limit: usize,
+}
+impl Control for CancelAfter {
+    fn is_cancelled(&self) -> bool {
+        self.files.load(Ordering::Relaxed) >= self.limit
+    }
+    fn add_file(&self) {
+        self.files.fetch_add(1, Ordering::Relaxed);
+    }
+}
+#[test]
+fn canceled_directory_copy_is_undone_whole() {
+    let f = Fixture::new();
+    for name in ["a", "b", "c", "d"] {
+        f.write(&format!("left/tree/{name}"), b"bytes");
+    }
+    let target = f.path("right/tree");
+    let control = CancelAfter {
+        files: AtomicUsize::new(0),
+        limit: 2,
+    };
+    let report = ops::copy(
+        &[f.path("left/tree")],
+        &f.path("right"),
+        ConflictPolicy::Ask,
+        &control,
+    )
+    .unwrap();
+    assert!(report.canceled, "копирование прервано");
+    assert_eq!(
+        report.created,
+        vec![target.clone()],
+        "созданный каталог назван в отчёте — иначе отмена его не найдёт"
+    );
+    let mut copied: Vec<String> = fs::read_dir(&target)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    copied.sort();
+    assert_eq!(copied.len(), 2, "прервались на середине дерева: {copied:?}");
+    let undo = ops::undo(&UndoPlan::from_report("copy", &report, false), &idle()).unwrap();
+    assert!(undo.is_clean(), "отмена прошла без отказов: {:?}", undo.failed);
+    assert!(!target.exists(), "частичное дерево убрано целиком");
+}
+
+#[test]
+fn remove_keeps_what_was_already_deleted_when_a_later_path_fails() {
+    let f = Fixture::new();
+    let first = f.write("left/first.txt", b"one");
+    let second = f.write("left/second.txt", b"two");
+    let report = ops::remove(
+        &[first.clone(), f.path("left/missing.txt"), second.clone()],
+        DeleteMode::Permanent,
+        &idle(),
+    )
+    .expect("отчёт приходит вместе с ошибкой, а не вместо неё");
+    assert!(report.error.is_some(), "ошибка названа в отчёте");
+    assert_eq!(report.removed, vec![first.clone()], "удалённое перечислено");
+    assert_eq!(report.files, 1);
+    assert!(second.exists(), "до второго пути очередь не дошла");
+    let undo = ops::undo(&UndoPlan::from_report("delete", &report, false), &idle()).unwrap();
+    assert!(!undo.is_clean(), "окончательное удаление не вернуть — и это сказано");
+    assert!(undo.failed.iter().any(|(path, _)| *path == first));
+}
+
+#[test]
+fn remove_with_no_completed_path_still_fails_outright() {
+    let f = Fixture::new();
+    let error = ops::remove(&[f.path("left/missing.txt")], DeleteMode::Permanent, &idle())
+        .expect_err("ничего не сделано — голый отказ");
+    assert!(matches!(error, tn_fs::FsError::NotFound { .. }));
+}
+
 #[test]
 fn sfv_keeps_the_entire_filename_before_the_last_crc_token() {
     let entries = tn_fs::parse_sfv("my important file.txt CBF43926\nCBF43926 another file.txt");

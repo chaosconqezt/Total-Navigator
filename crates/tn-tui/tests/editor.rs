@@ -79,11 +79,7 @@ impl Fixture {
                 answer.push('\n');
             }
         }
-        assert_eq!(
-            answers.len(),
-            script.len(),
-            "one response per command: {text}"
-        );
+        assert_eq!(answers.len(), script.len(), "one response per command: {text}");
         answers
     }
 }
@@ -131,11 +127,7 @@ impl Session {
             .unwrap();
         let stdin = child.stdin.take().unwrap();
         let lines = std::io::BufReader::new(child.stdout.take().unwrap());
-        Self {
-            child,
-            stdin,
-            lines,
-        }
+        Self { child, stdin, lines }
     }
 
     fn send(&mut self, line: &str) -> String {
@@ -145,10 +137,7 @@ impl Session {
         loop {
             use std::io::BufRead as _;
             let mut buffer = String::new();
-            assert!(
-                self.lines.read_line(&mut buffer).unwrap() > 0,
-                "сессия закрылась на {line}"
-            );
+            assert!(self.lines.read_line(&mut buffer).unwrap() > 0, "сессия закрылась на {line}");
             if buffer.trim_end() == "." {
                 break;
             }
@@ -173,13 +162,7 @@ fn read_only_refuses_the_save_and_says_why() {
     let f = Fixture::new();
     f.write("left/file.txt", b"one\ntwo\n");
     let mut script = OPEN.to_vec();
-    script.extend([
-        "editor readonly on",
-        "type X",
-        "editor save",
-        "state",
-        "quit",
-    ]);
+    script.extend(["editor readonly on", "type X", "editor save", "state", "quit"]);
     let replies = f.run(&script);
     assert_eq!(replies[2], "ok");
     assert_eq!(replies[4], "error: read-only");
@@ -208,13 +191,7 @@ fn encoding_switch_is_refused_once_the_buffer_is_dirty() {
     let f = Fixture::new();
     f.write("left/file.txt", &[0xCF, 0xF0, 0xE8, 0xE2, 0xE5, 0xF2]);
     let mut script = OPEN.to_vec();
-    script.extend([
-        "editor encoding Windows-1251",
-        "type !",
-        "editor encoding UTF-8",
-        "state",
-        "quit",
-    ]);
+    script.extend(["editor encoding Windows-1251", "type !", "editor encoding UTF-8", "state", "quit"]);
     let replies = f.run(&script);
     assert_eq!(replies[2], "ok");
     assert!(
@@ -222,11 +199,7 @@ fn encoding_switch_is_refused_once_the_buffer_is_dirty() {
         "{}",
         replies[4]
     );
-    assert!(
-        replies[5].contains("\"encoding\":\"Windows-1251\""),
-        "{}",
-        replies[5]
-    );
+    assert!(replies[5].contains("\"encoding\":\"Windows-1251\""), "{}", replies[5]);
 }
 
 #[test]
@@ -237,22 +210,9 @@ fn f5_reloads_inside_the_editor_instead_of_copying_in_the_panel() {
     script.extend(["type x", "key f5", "state", "answer cancel", "quit"]);
     let replies = f.run(&script);
     // `F5` на грязном буфере — вопрос, а не отказ кодом: и по умолчанию «Отмена».
-    assert_eq!(
-        replies[3].trim(),
-        "question: Перечитать с диска?",
-        "{}",
-        replies[3]
-    );
-    assert!(
-        replies[4].contains("\"kind\":\"confirm-editor-reload\""),
-        "{}",
-        replies[4]
-    );
-    assert!(
-        replies[4].contains("\"selected\":\"cancel\""),
-        "{}",
-        replies[4]
-    );
+    assert_eq!(replies[3].trim(), "question: Перечитать с диска?", "{}", replies[3]);
+    assert!(replies[4].contains("\"kind\":\"confirm-editor-reload\""), "{}", replies[4]);
+    assert!(replies[4].contains("\"selected\":\"cancel\""), "{}", replies[4]);
     assert_eq!(replies[5].trim(), "ok");
     assert!(
         !f.path("right/file.txt").exists(),
@@ -276,27 +236,13 @@ fn the_header_click_walks_the_encoding_list_and_respects_a_dirty_buffer() {
     let f = Fixture::new();
     f.write("left/file.txt", b"plain\n");
     let mut script = OPEN.to_vec();
-    script.extend([
-        "editor encoding-next",
-        "state",
-        "editor encoding-next",
-        "state",
-        "quit",
-    ]);
+    script.extend(["editor encoding-next", "state", "editor encoding-next", "state", "quit"]);
     let replies = f.run(&script);
     assert_eq!(replies[2], "ok");
     // UTF-8 → UTF-8 BOM: список идёт по `TextEncoding::ALL`, а не по алфавиту.
-    assert!(
-        replies[3].contains("\"encoding\":\"UTF-8 BOM\""),
-        "{}",
-        replies[3]
-    );
+    assert!(replies[3].contains("\"encoding\":\"UTF-8 BOM\""), "{}", replies[3]);
     assert_eq!(replies[4], "ok");
-    assert!(
-        replies[5].contains("\"encoding\":\"UTF-16 LE\""),
-        "{}",
-        replies[5]
-    );
+    assert!(replies[5].contains("\"encoding\":\"UTF-16 LE\""), "{}", replies[5]);
 }
 
 #[test]
@@ -308,11 +254,7 @@ fn line_endings_toggle_marks_dirty_and_is_written_on_save() {
     let replies = f.run(&script);
     assert_eq!(replies[2], "ok");
     assert!(replies[3].contains("\"dirty\":true"), "{}", replies[3]);
-    assert!(
-        replies[3].contains("\"line_ending\":\"CRLF\""),
-        "{}",
-        replies[3]
-    );
+    assert!(replies[3].contains("\"line_ending\":\"CRLF\""), "{}", replies[3]);
     assert_eq!(replies[4], "ok");
     assert_eq!(f.read("left/file.txt"), b"one\r\ntwo\r\n");
 }
@@ -326,11 +268,7 @@ fn goto_line_is_one_based_and_reports_the_range() {
     let replies = f.run(&script);
     assert_eq!(replies[2], "ok");
     assert!(replies[3].contains("\"row\":2"), "{}", replies[3]);
-    assert!(
-        replies[4].starts_with("error: line-out-of-range: 9"),
-        "{}",
-        replies[4]
-    );
+    assert!(replies[4].starts_with("error: line-out-of-range: 9"), "{}", replies[4]);
 }
 
 #[test]
@@ -346,12 +284,7 @@ fn reload_refuses_a_draft_and_force_takes_the_disk_version() {
         "quit",
     ]);
     let replies = f.run(&script);
-    assert_eq!(
-        replies[3].trim(),
-        "question: Перечитать с диска?",
-        "{}",
-        replies[3]
-    );
+    assert_eq!(replies[3].trim(), "question: Перечитать с диска?", "{}", replies[3]);
     assert_eq!(replies[4], "ok");
     assert!(replies[5].contains("\"dirty\":false"), "{}", replies[5]);
 }
@@ -369,15 +302,8 @@ fn a_file_changed_from_outside_is_not_overwritten_without_consent() {
     fs::write(f.path("left/file.txt"), b"theirs\n").unwrap();
     // `F2` не затирает чужое: вопрос с кнопками «Заменить» / «Отмена».
     let asked = session.send("editor save");
-    assert!(
-        asked.starts_with("question: Файл изменён снаружи"),
-        "{asked}"
-    );
-    assert!(
-        session
-            .send("state")
-            .contains("\"kind\":\"confirm-editor-overwrite\"")
-    );
+    assert!(asked.starts_with("question: Файл изменён снаружи"), "{asked}");
+    assert!(session.send("state").contains("\"kind\":\"confirm-editor-overwrite\""));
     assert_eq!(session.send("answer cancel").trim(), "ok", "решаем сами");
     assert_eq!(f.read("left/file.txt"), b"theirs\n", "чужое не затёрто");
     assert_eq!(session.send("editor overwrite").trim(), "ok");
@@ -429,10 +355,7 @@ fn copy_and_paste_move_text_through_the_protocol() {
     }
 
     // Без выделения — честный отказ (решение человека от 02.12).
-    assert_eq!(
-        session.send("editor copy").trim(),
-        "error: nothing-selected"
-    );
+    assert_eq!(session.send("editor copy").trim(), "error: nothing-selected");
     assert_eq!(session.send("editor cut").trim(), "error: nothing-selected");
 
     assert_eq!(session.send("key ctrl-a").trim(), "ok");
@@ -447,10 +370,7 @@ fn copy_and_paste_move_text_through_the_protocol() {
     assert_eq!(session.send("editor copy").trim(), "ok");
     // `Esc` при выделении снимает его, окно остаётся открытым.
     assert_eq!(session.send("key escape").trim(), "ok");
-    assert!(
-        session.send("state").contains("\"editor\":{\"path\""),
-        "окно на месте"
-    );
+    assert!(session.send("state").contains("\"editor\":{\"path\""), "окно на месте");
     assert!(session.send("state").contains("\"selection\":null"));
 
     assert_eq!(session.send("key ctrl-home").trim(), "ok");
@@ -463,53 +383,6 @@ fn copy_and_paste_move_text_through_the_protocol() {
     assert_eq!(session.send("editor save").trim(), "ok");
     assert_eq!(f.read("left/file.txt"), b"one\ntwo\n");
     session.send("quit");
-}
-
-/// Выделение просмотра — в модели, одним форматом с правкой: `state.viewer.selection`
-/// видит те же `start`/`end`/`chars`/`lines`/`words`, а `view copy` кладёт в буфер
-/// именно выделенное, а не весь файл.
-#[test]
-fn viewer_selection_lives_in_the_model_and_copies_through_the_protocol() {
-    let f = Fixture::new();
-    f.write("left/view.txt", b"one two\nthree\n");
-    let open = format!("view open {}", f.path("left/view.txt").display());
-    let answers = f.run_clip(&[
-        open.as_str(),
-        "view cursor",
-        "key shift-down",
-        "state",
-        "view copy",
-        "state",
-        "view select clear",
-        "state",
-        "quit",
-    ]);
-
-    assert_eq!(answers[1], "ok", "{}", answers[1]);
-    let selected = answers[3].clone();
-    assert!(
-        selected.contains(
-            "\"selection\":{\"start\":[0,0],\"end\":[1,0],\"chars\":8,\"lines\":2,\"words\":2}"
-        ),
-        "выделение в модели: {selected}"
-    );
-    assert!(
-        selected.contains("\"cursor\":{\"row\":1,\"col\":0}"),
-        "{selected}"
-    );
-    assert_eq!(answers[4], "ok", "{}", answers[4]);
-    assert!(
-        answers[5].contains("\"clipboard\":\"one two\\n\""),
-        "в буфер ушло выделенное: {}",
-        answers[5]
-    );
-    assert_eq!(answers[6], "ok", "{}", answers[6]);
-    assert!(answers[7].contains("\"selection\":null"), "{}", answers[7]);
-    assert!(
-        answers[7].contains("\"cursor\":{\"row\":1,\"col\":0}"),
-        "{}",
-        answers[7]
-    );
 }
 
 /// Пустой буфер — `clipboard-empty`: тихая вставка пустоты выглядела бы как «ok».
@@ -536,24 +409,15 @@ fn closing_a_dirty_editor_asks_and_answers_through_the_protocol() {
     }
     assert_eq!(session.send("type X").trim(), "ok");
     let asked = session.send("key escape");
-    assert!(
-        asked.starts_with("question: Сохранить изменения?"),
-        "{asked}"
-    );
+    assert!(asked.starts_with("question: Сохранить изменения?"), "{asked}");
     let state = session.send("state");
-    assert!(
-        state.contains("\"kind\":\"confirm-editor-save\""),
-        "{state}"
-    );
+    assert!(state.contains("\"kind\":\"confirm-editor-save\""), "{state}");
     assert!(
         state.contains("\"choices\":[\"save\",\"discard\",\"cancel\"]"),
         "три кнопки: {state}"
     );
     assert_eq!(session.send("answer discard").trim(), "ok");
-    assert!(
-        session.send("state").contains("\"editor\":null"),
-        "окно закрыто"
-    );
+    assert!(session.send("state").contains("\"editor\":null"), "окно закрыто");
     assert_eq!(f.read("left/file.txt"), b"one\n", "правка не записана");
 
     // «Сохранить»: файл записан и окно закрыто.
@@ -561,11 +425,7 @@ fn closing_a_dirty_editor_asks_and_answers_through_the_protocol() {
         session.send(line);
     }
     assert_eq!(session.send("type X").trim(), "ok");
-    assert!(
-        session
-            .send("key escape")
-            .starts_with("question: Сохранить изменения?")
-    );
+    assert!(session.send("key escape").starts_with("question: Сохранить изменения?"));
     assert_eq!(session.send("answer save").trim(), "ok");
     assert!(session.send("state").contains("\"editor\":null"));
     assert_eq!(f.read("left/file.txt"), b"Xone\n", "правка на диске");
@@ -575,16 +435,9 @@ fn closing_a_dirty_editor_asks_and_answers_through_the_protocol() {
         session.send(line);
     }
     assert_eq!(session.send("type Y").trim(), "ok");
-    assert!(
-        session
-            .send("key escape")
-            .starts_with("question: Сохранить изменения?")
-    );
+    assert!(session.send("key escape").starts_with("question: Сохранить изменения?"));
     assert_eq!(session.send("answer cancel").trim(), "ok");
-    assert!(
-        session.send("state").contains("\"editor\":{\"path\""),
-        "окно на месте"
-    );
+    assert!(session.send("state").contains("\"editor\":{\"path\""), "окно на месте");
     assert!(session.send("state").contains("\"dirty\":true"));
     assert_eq!(f.read("left/file.txt"), b"Xone\n", "на диске прежнее");
     session.send("quit");

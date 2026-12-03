@@ -25,13 +25,16 @@ use std::path::{Path, PathBuf};
 /// Процессные документы: читаются целиком, потому и короткие.
 const PROCESS_DOCS: &[&str] = &[
     "AGENTS.md",
+    "docs/START.md",
     "docs/INDEX.md",
     "docs/PLAN.md",
     "docs/SKILLS.md",
     "docs/UNDO.md",
     "docs/PORT.md",
+    "docs/PLAN-archive.md",
     "docs/PORT-BACKLOG.md",
     "docs/REFERENCES.md",
+    "docs/SANDBOX.md",
     "docs/tasks/decided.md",
     "docs/tasks/_TEMPLATE.md",
 ];
@@ -284,6 +287,194 @@ fn cell_is_line_range(cell: &str) -> bool {
     seen
 }
 
+/// Строка захода в `PLAN.md` — итог, а не пересказ захода. Предел появился после того, как
+/// отдельные строки выросли до 5 000 символов: агент читал таблицу и захлёбывался ещё до кода.
+/// История заходов 5–40 уехала в `PLAN-archive.md` и там предела не имеет — её читают вопросом.
+#[test]
+fn the_plan_rows_stay_readable() {
+    const ROW_LIMIT: usize = 1200;
+    let mut too_long = Vec::new();
+    for line in read("docs/PLAN.md").lines() {
+        if !line.starts_with("| **Заход") {
+            continue;
+        }
+        let chars = line.chars().count();
+        if chars > ROW_LIMIT {
+            let name: String = line.chars().take(28).collect();
+            too_long.push(format!("{name}… — {chars} символов"));
+        }
+    }
+    assert!(
+        too_long.is_empty(),
+        "строка захода длиннее {ROW_LIMIT} символов: {}\n\
+         Итог — что сделано, чем проверено, статус. Разбор по темам — `docs/GAPS.md`, история — \
+         `PLAN-archive.md`.",
+        too_long.join("; ")
+    );
+}
+
+/// Карточка в `tasks/` — вход в работу, а не отчёт: её читают до первой правки. Предел тот же,
+/// что у процессных документов, — 150 строк; всё, что длиннее, разбирается по темам в `docs/`.
+#[test]
+fn cards_in_tasks_fit_one_screen() {
+    const CARD_LIMIT: usize = 150;
+    let dir = root().join("tasks");
+    let mut too_long = Vec::new();
+    for entry in fs::read_dir(&dir).expect("tasks/ читается") {
+        let path = entry.expect("элемент каталога читается").path();
+        if path.extension().is_none_or(|ext| ext != "md") {
+            continue;
+        }
+        let text = fs::read_to_string(&path).expect("карточка читается");
+        let lines = text.lines().count();
+        if lines > CARD_LIMIT {
+            too_long.push(format!("{}: {lines} строк", path.file_name().unwrap_or_default().to_string_lossy()));
+        }
+    }
+    assert!(
+        too_long.is_empty(),
+        "карточка длиннее {CARD_LIMIT} строк: {}\n\
+         Разбор — в `docs/GAPS.md` (с разделом на тему), в карточке остаётся очередь и адреса.",
+        too_long.join(", ")
+    );
+}
+
+// ------------------------------------------------------------------ очередь задач
+//
+// Четыре сторожа реестра: ID, тема, зависимости, архив. Они держат правила без интерфейса, поэтому
+// ни `scripts/cards.py`, ни правка руками не могут тихо развалить дерево.
+
+/// Значение поля `**Поле:**` из строки метаданных карточки. Пусто, если поля нет.
+fn card_field(text: &str, name: &str) -> Option<String> {
+    for line in text.lines().take(6) {
+        if let Some(rest) = line.split(&format!("**{name}:**")).nth(1) {
+            let value = rest.split("  ").next().unwrap_or(rest).trim().to_string();
+            if !value.is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+/// ID карточки — первое слово после `# Карточка `, до `:` (у слитых карточек второй ID в заголовке).
+fn card_id(text: &str) -> Option<String> {
+    let title = text.lines().next()?;
+    let rest = title.strip_prefix("# Карточка ")?;
+    let id: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect();
+    (!id.is_empty()).then_some(id)
+}
+
+/// Все открытые карточки: ID → (файл, текст).
+fn open_cards() -> std::collections::BTreeMap<String, (String, String)> {
+    let mut cards = std::collections::BTreeMap::new();
+    for entry in fs::read_dir(root().join("tasks")).expect("tasks/ читается") {
+        let path = entry.expect("элемент каталога читается").path();
+        if path.extension().is_none_or(|ext| ext != "md") {
+            continue;
+        }
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if name == "ТЕМЫ.md" {
+            continue;
+        }
+        let text = fs::read_to_string(&path).expect("карточка читается");
+        let id = card_id(&text).unwrap_or_else(|| panic!("у карточки {name} нет ID в заголовке"));
+        assert!(
+            cards.insert(id.clone(), (name.clone(), text)).is_none(),
+            "ID {id} встречается дважды (второй файл — {name})"
+        );
+    }
+    cards
+}
+
+#[test]
+fn every_card_has_a_unigue_id_and_a_known_theme() {
+    let themes: Vec<String> = fs::read_to_string(root().join("tasks/ТЕМЫ.md"))
+        .expect("ТЕМЫ.md читается")
+        .lines()
+        .filter_map(|line| line.strip_prefix("| `").map(|rest| rest.split('`').next().unwrap_or("").to_string()))
+        .collect();
+    let mut problems = Vec::new();
+    for (id, (name, text)) in open_cards() {
+        match card_field(&text, "Тема") {
+            None => problems.push(format!("{id} ({name}): нет строки метаданных `**Тема:**`")),
+            Some(theme) if !themes.contains(&theme) => {
+                problems.push(format!("{id} ({name}): тема «{theme}» не из `tasks/ТЕМЫ.md`"))
+            }
+            Some(_) => {}
+        }
+        if card_field(&text, "Приоритет").is_none() {
+            problems.push(format!("{id} ({name}): нет `**Приоритет:**`"));
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "реестр не сходится:\n{}\nПравила — `tasks/ТЕМЫ.md`, форма — `docs/tasks/_TEMPLATE.md`.",
+        problems.join("\n")
+    );
+}
+
+#[test]
+fn dependencies_point_at_real_cards_and_do_not_loop() {
+    let cards = open_cards();
+    let mut edges: Vec<(String, String)> = Vec::new();
+    for (id, (name, text)) in &cards {
+        let Some(list) = card_field(text, "Ждёт") else {
+            panic!("{id} ({name}): нет поля `**Ждёт:**` (пусто — пишется как `—`)");
+        };
+        for dep in list.split(',').map(str::trim).filter(|d| *d != "—" && !d.is_empty()) {
+            assert!(
+                cards.contains_key(dep),
+                "{id} ({name}) ждёт {dep}, а такой карточки в `tasks/` нет\n\
+                 Закрытая зависимость — это уже не блокировка: уберите её из `**Ждёт:**`."
+            );
+            edges.push((dep.to_string(), id.clone()));
+        }
+    }
+    // Цикл ищется обходом в глубину: если вернулись в начатую вершину — цикл.
+    fn walk(
+        id: &str,
+        edges: &[(String, String)],
+        state: &mut std::collections::BTreeMap<String, u8>,
+    ) {
+        match state.get(id).copied().unwrap_or(0) {
+            1 => panic!("в зависимостях карточек цикл, и он проходит через {id}"),
+            2 => return,
+            _ => {}
+        }
+        state.insert(id.to_string(), 1);
+        for (from, to) in edges {
+            if to == id {
+                walk(from, edges, state);
+            }
+        }
+        state.insert(id.to_string(), 2);
+    }
+    let mut state = std::collections::BTreeMap::new();
+    for (id, _) in &cards {
+        walk(id, &edges, &mut state);
+    }
+}
+
+#[test]
+fn a_closed_card_leaves_the_queue() {
+    let mut closed = Vec::new();
+    for (id, (name, text)) in open_cards() {
+        if text.contains("**Статус:** [x]") {
+            closed.push(format!("{id} ({name})"));
+        }
+    }
+    assert!(
+        closed.is_empty(),
+        "в `tasks/` лежат закрытые карточки: {}\n\
+         Закрытая уезжает в `archive/` (его агент не читает), итог — строка «Заход N» в `PLAN.md`.",
+        closed.join(", ")
+    );
+}
+
 #[test]
 fn tasks_holds_the_queue_not_an_archive() {
     // Правило «закрытая карточка удаляется» держится на памяти; теперь — на тесте.
@@ -451,5 +642,255 @@ fn every_protocol_command_in_the_docs_exists_in_the_protocol() {
         "протокол документирует команды, которых нет в `tn-tui`: {}\n\
          Команда удалена из кода — удалите строку из HEADLESS.md (или наоборот).",
         missing.join(", ")
+    );
+}
+
+/// Документы, где пути `crates/…` проверяются: справочники, процессные документы, роадмап и очередь.
+/// Исключения названы, а не подразумеваются: `PLAN-archive.md` говорит об удалённых карточках и
+/// заходах намеренно (это история), `REFERENCES.md` — про чужие проекты, а их путей у нас нет.
+fn docs_to_check() -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut add_dir = |dir: &str, ext: &str| {
+        let Ok(entries) = fs::read_dir(root().join(dir)) else {
+            return;
+        };
+        let mut found: Vec<PathBuf> = entries
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.extension().is_some_and(|found| found == ext))
+            .collect();
+        found.sort();
+        paths.extend(found);
+    };
+    add_dir("docs", "md");
+    add_dir("roadmap", "md");
+    add_dir("tasks", "md");
+    paths.push(root().join("AGENTS.md"));
+    paths.retain(|path| {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        name != "PLAN-archive.md" && name != "REFERENCES.md"
+    });
+    paths
+}
+
+/// Пути `crates/…` из строки: `{a,b}` раскрывается, хвостовая пунктуация снимается.
+fn crate_paths(line: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut rest = line;
+    while let Some(at) = rest.find("crates/") {
+        let tail = &rest[at..];
+        let token: String = tail
+            .chars()
+            .take_while(|c| {
+                c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '{' | '}' | ',' | ' ')
+            })
+            .collect();
+        let token = token.trim_end_matches(['.', '/', ',', ' ']).to_string();
+        rest = &rest[at + token.len().max(1)..];
+        if token.contains(' ') && !token.contains('{') {
+            // Пробел — конец пути: `crates/tn-fs/src` — это каталог, а дальше слова текста.
+            found.push(token.split_whitespace().next().unwrap_or("").to_string());
+            continue;
+        }
+        match (token.find('{'), token.find('}')) {
+            (Some(open), Some(close)) if close > open => {
+                let prefix = &token[..open];
+                let suffix = &token[close + 1..];
+                for variant in token[open + 1..close].split(',') {
+                    let variant = variant.trim();
+                    if !variant.is_empty() {
+                        found.push(format!("{prefix}{variant}{suffix}"));
+                    }
+                }
+            }
+            _ => found.push(token),
+        }
+    }
+    found
+}
+
+#[test]
+fn every_crate_path_in_the_docs_exists() {
+    // Повод — заход 65: `ARCHITECTURE.md` полгода описывал `tn-view`/`tn-edit` отдельными
+    // бинарниками, а `HEADLESS.md` держал каталог скриптов, которого нет. Имя устаревает молча,
+    // поэтому адрес проверяется на диске. Имена чужих проектов (`crates/fm-*`, `crates/atlas-*`)
+    // и первая версия — вне проверки: это не наши пути.
+    let mut missing = Vec::new();
+    for path in docs_to_check() {
+        let Ok(source) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let name = path
+            .strip_prefix(root())
+            .unwrap_or(&path)
+            .display()
+            .to_string();
+        for line in source.lines() {
+            for candidate in crate_paths(line) {
+                let owner = candidate
+                    .strip_prefix("crates/")
+                    .unwrap_or("")
+                    .split('/')
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                // `crates/` без имени и чужие проекты (`fm-*` — первая версия, `atlas-*` — референс)
+                // не проверяются: это не наши пути.
+                if !owner.starts_with("tn-") {
+                    continue;
+                }
+                if !root().join(&candidate).exists() {
+                    missing.push(format!("{name}: {candidate}"));
+                }
+            }
+        }
+    }
+    missing.sort();
+    missing.dedup();
+    assert!(
+        missing.is_empty(),
+        "документы называют несуществующие пути:\n{}\n\
+         Файл переименован или удалён — поправьте адрес (или уберите его из документа).",
+        missing.join("\n")
+    );
+}
+
+/// Крейты из `Cargo.toml` — участники workspace, как их видит сборка.
+fn workspace_crates() -> BTreeSet<String> {
+    let manifest = read("Cargo.toml");
+    let start = manifest.find("members = [").expect("в Cargo.toml есть members");
+    let rest = &manifest[start..];
+    let end = rest.find(']').expect("список members закрывается");
+    let mut crates = BTreeSet::new();
+    for piece in rest[..end].split("crates/") {
+        let name: String = piece
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '-')
+            .collect();
+        if name.starts_with("tn-") {
+            crates.insert(name);
+        }
+    }
+    crates
+}
+
+#[test]
+fn the_crate_map_matches_the_workspace() {
+    // Схема и таблица в `ARCHITECTURE.md` §1 — то, чем агент отвечает на «из чего состоит
+    // проект». Крейт, которого нет в `Cargo.toml` (как `tn-view`/`tn-edit`), — не мелочь:
+    // его ищут, о нём проектируют. Сверяются только схема и таблица — не проза раздела.
+    let source = read("docs/ARCHITECTURE.md");
+    let section = {
+        let start = source.find("## 1. Крейты").expect("раздел «Крейты» есть");
+        let rest = &source[start..];
+        let end = rest.find("## 1а.").expect("за разделом идёт §1а");
+        rest[..end].to_string()
+    };
+    let mut named = BTreeSet::new();
+    let mut in_map = false;
+    for line in section.lines() {
+        if line.trim_start().starts_with("```") {
+            in_map = !in_map;
+            continue;
+        }
+        let tokens: Vec<String> = if in_map {
+            // Схема: имена по всему блоку, `tn-platform ↗` и `tn-gui-tests (…)` тоже считаются.
+            line.split(|c: char| !(c.is_alphanumeric() || c == '-'))
+                .filter(|token| token.starts_with("tn-") && token.len() > 3)
+                .map(str::to_string)
+                .collect()
+        } else if let Some(cell) = line.strip_prefix("| `") {
+            // Таблица: первый столбец целиком, дальше текст про другие крейты.
+            let end = cell.find('`').unwrap_or(0);
+            vec![cell[..end].to_string()]
+        } else {
+            Vec::new()
+        };
+        for token in tokens {
+            if !token.contains("tn-") {
+                continue;
+            }
+            named.extend(
+                token
+                    .split(|c: char| !(c.is_alphanumeric() || c == '-'))
+                    .filter(|part| part.starts_with("tn-") && part.len() > 3)
+                    .map(str::to_string),
+            );
+        }
+    }
+    let manifest = workspace_crates();
+    let phantom: Vec<&str> = named.difference(&manifest).map(String::as_str).collect();
+    let hidden: Vec<&str> = manifest.difference(&named).map(String::as_str).collect();
+    assert!(
+        phantom.is_empty(),
+        "ARCHITECTURE.md §1 называет крейты, которых нет в Cargo.toml: {}\n\
+         Крейт удалён или задуман — схема обязана говорить только о том, что есть.",
+        phantom.join(", ")
+    );
+    assert!(
+        hidden.is_empty(),
+        "в Cargo.toml есть крейты, которых нет в схеме §1: {}\n\
+         Новый крейт начинается со схемы и строки таблицы.",
+        hidden.join(", ")
+    );
+}
+
+#[test]
+fn every_mechanism_address_in_the_map_exists() {
+    // `ARCHITECTURE.md` §1а — вход в код для режима ревью: «механика → файл и структура».
+    // Адрес пишется без `crates/` (`tn-core/src/pane.rs::Pane`), поэтому проверка своя: файл
+    // на месте и названная структура в его крейте встречается. Иначе карта уводит в пустоту —
+    // ровно так в §7 жил `viewer_panel`, слой из отвергнутого варианта.
+    let source = read("docs/ARCHITECTURE.md");
+    let section = {
+        let start = source.find("## 1а.").expect("раздел «Где живёт механика» есть");
+        let rest = &source[start..];
+        let end = rest.find("\n## 2. ").expect("за §1а идёт §2");
+        rest[..end].to_string()
+    };
+    let mut problems = Vec::new();
+    for token in section.split('`').skip(1).step_by(2) {
+        let Some(after_crate) = token.strip_prefix("tn-") else {
+            continue;
+        };
+        let Some((crate_tail, rest)) = after_crate.split_once("/src/") else {
+            continue;
+        };
+        let krate = format!("tn-{crate_tail}");
+        let (files_part, symbol) = match rest.split_once("::") {
+            Some((files, symbol)) => (files, Some(symbol)),
+            None => (rest, None),
+        };
+        let files: Vec<String> = match (files_part.find('{'), files_part.find('}')) {
+            (Some(open), Some(close)) if close > open => {
+                let prefix = &files_part[..open];
+                let suffix = &files_part[close + 1..];
+                files_part[open + 1..close]
+                    .split(',')
+                    .map(|variant| format!("{prefix}{}{suffix}", variant.trim()))
+                    .collect()
+            }
+            _ => vec![files_part.to_string()],
+        };
+        for file in files {
+            let path = root().join("crates").join(&krate).join("src").join(&file);
+            if !path.exists() {
+                problems.push(format!("{krate}/src/{file} — файла нет"));
+            }
+        }
+        if let Some(symbol) = symbol.filter(|symbol| !symbol.is_empty()) {
+            let mut text = String::new();
+            collect_sources(&root().join("crates").join(&krate).join("src"), &mut text);
+            if !text.contains(symbol) {
+                problems.push(format!("{krate}: структуры `{symbol}` нет в исходниках"));
+            }
+        }
+    }
+    problems.sort();
+    problems.dedup();
+    assert!(
+        problems.is_empty(),
+        "карта механики уводит в пустоту:\n{}\n\
+         Файл или структура названы по-старому — поправьте адрес в ARCHITECTURE.md §1а.",
+        problems.join("\n")
     );
 }

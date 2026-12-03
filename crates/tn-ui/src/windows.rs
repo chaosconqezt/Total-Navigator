@@ -6,8 +6,8 @@
 
 use gpui_kit::component::Selectable as _;
 use gpui_kit::component::button::ButtonVariants as _;
+use gpui_kit::component::IconName;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::text::TextView;
 use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -15,7 +15,7 @@ use gpui_kit::{
     Window, WindowBounds, WindowOptions, div, img, px, size,
 };
 
-use crate::dialog::{dialog_layer, theme_button};
+use crate::dialog::{dialog_layer, theme_button, theme_icon_button};
 use crate::dropdown::{dropdown, menu_bar};
 use crate::gui::{
     MENU_BAR_HEIGHT, MENU_MIN_WIDTH, NavigatorRoot, Palette, ansi_color, class_color, fade,
@@ -33,6 +33,69 @@ fn shifted(text: &str, offset: usize, wrap: bool) -> String {
     }
     text.chars().skip(offset).collect()
 }
+
+/// Колонка знака под мышью: левый край текста — за полем номеров. Сдвиг окна
+/// (`h_offset`) прибавляется последним, уже после отсечения отрицательных пикселей:
+/// иначе `max(0)` применялось бы к `usize` и клик слева от текста давал бы гигантский столбец.
+fn column_at(x: f32, h_offset: usize, char_width: f32) -> usize {
+    let offset = (x - GUTTER_WIDTH - 8.0).max(0.0);
+    (offset / char_width).floor() as usize + h_offset
+}
+
+/// Строка текста с кареткой и выделением — одна на оба окна.
+///
+/// Каретка — плашка под знаком (вставленный `▏` сдвигал бы всю строку), выделение — тот же
+/// акцент, что у плашки активной панели, только прозрачнее: человек видит выделение и каретку
+/// одним цветом и различает их плотностью. Окно не считает ни одного числа — границы приходят
+/// из модели (`state.viewer.selection` / `state.editor.selection`).
+fn text_line(
+    palette: Palette,
+    text: &str,
+    caret: Option<usize>,
+    selected: Option<(usize, usize)>,
+) -> gpui_kit::Div {
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len();
+    let selection = selected
+        .filter(|(start, end)| start < end)
+        .map(|(start, end)| (start.min(len), end.min(len)));
+    let caret = caret.map(|index| index.min(len));
+    if selection.is_none() && caret.is_none() {
+        return div().child(text.to_string());
+    }
+    // Каретка за концом строки рисуется пробелом: строка не сдвигается.
+    let total = if caret == Some(len) { len + 1 } else { len };
+    let selected_at =
+        |index: usize| selection.is_some_and(|(start, end)| index >= start && index < end);
+    let mut line = div().flex().flex_row();
+    let mut index = 0;
+    while index < total {
+        let mut end = index + 1;
+        while end < total && caret != Some(end) && selected_at(end) == selected_at(index) {
+            end += 1;
+        }
+        let mut chunk: String = chars[index.min(len)..end.min(len)].iter().collect();
+        if end > len {
+            chunk.push(' ');
+        }
+        let mut cell = div().flex_none().child(chunk);
+        if selected_at(index) {
+            cell = cell
+                .bg(fade(palette.accent, SELECTION_ALPHA))
+                .text_color(palette.text);
+        }
+        if caret == Some(index) {
+            cell = cell.bg(palette.accent).text_color(palette.content);
+        }
+        line = line.child(cell);
+        index = end;
+    }
+    line
+}
+
+/// Плотность акцента под выделением: каретка — тот же цвет в полную силу, поэтому
+/// выделение видно как «фон», а каретка как «точка» (одна палитра, два оттенка).
+const SELECTION_ALPHA: f32 = 0.45;
 
 /// Строка поиска в окне просмотра: запрос, счётчик совпадений и подсказка. Своя полоса, а не диалог
 /// главного окна: диалог живёт в главном окне, и при открытом `F3` его пришлось бы искать за спиной.
@@ -161,8 +224,11 @@ fn scroll_bar(
         )
 }
 
-/// Высота шапки и нижней строки: одна на оба окна, чтобы они не «дышали».
+/// Высота нижней строки и баннера: одна на оба окна, чтобы они не «дышали».
 const BAR_HEIGHT: f32 = 26.0;
+/// Высота шапки окна: иконочная кнопка `ICON_BUTTON_SIZE` (32 px, `FM-42`) и по 2 px сверху и
+/// снизу. Футер остаётся `BAR_HEIGHT` — там только текст, и расти ему незачем.
+const CHROME_BAR_HEIGHT: f32 = 36.0;
 /// Кегль шапки и нижней строки — тот же, что у главного окна: текст файла
 /// живёт своим размером из темы, а хром не должен прыгать между окнами.
 const CHROME_SIZE: f32 = 13.0;
@@ -171,6 +237,9 @@ const LINE_HEIGHT: f32 = 18.0;
 /// Ширина колонки номеров: одна у просмотра и правки, иначе каретка и строки
 /// начинались бы на разной вертикали.
 const GUTTER_WIDTH: f32 = 64.0;
+/// Предел одной порции сведений в футере: длинное имя кодировки или «показано начало»
+/// не выдавливают подсказки за край, а обрезаются многоточием внутри своей порции.
+const STATUS_FACT_WIDTH: f32 = 220.0;
 /// Полоса HEX-палитры справа от текста в правке.
 const COLOR_STRIP_WIDTH: f32 = 140.0;
 /// Ширина вертикального скроллбара.
@@ -225,8 +294,11 @@ fn line_height(zoom: Zoom) -> f32 {
 /// получает это число: иначе прокрутка считала бы по высоте главного окна и
 /// прятала конец файла за краем.
 fn text_rows(window: &Window, zoom: Zoom, banner: bool) -> usize {
-    let bars = if banner { 3.0 } else { 2.0 };
-    let chrome = BAR_HEIGHT * bars + MENU_BAR_HEIGHT;
+    // Шапка (с иконочными кнопками) + футер; баннер — третья полоса, когда он есть.
+    let mut chrome = CHROME_BAR_HEIGHT + BAR_HEIGHT + MENU_BAR_HEIGHT;
+    if banner {
+        chrome += BAR_HEIGHT;
+    }
     let available = (f32::from(window.viewport_size().height) - chrome).max(0.0);
     ((available / line_height(zoom)).floor() as usize).max(1)
 }
@@ -248,7 +320,7 @@ fn chrome_bar(palette: Palette) -> gpui_kit::Div {
         .flex_row()
         .items_center()
         .gap_2()
-        .h(px(BAR_HEIGHT))
+        .h(px(CHROME_BAR_HEIGHT))
         .px_2()
         .bg(palette.panel)
         .border_b_1()
@@ -274,6 +346,62 @@ fn chrome_muted(palette: Palette, text: impl Into<SharedString>) -> gpui_kit::Di
         .child(text.into())
 }
 
+/// Группа действий шапки: `gap_1` внутри, `gap_2` до соседней группы. Порядок один на
+/// `F3` и `F4` — переключатели, потом действия, потом закрытие.
+fn chrome_actions() -> gpui_kit::Div {
+    div().flex().flex_row().items_center().gap_1().flex_none()
+}
+
+/// Кнопка-действие шапки: иконка темы `ICON_BUTTON_SIZE` и подсказка с клавишей.
+///
+/// Иконка вместо слова — потому что подпись «Перечитать (F5)» шириной `BUTTON_WIDTH`
+/// в шапке из пяти кнопок выдавливала название файла; название и клавиша живут в
+/// подсказке, а слово остаётся у переключателей — их состояние надо видеть, а не помнить.
+fn chrome_action(
+    id: &'static str,
+    icon: IconName,
+    hint: String,
+) -> gpui_kit::component::button::Button {
+    theme_icon_button(id, icon).outline().tooltip(hint)
+}
+
+/// Левая половина футера: сведения о файле. Место кончается — сведения ужимаются
+/// многоточием, а не наезжают на подсказки справа (на скриншоте было `LFCtrl+F…`).
+fn status_facts() -> gpui_kit::Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_3()
+        .flex_1()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .whitespace_nowrap()
+}
+
+/// Одна порция сведений в футере: своя ширина по тексту и обрезка многоточием.
+fn status_fact(text: impl Into<SharedString>) -> gpui_kit::Div {
+    div()
+        .flex_none()
+        .max_w(px(STATUS_FACT_WIDTH))
+        .overflow_hidden()
+        .text_ellipsis()
+        .whitespace_nowrap()
+        .child(text.into())
+}
+
+/// Правая половина футера: подсказки клавиш и кегль. Не сжимается — она коротка и
+/// её пропажа хуже обрезки сведений.
+fn status_hints() -> gpui_kit::Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_3()
+        .flex_none()
+        .whitespace_nowrap()
+}
+
 /// Баннер «файл изменён снаружи»: текст и три выхода добавляет окно.
 fn external_banner(palette: Palette) -> gpui_kit::Div {
     div()
@@ -295,15 +423,20 @@ fn external_banner(palette: Palette) -> gpui_kit::Div {
         )
 }
 
-/// Нижняя строка окна: где мы в файле и что можно нажать.
+/// Нижняя строка окна: слева сведения о файле, справа подсказки и кегль.
+///
+/// Две группы, а не одна строка: у левой `flex_1` и обрезка, у правой своя ширина —
+/// поэтому подсказки не наезжают на позицию и не уезжают за край окна.
 fn status_bar(palette: Palette) -> gpui_kit::Div {
     div()
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
+        .gap_3()
         .h(px(BAR_HEIGHT))
         .px_2()
+        .overflow_hidden()
         .border_t_1()
         .border_color(palette.border)
         .text_color(fade(palette.text_muted, DIM_OPACITY))
@@ -396,8 +529,8 @@ fn window_menu<V: MenuHost>(
         dropdown(
             lines.clone(),
             anchor,
-            // Под полосой меню: заголовок окна + сама полоса (та же высота, что у панелей).
-            BAR_HEIGHT + MENU_BAR_HEIGHT,
+            // Под полосой меню: шапка окна (с иконочными кнопками) + сама полоса.
+            CHROME_BAR_HEIGHT + MENU_BAR_HEIGHT,
             palette,
             cx,
             |this: &mut V, item: usize, cx: &mut Context<V>| this.menu_hover_item(item, cx),
@@ -409,55 +542,6 @@ fn window_menu<V: MenuHost>(
     (bar, menu_open)
 }
 
-/// Строка текста с кареткой и выделением.
-/// Каретка — плашка под знаком (вставленный `▏` сдвигал бы всю строку, а плашка двигает только фон).
-/// Выделение — фон роли `framework_selection`: та же роль, что у списков, литеральных цветов нет
-/// (I15). Строка режется на куски по границам выделения и каретки, и каждый кусок несёт ровно один
-/// фон — иначе пришлось бы рисовать два слоя друг над другом.
-fn text_line(
-    palette: Palette,
-    text: &str,
-    caret: Option<usize>,
-    selected: Option<(usize, usize)>,
-) -> gpui_kit::Div {
-    let chars: Vec<char> = text.chars().collect();
-    let len = chars.len();
-    let selection = selected
-        .filter(|(start, end)| start < end)
-        .map(|(start, end)| (start.min(len), end.min(len)));
-    let caret = caret.map(|index| index.min(len));
-    if selection.is_none() && caret.is_none() {
-        return div().child(text.to_string());
-    }
-    // Курсор за концом строки рисуется пробелом — как было до выделения.
-    let total = if caret == Some(len) { len + 1 } else { len };
-    let selected_at =
-        |index: usize| selection.is_some_and(|(start, end)| index >= start && index < end);
-    let mut line = div().flex().flex_row();
-    let mut index = 0;
-    while index < total {
-        let mut end = index + 1;
-        while end < total && caret != Some(end) && selected_at(end) == selected_at(index) {
-            end += 1;
-        }
-        let mut chunk: String = chars[index.min(len)..end.min(len)].iter().collect();
-        if end > len {
-            chunk.push(' ');
-        }
-        let mut cell = div().flex_none().child(chunk);
-        if selected_at(index) {
-            cell = cell
-                .bg(palette.framework_selection.unwrap_or(palette.row_selected))
-                .text_color(palette.text);
-        }
-        if caret == Some(index) {
-            cell = cell.bg(palette.accent).text_color(palette.content);
-        }
-        line = line.child(cell);
-        index = end;
-    }
-    line
-}
 
 /// Геометрия окна: своё окно на весь экран не нужно, но и крошечным его делать
 /// Базовый размер отдельных окон просмотра (`F3`) и правки (`F4`). Если родительское окно
@@ -670,10 +754,7 @@ impl ViewerWindow {
                         tn_core::winmenu::menus(kind)[shell.window_menu_section(kind)]
                             .entries
                             .get(item),
-                        Some(tn_core::winmenu::WindowEntry::Key {
-                            chord: "ctrl-f",
-                            ..
-                        })
+                        Some(tn_core::winmenu::WindowEntry::Key { chord: "ctrl-f", .. })
                     )
                 })
         };
@@ -791,26 +872,22 @@ impl Render for ViewerWindow {
             .map(|(path, info)| (path.to_path_buf(), info.clone()));
         let has_markup = shell.viewer_has_markup();
         let raw = shell.viewer_raw_enabled();
-        // Красивый рендер Markdown: `TextView` получает исходник целиком, а не
-        // окно строк с номерами. Строки модели нужны исходнику и обычному тексту.
-        // С включённой кареткой (`F6`) разметка показывается строками модели:
-        // `TextView` не умеет выделять кусок, а `rows` уже отдаёт текст без маркеров.
-        let markdown = shell
-            .viewer()
-            .filter(|viewer| viewer.has_markup() && !viewer.raw() && !viewer.cursor_on())
-            .map(|viewer| (viewer.path().to_path_buf(), viewer.raw_text()));
-        let rows = if image.is_some() || markdown.is_some() {
+        // Разметка рисуется **тем же** окном строк, что исходник и текст: строки уже
+        // приходят из модели с раскрытыми маркерами и кусками (`markdown::render`), поэтому
+        // окну остаётся их нарисовать. Пока разметку отдавали компоненту `TextView`,
+        // она жила по своим правилам: заголовки крупнее тела и выделение мышью не работает.
+        let markdown_mode = has_markup && !raw;
+        let rows = if image.is_some() {
             Vec::new()
         } else {
             shell.viewer_rows()
         };
         // Сдвиг окна по горизонтали (`Alt+←`/`Alt+→`): модель помнит число, окно
         // срезает его с начала строки. При переносе сдвига нет.
-        let width_shift = shell.viewer().map(|viewer| viewer.hscroll()).unwrap_or(0);
-        // Каретка и выделение — из модели, одним форматом с правкой
-        // (`state.viewer.{cursor,selection}`); окно ничего не считает само.
-        let cursor = shell.viewer_cursor();
-        let selection = shell.viewer_selection();
+        let width_shift = shell
+            .viewer()
+            .map(|viewer| viewer.hscroll())
+            .unwrap_or(0);
         let (position, mode, line_count, scroll) = match shell.viewer() {
             Some(viewer) => (
                 (viewer.scroll() + 1).min(viewer.line_count().max(1)),
@@ -818,7 +895,7 @@ impl Render for ViewerWindow {
                     "картинка"
                 } else if viewer.binary() {
                     "hex"
-                } else if markdown.is_some() || (viewer.has_markup() && !viewer.raw()) {
+                } else if markdown_mode {
                     "разметка"
                 } else if viewer.has_markup() {
                     "исходник"
@@ -831,6 +908,10 @@ impl Render for ViewerWindow {
             None => (0, "—", 0, 0),
         };
         let hit = shell.viewer().and_then(|viewer| viewer.hit());
+        // Каретка (`F6`) и выделение — из модели: те же границы, что у `state.viewer`
+        // и у `Ctrl+C`, окно ничего не считает само.
+        let selection = shell.viewer_selection();
+        let cursor = shell.viewer_cursor();
         // ANSI первой версии: кнопка есть только там, где в файле есть цвета.
         let ansi = shell.viewer_ansi_enabled();
         let has_ansi = shell.viewer_has_ansi();
@@ -838,9 +919,12 @@ impl Render for ViewerWindow {
             .shortcut_label(Command::ToggleViewerRaw)
             .unwrap_or_default();
         let track_height = line_height(zoom) * rows_visible as f32;
-        let markdown_mode = markdown.is_some();
+        // Ширина моноширинного знака: по ней окно переводит `x` мыши в колонку. Числа
+        // выделения считает модель — окно только передаёт точку.
+        let char_width = base * zoom.scale() * MONO_ADVANCE;
+        // Режим уже стоит бейджем в шапке — в футере он не повторяется.
         let position_text = if markdown_mode {
-            format!("{line_count} строк · разметка")
+            format!("{line_count} строк")
         } else {
             format!("строка {position} из {line_count}")
         };
@@ -855,31 +939,34 @@ impl Render for ViewerWindow {
             ),
             None => (String::new(), "", "", false),
         };
-        let facts = if let Some((_, info)) = image.as_ref() {
-            format!("{} · {file_size}", info.label())
+        // Порции футера: каждая живёт своей шириной и может обрезаться, не утаскивая за
+        // собой соседние. Порядок один на `F3` и `F4`: место → размер → кодировка → концы
+        // строк → режимы.
+        let fact_parts: Vec<String> = if let Some((_, info)) = image.as_ref() {
+            vec![info.label(), file_size]
         } else if shell.viewer().is_some_and(|viewer| viewer.binary()) {
-            format!("hex · {position_text} · {file_size}")
+            vec!["hex".to_string(), position_text, file_size]
         } else {
-            format!(
-                "{position_text} · {file_size} · {encoding_label} · {eol_label}{}{}",
-                if cut_short {
-                    " · показано начало"
-                } else {
-                    ""
-                },
-                if has_ansi && ansi { " · ANSI" } else { "" },
-            )
+            let mut parts = vec![position_text, file_size, encoding_label.to_string(), eol_label.to_string()];
+            if cut_short {
+                parts.push("показано начало".to_string());
+            }
+            if has_ansi && ansi {
+                parts.push("ANSI".to_string());
+            }
+            parts
         };
         // Подпись клавиши — из эффективной карты, а не строкой: переназначение
         // `Ctrl+Shift+M` обязано дойти до этой подсказки.
         let raw_hint = if has_markup && !raw_key.is_empty() {
-            format!("{raw_key} — исходник · ")
+            format!("{raw_key} исходник · ")
         } else {
             String::new()
         };
-        let hint = format!(
-            "Ctrl+F — поиск · Alt+Z — перенос · {raw_hint}Ctrl+Shift+A — ANSI · F5 — перечитать · F8 — ошибка · Esc — закрыть"
-        );
+        // Футер говорит о трёх главных клавишах, а не о всех: длинный хвост подсказок
+        // вылезал за край и обрезался (`LFCtrl+F…`). Остальные — в меню и в подсказках
+        // кнопок шапки, где у каждой клавиши своё место.
+        let hint = format!("Ctrl+F поиск · Alt+Z перенос · {raw_hint}F5 перечитать");
 
         div()
             .relative()
@@ -892,8 +979,8 @@ impl Render for ViewerWindow {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
             // Колесо листает файл так же, как `wheel down 3` в протоколе: строки считает модель, окно только
-            // пересылает. С `Ctrl` колесо делает то же, что `Ctrl+±`: кегль текста, а не прокрутка. В рендере
-            // Markdown листает сам `TextView`, модель не двигаем.
+            // пересылает. С `Ctrl` колесо делает то же, что `Ctrl+±`: кегль текста, а не прокрутка.
+            // Разметка листается так же, как текст: строки у обоих режимов одни и те же.
             .on_scroll(
                 cx.listener(|this, event: &gpui_kit::ScrollEvent, _window, cx| {
                     if let Some(delta) = wheel_zoom(event) {
@@ -904,14 +991,6 @@ impl Render for ViewerWindow {
                     if rows == 0 {
                         return;
                     }
-                    let rows_are_ours = {
-                        let root = this.root.read(cx);
-                        let shell = root.shell();
-                        !shell.viewer_has_markup() || shell.viewer_raw_enabled()
-                    };
-                    if !rows_are_ours {
-                        return;
-                    }
                     this.root.update(cx, |root, cx| {
                         root.scroll_viewer(rows);
                         cx.notify();
@@ -919,67 +998,101 @@ impl Render for ViewerWindow {
                     cx.notify();
                 }),
             )
-            // Шапка: название, режим и штатные кнопки `gpui-kit` размера `CONTROL_SIZE`.
+            // Шапка: слева название и режим, справа действия штатными кнопками темы.
+            // Порядок один на `F3` и `F4`: переключатели → действия → закрытие.
             .child(
                 chrome_bar(palette)
                     .child(chrome_title(palette, title, false))
                     .child(chrome_muted(palette, mode))
-                    .children((image.is_none()).then(|| {
-                        theme_button("viewer-search", "найти")
-                            .ghost()
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.search = Some(String::new());
-                                cx.notify();
-                            }))
-                    }))
-                    .children(has_markup.then(|| {
-                        theme_button(
-                            "viewer-raw",
-                            tn_core::menu::bottom_title(Command::ToggleViewerRaw),
-                        )
-                        .ghost()
-                        .selected(raw)
-                        .on_click(cx.listener(|this, _, _window, cx| {
-                            this.root.update(cx, |root, cx| {
-                                root.viewer_toggle_raw();
-                                cx.notify();
-                            });
-                            cx.notify();
-                        }))
-                    }))
                     .child(
-                        theme_button("viewer-wrap", "перенос")
-                            .ghost()
-                            .selected(wrap)
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.wrap_toggle(cx);
-                            })),
-                    )
-                    .children(has_ansi.then(|| {
-                        theme_button("viewer-ansi", if ansi { "ANSI" } else { "без ANSI" })
-                            .ghost()
-                            .selected(ansi)
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.root.update(cx, |root, cx| {
-                                    root.viewer_toggle_ansi();
+                        chrome_actions()
+                            .children((image.is_none()).then(|| {
+                                chrome_action(
+                                    "viewer-search",
+                                    IconName::Search,
+                                    tn_core::menu::tooltip(
+                                        "Найти",
+                                        shell.shortcut_label(Command::FindText).as_deref(),
+                                    ),
+                                )
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.search = Some(String::new());
                                     cx.notify();
-                                });
-                                cx.notify();
+                                }))
                             }))
-                    }))
-                    .child(
-                        theme_button("viewer-close", "Esc")
-                            .ghost()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let closed = this.root.update(cx, |root, cx| {
-                                    root.send_key("escape");
+                            .children(has_markup.then(|| {
+                                theme_button(
+                                    "viewer-raw",
+                                    tn_core::menu::bottom_title(Command::ToggleViewerRaw),
+                                )
+                                .outline()
+                                .selected(raw)
+                                .tooltip(tn_core::menu::tooltip(
+                                    "Исходник",
+                                    shell
+                                        .shortcut_label(Command::ToggleViewerRaw)
+                                        .as_deref(),
+                                ))
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.root.update(cx, |root, cx| {
+                                        root.viewer_toggle_raw();
+                                        cx.notify();
+                                    });
                                     cx.notify();
-                                    root.shell().viewer().is_none()
-                                });
-                                if closed {
-                                    window.remove_window();
-                                }
-                            })),
+                                }))
+                            }))
+                            .child(
+                                theme_button("viewer-wrap", "перенос")
+                                    .outline()
+                                    .selected(wrap)
+                                    .tooltip(tn_core::menu::tooltip(
+                                        "Перенос строк",
+                                        shell.shortcut_label(Command::ToggleWrap).as_deref(),
+                                    ))
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.wrap_toggle(cx);
+                                    })),
+                            )
+                            .children(has_ansi.then(|| {
+                                theme_button("viewer-ansi", "ANSI")
+                                    .outline()
+                                    .selected(ansi)
+                                    .tooltip(tn_core::menu::tooltip(
+                                        if ansi {
+                                            "Цвета файла включены"
+                                        } else {
+                                            "Цвета файла выключены"
+                                        },
+                                        None,
+                                    ))
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.root.update(cx, |root, cx| {
+                                            root.viewer_toggle_ansi();
+                                            cx.notify();
+                                        });
+                                        cx.notify();
+                                    }))
+                            }))
+                            .child(
+                                chrome_action(
+                                    "viewer-close",
+                                    IconName::Close,
+                                    tn_core::menu::tooltip(
+                                        "Закрыть",
+                                        Some(tn_core::menu::CLOSE_KEY),
+                                    ),
+                                )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let closed = this.root.update(cx, |root, cx| {
+                                            root.send_key("escape");
+                                            cx.notify();
+                                            root.shell().viewer().is_none()
+                                        });
+                                        if closed {
+                                            window.remove_window();
+                                        }
+                                    })),
+                            ),
                     ),
             )
             // Меню под заголовком: названия разделов; пункты открытого раздела —
@@ -999,32 +1112,12 @@ impl Render for ViewerWindow {
                         })),
                 )
             }))
-            // Рендер Markdown — один прокручиваемый документ без колонки номеров.
-            // Исходник и обычный текст — окно строк модели с номерами и полосой.
+            // Тело окна: строки модели с номером, полосой прокрутки, мышью и выделением.
+            // Разметка, исходник и обычный текст идут одним путём — поэтому кегль один,
+            // а двойной клик в разметке выделяет слово так же, как в тексте.
             // У картинки текстового тела нет: она занимает окно целиком.
             .children(image.is_none().then(|| {
-                if let Some((path, source)) = markdown {
-                    div()
-                        .id(SharedString::from(format!(
-                            "viewer-markdown-{}",
-                            path.display()
-                        )))
-                        .flex_1()
-                        .min_h(px(0.))
-                        .w_full()
-                        .overflow_y_scrollbar()
-                        .px_6()
-                        .py_4()
-                        .child(
-                            TextView::markdown(
-                                SharedString::from(format!("viewer-document-{}", path.display())),
-                                source,
-                            )
-                            .text_size(text_size)
-                            .text_color(palette.text),
-                        )
-                        .into_any_element()
-                } else {
+                {
                     let mut text_column = div()
                         .flex()
                         .flex_col()
@@ -1034,75 +1127,120 @@ impl Render for ViewerWindow {
                         .font_family(mono)
                         .text_size(text_size)
                         .line_height(row_height);
-                    text_column =
-                        text_column.children(rows.iter().enumerate().map(move |(index, row)| {
-                            let matched =
-                                hit.is_some_and(|line| row.number.trim() == line.to_string());
-                            let color = class_color(palette, row.class).unwrap_or(palette.text);
-                            let mut line = div().flex().flex_row().w_full().px_2();
-                            if wrap {
-                                // Перенос: высота строки свободная, иначе вторая
-                                // половина логической строки обрезалась бы.
-                                line = line.items_start().py_1();
-                            } else {
-                                line = line.h(row_height).items_center();
-                            }
-                            if matched {
-                                line = line.bg(fade(palette.accent, 0.7));
-                            }
-                            // Сдвиг по горизонтали: окно показывает строку с
-                            // `width_shift`-го знака, когда перенос выключен.
-                            let visible_text = shifted(&row.text, width_shift, wrap);
-                            // Номер строки в файле: выделение и каретка живут в
-                            // координатах файла, а не окна.
-                            let row_abs = scroll + index;
-                            let visible_len = visible_text.chars().count();
-                            let caret = cursor.and_then(|(row, col)| {
-                                (row == row_abs && col >= width_shift)
-                                    .then_some((col - width_shift).min(visible_len))
-                            });
-                            let selected = selection.and_then(|selection| {
-                                if row_abs < selection.start.0 || row_abs > selection.end.0 {
-                                    return None;
-                                }
-                                let start = if row_abs == selection.start.0 {
-                                    selection.start.1
-                                } else {
-                                    0
-                                };
-                                let end = if row_abs == selection.end.0 {
-                                    selection.end.1
-                                } else {
-                                    row.text.chars().count()
-                                };
-                                let start = start.saturating_sub(width_shift).min(visible_len);
-                                let end = end.saturating_sub(width_shift).min(visible_len);
-                                (start < end).then_some((start, end))
-                            });
-                            let body = div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .overflow_hidden()
-                                .when(wrap, |this| this.whitespace_normal())
-                                .when(!wrap, |this| this.whitespace_nowrap())
-                                .text_color(color)
-                                // Цвета файла: модель отдаёт строку как есть, а куски
-                                // и оттенки раскладывает окно. Без этого
-                                // `Ctrl+Shift+A` показывал бы сырые `\x1b[31m`.
-                                .child(if caret.is_some() || selected.is_some() {
-                                    text_line(palette, &visible_text, caret, selected)
-                                } else {
-                                    ansi_line(palette, &visible_text, wrap)
-                                });
-                            line.child(
-                                div()
-                                    .w(px(GUTTER_WIDTH))
-                                    .flex_shrink_0()
-                                    .text_color(palette.text_muted)
-                                    .child(row.number.clone()),
+                    // Строки собираем сразу: `cx.listener` ниже берёт `cx` на время вызова,
+                    // и ленивый итератор утащил бы ссылку в замыкание, а футер снова берёт `cx`.
+                    text_column = text_column.children(rows.iter().enumerate().map(|(index, row)| {
+                        let matched = hit.is_some_and(|line| row.number.trim() == line.to_string());
+                        let color = class_color(palette, row.class).unwrap_or(palette.text);
+                        // Номер строки в файле: каретка и выделение живут в координатах
+                        // файла, а не окна.
+                        let row_abs = scroll + index;
+                        let mut line = div().flex().flex_row().w_full().px_2();
+                        if wrap {
+                            // Перенос: высота строки свободная, иначе вторая
+                            // половина логической строки обрезалась бы.
+                            line = line.items_start().py_1();
+                        } else {
+                            line = line.h(row_height).items_center();
+                        }
+                        if matched {
+                            line = line.bg(fade(palette.accent, 0.7));
+                        }
+                        // Клик ставит каретку (1), берёт слово (2) или строку (3): число
+                        // кликов приходит из события окна, а разряд выбирает модель.
+                        // Протяжка с нажатой левой тянет выделение от якоря до точки.
+                        line = line
+                            .on_mouse_down(
+                                gpui_kit::MouseButton::Left,
+                                cx.listener(
+                                    move |this,
+                                          event: &gpui_kit::MouseDownEvent,
+                                          _window,
+                                          cx| {
+                                        this.click_text(
+                                            row_abs,
+                                            f32::from(event.position.x),
+                                            width_shift,
+                                            char_width,
+                                            event.click_count,
+                                            cx,
+                                        );
+                                    },
+                                ),
                             )
-                            .child(body)
-                        }));
+                            .on_mouse_move(cx.listener(
+                                move |this,
+                                      event: &gpui_kit::MouseMoveEvent,
+                                      _window,
+                                      cx| {
+                                    if event.pressed_button == Some(gpui_kit::MouseButton::Left) {
+                                        this.drag_text(
+                                            row_abs,
+                                            f32::from(event.position.x),
+                                            width_shift,
+                                            char_width,
+                                            cx,
+                                        );
+                                    }
+                                },
+                            ));
+                        // Сдвиг по горизонтали: окно показывает строку с
+                        // `width_shift`-го знака, когда перенос выключен.
+                        let visible_text = shifted(&row.text, width_shift, wrap);
+                        let visible_len = visible_text.chars().count();
+                        let caret = cursor.and_then(|(row, col)| {
+                            (row == row_abs && col >= width_shift)
+                                .then_some((col - width_shift).min(visible_len))
+                        });
+                        let selected = selection.and_then(|selection| {
+                            if row_abs < selection.start.0 || row_abs > selection.end.0 {
+                                return None;
+                            }
+                            let start = if row_abs == selection.start.0 {
+                                selection.start.1
+                            } else {
+                                0
+                            };
+                            let end = if row_abs == selection.end.0 {
+                                selection.end.1
+                            } else {
+                                row.text.chars().count()
+                            };
+                            let start = start.saturating_sub(width_shift).min(visible_len);
+                            let end = end.saturating_sub(width_shift).min(visible_len);
+                            (start < end).then_some((start, end))
+                        });
+                        let body = div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .when(wrap, |this| this.whitespace_normal())
+                            .when(!wrap, |this| this.whitespace_nowrap())
+                            .text_color(color)
+                            // Цвета файла: модель отдаёт строку как есть, а куски
+                            // и оттенки раскладывает окно. Без этого
+                            // `Ctrl+Shift+A` показывал бы сырые `\x1b[31m`.
+                            // Каретка и выделение перебивают цвета файла: их видно всегда.
+                            .child(if caret.is_some() || selected.is_some() {
+                                text_line(palette, &visible_text, caret, selected)
+                            } else {
+                                ansi_line(palette, &visible_text, wrap)
+                            });
+                        // В разметке номеров нет (как в Lister), но колонка остаётся: её
+                        // ширину вычитает `column_at`, и клик иначе попадал бы на слово левее.
+                        line.child(
+                            div()
+                                .w(px(GUTTER_WIDTH))
+                                .flex_shrink_0()
+                                .text_color(palette.text_muted)
+                                .child(if markdown_mode {
+                                    String::new()
+                                } else {
+                                    row.number.clone()
+                                }),
+                        )
+                        .child(body)
+                    }).collect::<Vec<_>>());
                     div()
                         .flex()
                         .flex_row()
@@ -1155,12 +1293,18 @@ impl Render for ViewerWindow {
                     .unwrap_or((0, None));
                 search_bar(palette, radius_control, query, matches, current)
             }))
-            // Нижняя строка: сведения о файле слева, клавиши и кегль справа.
-            .child(status_bar(palette).child(facts).child(format!(
-                "{} · {} %",
-                hint,
-                zoom.percent()
-            )))
+            // Нижняя строка: сведения о файле слева (по порциям через `gap_3`), клавиши
+            // и кегль справа. Обрезка у левой группы — поэтому `LFCtrl+F…` больше не
+            // случается: подсказки стоят своей группой и не сжимаются.
+            .child(
+                status_bar(palette)
+                    .child(status_facts().children(fact_parts.into_iter().map(status_fact)))
+                    .child(
+                        status_hints()
+                            .child(hint)
+                            .child(format!("{} %", zoom.percent())),
+                    ),
+            )
             // Раскрывашка меню и модальный диалог — поверх файла и футера.
             .children(menu_open)
             .children(dialog_open)
@@ -1220,6 +1364,44 @@ macro_rules! menu_host {
 }
 
 impl ViewerWindow {
+    /// Клик в тексте просмотра: колонку считаем по ширине моноширинного знака, сдвиг окна
+    /// прибавляется последним. Число кликов решает модель: `1` — каретка, `2` — слово,
+    /// `3` — строка. Строка — та, что нарисована (`scroll + index`), а не номер в кадре.
+    fn click_text(
+        &mut self,
+        row: usize,
+        x: f32,
+        h_offset: usize,
+        char_width: f32,
+        clicks: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let column = column_at(x, h_offset, char_width);
+        self.root.update(cx, |root, cx| {
+            root.viewer_pointer_click(row, column, clicks);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    /// Протяжка мышью в просмотре: якорь стоит на месте нажатия, каретка идёт за курсором,
+    /// разряд (знак, слово, строка) — от последнего клика.
+    fn drag_text(
+        &mut self,
+        row: usize,
+        x: f32,
+        h_offset: usize,
+        char_width: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let column = column_at(x, h_offset, char_width);
+        self.root.update(cx, |root, cx| {
+            root.viewer_pointer_drag(row, column);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
     /// «Поиск…» (`Ctrl+F`) в меню просмотра открывает полосу поиска в самом окне, как и клавиша.
     fn intercept_menu_item(&mut self, item: usize, cx: &mut Context<Self>) -> bool {
         let kind = tn_core::winmenu::WindowKind::Viewer;
@@ -1228,10 +1410,7 @@ impl ViewerWindow {
             let section = root.shell().window_menu_section(kind);
             matches!(
                 tn_core::winmenu::menus(kind)[section].entries.get(item),
-                Some(tn_core::winmenu::WindowEntry::Key {
-                    chord: "ctrl-f",
-                    ..
-                })
+                Some(tn_core::winmenu::WindowEntry::Key { chord: "ctrl-f", .. })
             )
         };
         if !is_search {
@@ -1344,23 +1523,25 @@ impl EditorWindow {
 
     /// Клик в тексте: колонку считаем по ширине моноширинного знака, модель
     /// подрезает её по длине строки. Строка и сдвиг — те, что нарисованы.
+    /// Число кликов (`click_count`) решает модель: `1` — каретка, `2` — слово, `3` — строка.
     fn click_text(
         &mut self,
         row: usize,
         x: f32,
         h_offset: usize,
         char_width: f32,
+        clicks: usize,
         cx: &mut Context<Self>,
     ) {
-        let column = ((x - GUTTER_WIDTH - 8.0).max(0.0) / char_width).floor() as usize + h_offset;
+        let column = column_at(x, h_offset, char_width);
         self.root.update(cx, |root, cx| {
-            root.editor_pointer_down(row, column);
+            root.editor_pointer_click(row, column, clicks);
             cx.notify();
         });
         cx.notify();
     }
 
-    /// Протяжка мышью: та же точка текста, но якорь уже стоит — выделение тянется.
+    /// Протяжка мышью: точка считается так же, но якорь уже стоит — выделение тянется.
     fn drag_text(
         &mut self,
         row: usize,
@@ -1369,7 +1550,7 @@ impl EditorWindow {
         char_width: f32,
         cx: &mut Context<Self>,
     ) {
-        let column = ((x - GUTTER_WIDTH - 8.0).max(0.0) / char_width).floor() as usize + h_offset;
+        let column = column_at(x, h_offset, char_width);
         self.root.update(cx, |root, cx| {
             root.editor_pointer_drag(row, column);
             cx.notify();
@@ -1560,55 +1741,122 @@ impl Render for EditorWindow {
                     cx.notify();
                 }),
             )
+            // Шапка: слева название и метка «изменён», справа действия — тот же порядок,
+            // что у просмотра: переключатели → действия → закрытие. Кодировка и концы строк
+            // переехали из футера сюда иконками: там они были кнопками в `BUTTON_WIDTH` и
+            // выдавливали подсказки, а сведения о файле остаются в футере текстом.
             .child(
                 chrome_bar(palette)
                     .child(chrome_title(palette, title, dirty))
-                    .child({
-                        let button =
-                            theme_button("editor-readonly", if read_only { "RO" } else { "RW" })
-                                .ghost()
-                                .selected(read_only);
-                        let button = if read_only { button.danger() } else { button };
-                        button.on_click(cx.listener(|this, _, _window, cx| {
-                            this.root.update(cx, |root, cx| {
-                                root.editor_toggle_read_only();
-                                cx.notify();
-                            });
-                            cx.notify();
-                        }))
-                    })
                     .child(
-                        theme_button("editor-wrap", "перенос")
-                            .ghost()
-                            .selected(wrap)
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.wrap_toggle(cx);
-                            })),
-                    )
-                    .child(
-                        theme_button("editor-save", "F2")
-                            .ghost()
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.root.update(cx, |root, cx| {
-                                    root.send_key("f2");
+                        chrome_actions()
+                            .child({
+                                let button = theme_button(
+                                    "editor-readonly",
+                                    if read_only { "RO" } else { "RW" },
+                                )
+                                .outline()
+                                .selected(read_only)
+                                // Название и клавиша — из модели: у `RO`/`RW` есть команда
+                                // `ToggleReadOnly` и своя привязка (`Ctrl+R`), литерал разошёлся бы.
+                                .tooltip(tn_core::menu::tooltip(
+                                    tn_core::menu::title(Command::ToggleReadOnly),
+                                    shell.shortcut_label(Command::ToggleReadOnly).as_deref(),
+                                ));
+                                let button = if read_only { button.danger() } else { button };
+                                button.on_click(cx.listener(|this, _, _window, cx| {
+                                    this.root.update(cx, |root, cx| {
+                                        root.editor_toggle_read_only();
+                                        cx.notify();
+                                    });
                                     cx.notify();
-                                });
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        theme_button("editor-close", "Esc")
-                            .ghost()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let closed = this.root.update(cx, |root, cx| {
-                                    root.send_key("escape");
+                                }))
+                            })
+                            .child(
+                                theme_button("editor-wrap", "перенос")
+                                    .outline()
+                                    .selected(wrap)
+                                    .tooltip(tn_core::menu::tooltip(
+                                        "Перенос строк",
+                                        shell.shortcut_label(Command::ToggleWrap).as_deref(),
+                                    ))
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.wrap_toggle(cx);
+                                    })),
+                            )
+                            .child(
+                                chrome_action(
+                                    "editor-encoding",
+                                    IconName::FileText,
+                                    // У переключения кодировки нет команды в карте клавиш
+                                    // (это дверь `Ctrl+E` и протокол), поэтому клавиша — в подсказке.
+                                    format!("Кодировка · {encoding} · Ctrl+E"),
+                                )
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.root.update(cx, |root, cx| {
+                                        root.editor_cycle_encoding();
+                                        cx.notify();
+                                    });
                                     cx.notify();
-                                    root.shell().editor().is_none()
-                                });
-                                if closed {
-                                    window.remove_window();
-                                }
-                            })),
+                                })),
+                            )
+                            .child(
+                                chrome_action(
+                                    "editor-eol",
+                                    IconName::Replace,
+                                    tn_core::menu::tooltip(
+                                        &format!("Концы строк · {line_ending}"),
+                                        shell
+                                            .shortcut_label(Command::ToggleLineEnding)
+                                            .as_deref(),
+                                    ),
+                                )
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.root.update(cx, |root, cx| {
+                                        root.editor_toggle_line_ending();
+                                        cx.notify();
+                                    });
+                                    cx.notify();
+                                })),
+                            )
+                            // Иконки «сохранить» в наборе темы нет, а слово «F2» — то же
+                            // действие той же клавишей, что и раньше: кнопка осталась, но
+                            // теперь в рамке, как остальные действия шапки.
+                            .child(
+                                theme_button("editor-save", "F2")
+                                    .outline()
+                                    .tooltip(tn_core::menu::tooltip(
+                                        "Записать файл",
+                                        Some(tn_core::menu::SAVE_KEY),
+                                    ))
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.root.update(cx, |root, cx| {
+                                            root.send_key("f2");
+                                            cx.notify();
+                                        });
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                chrome_action(
+                                    "editor-close",
+                                    IconName::Close,
+                                    tn_core::menu::tooltip(
+                                        "Закрыть",
+                                        Some(tn_core::menu::CLOSE_KEY),
+                                    ),
+                                )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let closed = this.root.update(cx, |root, cx| {
+                                            root.send_key("escape");
+                                            cx.notify();
+                                            root.shell().editor().is_none()
+                                        });
+                                        if closed {
+                                            window.remove_window();
+                                        }
+                                    })),
+                            ),
                     ),
             )
             // Меню под заголовком: разделы и пункты открытого раздела.
@@ -1707,13 +1955,14 @@ impl Render for EditorWindow {
                                                     f32::from(event.position.x),
                                                     h_offset,
                                                     char_width,
+                                                    event.click_count,
                                                     cx,
                                                 );
                                             },
                                         ),
                                     )
-                                    // Протяжка с нажатой левой: выделение от якоря до
-                                    // точки под мышью. Без кнопки движение мыши ничего не делает.
+                                    // Протяжка с нажатой левой: выделение от якоря до точки
+                                    // под мышью. Без кнопки движение мыши ничего не делает.
                                     .on_mouse_move(cx.listener(
                                         move |this,
                                               event: &gpui_kit::MouseMoveEvent,
@@ -1732,8 +1981,10 @@ impl Render for EditorWindow {
                                             }
                                         },
                                     ));
+                                // Строка каретки — тот же акцент, но еле заметный: спутать её
+                                // с выделением нельзя, а каретку видно и на пустой строке.
                                 if number == cursor_row {
-                                    line = line.bg(fade(palette.accent, 0.55));
+                                    line = line.bg(fade(palette.accent, 0.12));
                                 }
                                 line.child(
                                     div()
@@ -1750,21 +2001,40 @@ impl Render for EditorWindow {
                                         .when(!wrap, |this| this.whitespace_nowrap())
                                         .text_color(color)
                                         .child(text_line(
-                                    palette,
-                                    &text,
-                                    caret,
-                                    selection.and_then(|((start_row, start_col), (end_row, end_col))| {
-                                        (number >= start_row && number <= end_row).then(|| {
-                                            let start = if number == start_row { start_col } else { 0 };
-                                            let end = if number == end_row {
-                                                end_col
-                                            } else {
-                                                text.chars().count()
-                                            };
-                                            (start, end)
-                                        })
-                                    }),
-                                )),
+                                            palette,
+                                            &text,
+                                            caret,
+                                            // Границы — в координатах показанной строки: `text`
+                                            // уже срезан на `h_offset`, поэтому и колонки
+                                            // выделения сдвигаются на него же. Без этого при
+                                            // `Alt+→` подсветка уезжала влево от букв.
+                                            selection.and_then(
+                                                |((start_row, start_col), (end_row, end_col))| {
+                                                    (number >= start_row && number <= end_row)
+                                                        .then(|| {
+                                                            let len = text.chars().count();
+                                                            let start = if number == start_row {
+                                                                start_col
+                                                            } else {
+                                                                0
+                                                            };
+                                                            let end = if number == end_row {
+                                                                end_col
+                                                            } else {
+                                                                len
+                                                            };
+                                                            let start = start
+                                                                .saturating_sub(h_offset)
+                                                                .min(len);
+                                                            let end = end
+                                                                .saturating_sub(h_offset)
+                                                                .min(len);
+                                                            (start, end)
+                                                        })
+                                                        .filter(|(start, end)| start < end)
+                                                },
+                                            ),
+                                        )),
                                 )
                             }).collect::<Vec<_>>()),
                     )
@@ -1777,61 +2047,42 @@ impl Render for EditorWindow {
                     ))
                     .children(colors),
             )
-            // Футер — единственное место сведений о файле, как у просмотра: позиция, размер, кодировка, концы
-            // строк, итог проверки. Кодировка и концы строк кликабельны — те же действия, что были кнопками в
-            // шапке, только там теперь место под действия.
+            // Футер — единственное место сведений о файле, как у просмотра: позиция, строки,
+            // размер, кодировка, концы строк, итог проверки. Порции те же и в том же порядке,
+            // что у `F3`; обрезка — у левой группы, поэтому подсказки справа целы.
             .child(
                 status_bar(palette)
-                    .child(format!(
-                        "стр {} кол {} · {total} строк · {}{}",
-                        cursor_row + 1,
-                        cursor_col + 1,
-                        tn_core::units::size_text(editor_size),
-                        if read_only { " · только чтение" } else { "" }
-                    ))
                     .child(
-                        theme_button("editor-encoding", encoding)
-                            .ghost()
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.root.update(cx, |root, cx| {
-                                    root.editor_cycle_encoding();
-                                    cx.notify();
-                                });
-                                cx.notify();
+                        status_facts()
+                            .child(status_fact(format!("стр {} кол {}", cursor_row + 1, cursor_col + 1)))
+                            .child(status_fact(format!("{total} строк")))
+                            .child(status_fact(tn_core::units::size_text(editor_size)))
+                            .child(status_fact(encoding))
+                            .child(status_fact(line_ending))
+                            .child(status_fact(if read_only { "только чтение" } else { "запись" }))
+                            .child(status_fact(if dirty { "изменён" } else { "сохранён" }))
+                            .children(check.map(|label| {
+                                div()
+                                    .flex_none()
+                                    .whitespace_nowrap()
+                                    .text_color(if error_line.is_some() {
+                                        palette.mark
+                                    } else {
+                                        palette.text_muted
+                                    })
+                                    .child(label)
                             })),
                     )
                     .child(
-                        theme_button("editor-eol", line_ending)
-                            .ghost()
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.root.update(cx, |root, cx| {
-                                    root.editor_toggle_line_ending();
-                                    cx.notify();
-                                });
-                                cx.notify();
-                            })),
-                    )
-                    .children(check.map(|label| {
-                        div()
-                            .text_color(if error_line.is_some() {
-                                palette.mark
+                        status_hints()
+                            .child("F2 записать · F5 перечитать")
+                            .child(if error_line.is_some() {
+                                "F8 к ошибке"
                             } else {
-                                palette.text_muted
+                                "Ctrl+колесо кегль"
                             })
-                            .child(label)
-                    }))
-                    .child(format!(
-                        // Кегль и колесо — общие для F3 и F4; подпись говорит о
-                        // правке: запись, перечитывание, переход к ошибке.
-                        "{} · F2 — записать · F5 — перечитать · {} · {} % · Esc — закрыть",
-                        if dirty { "изменён" } else { "сохранён" },
-                        if error_line.is_some() {
-                            "F8 — к ошибке · Shift+F8 — назад"
-                        } else {
-                            "Ctrl+колесо — кегль"
-                        },
-                        zoom.percent()
-                    )),
+                            .child(format!("{} %", zoom.percent())),
+                    ),
             )
             // Раскрывашка меню и модальный диалог — поверх текста и футера.
             .children(menu_open)

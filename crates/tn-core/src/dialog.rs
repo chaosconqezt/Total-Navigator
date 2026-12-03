@@ -42,6 +42,8 @@ pub enum ConfirmAction {
     EditorOverwrite,
     /// `F5` при несохранённой правке: «Перечитать с диска и потерять правку?».
     EditorReload,
+    /// Запись файла, у которого концы строк разные: привести к LF или писать как было (`F4-17`).
+    EditorMixedEol,
     /// На целевом томе свободно меньше байт, чем объём копируемых элементов: «Продолжить?».
     LowSpace,
 }
@@ -87,6 +89,8 @@ pub enum DialogKind {
     GotoLine,
     /// «Сохранить как…» в просмотре (`Файл → Сохранить как…`): одно поле — путь нового файла.
     SaveViewAs,
+    /// «Сохранить как…» в правке: буфер пишется в новый путь, окно продолжает смотреть на него.
+    SaveEditorAs,
     /// Замена в правке (`Ctrl+Shift+F`): форма из двух полей. `Enter` — заменить
     /// все вхождения одной записью отмены, как в HEX-палитре.
     ReplaceText,
@@ -123,6 +127,11 @@ pub enum Choice {
     Discard,
     /// «Перечитать»: взять версию с диска, потеряв правку в буфере.
     Reload,
+    /// «Привести к LF»: у файла со смешанными концами строк (CRLF+LF) человек выбрал
+    /// один стиль, и запись сводит файл к нему (`F4-17`).
+    ConvertLf,
+    /// «Оставить как было»: писать прежним стилем файла, а не переписывать всё в LF.
+    KeepAsIs,
 }
 
 impl Choice {
@@ -142,6 +151,8 @@ impl Choice {
             Choice::Save => "save",
             Choice::Discard => "discard",
             Choice::Reload => "reload",
+            Choice::ConvertLf => "convert-lf",
+            Choice::KeepAsIs => "keep-as-is",
         }
     }
 
@@ -161,6 +172,8 @@ impl Choice {
             Choice::Save,
             Choice::Discard,
             Choice::Reload,
+            Choice::ConvertLf,
+            Choice::KeepAsIs,
         ]
         .into_iter()
         .find(|choice| choice.id() == id)
@@ -182,6 +195,8 @@ impl Choice {
             Choice::Save => "Сохранить",
             Choice::Discard => "Не сохранять",
             Choice::Reload => "Перечитать",
+            Choice::ConvertLf => "Привести к LF",
+            Choice::KeepAsIs => "Оставить как было",
         }
     }
 
@@ -470,7 +485,7 @@ impl Dialog {
                 // Номер строки: как у «Путь» и поиска — открылся с готовым значением,
                 // значит его видно выделенным, а не спрятанным за кареткой.
                 | DialogKind::GotoLine => dialog.select_all(),
-                DialogKind::SaveViewAs => {
+                DialogKind::SaveViewAs | DialogKind::SaveEditorAs => {
                     let start = dialog
                         .text
                         .rfind(['/', '\\'])
@@ -575,6 +590,7 @@ impl Dialog {
             ConfirmAction::EditorOverwrite => ("Файл изменён снаружи", String::new()),
             ConfirmAction::EditorReload => ("Перечитать с диска?", String::new()),
             ConfirmAction::LowSpace => ("Мало места на диске", String::new()),
+            ConfirmAction::EditorMixedEol => ("Концы строк разные", String::new()),
         };
         Self::build(
             DialogKind::Confirm(action),
@@ -616,6 +632,35 @@ impl Dialog {
             vec![Choice::Ok, Choice::Cancel],
             Some(initial),
         )
+    }
+
+    /// «Сохранить как…» в правке (`F4`): буфер пишется в новый путь, существующий не затирается.
+    pub fn save_editor_as(path: &std::path::Path) -> Self {
+        let initial = path.to_string_lossy().into_owned();
+        Self::build(
+            DialogKind::SaveEditorAs,
+            "Сохранить как",
+            "Путь нового файла (существующий файл не затирается):".to_string(),
+            initial.clone(),
+            vec![Choice::Ok, Choice::Cancel],
+            Some(initial),
+        )
+    }
+
+    /// Запись файла, у которого концы строк разные: молча привести всё к одному стилю нельзя —
+    /// человек должен знать, что файл перепишется (`F4-17`).
+    pub fn editor_mixed_eol(name: &str) -> Self {
+        let mut dialog = Self::build(
+            DialogKind::Confirm(ConfirmAction::EditorMixedEol),
+            "Концы строк разные",
+            format!("В файле и CRLF, и LF: {name}. Как писать?"),
+            String::new(),
+            vec![Choice::ConvertLf, Choice::KeepAsIs, Choice::Cancel],
+            Some(name.to_string()),
+        );
+        // По умолчанию — «Отмена»: `Enter` не должен переписывать файл молча.
+        dialog.selected = 2;
+        dialog
     }
 
     /// «Сохранить изменения?» — закрытие правки с несохранённым текстом.
@@ -1088,6 +1133,21 @@ impl Dialog {
         self.selection.is_some()
     }
 
+    /// `Shift+F6` при открытом переименовании: выделение прыгает «основа ↔ всё имя», как в TC.
+    /// Диалог остаётся тем же, текст не меняется — второй заход клавиши не открывает окно заново.
+    /// `false` — диалог такого прыжка не знает (создание каталога, маска, путь).
+    pub fn toggle_rename_selection(&mut self) -> bool {
+        if !matches!(self.kind, DialogKind::Name(NameAction::Rename)) || self.text.is_empty() {
+            return false;
+        }
+        if self.selection == Some((0, self.text.len())) {
+            self.select_base();
+        } else {
+            self.select_all();
+        }
+        true
+    }
+
     /// Границы выделения — для отрисовки поля.
     pub fn selection(&self) -> Option<(usize, usize)> {
         self.selection
@@ -1126,6 +1186,7 @@ impl Dialog {
                 | DialogKind::FindText
                 | DialogKind::GotoLine
                 | DialogKind::SaveViewAs
+                | DialogKind::SaveEditorAs
                 | DialogKind::ReplaceText
         )
     }
@@ -1377,6 +1438,24 @@ mod tests {
         let permanent = Dialog::confirm(ConfirmAction::PermanentDelete, &one).prompt;
         assert!(permanent.contains("Удалить безвозвратно"), "{permanent}");
         assert!(permanent.contains("one.txt"), "{permanent}");
+    }
+
+    /// `FM-52`: повторный `Shift+F6` при открытом переименовании переключает выделение
+    /// «основа ↔ всё имя». Текст и диалог при этом не меняются.
+    #[test]
+    fn the_second_shift_f6_switches_the_rename_selection() {
+        let mut dialog = Dialog::name(NameAction::Rename, "banana.txt");
+        assert_eq!(dialog.selection(), Some((0, 6)), "открылся с выделенной основой");
+        assert!(dialog.toggle_rename_selection());
+        assert_eq!(dialog.selection(), Some((0, 10)), "повтор — всё имя вместе с `.txt`");
+        assert_eq!(dialog.text, "banana.txt", "текст не тронут");
+        assert!(dialog.toggle_rename_selection());
+        assert_eq!(dialog.selection(), Some((0, 6)), "и обратно к основе");
+
+        // Не переименование — прыжка нет: у «Нового каталога» поле остаётся пустым.
+        let mut dir = Dialog::name(NameAction::CreateDir, "");
+        assert!(!dir.toggle_rename_selection());
+        assert!(!dir.has_selection());
     }
 
     #[test]

@@ -472,7 +472,9 @@ fn dialogs_controls_and_buttons_come_strictly_from_gpui_kit_and_theme() {
             "dialog.rs" => 3,   // фокус поля формы, строка Pick/Outline, фокус поля даты
             "dropdown.rs" => 2, // раздел полосы меню и строка выпадающего списка
             "gui.rs" => 1,      // только список файлов панели (нижняя полоса F1..F10 — штатный Button)
-            "windows.rs" => 2,  // холст строк редактора и строка палитры HEX-цветов
+            // Холсты текста: строки редактора, строки просмотра (выделение мышью 1x/2x/3x
+            // в `F3`, заход 59) и строка палитры HEX-цветов.
+            "windows.rs" => 3,
             _ => 0,
         };
         if mouse_downs > allowed_mouse_downs {
@@ -737,5 +739,119 @@ fn quick_view_is_drawn_inside_the_inactive_pane_and_not_as_a_third_column() {
     assert!(
         source.contains("if quick_here"),
         "содержимое панели подменяется быстрым просмотром по одному признаку"
+    );
+}
+
+/// `FM-42`: иконочная кнопка — квадрат 32 px на всё приложение, и у каждой кнопки тулбара и
+/// закрытия диалога есть подсказка «название (клавиша)» **из модели**, а не из литерала в окне.
+///
+/// Почему тест читает исходник, а не проверяет отрисовку: размер и текст подсказки — это
+/// договор между `dialog.rs` (одна константа), `gui.rs`/`windows.rs` (одна дверь `menu::tooltip`)
+/// и картой клавиш; расходится он ровно на строке, а не в пикселях. Сам текст подсказки с
+/// переназначением клавиши проверяет `tn-core` (`menu::tests::a_tooltip_is_the_title_and_the_key…`),
+/// потому что подсказка обязана быть проверяемой без окна.
+#[test]
+fn icon_buttons_are_32px_and_every_toolbar_button_carries_a_model_tooltip() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let read = |file: &str| -> String {
+        fs::read_to_string(root.join(file)).unwrap_or_else(|_| panic!("{file} читается"))
+    };
+
+    // 1. Один размер — одна константа, и это 32 px.
+    let dialog = read("dialog.rs");
+    assert!(
+        dialog.contains("pub(crate) const ICON_BUTTON_SIZE: f32 = 32.0;"),
+        "стандарт иконочной кнопки — квадрат 32 px, заданный константой `ICON_BUTTON_SIZE`"
+    );
+    let icon_btn = fn_body(&dialog, "pub(crate) fn theme_icon_button(");
+    for required in [".w(px(ICON_BUTTON_SIZE))", ".h(px(ICON_BUTTON_SIZE))"] {
+        assert!(
+            icon_btn.contains(required),
+            "`theme_icon_button` обязан брать размер из константы: нет `{required}`"
+        );
+    }
+
+    // 2. Тулбар: штатные иконочные кнопки, высота полосы — из той же сетки, подсказка из модели.
+    let gui = read("gui.rs");
+    let toolbar = fn_body(&gui, "fn toolbar(&self");
+    assert!(
+        toolbar.contains("theme_icon_button("),
+        "тулбар рисуется штатными иконочными кнопками темы, а не `div`-ами"
+    );
+    assert!(
+        toolbar.contains("menu::tooltip(") && toolbar.contains("menu::title("),
+        "подсказка тулбара собирается из модели: `menu::tooltip(menu::title(...), …)`"
+    );
+    assert!(
+        toolbar.contains("shortcut_label("),
+        "клавиша в подсказке — из эффективной карты, а не литералом"
+    );
+    assert!(
+        !toolbar.contains("\"F5\"") && !toolbar.contains("\"Ctrl+"),
+        "в тулбаре не должно быть клавиш, написанных строкой"
+    );
+    assert!(
+        gui.contains("const TOOLBAR_HEIGHT: f32 = 40.0;"),
+        "высота полосы тулбара считается от кнопки 32 px (`TOOLBAR_HEIGHT`)"
+    );
+
+    // 3. Закрытие диалога — та же кнопка 32 px и та же дверь подсказки.
+    let header = fn_body(&dialog, "fn header_bar<");
+    assert!(
+        header.contains("theme_icon_button(\"dialog-close\""),
+        "закрытие диалога — штатная иконочная кнопка"
+    );
+    assert!(
+        header.contains("menu::tooltip(") && header.contains("CLOSE_KEY"),
+        "подсказка закрытия диалога берёт клавишу из модели (`menu::CLOSE_KEY`)"
+    );
+
+    // 4. Шапки окон `F3`/`F4` держат кнопку 32 px: своя высота полосы, а не прежние 26.
+    let windows = read("windows.rs");
+    assert!(
+        windows.contains("const CHROME_BAR_HEIGHT: f32 = 36.0;")
+            && fn_body(&windows, "fn chrome_bar(").contains("CHROME_BAR_HEIGHT"),
+        "шапка окна выше иконочной кнопки: `CHROME_BAR_HEIGHT` для `chrome_bar`"
+    );
+    assert!(
+        !windows.contains("fn chrome_hint(") && windows.contains("tn_core::menu::tooltip("),
+        "подсказка кнопок окна — общая `menu::tooltip`, а не своя функция в окне"
+    );
+}
+
+/// Тело окон `F3`/`F4` рисуется **одним** путём: строки модели → `text_line` (каретка и выделение)
+/// или `ansi_line` (цвета файла). Разметка входит в тот же путь.
+///
+/// Пока `.md` отдавали компоненту `TextView::markdown`, окно имело два вида текста: у разметки были
+/// свои кегли заголовков (крупнее тела — «разброс шрифтов» на скриншоте) и не работало выделение
+/// мышью: компонент рисует себя сам и про `click_count` не знает. Теперь строки разметки приходят
+/// из модели уже раскрытыми (`markdown::render`), и окно рисует их как обычный текст.
+#[test]
+fn text_and_markdown_share_one_line_component_with_caret_and_selection() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/windows.rs");
+    let windows = fs::read_to_string(&path).expect("windows.rs читается");
+
+    // Имя компонента в тексте правила упоминается (объяснение) — ищем вызов и импорт.
+    assert!(
+        !windows.contains("TextView::") && !windows.contains("component::text::TextView"),
+        "текст окна рисует `text_line`, а не компонент `TextView`: у компонента свои кегли и нет выделения"
+    );
+    assert!(
+        windows.contains("markdown_mode"),
+        "разметка идёт тем же путём строк, что текст: нужен признак `markdown_mode`"
+    );
+    assert!(
+        windows.matches("text_line(palette").count() >= 2,
+        "каретка и выделение — один компонент на оба окна (`text_line` в `F3` и `F4`)"
+    );
+    for door in ["viewer_pointer_click", "viewer_pointer_drag", "editor_pointer_click"] {
+        assert!(
+            windows.contains(door),
+            "мышь окна идёт дверью `{door}`: решение о разряде — в модели"
+        );
+    }
+    assert!(
+        !windows.contains("cursor_pointer"),
+        "курсор в окнах — стрелка: рука обещает ссылку, которой нет (`UI.md` §7а)"
     );
 }

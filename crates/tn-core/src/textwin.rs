@@ -1,82 +1,7 @@
-//! Общее у двух окон текста: поиск, шаг по совпадениям, прокрутка, выделение.
+//! Общее у двух окон текста: поиск, шаг по совпадениям, прокрутка.
 //! Просмотр (`F3`) и правка (`F4`) — разные окна, но поиск без учёта регистра, шаг по совпадениям
-//! по кругу, прокрутка с ограничением и числа выделения у них дословно одни. Выбор следующего
-//! совпадения сюда не вошёл: просмотр листает список, правка ищет ближайшее к каретке.
-
-/// Выделение в текстовом окне — одно на просмотр и правку.
-///
-/// `start`/`end` — упорядоченная пара `(строка, колонка)` в символах, как у
-/// `Buffer::selection()`; `chars`, `lines`, `words` — те же числа, что окно показывает в футере
-/// и `state`. Пока выделения нет, его нет и в модели: `None`, а не пустая пара.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TextSelection {
-    pub start: (usize, usize),
-    pub end: (usize, usize),
-    pub chars: usize,
-    pub lines: usize,
-    pub words: usize,
-}
-
-impl TextSelection {
-    /// Собрать выделение из границ и уже вырезанного текста. Пустая пара — не выделение:
-    /// `None`, иначе `Ctrl+C` копировал бы пустоту вместо честного `nothing-selected`.
-    pub fn new(start: (usize, usize), end: (usize, usize), text: &str) -> Option<Self> {
-        if start == end {
-            return None;
-        }
-        let (start, end) = if start < end {
-            (start, end)
-        } else {
-            (end, start)
-        };
-        Some(Self {
-            start,
-            end,
-            chars: text.chars().count(),
-            lines: end.0.saturating_sub(start.0) + 1,
-            words: text.split_whitespace().count(),
-        })
-    }
-}
-
-/// Текст между двумя точками `(строка, колонка)` в символах. Колонка за концом строки
-/// подрезается, как у каретки: выделение не выходит за текст. Строки соединяются `\n`,
-/// без последнего перевода — так же, как `Buffer::selected_text`.
-pub fn selected_text<S: AsRef<str>>(
-    lines: &[S],
-    start: (usize, usize),
-    end: (usize, usize),
-) -> Option<String> {
-    let (start, end) = if start <= end {
-        (start, end)
-    } else {
-        (end, start)
-    };
-    let start_line = lines.get(start.0)?.as_ref();
-    let end_line = lines.get(end.0)?.as_ref();
-    if start.0 == end.0 {
-        let from = byte_at(start_line, start.1);
-        let to = byte_at(end_line, end.1);
-        return start_line.get(from..to).map(str::to_string);
-    }
-    let mut out = String::new();
-    out.push_str(start_line.get(byte_at(start_line, start.1)..).unwrap_or(""));
-    for line in &lines[start.0 + 1..end.0] {
-        out.push('\n');
-        out.push_str(line.as_ref());
-    }
-    out.push('\n');
-    out.push_str(end_line.get(..byte_at(end_line, end.1)).unwrap_or(""));
-    Some(out)
-}
-
-/// Байтовое смещение колонки-в-символах; за концом строки — её длина.
-fn byte_at(line: &str, col: usize) -> usize {
-    line.char_indices()
-        .nth(col)
-        .map(|(index, _)| index)
-        .unwrap_or(line.len())
-}
+//! по кругу и прокрутка с ограничением у них дословно одни. Выбор следующего совпадения сюда не
+//! вошёл: просмотр листает список, правка ищет ближайшее к каретке.
 
 /// Все вхождения `query` по строкам: `(строка, колонка)` с нуля.
 /// Регистр не важен — так ищут оба окна (`KEYS.md`: поиск один на `F3` и `Ctrl+F`). Пустой запрос
@@ -151,10 +76,7 @@ mod tests {
         // просмотр листает строки, и пустая строка в списке остаётся.
         let lines = vec!["a".to_string(), "b".to_string()];
         assert!(match_positions(&lines, "").is_empty());
-        assert!(
-            match_positions(&lines, "").is_empty(),
-            "пустой запрос не ищет"
-        );
+        assert!(match_positions(&lines, "").is_empty(), "пустой запрос не ищет");
     }
 
     #[test]
@@ -174,31 +96,6 @@ mod tests {
     }
 
     #[test]
-    fn selection_text_counts_characters_lines_and_words() {
-        let lines = vec!["one two".to_string(), "three".to_string()];
-        let text = selected_text(&lines, (0, 0), (1, 5)).expect("текст есть");
-        assert_eq!(text, "one two\nthree");
-        let selection = TextSelection::new((1, 5), (0, 0), &text).expect("выделение есть");
-        assert_eq!(selection.start, (0, 0));
-        assert_eq!(selection.end, (1, 5));
-        assert_eq!(selection.chars, 13);
-        assert_eq!(selection.lines, 2);
-        assert_eq!(selection.words, 3);
-    }
-
-    #[test]
-    fn an_empty_selection_is_no_selection_and_columns_stop_at_the_line_end() {
-        let lines = vec!["abc".to_string()];
-        assert_eq!(TextSelection::new((0, 1), (0, 1), ""), None);
-        assert_eq!(
-            selected_text(&lines, (0, 1), (0, 99)),
-            Some("bc".to_string()),
-            "колонка за концом строки подрезается"
-        );
-        assert_eq!(selected_text(&lines, (0, 0), (4, 0)), None, "строки нет");
-    }
-
-    #[test]
     fn scrolling_stops_at_both_ends_and_a_found_line_lands_in_the_middle() {
         assert_eq!(clamp_scroll(0, -5, 10), 0, "выше начала окна нет");
         assert_eq!(clamp_scroll(10, 5, 10), 10, "ниже конца окна нет");
@@ -213,5 +110,381 @@ mod tests {
             94,
             "конец не выезжает за предел"
         );
+    }
+}
+
+// ---- Снимок шапки и футера: один на два окна (`F4-19`) --------------------
+
+/// Чьё это окно. Шапка и футер считаются одним кодом, а различия видны только в хвосте
+/// действий: у правки — `F2 записать`, у просмотра — `Esc закрыть`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextKind {
+    Viewer,
+    Editor,
+}
+
+impl TextKind {
+    pub fn id(self) -> &'static str {
+        match self {
+            TextKind::Viewer => "viewer",
+            TextKind::Editor => "editor",
+        }
+    }
+
+    /// Хвост футера — единственное, чем окна отличаются: что человек может сделать дальше.
+    pub fn actions(self) -> &'static str {
+        match self {
+            TextKind::Viewer => "Esc закрыть",
+            TextKind::Editor => "F2 записать · Esc закрыть",
+        }
+    }
+}
+
+/// Выделение в тексте: две точки в символах (не в байтах) и сколько это строк и слов.
+/// Заполняет тот, кто владеет выделением; до его кода снимок отдаёт `None`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextSelection {
+    pub start: (usize, usize),
+    pub end: (usize, usize),
+    pub chars: usize,
+    pub lines: usize,
+    pub words: usize,
+}
+
+impl TextSelection {
+    /// Собрать выделение из границ и уже вырезанного текста. Пустая пара — не выделение:
+    /// `None`, иначе `Ctrl+C` копировал бы пустоту вместо честного `nothing-selected`.
+    pub fn new(start: (usize, usize), end: (usize, usize), text: &str) -> Option<Self> {
+        if start == end {
+            return None;
+        }
+        let (start, end) = if start < end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        Some(Self {
+            start,
+            end,
+            chars: text.chars().count(),
+            lines: end.0.saturating_sub(start.0) + 1,
+            words: text.split_whitespace().count(),
+        })
+    }
+}
+
+/// Текст между двумя точками `(строка, колонка)` в символах. Колонка за концом строки
+/// подрезается, как у каретки: выделение не выходит за текст. Строки соединяются `\n`,
+/// без последнего перевода — так же, как `Buffer::selected_text`.
+pub fn selected_text<S: AsRef<str>>(
+    lines: &[S],
+    start: (usize, usize),
+    end: (usize, usize),
+) -> Option<String> {
+    let (start, end) = if start <= end {
+        (start, end)
+    } else {
+        (end, start)
+    };
+    let start_line = lines.get(start.0)?.as_ref();
+    let end_line = lines.get(end.0)?.as_ref();
+    if start.0 == end.0 {
+        let from = byte_at(start_line, start.1);
+        let to = byte_at(end_line, end.1);
+        return start_line.get(from..to).map(str::to_string);
+    }
+    let mut out = String::new();
+    out.push_str(start_line.get(byte_at(start_line, start.1)..).unwrap_or(""));
+    for line in &lines[start.0 + 1..end.0] {
+        out.push('\n');
+        out.push_str(line.as_ref());
+    }
+    out.push('\n');
+    out.push_str(end_line.get(..byte_at(end_line, end.1)).unwrap_or(""));
+    Some(out)
+}
+
+/// Байтовое смещение колонки-в-символах; за концом строки — её длина.
+fn byte_at(line: &str, col: usize) -> usize {
+    line.char_indices()
+        .nth(col)
+        .map(|(index, _)| index)
+        .unwrap_or(line.len())
+}
+
+/// Снимок шапки и футера окна текста: то, что окно и протокол обязаны называть одинаково.
+///
+/// Раньше «сколько строк, какой размер, кодировка, концы строк, изменён» считалось в четырёх
+/// местах (`viewer_title`, `editor_title`, два футера и окно), и ответы расходились. Теперь
+/// считает модель — `Shell::text_header(kind)`, — а окно и `state` только печатают снимок.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TextHeader {
+    /// Путь, а у справки — её название: то, что человек видит первым.
+    pub name: String,
+    /// Справка вместо файла: `markdown` / `keys`. `None` — обычный файл.
+    pub builtin: Option<&'static str>,
+    /// Подпись картинки (`PNG 200×100`), если в окне картинка.
+    pub image: Option<String>,
+    /// Строк прочитано (у усечённого — прочитанная часть).
+    pub lines: usize,
+    /// Строк в файле целиком; `None` — файл прочитан не весь, и целого числа никто не знает.
+    pub lines_total: Option<usize>,
+    pub bytes: u64,
+    pub encoding: &'static str,
+    /// `true` — кодировку выбрал определитель, а не человек.
+    pub encoding_auto: bool,
+    /// `LF` | `CRLF` | `mixed` — так же, как в `state`.
+    pub line_ending: &'static str,
+    /// Вид показа: `auto`, `text`, `binary`, `hex`, `image`, `html`.
+    pub mode: &'static str,
+    /// Файл размечен (Markdown): у правки всегда `false` — она показывает исходник.
+    pub markup: bool,
+    /// Показан исходник разметки, а не её вид (`Ctrl+Shift+M`).
+    pub raw: bool,
+    /// Файл разбирается как двоичный (hex или «двоичный» вид).
+    pub binary: bool,
+    pub dirty: bool,
+    pub truncated: bool,
+    pub read_only: bool,
+    /// Файл изменён снаружи (правка) или на диске (просмотр).
+    pub external_change: bool,
+    pub zoom: u16,
+    pub wrap: bool,
+    /// Показ невидимых символов (`·`, `→`, `¶`).
+    pub specials: bool,
+    /// Место в файле с единицы: у правки — строка каретки, у просмотра — верх окна.
+    pub row: usize,
+    /// Колонка каретки; у просмотра её нет.
+    pub col: Option<usize>,
+    pub matches: usize,
+    pub current: Option<usize>,
+    pub hit: Option<usize>,
+    /// Статистика документа (`12 строк · 40 слов`); у правки её не считают.
+    pub stats: Option<String>,
+    pub selection: Option<TextSelection>,
+}
+
+impl TextHeader {
+    /// Сколько строк называть: у усечённого файла — «прочитано из», а не выдавать часть за целое.
+    pub fn lines_label(&self) -> String {
+        match self.lines_total {
+            Some(total) if total == self.lines => format!("{} строк", self.lines),
+            Some(total) => format!("{} из {} строк", self.lines, total),
+            None => format!("{} строк прочитано", self.lines),
+        }
+    }
+
+    /// Шапка окна: имя, размер, кодировка, концы строк, вид и режимы — одним порядком у обоих окон.
+    pub fn title(&self) -> String {
+        if let Some(sheet) = self.builtin {
+            let mut title = self.name.clone();
+            if let Some(stats) = self.stats.as_ref() {
+                title.push_str(&format!(" · {stats}"));
+            }
+            // Справка — не файл: кодировки и концов строк у неё нет.
+            let _ = sheet;
+            return title;
+        }
+        if let Some(image) = self.image.as_ref() {
+            return format!(
+                "{} — {} · {}",
+                self.name,
+                image,
+                crate::units::size_text(self.bytes)
+            );
+        }
+        let mut title = format!(
+            "{} — {}, {}, {}",
+            self.name,
+            self.lines_label(),
+            crate::units::size_text(self.bytes),
+            self.encoding
+        );
+        if !self.binary {
+            title.push_str(", ");
+            title.push_str(self.line_ending_label());
+        }
+        if self.binary {
+            title.push_str(&format!(" · {}", self.mode_label()));
+        }
+        if self.markup && !self.raw {
+            title.push_str(" · разметка");
+        }
+        if let (Some(current), Some(hit)) = (self.current, self.hit) {
+            title.push_str(&format!(
+                " · найдено {current}/{} в строке {hit}",
+                self.matches
+            ));
+        }
+        if self.dirty {
+            title.push_str(" · изменён");
+        }
+        if self.read_only && !self.truncated {
+            title.push_str(" · только чтение");
+        }
+        if self.truncated {
+            title.push_str(" · открыто начало, только чтение");
+        }
+        if self.external_change {
+            title.push_str(" · изменён на диске");
+        }
+        title
+    }
+
+    /// Футер окна: место, режим файла, хвост действий. `extra` — то, что есть только у окна
+    /// (проверка правки, статистика просмотра, сведения о картинке).
+    pub fn footer(&self, kind: TextKind, extra: &str) -> String {
+        let mut footer = format!("-- {}", self.place());
+        let mut facts = Vec::new();
+        if self.builtin.is_none() && self.image.is_none() {
+            facts.push(self.encoding.to_string());
+            if !self.binary {
+                facts.push(self.line_ending_label().to_string());
+            } else {
+                facts.push(self.mode_label().to_string());
+            }
+            facts.push(crate::units::size_text(self.bytes));
+        }
+        if self.markup && !self.raw {
+            facts.push("разметка".to_string());
+        }
+        if self.dirty {
+            facts.push("изменён".to_string());
+        }
+        if self.read_only && !self.truncated {
+            facts.push("только чтение".to_string());
+        }
+        if self.truncated {
+            facts.push("показано начало".to_string());
+        }
+        if self.external_change {
+            facts.push("изменён на диске".to_string());
+        }
+        if !facts.is_empty() {
+            footer.push_str(&format!(" · {}", facts.join(" · ")));
+        }
+        if !extra.is_empty() {
+            footer.push_str(&format!(" · {extra}"));
+        }
+        // Хвост действий — единственное, чем окна отличаются; у справки `Esc` не
+        // закрывает окно, а возвращает файл, который под ней лежал.
+        let tail = match kind {
+            TextKind::Viewer if self.builtin.is_some() => "Esc — назад",
+            other => other.actions(),
+        };
+        footer.push_str(&format!(" · {tail}"));
+        footer
+    }
+
+    /// Место в файле: где человек стоит. Поиск важнее позиции — он и есть ответ «где я».
+    pub fn place(&self) -> String {
+        match (self.current, self.hit) {
+            (Some(current), Some(hit)) if self.matches > 0 => format!(
+                "найдено {current}/{} · строка {hit} из {}",
+                self.matches,
+                self.lines.max(1)
+            ),
+            // Каретка правки называет и колонку (с единицы, как номер строки),
+            // у просмотра её нет: там листают, а не печатают.
+            _ => match self.col {
+                Some(col) => format!(
+                    "строка {} из {} · колонка {}",
+                    self.row,
+                    self.lines.max(1),
+                    col + 1
+                ),
+                None => format!("строка {} из {}", self.row, self.lines.max(1)),
+            },
+        }
+    }
+
+    /// Подпись концов строк: `CRLF+LF` у смешанного файла, иначе метка стиля.
+    pub fn line_ending_label(&self) -> &'static str {
+        match self.line_ending {
+            "mixed" => "CRLF+LF",
+            other => other,
+        }
+    }
+
+    /// Подпись вида показа: `auto` не называется — в шапке он не несёт новости.
+    pub fn mode_label(&self) -> &'static str {
+        match self.mode {
+            "auto" => "hex",
+            other => other,
+        }
+    }
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::*;
+
+    fn header() -> TextHeader {
+        TextHeader {
+            name: "/tmp/note.md".to_string(),
+            lines: 12,
+            lines_total: Some(12),
+            bytes: 4096,
+            encoding: "UTF-8",
+            encoding_auto: true,
+            line_ending: "LF",
+            mode: "auto",
+            markup: true,
+            row: 3,
+            ..TextHeader::default()
+        }
+    }
+
+    /// Шапка называет одно и то же у обоих окон: имя, строки, размер, кодировку, концы строк.
+    #[test]
+    fn the_header_names_the_file_the_same_way_for_both_windows() {
+        let title = header().title();
+        assert!(title.starts_with("/tmp/note.md — 12 строк, 4 Кб, UTF-8, LF"), "{title}");
+        assert!(title.contains("· разметка"), "{title}");
+
+        // Исходник разметки — не разметка: подпись исчезает, файл остаётся размеченным.
+        let mut raw = header();
+        raw.raw = true;
+        assert!(!raw.title().contains("разметка"), "{}", raw.title());
+
+        // Усечённый файл не выдаёт часть за целое и говорит, почему правка не идёт.
+        let mut cut = header();
+        cut.lines = 100;
+        cut.lines_total = None;
+        cut.truncated = true;
+        let title = cut.title();
+        assert!(title.contains("100 строк прочитано"), "{title}");
+        assert!(title.contains("открыто начало, только чтение"), "{title}");
+    }
+
+    /// Футер называет место, режим и хвост действий; хвост — единственное, чем окна разные.
+    #[test]
+    fn the_footer_is_one_rule_with_a_different_tail() {
+        let mut header = header();
+        header.markup = false;
+        header.dirty = true;
+        header.col = Some(4);
+        let editor = header.footer(TextKind::Editor, "JSON: ошибок нет");
+        assert!(editor.starts_with("-- строка 3 из 12 · колонка 5"), "{editor}");
+        assert!(editor.contains("UTF-8 · LF · 4 Кб · изменён"), "{editor}");
+        assert!(editor.contains("JSON: ошибок нет"), "{editor}");
+        assert!(editor.ends_with("F2 записать · Esc закрыть"), "{editor}");
+
+        let viewer = header.footer(TextKind::Viewer, "");
+        assert!(viewer.ends_with("Esc закрыть"), "{viewer}");
+        assert!(!viewer.contains("F2 записать"), "{viewer}");
+
+        // Поиск важнее позиции: он и есть ответ «где я».
+        header.matches = 4;
+        header.current = Some(2);
+        header.hit = Some(7);
+        assert!(header.place().starts_with("найдено 2/4 · строка 7 из 12"), "{}", header.place());
+
+        // Справка: `Esc` не закрывает окно, а возвращает файл под ней.
+        let mut sheet = header;
+        sheet.builtin = Some("markdown");
+        assert!(sheet
+            .footer(TextKind::Viewer, "строк: 3 · слов: 9")
+            .ends_with("Esc — назад"));
     }
 }

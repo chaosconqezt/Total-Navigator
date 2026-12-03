@@ -130,19 +130,6 @@ pub fn counts(rows: &[Row]) -> (usize, usize) {
     (files, dirs)
 }
 
-/// Строка-подсказка «каталогов ... файлов ...» для нижней строки вьюхи.
-pub fn summary(pane: &Pane) -> String {
-    let (files, dirs) = counts(&pane.rows);
-    let mut text = format!("{dirs} кат., {files} файл.");
-    if pane.marked_only {
-        text.push_str(" только отмеченные");
-    }
-    if !pane.filter.is_empty() {
-        text.push_str(&format!(" фильтр: {}", pane.filter));
-    }
-    text
-}
-
 /// Прямоугольник окна в экранных координатах (без привязки к типам GPUI).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WindowRect {
@@ -206,9 +193,11 @@ mod tests {
     }
 
     #[test]
-    fn the_brief_view_is_a_flag_and_the_summary_names_the_marked_filter() {
-        // `Ctrl+F1` в окне: режим приходит снимком, а не догадкой вьюхи, и
-        // «только отмеченные» подписано в шапке панели.
+    fn the_brief_view_and_the_marked_filter_are_flags_from_the_snapshot() {
+        // `Ctrl+F1` в окне: режим приходит снимком, а не догадкой вьюхи. Подпись
+        // сводки здесь не считается — она одна на всё приложение и живёт в модели
+        // (`tn_core::pane::Pane::summary`), а у вьюхи своей второй формулировки нет
+        // (аудит, проход 3).
         let mut source = pane(vec![
             row("..", EntryKind::Parent, true, false, false),
             row("a.txt", EntryKind::File, false, false, false),
@@ -218,8 +207,6 @@ mod tests {
         let view = pane_of(&source);
         assert!(view.brief, "режим дошёл до вида");
         assert!(view.marked_only);
-        let text = summary(&view);
-        assert!(text.contains("только отмеченные"), "{text}");
     }
 
     #[test]
@@ -254,8 +241,7 @@ mod tests {
             row("beta", EntryKind::Dir, false, true, false),
             row("a.txt", EntryKind::File, false, false, false),
         ]));
-        assert_eq!((1, 2), counts(&view.rows));
-        assert_eq!(summary(&view), "2 кат., 1 файл.");
+        assert_eq!((1, 2), counts(&view.rows), "`..` в счёт не идёт");
     }
 
     #[test]
@@ -290,7 +276,6 @@ mod tests {
             row("a.txt", EntryKind::File, false, true, false),
         ]));
         assert_eq!((1, 2), counts(&view.rows));
-        assert_eq!(summary(&view), "2 кат., 1 файл.");
         assert_eq!(
             view.rows[1].style.name,
             NameColor::Marked,
@@ -316,14 +301,6 @@ mod tests {
 
         let small = pane_of(&pane(vec![row("a", EntryKind::File, false, false, false)]));
         assert_eq!(small.window(6), 0..1, "короткий список рисуется целиком");
-    }
-
-    #[test]
-    fn the_filter_is_visible_in_the_summary() {
-        let mut source = pane(vec![row("a.txt", EntryKind::File, true, false, false)]);
-        source.filter = "txt".to_string();
-        let view = pane_of(&source);
-        assert_eq!(summary(&view), "0 кат., 1 файл. фильтр: txt");
     }
 
     #[test]

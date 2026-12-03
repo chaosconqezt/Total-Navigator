@@ -633,6 +633,16 @@ pub struct Shell {
     /// зум, известный только окну, `state` не видит, и агент не может ни прочитать его, ни задать.
     text_zoom: u16,
     text_wrap: bool,
+    /// Показ невидимых символов (`·`, `→`, `¶`) — одно состояние на оба окна, как перенос
+    /// и кегль (`F4-19`; кнопка полосы — `F4-18`).
+    text_specials: bool,
+    /// Окно, которому принадлежит следующая клавиша: `viewer` или `editor` (`FM-48`).
+    /// Его ставят `view open`, `edit open` и `key @viewer …`, читает `state.text.focus`.
+    text_focus: Option<tn_core::winmenu::WindowKind>,
+    /// Как тянется выделение мышью в текстовом окне: ставится нажатием, читается протяжкой
+    /// (`1` клик — по знакам, `2` — по словам, `3` — по строкам). Одно поле на `F3` и `F4`:
+    /// окно не помнит своих чисел, а протокол и окно тянут одинаково.
+    text_granularity: tn_core::edit::Granularity,
     /// Какой раздел меню окна раскрыт: `[правка, просмотр]`, номера в списке
     /// разделов. Меню — такая же часть состояния, как кегль и перенос (I16).
     window_menu_open: [usize; 2],
@@ -963,6 +973,7 @@ fn dialog_kind_id(kind: DialogKind) -> &'static str {
         DialogKind::Confirm(ConfirmAction::EditorOverwrite) => "confirm-editor-overwrite",
         DialogKind::Confirm(ConfirmAction::EditorReload) => "confirm-editor-reload",
         DialogKind::Confirm(ConfirmAction::LowSpace) => "confirm-low-space",
+        DialogKind::Confirm(ConfirmAction::EditorMixedEol) => "confirm-editor-mixed-eol",
         DialogKind::Conflict => "conflict",
         DialogKind::Filter => "filter",
         DialogKind::Properties => "properties",
@@ -977,6 +988,7 @@ fn dialog_kind_id(kind: DialogKind) -> &'static str {
         DialogKind::FindText => "find-text",
         DialogKind::GotoLine => "goto-line",
         DialogKind::SaveViewAs => "save-view-as",
+        DialogKind::SaveEditorAs => "save-editor-as",
         DialogKind::Outline => "outline",
         DialogKind::ReplaceText => "replace-text",
     }

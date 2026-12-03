@@ -5,64 +5,97 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Total Navigator — Задачи FM / F3 / F4 и документация</title>
 <style>
+  /* ============ Токены ============ */
   :root {
-    --bg: #f4f5f7;
+    --bg: #f5f6f8;
+    --bg-soft: #eceef2;
     --panel: #ffffff;
-    --panel-alt: #f8f9fb;
-    --header: #1b222c;
-    --header-fg: #f1f4f8;
-    --fg: #171b21;
-    --muted: #5b6472;
-    --border: #d0d6df;
-    --border-strong: #aeb7c4;
-    --accent: #1d5bbf;
-    --accent-soft: #e7effc;
-    --ok: #1b7f46;
-    --ok-soft: #e5f5ec;
-    --doing: #9a5b00;
-    --doing-soft: #fff3db;
-    --warn: #b82e2e;
-    --warn-soft: #fdeaea;
-    --idea: #5b3da6;
-    --idea-soft: #efeafd;
-    --mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
+    --panel-alt: #f7f8fa;
+    --header: #ffffff;
+    --fg: #161a22;
+    --muted: #5d6779;
+    --faint: #8b94a3;
+    --border: #e4e7ee;
+    --border-strong: #ccd3de;
+    --hover: rgba(18, 28, 45, 0.045);
+    --accent: #2f6ae0;
+    --accent-fg: #ffffff;
+    --accent-soft: #e9f0fe;
+    --ok: #12805c;
+    --ok-soft: #e5f5ee;
+    --doing: #9a6206;
+    --doing-soft: #fdf1dc;
+    --warn: #b93a30;
+    --warn-soft: #fbeae8;
+    --idea: #6b46c1;
+    --idea-soft: #f0ebfd;
+    --shadow-sm: 0 1px 2px rgba(16, 24, 40, 0.05);
+    --shadow-md: 0 10px 28px rgba(16, 24, 40, 0.08);
+    --shadow-lg: 0 24px 64px rgba(15, 23, 42, 0.26);
+    --radius: 10px;
+    --radius-lg: 14px;
+    --mono: ui-monospace, "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, "Liberation Mono", monospace;
     --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans", Ubuntu, sans-serif;
   }
   [data-theme="dark"] {
-    --bg: #111418;
-    --panel: #181c22;
-    --panel-alt: #1e232b;
-    --header: #0d1014;
-    --header-fg: #e8edf4;
-    --fg: #e4e8ef;
-    --muted: #949eae;
-    --border: #2c333f;
-    --border-strong: #434d5e;
-    --accent: #5b9bff;
-    --accent-soft: #1b2c47;
-    --ok: #46b874;
-    --ok-soft: #162e21;
-    --doing: #e5a23c;
-    --doing-soft: #332713;
-    --warn: #ef6b6b;
-    --warn-soft: #381b1b;
-    --idea: #b195ff;
-    --idea-soft: #271f40;
+    --bg: #0e1116;
+    --bg-soft: #171b22;
+    --panel: #161a21;
+    --panel-alt: #1b2029;
+    --header: #12161c;
+    --fg: #e6e9ef;
+    --muted: #9aa4b3;
+    --faint: #78828f;
+    --border: #262c36;
+    --border-strong: #3a4351;
+    --hover: rgba(255, 255, 255, 0.055);
+    --accent: #6aa2ff;
+    --accent-fg: #0b1220;
+    --accent-soft: #17263c;
+    --ok: #4cc38a;
+    --ok-soft: #14291f;
+    --doing: #e0a94a;
+    --doing-soft: #2e2413;
+    --warn: #ff8177;
+    --warn-soft: #301a19;
+    --idea: #b39dff;
+    --idea-soft: #221b38;
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
+    --shadow-md: 0 12px 30px rgba(0, 0, 0, 0.45);
+    --shadow-lg: 0 24px 64px rgba(0, 0, 0, 0.6);
   }
+
+  /* ============ База ============ */
   * { box-sizing: border-box; }
   html, body {
     margin: 0;
     padding: 0;
     height: 100%;
     font-family: var(--sans);
-    font-size: 14px;
+    font-size: 14.5px;
+    line-height: 1.45;
     color: var(--fg);
     background: var(--bg);
+    -webkit-font-smoothing: antialiased;
   }
-  button, input, select, textarea {
-    font: inherit;
-    color: inherit;
+  button, input, select, textarea { font: inherit; color: inherit; }
+  button { font-family: var(--sans); }
+  button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible,
+  [tabindex]:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
+  code, .mono { font-family: var(--mono); }
+  ::-webkit-scrollbar { width: 11px; height: 11px; }
+  ::-webkit-scrollbar-thumb {
+    background: var(--border-strong);
+    border-radius: 999px;
+    border: 3px solid transparent;
+    background-clip: content-box;
+  }
+  ::-webkit-scrollbar-thumb:hover { background: var(--faint); background-clip: content-box; }
+  ::-webkit-scrollbar-track { background: transparent; }
+
   .app {
     display: flex;
     flex-direction: column;
@@ -70,90 +103,155 @@
     overflow: hidden;
   }
 
-  /* Верхняя полоса */
+  /* ============ Верхняя полоса ============ */
   .topbar {
     display: flex;
     align-items: center;
-    gap: 10px;
-    padding: 0 14px;
-    height: 44px;
+    gap: 12px;
+    padding: 0 16px;
+    height: 58px;
     background: var(--header);
-    color: var(--header-fg);
+    color: var(--fg);
     border-bottom: 1px solid var(--border);
     flex-shrink: 0;
   }
   .brand {
-    font-weight: 700;
-    letter-spacing: 0.02em;
-    margin-right: 6px;
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    font-weight: 650;
+    font-size: 13.5px;
     white-space: nowrap;
-    font-family: var(--mono);
-    font-size: 13px;
+    letter-spacing: 0.01em;
   }
+  .brand-logo {
+    width: 24px;
+    height: 24px;
+    border-radius: 8px;
+    background: linear-gradient(140deg, var(--accent), #7c5cff);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.4), var(--shadow-sm);
+    flex-shrink: 0;
+    position: relative;
+  }
+  .brand-logo::after {
+    content: "";
+    position: absolute;
+    inset: 7px 8px;
+    border-radius: 2px;
+    border: 1.5px solid rgba(255, 255, 255, 0.9);
+    border-right-color: transparent;
+  }
+  .brand-sub { color: var(--faint); font-weight: 500; font-size: 12px; }
   .nav-tabs {
-    display: flex;
-    gap: 4px;
-    height: 100%;
-    align-items: stretch;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 3px;
+    background: var(--panel-alt);
+    border: 1px solid var(--border);
+    border-radius: 11px;
   }
+
   .nav-tab {
     background: transparent;
     border: none;
-    border-bottom: 3px solid transparent;
-    color: #c5cedb;
-    padding: 0 12px;
+    border-radius: 8px;
+    color: var(--muted);
+    height: 28px;
+    padding: 0 11px;
     cursor: pointer;
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 7px;
     font-weight: 600;
     font-size: 13px;
+    white-space: nowrap;
+    transition: background 0.12s ease, color 0.12s ease;
   }
-  .nav-tab:hover { color: #ffffff; background: rgba(255,255,255,0.06); }
+  .nav-tab:hover { color: var(--fg); background: var(--hover); }
   .nav-tab.active {
-    color: #ffffff;
-    border-bottom-color: #5b9bff;
-    background: rgba(255,255,255,0.09);
+    color: var(--fg);
+    background: var(--panel);
+    box-shadow: var(--shadow-sm);
   }
   .tab-count {
-    font-family: var(--mono);
-    font-size: 11px;
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
     padding: 1px 6px;
-    border: 1px solid rgba(255,255,255,0.22);
-    background: rgba(0,0,0,0.25);
+    border-radius: 999px;
+    background: var(--bg-soft);
+    color: var(--faint);
   }
+  .nav-tab.active .tab-count { background: var(--accent-soft); color: var(--accent); }
   .topbar-spacer { flex: 1; }
-  .search-box {
-    width: 240px;
-    height: 28px;
-    padding: 0 8px;
-    background: rgba(255,255,255,0.1);
-    border: 1px solid rgba(255,255,255,0.22);
-    color: #fff;
-    font-size: 13px;
-  }
-  .search-box::placeholder { color: #aeb8c7; }
-  .search-box:focus { outline: 1px solid #5b9bff; background: rgba(0,0,0,0.35); }
-  .health-btn, .top-btn {
-    height: 28px;
-    padding: 0 9px;
-    border: 1px solid rgba(255,255,255,0.24);
-    background: rgba(255,255,255,0.08);
-    color: #f1f4f8;
-    cursor: pointer;
-    font-size: 12px;
-    font-family: var(--mono);
-    white-space: nowrap;
-  }
-  .health-btn.ok { border-color: #3ca369; color: #9ef0be; }
-  .health-btn.warn { border-color: #e5a23c; color: #ffd48a; background: rgba(229,162,60,0.18); }
 
-  /* Быстрое добавление задачи/хотелки */
+  .search-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    flex: 0 1 270px;
+    min-width: 120px;
+  }
+  .search-wrap .search-ico {
+    position: absolute;
+    left: 10px;
+    width: 15px;
+    height: 15px;
+    pointer-events: none;
+    stroke: var(--faint);
+    fill: none;
+    stroke-width: 1.8;
+  }
+  .search-box {
+    width: 100%;
+    min-width: 0;
+    height: 34px;
+    padding: 0 12px 0 32px;
+    background: var(--panel-alt);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    color: var(--fg);
+    font-size: 13px;
+    transition: border-color 0.12s ease, box-shadow 0.12s ease;
+  }
+  .search-box::placeholder { color: var(--faint); }
+  .search-box:focus {
+    outline: none;
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+    background: var(--panel);
+  }
+  .health-btn, .top-btn, .icon-btn {
+    height: 34px;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    background: var(--panel-alt);
+    color: var(--muted);
+    cursor: pointer;
+    font-size: 12.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 11px;
+    transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+  }
+  .health-btn:hover, .top-btn:hover, .icon-btn:hover {
+    color: var(--fg);
+    border-color: var(--border-strong);
+    background: var(--panel);
+  }
+  .icon-btn { width: 34px; padding: 0; justify-content: center; font-size: 15px; }
+  .health-btn.ok { background: var(--ok-soft); color: var(--ok); border-color: transparent; }
+  .health-btn.warn { background: var(--doing-soft); color: var(--doing); border-color: transparent; }
+
+  /* ============ Быстрое добавление ============ */
   .quickadd {
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 8px 14px;
+    padding: 10px 16px;
     background: var(--panel);
     border-bottom: 1px solid var(--border);
     flex-shrink: 0;
@@ -161,70 +259,86 @@
   }
   .next-id-badge {
     font-family: var(--mono);
-    font-weight: 700;
-    font-size: 12px;
-    padding: 4px 8px;
-    background: var(--accent-soft);
-    color: var(--accent);
-    border: 1px solid var(--accent);
+    font-weight: 500;
+    font-size: 11.5px;
+    padding: 4px 9px;
+    background: var(--panel-alt);
+    color: var(--muted);
+    border: 1px solid var(--border);
+    border-radius: 999px;
     white-space: nowrap;
   }
   .ctl {
-    height: 30px;
-    padding: 0 8px;
+    height: 34px;
+    padding: 0 10px;
     background: var(--panel);
-    border: 1px solid var(--border-strong);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    font-size: 13px;
+    color: var(--fg);
   }
+  .ctl:hover { border-color: var(--border-strong); }
   .ctl:focus, textarea:focus {
     outline: none;
     border-color: var(--accent);
-    box-shadow: 0 0 0 1px var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
   }
   .quickadd-title {
-    flex: 1;
-    min-width: 240px;
+    flex: 1 1 340px;
+    min-width: 220px;
+    font-size: 14px;
   }
+  #qaArea, #qaKind { max-width: 160px; }
+  #qaSection { max-width: 230px; }
   .btn {
-    height: 30px;
-    padding: 0 11px;
-    border: 1px solid var(--border-strong);
-    background: var(--panel-alt);
+    height: 34px;
+    padding: 0 13px;
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    background: var(--panel);
+    color: var(--fg);
     cursor: pointer;
-    font-weight: 500;
+    font-weight: 600;
+    font-size: 13px;
     display: inline-flex;
     align-items: center;
-    gap: 5px;
+    gap: 6px;
     white-space: nowrap;
+    transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
   }
-  .btn:hover { border-color: var(--accent); }
+  .btn:hover { border-color: var(--border-strong); background: var(--panel-alt); }
   .btn-primary {
     background: var(--accent);
     border-color: var(--accent);
-    color: #ffffff;
+    color: var(--accent-fg);
   }
-  .btn-primary:hover { filter: brightness(1.07); }
+  .btn-primary:hover { filter: brightness(1.06); background: var(--accent); border-color: var(--accent); }
   .btn-danger {
     color: var(--warn);
-    border-color: var(--warn);
+    border-color: transparent;
     background: var(--warn-soft);
   }
+  .btn-danger:hover { background: var(--warn-soft); border-color: var(--warn); }
   .btn-sm {
-    height: 24px;
-    padding: 0 7px;
-    font-size: 12px;
+    height: 28px;
+    padding: 0 9px;
+    font-size: 12.5px;
+    font-weight: 500;
+    border-radius: 7px;
   }
   .chk-label {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    font-size: 12px;
+    gap: 6px;
+    font-size: 12.5px;
     color: var(--muted);
     cursor: pointer;
     user-select: none;
     white-space: nowrap;
   }
+  .chk-label input[type="checkbox"] { accent-color: var(--accent); }
 
-  /* Рабочая область доски */
+  /* ============ Рабочая область доски ============ */
   .workspace {
     flex: 1;
     display: flex;
@@ -242,170 +356,211 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    padding: 7px 14px;
-    background: var(--panel-alt);
+    padding: 10px 16px;
+    background: var(--panel);
     border-bottom: 1px solid var(--border);
     flex-wrap: wrap;
+    flex-shrink: 0;
   }
   .pill {
-    height: 25px;
-    padding: 0 9px;
+    height: 28px;
+    padding: 0 11px;
     border: 1px solid var(--border);
+    border-radius: 999px;
     background: var(--panel);
+    color: var(--muted);
     cursor: pointer;
-    font-size: 12px;
+    font-size: 12.5px;
+    font-weight: 500;
+    white-space: nowrap;
+    transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
   }
+  .pill:hover { color: var(--fg); border-color: var(--border-strong); }
   .pill.active {
+    background: var(--accent);
     border-color: var(--accent);
-    background: var(--accent-soft);
-    color: var(--accent);
+    color: var(--accent-fg);
     font-weight: 600;
   }
   .batch-bar {
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 6px 14px;
+    margin: 10px 16px 0;
+    padding: 8px 12px;
     background: var(--accent-soft);
-    border-bottom: 1px solid var(--accent);
+    border: 1px solid transparent;
+    border-radius: var(--radius);
     font-size: 13px;
+    flex-wrap: wrap;
+    flex-shrink: 0;
   }
   .warn-banner {
-    padding: 8px 14px;
+    margin: 10px 16px 0;
+    padding: 9px 12px;
     background: var(--doing-soft);
-    border-bottom: 1px solid var(--doing);
-    font-size: 12px;
+    border-radius: var(--radius);
+    font-size: 12.5px;
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 5px;
+    flex-shrink: 0;
   }
   .milestones-strip {
     display: flex;
     gap: 6px;
-    padding: 6px 14px;
+    padding: 10px 16px;
     border-bottom: 1px solid var(--border);
-    background: var(--panel);
+    background: var(--bg);
     overflow-x: auto;
     flex-shrink: 0;
+    scrollbar-width: thin;
   }
   .ms-chip {
     font-size: 11px;
     font-family: var(--mono);
-    padding: 2px 7px;
+    padding: 3px 9px;
     border: 1px solid var(--border);
-    background: var(--panel-alt);
+    border-radius: 999px;
+    background: var(--panel);
+    color: var(--muted);
     white-space: nowrap;
   }
-  .ms-chip.done { border-color: var(--ok); color: var(--ok); }
-  .ms-chip.doing { border-color: var(--doing); color: var(--doing); }
+  .ms-chip.done { background: var(--ok-soft); color: var(--ok); border-color: transparent; }
+  .ms-chip.doing { background: var(--doing-soft); color: var(--doing); border-color: transparent; }
 
   .items-scroll {
     flex: 1;
     overflow-y: auto;
-    padding: 10px 14px 28px;
+    padding: 14px 16px 32px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
   }
+  /* Блоки секций не сжимаются: список живёт прокруткой, а не обрезкой строк. */
+  .items-scroll > * { flex: 0 0 auto; }
   .sec-block {
-    margin-bottom: 14px;
     border: 1px solid var(--border);
+    border-radius: 12px;
     background: var(--panel);
+    box-shadow: var(--shadow-sm);
+    overflow: hidden;
   }
   .sec-header {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 6px 10px;
-    background: var(--panel-alt);
+    gap: 10px;
+    padding: 10px 14px;
+    background: var(--panel);
     border-bottom: 1px solid var(--border);
-    font-weight: 700;
-    font-size: 12px;
-    text-transform: none;
+    font-weight: 650;
+    font-size: 12.5px;
+    letter-spacing: 0.01em;
   }
   .sec-sub {
     font-family: var(--mono);
     font-weight: 400;
-    color: var(--muted);
+    color: var(--faint);
     font-size: 11px;
+    white-space: nowrap;
   }
   .item-row {
     display: grid;
-    grid-template-columns: 24px 36px 76px 1fr auto;
+    grid-template-columns: 18px 46px 66px 1fr auto;
     align-items: center;
-    gap: 8px;
-    padding: 6px 10px;
+    gap: 10px;
+    padding: 9px 14px;
     border-bottom: 1px solid var(--border);
     cursor: pointer;
+    transition: background 0.1s ease;
   }
   .item-row:last-child { border-bottom: none; }
   .item-row:hover { background: var(--panel-alt); }
   .item-row.selected {
     background: var(--accent-soft);
+    box-shadow: inset 3px 0 0 var(--accent);
   }
   .item-row.done .item-title {
-    color: var(--muted);
+    color: var(--faint);
     text-decoration: line-through;
   }
+  .row-check { accent-color: var(--accent); margin: 0; cursor: pointer; }
   .status-btn {
     font-family: var(--mono);
-    font-size: 12px;
-    font-weight: 700;
-    height: 22px;
-    width: 34px;
+    font-size: 11.5px;
+    font-weight: 600;
+    height: 24px;
+    width: 44px;
     padding: 0;
     border: 1px solid var(--border-strong);
-    background: var(--panel);
+    border-radius: 999px;
+    background: var(--panel-alt);
+    color: var(--muted);
     cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease;
   }
-  .status-btn.st-todo { color: var(--fg); }
-  .status-btn.st-doing { background: var(--doing-soft); color: var(--doing); border-color: var(--doing); }
-  .status-btn.st-blocked { background: var(--warn-soft); color: var(--warn); border-color: var(--warn); }
-  .status-btn.st-done { background: var(--ok-soft); color: var(--ok); border-color: var(--ok); }
+  .status-btn:hover { border-color: var(--faint); color: var(--fg); }
+  .status-btn.st-todo { color: var(--muted); }
+  .status-btn.st-doing { background: var(--doing-soft); color: var(--doing); border-color: transparent; }
+  .status-btn.st-blocked { background: var(--warn-soft); color: var(--warn); border-color: transparent; }
+  .status-btn.st-done { background: var(--ok-soft); color: var(--ok); border-color: transparent; }
 
   .id-chip {
     font-family: var(--mono);
-    font-weight: 700;
-    font-size: 12px;
-    padding: 2px 6px;
-    border: 1px solid var(--border-strong);
+    font-weight: 600;
+    font-size: 11.5px;
+    padding: 3px 8px;
+    border: 1px solid var(--border);
+    border-radius: 7px;
     background: var(--panel-alt);
+    color: var(--muted);
     text-align: center;
     cursor: copy;
+    transition: color 0.12s ease, border-color 0.12s ease;
   }
   .id-chip:hover { border-color: var(--accent); color: var(--accent); }
   .item-body {
     min-width: 0;
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 7px;
     flex-wrap: wrap;
   }
+  .item-title { font-size: 13.5px; line-height: 1.4; }
   .kind-tag {
     font-size: 11px;
-    font-family: var(--mono);
-    padding: 1px 5px;
-    border: 1px solid var(--border);
+    font-weight: 600;
+    padding: 1px 8px;
+    border: 1px solid transparent;
+    border-radius: 999px;
+    white-space: nowrap;
   }
-  .kind-идея { background: var(--idea-soft); color: var(--idea); border-color: var(--idea); }
-  .kind-баг { background: var(--warn-soft); color: var(--warn); border-color: var(--warn); }
-  .kind-долг, .kind-вопрос { background: var(--doing-soft); color: var(--doing); border-color: var(--doing); }
+  .kind-идея { background: var(--idea-soft); color: var(--idea); }
+  .kind-баг { background: var(--warn-soft); color: var(--warn); }
+  .kind-долг, .kind-вопрос { background: var(--doing-soft); color: var(--doing); }
   .card-badge {
     font-family: var(--mono);
     font-size: 11px;
-    color: var(--accent);
-    background: var(--accent-soft);
-    padding: 1px 6px;
-    border: 1px solid var(--accent);
+    color: var(--muted);
+    background: var(--bg-soft);
+    padding: 2px 7px;
+    border-radius: 6px;
+    white-space: nowrap;
   }
   .row-actions {
     display: flex;
     gap: 4px;
-    opacity: 0.85;
+    opacity: 0;
+    transition: opacity 0.12s ease;
   }
-  .item-row:hover .row-actions { opacity: 1; }
+  .item-row:hover .row-actions, .item-row.selected .row-actions { opacity: 1; }
+  .item-row:focus-within .row-actions { opacity: 1; }
 
-  /* Правая панель деталей и карточки задачи */
+  /* ============ Правая панель деталей ============ */
   .inspector {
-    width: 470px;
-    max-width: 48vw;
+    width: 450px;
+    max-width: 46vw;
     border-left: 1px solid var(--border);
     background: var(--panel);
     display: flex;
@@ -418,59 +573,61 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 8px 12px;
-    background: var(--panel-alt);
+    padding: 12px 14px;
+    background: var(--panel);
     border-bottom: 1px solid var(--border);
     gap: 8px;
   }
   .insp-id {
     font-family: var(--mono);
-    font-weight: 700;
-    font-size: 15px;
+    font-weight: 650;
+    font-size: 16px;
     color: var(--accent);
   }
   .insp-body {
     flex: 1;
     overflow-y: auto;
-    padding: 12px;
+    padding: 14px;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 12px;
   }
   .field-group {
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 5px;
   }
   .field-label {
     font-size: 11px;
-    font-weight: 700;
-    color: var(--muted);
+    font-weight: 600;
+    color: var(--faint);
     text-transform: uppercase;
-    letter-spacing: 0.03em;
+    letter-spacing: 0.05em;
   }
   .grid-2 {
     display: grid;
     grid-template-columns: 1fr 1fr;
-    gap: 8px;
+    gap: 10px;
   }
   .prompt-box {
     background: var(--panel-alt);
     border: 1px solid var(--border);
-    padding: 8px;
+    border-radius: var(--radius);
+    padding: 10px;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 8px;
   }
   .prompt-preview {
     font-family: var(--mono);
     font-size: 12px;
-    padding: 6px 8px;
+    padding: 8px 10px;
     background: var(--panel);
     border: 1px solid var(--border);
+    border-radius: 8px;
     white-space: pre-wrap;
     word-break: break-word;
-    max-height: 92px;
+    max-height: 96px;
     overflow-y: auto;
   }
   .card-editor-area {
@@ -478,18 +635,20 @@
     min-height: 270px;
     font-family: var(--mono);
     font-size: 12.5px;
-    line-height: 1.45;
-    padding: 8px;
-    border: 1px solid var(--border-strong);
+    line-height: 1.5;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
     background: var(--panel-alt);
+    color: var(--fg);
     resize: vertical;
   }
 
-  /* Вкладка Документация */
+  /* ============ Документация ============ */
   .docs-layout {
     flex: 1;
     display: grid;
-    grid-template-columns: 270px 1fr 230px;
+    grid-template-columns: 280px 1fr 240px;
     min-height: 0;
     overflow: hidden;
   }
@@ -497,36 +656,38 @@
     border-right: 1px solid var(--border);
     background: var(--panel);
     overflow-y: auto;
-    padding: 8px 0;
+    padding: 8px;
   }
   .doc-group-title {
-    padding: 8px 12px 4px;
+    padding: 12px 10px 5px;
     font-size: 11px;
-    font-weight: 700;
-    color: var(--muted);
+    font-weight: 650;
+    color: var(--faint);
     text-transform: uppercase;
-    letter-spacing: 0.04em;
+    letter-spacing: 0.05em;
   }
   .doc-item {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 6px;
-    padding: 5px 12px;
+    padding: 6px 10px;
+    border-radius: 8px;
     cursor: pointer;
     font-size: 13px;
-    border-left: 3px solid transparent;
+    color: var(--fg);
+    transition: background 0.1s ease, color 0.1s ease;
   }
   .doc-item:hover { background: var(--panel-alt); }
   .doc-item.active {
     background: var(--accent-soft);
-    border-left-color: var(--accent);
+    color: var(--accent);
     font-weight: 600;
   }
   .doc-lines {
     font-family: var(--mono);
     font-size: 11px;
-    color: var(--muted);
+    color: var(--faint);
     white-space: nowrap;
   }
   .doc-lines.near { color: var(--doing); font-weight: 700; }
@@ -543,14 +704,15 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 7px 14px;
-    background: var(--panel-alt);
+    padding: 10px 16px;
+    background: var(--panel);
     border-bottom: 1px solid var(--border);
     flex-wrap: wrap;
+    flex-shrink: 0;
   }
   .doc-path {
     font-family: var(--mono);
-    font-weight: 700;
+    font-weight: 650;
     font-size: 13px;
   }
   .doc-panes {
@@ -570,10 +732,10 @@
     flex: 1;
     width: 100%;
     border: none;
-    padding: 14px;
+    padding: 16px 18px;
     font-family: var(--mono);
     font-size: 13px;
-    line-height: 1.5;
+    line-height: 1.55;
     background: var(--panel-alt);
     color: var(--fg);
     resize: none;
@@ -582,95 +744,284 @@
   .doc-view-pane {
     flex: 1;
     overflow-y: auto;
-    padding: 18px 24px 40px;
+    padding: 22px 28px 48px;
     min-width: 0;
   }
   .doc-toc {
     border-left: 1px solid var(--border);
-    background: var(--panel-alt);
+    background: var(--panel);
     overflow-y: auto;
-    padding: 10px 12px;
+    padding: 14px 10px;
   }
   .toc-link {
     display: block;
-    padding: 3px 0;
-    font-size: 12px;
-    color: var(--fg);
+    padding: 4px 8px;
+    border-radius: 6px;
+    font-size: 12.5px;
+    color: var(--muted);
     text-decoration: none;
     cursor: pointer;
   }
-  .toc-link:hover { color: var(--accent); }
-  .toc-l2 { padding-left: 8px; }
-  .toc-l3 { padding-left: 18px; color: var(--muted); }
+  .toc-link:hover { color: var(--accent); background: var(--panel-alt); }
+  .toc-l2 { padding-left: 14px; }
+  .toc-l3 { padding-left: 24px; color: var(--faint); }
 
-  /* Стили отрендеренного Markdown */
-  .md-render { line-height: 1.55; max-width: 920px; }
-  .md-render h1 { font-size: 20px; margin: 0 0 12px; padding-bottom: 6px; border-bottom: 1px solid var(--border); }
-  .md-render h2 { font-size: 16px; margin: 20px 0 8px; padding-bottom: 4px; border-bottom: 1px solid var(--border); }
-  .md-render h3 { font-size: 14px; margin: 14px 0 6px; }
-  .md-render p { margin: 8px 0; }
-  .md-render ul, .md-render ol { margin: 6px 0; padding-left: 22px; }
-  .md-render li { margin: 3px 0; }
+  /* ============ Markdown ============ */
+  .md-render {
+    line-height: 1.6;
+    max-width: 860px;
+    font-size: 14.5px;
+  }
+  .md-render h1 {
+    font-size: 22px;
+    line-height: 1.25;
+    margin: 0 0 14px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--border);
+    letter-spacing: -0.01em;
+  }
+  .md-render h2 {
+    font-size: 16.5px;
+    margin: 26px 0 10px;
+    padding-bottom: 5px;
+    border-bottom: 1px solid var(--border);
+    letter-spacing: -0.005em;
+  }
+  .md-render h3 { font-size: 14.5px; margin: 18px 0 7px; }
+  .md-render p { margin: 9px 0; }
+  .md-render ul, .md-render ol { margin: 7px 0; padding-left: 24px; }
+  .md-render li { margin: 4px 0; }
   .md-render code {
     font-family: var(--mono);
     font-size: 12.5px;
-    padding: 1px 4px;
-    background: var(--panel-alt);
-    border: 1px solid var(--border);
+    padding: 1.5px 5px;
+    border-radius: 5px;
+    background: var(--bg-soft);
   }
   .md-render pre {
     background: var(--panel-alt);
     border: 1px solid var(--border);
-    padding: 10px 12px;
+    border-radius: var(--radius);
+    padding: 12px 14px;
     overflow-x: auto;
   }
   .md-render pre code { border: none; padding: 0; background: transparent; }
   .md-render table {
-    border-collapse: collapse;
+    border-collapse: separate;
+    border-spacing: 0;
     width: 100%;
-    margin: 10px 0;
+    margin: 12px 0;
     font-size: 13px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow: hidden;
   }
   .md-render th, .md-render td {
-    border: 1px solid var(--border);
-    padding: 5px 8px;
+    border-bottom: 1px solid var(--border);
+    padding: 7px 10px;
     text-align: left;
     vertical-align: top;
   }
-  .md-render th { background: var(--panel-alt); }
+  .md-render tr:last-child td { border-bottom: none; }
+  .md-render th { background: var(--panel-alt); font-weight: 650; }
   .md-doc-link {
     color: var(--accent);
     cursor: pointer;
-    text-decoration: underline;
+    text-decoration: none;
+    border-bottom: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
   }
+  .md-doc-link:hover { border-bottom-color: var(--accent); }
 
+  /* ============ Служебное ============ */
   .toast {
     position: fixed;
-    right: 16px;
-    bottom: 16px;
-    padding: 8px 14px;
-    background: var(--header);
-    color: #fff;
-    border: 1px solid #5b9bff;
+    right: 18px;
+    bottom: 46px;
+    padding: 10px 15px;
+    background: var(--fg);
+    color: var(--bg);
+    border-radius: var(--radius);
     font-size: 13px;
-    font-family: var(--mono);
-    z-index: 50;
+    z-index: 150;
     opacity: 0;
+    transform: translateY(8px);
     pointer-events: none;
-    transition: opacity 0.12s linear;
+    transition: opacity 0.15s ease, transform 0.15s ease;
+    box-shadow: var(--shadow-md);
+    max-width: 60vw;
   }
-  .toast.visible { opacity: 1; }
+  .toast.visible { opacity: 1; transform: none; }
   .empty-box {
-    padding: 24px;
+    padding: 44px 24px;
     text-align: center;
     color: var(--muted);
+    font-size: 13.5px;
     border: 1px dashed var(--border-strong);
+    border-radius: 12px;
     background: var(--panel);
   }
-  @media (max-width: 1024px) {
-    .docs-layout { grid-template-columns: 220px 1fr; }
+  .statusbar {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    height: 34px;
+    padding: 0 16px;
+    flex-shrink: 0;
+    border-top: 1px solid var(--border);
+    background: var(--panel);
+    color: var(--faint);
+    font-size: 12px;
+    white-space: nowrap;
+    overflow-x: auto;
+  }
+  .statusbar .hint { display: inline-flex; align-items: center; gap: 6px; }
+  .statusbar .status-text { margin-left: auto; display: inline-flex; align-items: center; gap: 8px; }
+  .dot { width: 6px; height: 6px; border-radius: 999px; background: var(--ok); }
+  .dot.warn { background: var(--doing); }
+  .kbd {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    line-height: 1;
+    padding: 3px 6px;
+    border-radius: 5px;
+    border: 1px solid var(--border-strong);
+    background: var(--panel-alt);
+    color: var(--muted);
+    box-shadow: 0 1px 0 var(--border);
+  }
+
+  /* ============ Палитра команд и справка ============ */
+  .overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 200;
+    display: flex;
+    align-items: flex-start;
+    justify-content: center;
+    padding: 12vh 16px 16px;
+    background: rgba(12, 18, 30, 0.4);
+    backdrop-filter: blur(3px);
+  }
+  .overlay[hidden] { display: none; }
+  .palette {
+    width: min(640px, 94vw);
+    max-height: 70vh;
+    display: flex;
+    flex-direction: column;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-lg);
+    overflow: hidden;
+  }
+  .palette-input {
+    height: 54px;
+    border: none;
+    border-bottom: 1px solid var(--border);
+    background: transparent;
+    padding: 0 18px;
+    font-size: 15.5px;
+    outline: none;
+  }
+  .palette-input::placeholder { color: var(--faint); }
+  .palette-list { overflow-y: auto; padding: 8px; }
+  .palette-group {
+    padding: 10px 10px 5px;
+    font-size: 11px;
+    font-weight: 650;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--faint);
+  }
+  .palette-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 9px 10px;
+    border-radius: 9px;
+    cursor: pointer;
+    font-size: 13.5px;
+  }
+  .palette-item .p-id {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--muted);
+    background: var(--panel-alt);
+    border-radius: 6px;
+    padding: 2px 7px;
+    flex-shrink: 0;
+  }
+  .palette-item .p-hint {
+    margin-left: auto;
+    color: var(--faint);
+    font-family: var(--mono);
+    font-size: 11px;
+    white-space: nowrap;
+  }
+  .palette-item.sel,
+  .palette-item:hover { background: var(--accent-soft); }
+  .palette-empty { padding: 22px; text-align: center; color: var(--muted); font-size: 13px; }
+  .palette-foot {
+    display: flex;
+    gap: 14px;
+    align-items: center;
+    padding: 9px 16px;
+    border-top: 1px solid var(--border);
+    background: var(--panel-alt);
+    color: var(--faint);
+    font-size: 11.5px;
+  }
+  .help-card {
+    width: min(720px, 94vw);
+    max-height: 74vh;
+    overflow-y: auto;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-lg);
+    padding: 22px 26px 24px;
+  }
+  .help-card h2 { margin: 0 0 4px; font-size: 17px; }
+  .help-card p.lead { margin: 0 0 16px; color: var(--muted); font-size: 13px; }
+  .help-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 28px; }
+  .help-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 14px;
+    padding: 7px 0;
+    border-bottom: 1px dashed var(--border);
+    font-size: 13px;
+  }
+  .help-row:last-child { border-bottom: none; }
+  .help-row .keys { display: inline-flex; gap: 4px; flex-shrink: 0; }
+
+  @media (max-width: 1240px) {
+    .brand-sub { display: none; }
+    .topbar { gap: 10px; padding: 0 12px; }
+    .nav-tab { padding: 0 9px; }
+    .nav-tabs { overflow-x: auto; scrollbar-width: none; }
+    .nav-tabs::-webkit-scrollbar { display: none; }
+    .search-wrap { flex: 1 1 140px; }
+    #healthBtn { padding: 0 9px; }
+  }
+  @media (max-width: 1100px) {
+    /* На узком окне счётчики в вкладках уступают место самим вкладкам. */
+    .tab-count { display: none; }
+  }
+  @media (max-width: 980px) {
+    .brand { display: none; }
+    .topbar { gap: 8px; }
+  }
+  @media (max-width: 1100px) {
+    .docs-layout { grid-template-columns: 240px 1fr; }
     .doc-toc { display: none; }
     .inspector { width: 380px; }
+  }
+  @media (max-width: 860px) {
+    .help-grid { grid-template-columns: 1fr; }
+    .inspector { position: fixed; inset: 58px 0 34px auto; width: min(420px, 100vw); z-index: 60; box-shadow: var(--shadow-lg); }
+    .statusbar .hint { display: none; }
   }
 </style>
 </head>
@@ -678,16 +1029,25 @@
 <div class="app">
   <!-- Верхняя панель -->
   <header class="topbar">
-    <div class="brand">TN · BOARD</div>
-    <nav class="nav-tabs" id="navTabs"></nav>
+    <div class="brand">
+      <span class="brand-logo" aria-hidden="true"></span>
+      Total Navigator
+      <span class="brand-sub">доска задач</span>
+    </div>
+    <nav class="nav-tabs" id="navTabs" aria-label="Разделы"></nav>
     <div class="topbar-spacer"></div>
-    <input id="searchInput" class="search-box" type="search" placeholder="Поиск: FM-12, F3-05, текст… ( / )">
-    <button id="healthBtn" class="health-btn ok" title="Проверка гигиены документации (docs.rs)">docs.rs ✓</button>
-    <button id="themeBtn" class="top-btn" title="Переключить тему">Тема</button>
+    <div class="search-wrap">
+      <svg class="search-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M16.5 16.5 21 21"></path></svg>
+      <input id="searchInput" class="search-box" type="search" placeholder="Поиск: FM-12, текст, файл…" aria-label="Поиск">
+    </div>
+    <button id="healthBtn" class="health-btn ok" title="Гигиена документации (docs.rs)">docs.rs ✓</button>
+    <button id="themeBtn" class="icon-btn" title="Светлая / тёмная тема" aria-label="Тема">◐</button>
+    <button id="helpBtn" class="icon-btn" title="Горячие клавиши (?)" aria-label="Справка">?</button>
   </header>
 
-  <!-- Полоса быстрого добавления (на вкладках задач) -->
+  <!-- Быстрое добавление (на вкладках задач) -->
   <section class="quickadd" id="quickAddBar">
+    <input id="qaTitle" class="ctl quickadd-title" type="text" placeholder="Что добавить: хотелка, баг, долг… (Enter — добавить)">
     <span class="next-id-badge" id="nextIdBadge">FM-01</span>
     <select id="qaArea" class="ctl" title="Область">
       <option value="FM">FM · Панели</option>
@@ -695,16 +1055,15 @@
       <option value="F4">F4 · Правка</option>
     </select>
     <select id="qaKind" class="ctl" title="Тип записи">
-      <option value="идея">[идея] Хотелка / идея</option>
-      <option value="">Задача в бэклог</option>
-      <option value="баг">[баг] Дефект</option>
-      <option value="долг">[долг] Техдолг</option>
-      <option value="вопрос">[вопрос] Нужен ответ</option>
+      <option value="идея">идея</option>
+      <option value="">задача</option>
+      <option value="баг">баг</option>
+      <option value="долг">долг</option>
+      <option value="вопрос">вопрос</option>
     </select>
     <select id="qaSection" class="ctl" title="Раздел roadmap"></select>
-    <input id="qaTitle" class="ctl quickadd-title" type="text" placeholder="Новая хотелка, идея или задача (Enter — добавить)…">
     <label class="chk-label" title="Сразу создать файл карточки в tasks/<слаг>.md по шаблону">
-      <input type="checkbox" id="qaCreateCard"> + карточка <code>tasks/</code>
+      <input type="checkbox" id="qaCreateCard"> карточка
     </label>
     <button id="qaSubmit" class="btn btn-primary">Добавить</button>
   </section>
@@ -727,7 +1086,7 @@
         </div>
         <div style="display:flex;gap:4px">
           <button class="btn btn-sm" id="inspOpenRoadmapBtn" title="Открыть сам roadmap в редакторе доков">В roadmap</button>
-          <button class="btn btn-sm" id="inspCloseBtn" title="Закрыть панель (Esc)">✕</button>
+          <button class="icon-btn" id="inspCloseBtn" title="Закрыть панель (Esc)" style="width:28px;height:28px;font-size:13px">✕</button>
         </div>
       </div>
       <div class="insp-body" id="inspBody"></div>
@@ -750,10 +1109,67 @@
     </section>
     <aside class="doc-toc" id="docToc"></aside>
   </div>
+
+  <!-- Нижняя полоса: подсказки и состояние -->
+  <footer class="statusbar" id="statusBar">
+    <span class="hint"><span class="kbd">Ctrl</span><span class="kbd">K</span> палитра</span>
+    <span class="hint"><span class="kbd">/</span> поиск</span>
+    <span class="hint"><span class="kbd">j</span><span class="kbd">k</span> выбор</span>
+    <span class="hint"><span class="kbd">s</span> статус</span>
+    <span class="hint"><span class="kbd">u</span> промпт</span>
+    <span class="hint"><span class="kbd">?</span> справка</span>
+    <span class="status-text" id="statusText"><span class="dot"></span>готово</span>
+  </footer>
 </div>
 
 <div class="toast" id="toast"></div>
 
+<!-- Палитра команд -->
+<div class="overlay" id="paletteOverlay" hidden>
+  <div class="palette" role="dialog" aria-modal="true" aria-label="Палитра команд">
+    <input id="paletteInput" class="palette-input" placeholder="Перейти к задаче, документу или разделу…" autocomplete="off" spellcheck="false">
+    <div class="palette-list" id="paletteList"></div>
+    <div class="palette-foot">
+      <span><span class="kbd">↑</span> <span class="kbd">↓</span> выбор</span>
+      <span><span class="kbd">Enter</span> открыть</span>
+      <span><span class="kbd">Esc</span> закрыть</span>
+      <span style="margin-left:auto" id="paletteCount"></span>
+    </div>
+  </div>
+</div>
+
+<!-- Справка по клавишам -->
+<div class="overlay" id="helpOverlay" hidden>
+  <div class="help-card" role="dialog" aria-modal="true" aria-label="Справка">
+    <h2>Как пользоваться доской</h2>
+    <p class="lead">Список слева-сверху — это roadmap, файлы <code>roadmap/*.md</code>. Доска их только читает и правит строки; ничего своего не хранит.</p>
+    <div class="help-grid" id="helpGrid">
+      <div>
+        <div class="help-row"><span>Палитра: перейти к задаче, документу, разделу</span><span class="keys"><span class="kbd">Ctrl</span><span class="kbd">K</span></span></div>
+        <div class="help-row"><span>Поиск по текущей вкладке</span><span class="keys"><span class="kbd">/</span></span></div>
+        <div class="help-row"><span>Вниз / вверх по списку</span><span class="keys"><span class="kbd">j</span><span class="kbd">k</span></span></div>
+        <div class="help-row"><span>Сменить статус выбранной: <code>[ ] → [~] → [x]</code></span><span class="keys"><span class="kbd">s</span></span></div>
+        <div class="help-row"><span>Скопировать промпт агенту</span><span class="keys"><span class="kbd">u</span></span></div>
+        <div class="help-row"><span>Сохранить правку документа / карточки</span><span class="keys"><span class="kbd">Ctrl</span><span class="kbd">S</span></span></div>
+        <div class="help-row"><span>Закрыть панель, окно, поиск</span><span class="keys"><span class="kbd">Esc</span></span></div>
+        <div class="help-row"><span>Эта справка</span><span class="keys"><span class="kbd">?</span></span></div>
+      </div>
+      <div>
+        <div class="help-row"><span><code>[ ]</code> очередь</span><span>не начато</span></div>
+        <div class="help-row"><span><code>[~]</code> в работе</span><span>взято сейчас</span></div>
+        <div class="help-row"><span><code>[!]</code> вопрос</span><span>нужен ответ человека</span></div>
+        <div class="help-row"><span><code>[x]</code> готово</span><span>закрыто, станет строкой захода</span></div>
+        <div class="help-row"><span>Тип записи</span><span>идея · баг · долг · вопрос</span></div>
+        <div class="help-row"><span>Скопировать номер</span><span>клик по <code>FM-12</code></span></div>
+        <div class="help-row"><span>Общая команда на несколько задач</span><span>галочки слева</span></div>
+        <div class="help-row"><span>Что ещё можно</span><span><code>scripts/context.sh</code>, <code>--card</code></span></div>
+      </div>
+    </div>
+    <div style="display:flex;justify-content:flex-end;margin-top:16px">
+      <button class="btn" id="helpCloseBtn">Понятно</button>
+    </div>
+  </div>
+</div>
 <script>
 (() => {
   const state = {
@@ -1796,9 +2212,395 @@
     }
   });
 
+  // Мост для второго слоя страницы (палитра, справка, автообновление):
+  // одна точка входа вместо доступа к внутренностям модуля.
+  window.tnBoard = { refresh: refreshAll, openDoc, saveDoc: saveCurrentDoc, state };
+
   refreshAll().catch((err) => {
-    $("itemsScroll").innerHTML = `<div class="empty-box">Ошибка загрузки состояния: ${escHtml(err.message)}</div>`;
+    $("itemsScroll").innerHTML = `<div class="empty-box">Не удалось прочитать roadmap: ${escHtml(err.message)}<br><br>Проверьте, что панель запущена из корня репозитория: <code>python3 scripts/board.py</code></div>`;
   });
+})();
+</script>
+<script>
+/* Палитра команд, справка, клавиатура и автообновление.
+   Отдельный слой: он ничего не знает о внутренностях доски, ходит через DOM и
+   единственный мост — window.tnBoard (см. конец основного скрипта). */
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const bridge = () => window.tnBoard || null;
+
+  // ---------- Палитра ----------
+  let paletteItems = [];
+  let paletteIndex = 0;
+
+  function norm(s) {
+    return String(s || "").toLowerCase();
+  }
+
+  // Номер задачи (FM-12) важнее случайного упоминания номера в тексте карточки.
+  function rank(cmd, q) {
+    const id = norm(cmd.id || "");
+    const title = norm(cmd.title);
+    if (id && id === q) return 0;
+    if (id && id.startsWith(q)) return 1;
+    if (title.startsWith(q)) return 2;
+    if (cmd.id && norm(cmd.text || "").startsWith(q)) return 3;
+    if (title.includes(q)) return 4;
+    return 5;
+  }
+
+  function openPalette() {
+    if (!$("paletteOverlay")) return;
+    $("paletteOverlay").hidden = false;
+    const input = $("paletteInput");
+    input.value = "";
+    renderPalette("");
+    input.focus();
+  }
+
+  function closePalette() {
+    $("paletteOverlay").hidden = true;
+    const input = $("paletteInput");
+    if (input) input.blur();
+  }
+
+  function paletteOpen() {
+    return !$("paletteOverlay").hidden;
+  }
+
+  function collectCommands() {
+    const b = bridge();
+    const st = b && b.state && b.state.data ? b.state.data : null;
+    const cmds = [];
+    const add = (o) => cmds.push(o);
+
+    add({ group: "Разделы", title: "Панели · FM", hint: "вкладка", run: () => clickOn('[data-tab="FM"]') });
+    add({ group: "Разделы", title: "Просмотр · F3", hint: "вкладка", run: () => clickOn('[data-tab="F3"]') });
+    add({ group: "Разделы", title: "Правка · F4", hint: "вкладка", run: () => clickOn('[data-tab="F4"]') });
+    add({ group: "Разделы", title: "Все задачи", hint: "вкладка", run: () => clickOn('[data-tab="ALL"]') });
+    add({ group: "Разделы", title: "Документация", hint: "вкладка", run: () => clickOn('[data-tab="DOCS"]') });
+
+    const filters = [
+      ["open", "Открытые"],
+      ["doing", "В работе"],
+      ["todo", "Очередь"],
+      ["idea", "Хотелки"],
+      ["card", "С карточкой"],
+      ["blocked", "Вопросы"],
+      ["done", "Готово"],
+      ["all", "Все"],
+    ];
+    for (const [id, label] of filters) {
+      add({ group: "Фильтры", title: `Фильтр: ${label}`, hint: id, run: () => clickOn(`[data-filter="${id}"]`) });
+    }
+
+    add({ group: "Действия", title: "Переключить тему", hint: "светлая / тёмная", run: () => clickOn("#themeBtn") });
+    add({ group: "Действия", title: "Проверить гигиену docs.rs", hint: "предупреждения", run: () => clickOn("#healthBtn") });
+    add({ group: "Действия", title: "Обновить доску", hint: "перечитать файлы", run: () => refresh() });
+    add({ group: "Действия", title: "Справка по клавишам", hint: "?", run: () => openHelp() });
+
+    if (st) {
+      for (const code of ["FM", "F3", "F4"]) {
+        const area = st.areas && st.areas[code];
+        if (!area) continue;
+        for (const it of area.items) {
+          add({
+            group: `Задачи · ${code}`,
+            title: it.title,
+            id: it.id,
+            hint: it.status === "x" ? "готово" : statusWord(it.status),
+            text: `${it.id} ${it.title} ${it.card || ""}`,
+            run: () => openItemFromPalette(it.id, code),
+          });
+        }
+      }
+      for (const doc of st.docs || []) {
+        add({
+          group: "Документы",
+          title: doc.title ? `${doc.path} — ${doc.title}` : doc.path,
+          hint: `${doc.lines} стр.`,
+          text: doc.path,
+          run: () => openDocFromPalette(doc.path),
+        });
+      }
+    }
+    return cmds;
+  }
+
+  function statusWord(st) {
+    if (st === "~") return "в работе";
+    if (st === "!") return "вопрос";
+    if (st === "x") return "готово";
+    return "очередь";
+  }
+
+  function renderPalette(query) {
+    const q = norm(query).trim();
+    const all = collectCommands();
+    paletteItems = q
+      ? all
+          .filter((c) => norm(c.title + " " + (c.id || "") + " " + (c.text || "") + " " + (c.hint || "")).includes(q))
+          .map((c, i) => ({ c, i, s: rank(c, q) }))
+          .sort((a, b) => a.s - b.s || a.i - b.i)
+          .map((x) => x.c)
+      : all;
+    paletteIndex = 0;
+    const list = $("paletteList");
+    if (!paletteItems.length) {
+      list.innerHTML = `<div class="palette-empty">Ничего не найдено. Попробуйте номер задачи (FM-12) или имя файла.</div>`;
+      $("paletteCount").textContent = "";
+      return;
+    }
+    let html = "";
+    let lastGroup = "";
+    paletteItems.forEach((c, idx) => {
+      if (c.group !== lastGroup) {
+        html += `<div class="palette-group">${esc(c.group)}</div>`;
+        lastGroup = c.group;
+      }
+      html += `
+        <div class="palette-item ${idx === 0 ? "sel" : ""}" data-pal="${idx}">
+          ${c.id ? `<span class="p-id">${esc(c.id)}</span>` : ""}
+          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(c.title)}</span>
+          ${c.hint ? `<span class="p-hint">${esc(c.hint)}</span>` : ""}
+        </div>`;
+    });
+    list.innerHTML = html;
+    $("paletteCount").textContent = `${paletteItems.length} из ${all.length}`;
+    list.scrollTop = 0;
+  }
+
+  function movePalette(delta) {
+    if (!paletteItems.length) return;
+    paletteIndex = (paletteIndex + delta + paletteItems.length) % paletteItems.length;
+    const nodes = $("paletteList").querySelectorAll("[data-pal]");
+    nodes.forEach((n, i) => n.classList.toggle("sel", i === paletteIndex));
+    const cur = nodes[paletteIndex];
+    if (cur) cur.scrollIntoView({ block: "nearest" });
+  }
+
+  function runPalette() {
+    const cmd = paletteItems[paletteIndex];
+    if (!cmd) return;
+    closePalette();
+    cmd.run();
+  }
+
+  // ---------- Переходы ----------
+  function clickOn(selector) {
+    const el = document.querySelector(selector);
+    if (el) el.click();
+    return Boolean(el);
+  }
+
+  function esc(s) {
+    return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+
+  async function openDocFromPalette(path) {
+    clickOn('[data-tab="DOCS"]');
+    const b = bridge();
+    try {
+      if (b) await b.openDoc(path);
+      else clickOn(`[data-doc-open="${path}"]`);
+    } catch (err) {
+      notify(err.message);
+    }
+  }
+
+  function openItemFromPalette(id, code) {
+    clickOn(`[data-tab="${code}"]`);
+    setTimeout(() => {
+      clickOn('[data-filter="all"]');
+      setTimeout(() => {
+        if (clickOn(`[data-id="${id}"]`)) return;
+        const search = $("searchInput");
+        if (!search) return;
+        search.value = id;
+        search.dispatchEvent(new Event("input", { bubbles: true }));
+        setTimeout(() => {
+          clickOn(`[data-id="${id}"]`);
+          search.value = "";
+          search.dispatchEvent(new Event("input", { bubbles: true }));
+        }, 30);
+      }, 30);
+    }, 30);
+  }
+
+  function refresh() {
+    const b = bridge();
+    if (b) b.refresh().catch((err) => notify(`Не обновилось: ${err.message}`));
+  }
+
+  // ---------- Справка ----------
+  function openHelp() {
+    $("helpOverlay").hidden = false;
+    $("helpCloseBtn").focus();
+  }
+
+  function closeHelp() {
+    $("helpOverlay").hidden = true;
+    if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+  }
+
+  function notify(msg) {
+    const el = $("toast");
+    if (!el) return;
+    el.textContent = msg;
+    el.classList.add("visible");
+    clearTimeout(notify._t);
+    notify._t = setTimeout(() => el.classList.remove("visible"), 2400);
+  }
+
+  // ---------- Нижняя полоса ----------
+  function renderStatus() {
+    const b = bridge();
+    const st = b && b.state && b.state.data ? b.state.data : null;
+    const text = $("statusText");
+    if (!text || !st) return;
+    const counts = { open: 0, doing: 0, blocked: 0, ideas: 0 };
+    for (const code of ["FM", "F3", "F4"]) {
+      const c = st.areas[code].counts;
+      counts.open += c.todo + c.doing + c.blocked;
+      counts.doing += c.doing;
+      counts.blocked += c.blocked;
+    }
+    const warn = st.health && st.health.warnings ? st.health.warnings.length : 0;
+    const time = new Date().toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+    text.innerHTML = `
+      <span class="dot ${warn ? "warn" : ""}"></span>
+      ${counts.open} открытых · ${counts.doing} в работе · ${counts.blocked} вопросов · документов ${st.docs.length}
+      <span style="color:var(--faint)">· обновлено ${time}</span>`;
+  }
+
+  // ---------- Клавиатура ----------
+  function typing(ev) {
+    const el = document.activeElement;
+    if (!el) return false;
+    if (["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName)) return true;
+    if (el.isContentEditable) return true;
+    return false;
+  }
+
+  function visibleRows() {
+    return Array.from(document.querySelectorAll("#itemsScroll .item-row"));
+  }
+
+  function currentRow() {
+    return document.querySelector("#itemsScroll .item-row.selected");
+  }
+
+  function selectRow(row) {
+    if (!row) return;
+    row.click();
+    row.scrollIntoView({ block: "nearest" });
+  }
+
+  document.addEventListener("keydown", (ev) => {
+    const meta = ev.ctrlKey || ev.metaKey;
+
+    if (meta && ev.key.toLowerCase() === "k") {
+      ev.preventDefault();
+      paletteOpen() ? closePalette() : openPalette();
+      return;
+    }
+    if (ev.key === "Escape") {
+      if (paletteOpen()) { ev.preventDefault(); closePalette(); return; }
+      if (!$("helpOverlay").hidden) { ev.preventDefault(); closeHelp(); return; }
+      return;
+    }
+    if (paletteOpen()) {
+      if (ev.key === "ArrowDown") { ev.preventDefault(); movePalette(1); return; }
+      if (ev.key === "ArrowUp") { ev.preventDefault(); movePalette(-1); return; }
+      if (ev.key === "Enter") { ev.preventDefault(); runPalette(); return; }
+      return;
+    }
+    if (typing(ev) || ev.altKey || meta) return;
+
+    if (ev.key === "?" || (ev.key === "/" && ev.shiftKey)) {
+      ev.preventDefault();
+      openHelp();
+      return;
+    }
+    if ($("docsView").style.display !== "none") return; // на вкладке документации жесты не мешают правке
+
+    const rows = visibleRows();
+    if (ev.key === "j" || ev.key === "k") {
+      if (!rows.length) return;
+      ev.preventDefault();
+      const cur = currentRow();
+      const idx = cur ? rows.indexOf(cur) : -1;
+      const next = ev.key === "j"
+        ? Math.min(rows.length - 1, idx + 1)
+        : Math.max(0, idx <= 0 ? 0 : idx - 1);
+      selectRow(rows[next]);
+      return;
+    }
+    if (ev.key === "s") {
+      const cur = currentRow();
+      if (!cur) return;
+      ev.preventDefault();
+      const btn = cur.querySelector("[data-cycle]");
+      if (btn) btn.click();
+      return;
+    }
+    if (ev.key === "u") {
+      const cur = currentRow();
+      if (!cur) return;
+      ev.preventDefault();
+      const btn = cur.querySelector("[data-prompt]");
+      if (btn) btn.click();
+      return;
+    }
+  });
+
+  // ---------- События палитры и справки ----------
+  const paletteInput = $("paletteInput");
+  if (paletteInput) {
+    paletteInput.addEventListener("input", () => renderPalette(paletteInput.value));
+    // Клавиши внутри поля палитры обслуживаем здесь: документный обработчик
+    // до них не доходит (stopPropagation только для этих четырёх клавиш).
+    paletteInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "ArrowDown") { ev.preventDefault(); ev.stopPropagation(); movePalette(1); return; }
+      if (ev.key === "ArrowUp") { ev.preventDefault(); ev.stopPropagation(); movePalette(-1); return; }
+      if (ev.key === "Enter") { ev.preventDefault(); ev.stopPropagation(); runPalette(); return; }
+      if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); closePalette(); return; }
+    });
+  }
+  const paletteList = $("paletteList");
+  if (paletteList) {
+    paletteList.addEventListener("click", (ev) => {
+      const item = ev.target.closest("[data-pal]");
+      if (!item) return;
+      paletteIndex = Number(item.dataset.pal);
+      runPalette();
+    });
+  }
+  document.addEventListener("click", (ev) => {
+    if (ev.target.id === "paletteOverlay") closePalette();
+    if (ev.target.id === "helpOverlay") closeHelp();
+    if (ev.target.closest("#helpBtn")) openHelp();
+    if (ev.target.closest("#helpCloseBtn")) closeHelp();
+  });
+
+  // ---------- Автообновление ----------
+  const AUTO_MS = 25000;
+  setInterval(() => {
+    if (paletteOpen() || !$("helpOverlay").hidden) return;
+    const b = bridge();
+    if (!b) return;
+    if (b.state && b.state.docDirty) return;
+    if (typing(null) && document.activeElement && document.activeElement.id === "docTextarea") return;
+    refresh();
+  }, AUTO_MS);
+
+  // Статус обновляем после каждой перерисовки доски.
+  const root = $("boardView");
+  if (root && window.MutationObserver) {
+    new MutationObserver(() => renderStatus()).observe(root, { childList: true, subtree: true });
+  }
+  setInterval(renderStatus, 3000);
+  setTimeout(renderStatus, 400);
 })();
 </script>
 </body>

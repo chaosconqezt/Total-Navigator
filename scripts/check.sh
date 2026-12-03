@@ -19,6 +19,10 @@
 #   scripts/check.sh --also tn-shell --filter pane::    # строка «Проверка» из карточки
 #   scripts/check.sh --card tasks/<слаг>.md              # сперва границы карточки (scope.sh)
 #
+# Каждый шаг идёт под таймером `TN_TIMEOUT` (по умолчанию 300 с — docs/SANDBOX.md):
+# шаг, срезанный таймером (124), повторяется один раз — второй прогон идёт по
+# горячему кэшу. Срезанный дважды помечается TIMEOUT и считается красным.
+# `TN_NO_GUI=1` — необязательный режим «окно не собирать вовсе» (GUI-шаги пропускаются).
 # Код возврата: 0 — всё зелёное, 1 — красное (лог назван в выводе).
 
 set -uo pipefail
@@ -29,19 +33,40 @@ FAILED=0
 STEPS=0
 
 say()  { printf '%s\n' "$*"; }
-run()  { # run <подпись> <команда...> — команда выполняется РОВНО один раз
+# Сколько может идти один шаг: 5 минут хватает на любые тесты, а холодная
+# сборка окна (~7 минут) срезается — её и повторяем, второй прогон горячий.
+TN_TIMEOUT="${TN_TIMEOUT:-300}"
+RETRIED=0
+
+run()  { # run <подпись> <команда...> — под таймером; на 124 — один повтор
   local label="$1"; shift
   STEPS=$((STEPS + 1))
-  local started rc
-  started=$(date +%s)
-  printf '%-40s ' "$label"
-  {
-    printf '\n$ %s\n' "$*"
-    "$@" 2>&1
-  } >>"$LOG"
-  rc=$?
+  local started rc attempt
+  attempt=1
+  while : ; do
+    started=$(date +%s)
+    printf '%-40s ' "$label"
+    {
+      printf '\n$ timeout %s %s (attempt %s)\n' "$TN_TIMEOUT" "$*" "$attempt"
+      timeout "$TN_TIMEOUT" "$@" 2>&1
+    } >>"$LOG"
+    rc=$?
+    [ "$rc" -ne 124 ] && break
+    if [ "$attempt" -eq 1 ]; then
+      # Таймер, а не ошибка: правки целы, кэш горячий — повторяем тем же лимитом.
+      say "RETRY (таймер ${TN_TIMEOUT}s)"
+      RETRIED=$((RETRIED + 1))
+      attempt=2
+      continue
+    fi
+    say "TIMEOUT — не проверено"
+    break
+  done
   local spent=$(( $(date +%s) - started ))
-  if [ "$rc" -eq 0 ]; then
+  if [ "$rc" -eq 124 ]; then
+    FAILED=$((FAILED + 1))
+    say "Шаг срезан таймером дважды: в отчёт «не проверено», а не «зелёное» (docs/SANDBOX.md)."
+  elif [ "$rc" -eq 0 ]; then
     say "ok  ${spent}s"
   else
     say "FAIL ${spent}s"
@@ -73,6 +98,8 @@ crates_of() { # пути → имена пакетов (crates/<name>/ → им�
 }
 
 ALL_CRATES="tn-core tn-fs tn-platform tn-shell tn-ui tn-tui tn-app tn-gui-tests"
+# Крейты без окна: их сборка в песочнице быстрая (`TN_NO_GUI=1`).
+FAST_CRATES="tn-core tn-fs tn-platform tn-shell tn-tui"
 # Кто зависит от кого: правка публичного API требует хотя бы сборки зависимых.
 dependents_of() {
   case "$1" in
@@ -91,18 +118,36 @@ dependents_of() {
 # `cargo check`, поэтому имя приходит из переменной, а не литералом.
 GUI_CRATE=tn-app
 UI_CRATE=tn-ui
+# Песочница: `TN_NO_GUI=1` — GUI-шаги пропускаются (AGENTS.md §5.10).
+GUI_OFF="${TN_NO_GUI:-0}"
+skip_gui() {
+  if [ "$GUI_OFF" = 1 ]; then
+    say "GUI не собираем (TN_NO_GUI=1) — правило AGENTS.md §5.10"
+    return 0
+  fi
+  return 1
+}
 if [ "${1:-}" = "--full" ]; then
   say "T3 full — гейты AGENTS.md §6 (лог: $LOG)"
-  run "cargo check $GUI_CRATE --features gui" cargo check -q -p "$GUI_CRATE" --features gui
-  run "cargo clippy $UI_CRATE --features gui" cargo clippy -q -p "$UI_CRATE" --features gui --all-targets
-  run "cargo test (воркспейс)"               cargo test -q
-  run "cargo clippy --all-targets"           cargo clippy -q --all-targets
+  if skip_gui; then
+    # Песочница: окно не собирается вовсе, поэтому воркспейс и clippy идут по
+    # быстрым крейтам — иначе `cargo test -q` всё равно собрал бы `tn-ui`.
+    for c in $FAST_CRATES; do
+      run "test $c"                            cargo test -q -p "$c"
+    done
+    run "cargo clippy --all-targets (быстрые)" cargo clippy -q $(for c in $FAST_CRATES; do printf -- '-p %s ' "$c"; done) --all-targets
+  else
+    run "cargo check $GUI_CRATE --features gui" cargo check -q -p "$GUI_CRATE" --features gui
+    run "cargo clippy $UI_CRATE --features gui" cargo clippy -q -p "$UI_CRATE" --features gui --all-targets
+    run "cargo test (воркспейс)"               cargo test -q
+    run "cargo clippy --all-targets"           cargo clippy -q --all-targets
+  fi
   if [ -x scripts/smoke.sh ]; then
     run "scripts/smoke.sh"                   scripts/smoke.sh
   else
     run "smoke (bash)"                       bash scripts/smoke.sh
   fi
-  printf '\n%s шагов, %s красных. Лог: %s\n' "$STEPS" "$FAILED" "$LOG"
+  printf '\n%s шагов, %s красных, повторов по таймеру: %s. Лог: %s\n' "$STEPS" "$FAILED" "$RETRIED" "$LOG"
   exit $((FAILED > 0))
 fi
 
@@ -110,7 +155,7 @@ fi
 if [ "${1:-}" = "--docs" ]; then
   say "docs — правила docs.rs (лог: $LOG)"
   run "cargo test -p tn-tui --test docs" cargo test -q -p tn-tui --test docs
-  printf '\n%s шагов, %s красных. Лог: %s\n' "$STEPS" "$FAILED" "$LOG"
+  printf '\n%s шагов, %s красных, повторов по таймеру: %s. Лог: %s\n' "$STEPS" "$FAILED" "$RETRIED" "$LOG"
   exit $((FAILED > 0))
 fi
 
@@ -182,11 +227,17 @@ if [ "$SURFACE" = 1 ]; then
     run "check зависимого $d" cargo check -q -p "$d"
   done
   for c in "${CRATES[@]}"; do
-    case "$c" in tn-ui) run "clippy tn-ui --features gui" cargo clippy -q -p tn-ui --features gui --all-targets ;; esac
+    case "$c" in
+      tn-ui)
+        if ! skip_gui; then
+          run "clippy tn-ui --features gui" cargo clippy -q -p tn-ui --features gui --all-targets
+        fi
+        ;;
+    esac
   done
 fi
 
-printf '\n%s шагов, %s красных. Лог: %s\n' "$STEPS" "$FAILED" "$LOG"
+printf '\n%s шагов, %s красных, повторов по таймеру: %s. Лог: %s\n' "$STEPS" "$FAILED" "$RETRIED" "$LOG"
 if [ "$FAILED" -gt 0 ]; then
   say "Красное — читать лог по строкам ошибок, не целиком:  grep -n -A3 '^error' $LOG | head -40"
   exit 1

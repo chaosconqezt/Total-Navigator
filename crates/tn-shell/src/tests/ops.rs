@@ -654,3 +654,55 @@ fn same_volume_move_does_not_warn_when_free_space_is_low() {
     assert!(!left.join("big.bin").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Отмена после `limit` опубликованных файлов — так же, как её ставит очередь.
+struct CancelAfter {
+    files: std::sync::atomic::AtomicUsize,
+    limit: usize,
+}
+impl tn_fs::ops::Control for CancelAfter {
+    fn is_cancelled(&self) -> bool {
+        self.files.load(std::sync::atomic::Ordering::Relaxed) >= self.limit
+    }
+    fn add_file(&self) {
+        self.files.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn an_interrupted_copy_of_a_directory_is_undone_as_a_whole() {
+    // Прерванное копирование каталога оставляет в назначении кусок дерева. Он создан нами
+    // целиком, поэтому отмена убирает его — но только если отчёт о нём знает: раньше
+    // `created` пополнялся лишь после успеха, и кусок оставался навсегда.
+    let dir = work_dir("undo-interrupted");
+    let source = dir.join("tree");
+    std::fs::create_dir_all(&source).expect("источник");
+    for name in ["a", "b", "c", "d"] {
+        std::fs::write(source.join(name), b"bytes").expect("файл");
+    }
+    let destination = dir.join("out");
+    std::fs::create_dir_all(&destination).expect("назначение");
+    let target = destination.join("tree");
+
+    let control = CancelAfter {
+        files: std::sync::atomic::AtomicUsize::new(0),
+        limit: 2,
+    };
+    let report = tn_fs::ops::copy(
+        std::slice::from_ref(&source),
+        &destination,
+        tn_fs::ops::ConflictPolicy::Ask,
+        &control,
+    )
+    .expect("отчёт");
+    assert!(report.canceled);
+    assert_eq!(report.created, vec![target.clone()], "созданное названо");
+
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.remember_undo("copy", &report, false);
+    assert_eq!(shell.undo_steps(), 1, "прерванная копия отменяема");
+
+    shell.undo();
+    shell.wait_jobs(Duration::from_secs(5));
+    assert!(!target.exists(), "кусок дерева убран целиком");
+}

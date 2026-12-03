@@ -117,6 +117,8 @@ pub(super) fn dialog_title_id(dialog: &tn_core::dialog::Dialog) -> &'static str 
         DialogKind::Confirm(ConfirmAction::EditorOverwrite) => "confirm-editor-overwrite",
         DialogKind::Confirm(ConfirmAction::EditorReload) => "confirm-editor-reload",
         DialogKind::Confirm(ConfirmAction::LowSpace) => "confirm-low-space",
+        // «Концы строк разные» — вопрос перед `F2` (`F4-17`).
+        DialogKind::Confirm(ConfirmAction::EditorMixedEol) => "confirm-editor-mixed-eol",
         DialogKind::Conflict => "conflict",
         DialogKind::Filter => "filter",
         DialogKind::Properties => "properties",
@@ -132,6 +134,7 @@ pub(super) fn dialog_title_id(dialog: &tn_core::dialog::Dialog) -> &'static str 
         DialogKind::FindText => "find-text",
         DialogKind::GotoLine => "goto-line",
         DialogKind::SaveViewAs => "save-view-as",
+        DialogKind::SaveEditorAs => "save-editor-as",
         DialogKind::ReplaceText => "replace-text",
     }
 }

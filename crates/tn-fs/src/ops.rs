@@ -295,7 +295,12 @@ fn run_copy(
         }
         let part = match one_entry(source, destination, policy, control, moving, &mut report) {
             Ok(part) => part,
-            Err(error) if report.items() > 0 => { report.error = Some(error); return Ok(report); },
+            // Сделанное и оставленное называются вместе с ошибкой: голый `Err` терял бы и
+            // отчёт, и журнал отмены (`FS-SAFETY.md` §1.5).
+            Err(error) if report.items() > 0 || !report.parts_left.is_empty() => {
+                report.error = Some(error);
+                return Ok(report);
+            }
             Err(error) => return Err(error),
         };
         report.merge(part);
@@ -436,7 +441,22 @@ fn one_entry(
         ensure_disjoint_merge(source, &target)?;
     }
     let allow_overwrite = policy == ConflictPolicy::Overwrite;
-    let copied = copy_tree(source, &target, control, &mut out, allow_overwrite)?;
+    // Каталог, которого на месте не было, создаётся первым ребёнком копии — и в отчёте он тоже
+    // появляется первым. Иначе прерванное копирование оставляло в назначении дерево, о котором
+    // отчёт не знал, и отмена не могла его убрать, не тронув чужого: внутри только наше.
+    let created_root = !existed && !moving && shot.is_dir;
+    if created_root {
+        out.created.push(target.clone());
+    }
+    let copied = match copy_tree(source, &target, control, &mut out, allow_overwrite) {
+        Ok(copied) => copied,
+        Err(error) => {
+            // Ошибка посреди копии — не «ничего не было»: в `out` уже есть счёт и, главное,
+            // остатки (`parts_left`). Отчёт уходит наверх, ошибка приходит вместе с ним.
+            report.merge(std::mem::take(&mut out));
+            return Err(error);
+        }
+    };
     if !copied {
         // Отмена посреди копирования: недописанный `.tn-part-*` остаётся видимым.
         report.canceled = true;
@@ -482,7 +502,8 @@ fn one_entry(
     } else if existed {
         // Сюда попадает «объединить» для папки, которая уже была.
         out.merged.push(target);
-    } else {
+    } else if !created_root {
+        // Каталог уже назван выше — второй раз его в отчёт не кладём.
         out.created.push(target);
     }
     Ok(out)
@@ -710,7 +731,7 @@ fn copy_file(
     })?;
     std::fs::create_dir_all(parent).map_err(|error| FsError::from_io(&error, parent))?;
 
-    let (part, complete) = write_part(source, part_path(parent), control)?;
+    let (part, complete) = write_part(source, part_path(parent), control, report)?;
     if !complete {
         // Недописанное имя оставляем на месте: решение об удалении — за пользователем.
         report.parts_left.push(part);
@@ -795,6 +816,7 @@ fn write_part(
     source: &Path,
     part: PathBuf,
     control: &dyn Control,
+    report: &mut OpReport,
 ) -> Result<(PathBuf, bool), FsError> {
     // FIFO под именем источника заблокировал бы `open` навсегда — отказ до него.
     regular_file(source)?;
@@ -804,34 +826,46 @@ fn write_part(
     // поэтому на редком совпадении берём следующее, а не перезаписываем.
     let (part, mut output) = create_part(&part)?;
 
+    // Любая ошибка ниже оставляет недописанное имя на диске: его видно в панели, и человек
+    // должен узнать о нём из отчёта, а не найти сам (`FS-SAFETY.md` §1.5). Ошибка не значит
+    // «ничего не осталось».
+    macro_rules! leftover {
+        ($error:expr) => {{
+            report.parts_left.push(part.clone());
+            return Err($error);
+        }};
+    }
+
     let mut buffer = vec![0u8; 256 * 1024];
     loop {
         if control.is_cancelled() {
             drop(output);
             return Ok((part, false));
         }
-        let read = input
-            .read(&mut buffer)
-            .map_err(|error| FsError::from_io(&error, source))?;
+        let read = match input.read(&mut buffer) {
+            Ok(read) => read,
+            Err(error) => leftover!(FsError::from_io(&error, source)),
+        };
         if read == 0 {
             break;
         }
-        output
-            .write_all(&buffer[..read])
-            .map_err(|error| FsError::from_io(&error, &part))?;
+        if let Err(error) = output.write_all(&buffer[..read]) {
+            leftover!(FsError::from_io(&error, &part));
+        }
         // Счётчик двигается после записи блока: прогресс не обгоняет диск.
         control.add_bytes(read as u64);
     }
     // 4. Сброс: без него публикация могла бы показать пустой файл после сбоя питания.
-    output
-        .sync_all()
-        .map_err(|error| FsError::from_io(&error, &part))?;
+    if let Err(error) = output.sync_all() {
+        leftover!(FsError::from_io(&error, &part));
+    }
     drop(output);
     // Права источника переносятся до публикации и не молча: копия с чужими
     // правами — это не та копия, которую просили.
-    if let Ok(metadata) = std::fs::metadata(source) {
-        std::fs::set_permissions(&part, metadata.permissions())
-            .map_err(|error| FsError::from_io(&error, &part))?;
+    if let Ok(metadata) = std::fs::metadata(source)
+        && let Err(error) = std::fs::set_permissions(&part, metadata.permissions())
+    {
+        leftover!(FsError::from_io(&error, &part));
     }
     Ok((part, true))
 }
@@ -1042,11 +1076,17 @@ pub enum DeleteMode {
 }
 
 /// Удаление. Корзина — по умолчанию; окончательное — только по явному требованию.
+///
+/// Ошибка на одном из путей не отменяет уже сделанного и **не прячет** его: как в `run_copy`,
+/// отчёт возвращается с `error`, и в нём перечислено удалённое. Голый `Err` означал бы, что
+/// десять удалённых файлов исчезли из журнала отмены — а из корзины их ещё можно вернуть.
 pub fn remove(
     paths: &[PathBuf],
     mode: DeleteMode,
     control: &dyn Control,
 ) -> Result<OpReport, FsError> {
+    // Занятый файл — стоп до первого изменения (`FS-SAFETY.md` §6): операция не выполняется
+    // вовсе, а не «сколько успели».
     refuse_busy(paths)?;
     let mut report = OpReport::default();
     for path in paths {
@@ -1054,30 +1094,45 @@ pub fn remove(
             report.canceled = true;
             return Ok(report);
         }
-        let shot = snapshot(path)?;
-        match mode {
-            DeleteMode::Trash => trash::delete(path).map_err(|error| FsError::Io {
-                path: Some(path.clone()),
-                message: error.to_string(),
-            })?,
-            DeleteMode::Permanent => {
-                if shot.is_dir && !shot.is_symlink {
-                    std::fs::remove_dir_all(path).map_err(|error| FsError::from_io(&error, path))?;
+        match remove_one(path, mode) {
+            Ok(shot) => {
+                if shot.is_dir {
+                    report.dirs += 1;
                 } else {
-                    std::fs::remove_file(path).map_err(|error| FsError::from_io(&error, path))?;
+                    report.files += 1;
+                    report.bytes += shot.size;
                 }
+                report.removed.push(path.clone());
+                control.add_file();
             }
+            Err(error) if report.items() > 0 => {
+                // Сделанное остаётся в отчёте и уходит в журнал отмены.
+                report.error = Some(error);
+                return Ok(report);
+            }
+            Err(error) => return Err(error),
         }
-        if shot.is_dir {
-            report.dirs += 1;
-        } else {
-            report.files += 1;
-            report.bytes += shot.size;
-        }
-        report.removed.push(path.clone());
-        control.add_file();
     }
     Ok(report)
+}
+
+/// Один путь: снимок (тот ли элемент) и удаление. Снимок возвращается для счёта в отчёте.
+fn remove_one(path: &Path, mode: DeleteMode) -> Result<Snapshot, FsError> {
+    let shot = snapshot(path)?;
+    match mode {
+        DeleteMode::Trash => trash::delete(path).map_err(|error| FsError::Io {
+            path: Some(path.to_path_buf()),
+            message: error.to_string(),
+        })?,
+        DeleteMode::Permanent => {
+            if shot.is_dir && !shot.is_symlink {
+                std::fs::remove_dir_all(path).map_err(|error| FsError::from_io(&error, path))?;
+            } else {
+                std::fs::remove_file(path).map_err(|error| FsError::from_io(&error, path))?;
+            }
+        }
+    }
+    Ok(shot)
 }
 
 // -------------------------------------------------- создание и переименование
@@ -1293,7 +1348,8 @@ mod tests {
 
         // Разрешаем два блока, отменяем перед третьим — детерминированно.
         let probe = Probe::stopping_after(2);
-        let (part, finished) = write_part(&source, part, &probe).expect("запись без ошибок");
+        let (part, finished) =
+            write_part(&source, part, &probe, &mut OpReport::default()).expect("запись без ошибок");
 
         assert!(!finished, "отмена видна по результату");
         assert!(part.exists(), "недописанное имя остаётся на месте");
@@ -1317,7 +1373,8 @@ mod tests {
         let part = dir.join(".tn-part-2-1");
 
         let probe = Probe::default();
-        let (part, finished) = write_part(&source, part, &probe).expect("запись без ошибок");
+        let (part, finished) =
+            write_part(&source, part, &probe, &mut OpReport::default()).expect("запись без ошибок");
         assert!(finished);
         assert_eq!(probe.bytes(), 300 * 1024, "счётчик дошёл до конца файла");
         assert_eq!(
@@ -1336,7 +1393,8 @@ mod tests {
         // Отмена перед третьим блоком: 512 KiB на диске и столько же в счётчике —
         // иначе прогресс в интерфейсе врал бы про уже сделанное.
         let probe = Probe::stopping_after(2);
-        let (part, finished) = write_part(&source, part, &probe).expect("запись без ошибок");
+        let (part, finished) =
+            write_part(&source, part, &probe, &mut OpReport::default()).expect("запись без ошибок");
         assert!(!finished);
         let on_disk = std::fs::metadata(&part).expect("метаданные").len();
         assert_eq!(on_disk, 2 * 256 * 1024);
@@ -1345,7 +1403,11 @@ mod tests {
         // Полная копия: счётчик равен размеру, файл посчитан один раз.
         let whole = dir.join(".tn-part-9-2");
         let probe = Probe::default();
-        assert!(write_part(&source, whole, &probe).expect("запись без ошибок").1);
+        assert!(
+            write_part(&source, whole, &probe, &mut OpReport::default())
+                .expect("запись без ошибок")
+                .1
+        );
         assert_eq!(probe.bytes(), 1024 * 1024);
     }
 

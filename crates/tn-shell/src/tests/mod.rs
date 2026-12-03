@@ -8,9 +8,12 @@
 mod clipboard;
 mod dialogs;
 mod editor;
+mod focus;
+mod header;
 mod layout;
 mod ops;
 mod pane;
+mod pointer;
 mod preview;
 mod search;
 mod thumbs;

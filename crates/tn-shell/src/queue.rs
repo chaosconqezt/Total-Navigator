@@ -590,16 +590,22 @@ impl Shell {
     pub(crate) const UNDO_DEPTH: usize = 10;
 
     /// Записать операцию в журнал отмены.
-    /// Решение принимается по отчёту, а не по намерению: прерванная операция (конфликт, отмена) в
-    /// журнал целиком не попадает — её отчёт неполон, и обещать по нему отмену значило бы обещать
-    /// наугад. Первая половина прерванной операции запоминается в `pending_undo` и склеивается с
-    /// продолжением.
+    /// Решение принимается по отчёту, а не по намерению: половина операции, прерванной конфликтом,
+    /// запоминается в `pending_undo` и склеивается с продолжением, а не выдаётся за готовую отмену.
+    /// Прерванная отменой операция — не то же самое: в отчёте её сделанное названо (`created`,
+    /// `removed`), и отмена по нему вернёт ровно названное. Чего в отчёте нет — остатков
+    /// `.tn-part-*`: их убирает человек, и `Ctrl+Z` о них не молчит, а не обещает.
     pub(crate) fn remember_undo(&mut self, kind: &str, report: &OpReport, trash: bool) {
         if report.canceled {
-            // Отменённая на середине операция оставила и сделанное, и `.tn-part-*`;
-            // честнее сказать «эту отменить нельзя», чем вернуть половину.
             self.pending_undo = None;
-            self.undo_gap = Some(format!("{kind}: прервано, вернуть нельзя"));
+            let plan = UndoPlan::from_report(kind, report, trash);
+            if plan.is_empty() {
+                // Ничего не успели: обещать нечего, и честный ответ — «вернуть нельзя».
+                self.undo_gap = Some(format!("{kind}: прервано, вернуть нельзя"));
+                return;
+            }
+            self.undo_gap = None;
+            self.push_undo(plan);
             return;
         }
         let plan = match self.pending_undo.take() {
@@ -618,6 +624,12 @@ impl Shell {
             return;
         }
         self.undo_gap = None;
+        self.push_undo(plan);
+    }
+
+    /// Положить готовый план в журнал, помня про глубину: десять шагов — столько, сколько
+    /// человек ещё помнит, что делал.
+    fn push_undo(&mut self, plan: UndoPlan) {
         self.undo_log.push(plan);
         if self.undo_log.len() > Self::UNDO_DEPTH {
             self.undo_log.remove(0);

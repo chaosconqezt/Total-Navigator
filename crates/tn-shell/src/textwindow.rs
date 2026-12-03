@@ -18,8 +18,260 @@ pub(crate) struct TextWindow {
     query: String,
     encoding: tn_fs::TextEncoding,
     line_ending: tn_fs::LineEnding,
+    /// В файле концы строк разные (`CRLF` и `LF` вперемешку): показываем `CRLF+LF`, а запись
+    /// спрашивает, к какому стилю привести, вместо молчаливого переписывания (`F4-17`).
+    mixed: bool,
+    /// Концы строк файла по номерам строк — для записи «как было»: смешанный файл
+    /// остаётся смешанным, а не сводится к одному стилю (`F4-17`).
+    eols: Vec<tn_fs::LineEnding>,
+    /// Метка файла, принятая кнопкой «Игнорировать»: второй раз о ней не сообщаем.
+    /// Живёт в общем слое, потому что вопрос «файл изменили снаружи» у обоих окон один.
+    ignored_stamp: Option<tn_fs::FileStamp>,
     /// Файл больше предела чтения: показано начало, и окно об этом говорит.
     truncated: bool,
+}
+
+impl Shell {
+    /// Снимок шапки и футера окна текста: одна модель для окна, протокола и `state` (`F4-19`).
+    ///
+    /// Поля берутся из своего источника у каждого окна, но наружу отдаются одинаково: заголовок,
+    /// футер и `state.viewer`/`state.editor` печатают именно этот снимок, поэтому «в окне одно,
+    /// в протоколе другое» больше не может случиться по построению.
+    pub fn text_header(&self, kind: tn_core::winmenu::WindowKind) -> Option<tn_core::textwin::TextHeader> {
+        match kind {
+            tn_core::winmenu::WindowKind::Viewer => {
+                let viewer = self.viewer.as_ref()?;
+                let image = viewer.image_info().map(|info| info.label());
+                Some(tn_core::textwin::TextHeader {
+                    name: viewer.label(),
+                    builtin: viewer.builtin().map(|sheet| sheet.id()),
+                    image,
+                    lines: viewer.line_count(),
+                    lines_total: viewer.lines_total(),
+                    bytes: viewer.bytes(),
+                    encoding: viewer.encoding().label(),
+                    encoding_auto: self.viewer_encoding.is_none(),
+                    line_ending: viewer.line_ending_id(),
+                    mode: viewer.mode().id(),
+                    markup: viewer.has_markup(),
+                    raw: viewer.raw(),
+                    binary: viewer.binary(),
+                    // Просмотр ничего не пишет: `dirty`, «изменён» и «только чтение»
+                    // у него всегда `false` — но поля есть, как у правки.
+                    dirty: false,
+                    truncated: viewer.truncated(),
+                    read_only: false,
+                    external_change: viewer.external_change,
+                    zoom: self.text_zoom,
+                    wrap: self.text_wrap,
+                    specials: self.text_specials,
+                    row: viewer.scroll() + 1,
+                    col: None,
+                    matches: viewer.matches(),
+                    current: viewer.current_match(),
+                    hit: viewer.hit(),
+                    stats: Some(viewer.stats_label()),
+                    // Выделение просмотра — из его каретки и якоря (`F3-13`): то же
+                    // поле и тот же счёт, что у правки.
+                    selection: viewer.selection(),
+                })
+            }
+            tn_core::winmenu::WindowKind::Editor => {
+                let editor = self.editor.as_ref()?;
+                let (row, col) = editor.cursor();
+                Some(tn_core::textwin::TextHeader {
+                    name: editor.path().display().to_string(),
+                    builtin: None,
+                    image: None,
+                    lines: editor.buffer().line_count(),
+                    lines_total: editor.lines_total(),
+                    bytes: editor.buffer().byte_len() as u64,
+                    encoding: editor.encoding().label(),
+                    encoding_auto: editor.encoding_auto(),
+                    line_ending: editor.line_ending_id(),
+                    // У правки вид показа один — текст: буфер не умеет hex и картинки.
+                    mode: "text",
+                    markup: false,
+                    raw: false,
+                    binary: false,
+                    dirty: editor.is_dirty(),
+                    truncated: editor.truncated(),
+                    read_only: editor.readonly,
+                    external_change: editor.external_change,
+                    zoom: self.text_zoom,
+                    wrap: self.text_wrap,
+                    specials: self.text_specials,
+                    row: row + 1,
+                    col: Some(col),
+                    matches: editor.matches(),
+                    current: editor.current_match(),
+                    hit: editor.hit(),
+                    stats: None,
+                    selection: editor.buffer().selection().map(|(start, end)| {
+                        tn_core::textwin::TextSelection {
+                            start,
+                            end,
+                            chars: editor.buffer().selected_chars(),
+                            lines: end.0 - start.0 + 1,
+                            words: editor
+                                .buffer()
+                                .selected_text()
+                                .map(|text| text.split_whitespace().count())
+                                .unwrap_or(0),
+                        }
+                    }),
+                })
+            }
+        }
+    }
+
+    /// Выделение окна одной дверью: у правки — из буфера, у просмотра — из каретки и
+    /// якоря. Один формат для `state`, буфера обмена и футера (`F3-13`).
+    pub fn text_selection(
+        &self,
+        kind: tn_core::winmenu::WindowKind,
+    ) -> Option<tn_core::textwin::TextSelection> {
+        self.text_header(kind).and_then(|header| header.selection)
+    }
+
+    /// Выделение просмотра — та же дверь, что `text_selection(Viewer)`.
+    pub fn viewer_selection(&self) -> Option<tn_core::textwin::TextSelection> {
+        self.text_selection(tn_core::winmenu::WindowKind::Viewer)
+    }
+
+    /// Где стоит каретка просмотра; `None` — текстовый курсор выключен (`F6`).
+    pub fn viewer_cursor(&self) -> Option<(usize, usize)> {
+        self.viewer.as_ref().and_then(|viewer| viewer.cursor())
+    }
+
+    /// Куда идёт клавиша без приставки и что называет `state.text.focus` (`FM-48`).
+    pub fn text_focus(&self) -> Option<tn_core::winmenu::WindowKind> {
+        self.text_focus
+    }
+
+    /// Запомнить окно, которому принадлежит следующая клавиша: так делают `view open`,
+    /// `edit open` и `key @viewer …`.
+    pub(crate) fn set_text_focus(&mut self, kind: Option<tn_core::winmenu::WindowKind>) {
+        self.text_focus = kind;
+    }
+
+    /// Один переход к строке на два окна (`FM-48`): `12` — строка, `0x1A40` — смещение
+    /// у просмотра (в правке честный отказ: буфер не hex), отказ `line-out-of-range` общий.
+    pub fn goto_text(&mut self, kind: tn_core::winmenu::WindowKind, input: &str) -> Outcome {
+        let text = input.trim();
+        if text.is_empty() {
+            return Outcome::Error("bad-line: empty".to_string());
+        }
+        let hex = text
+            .strip_prefix("0x")
+            .or_else(|| text.strip_prefix("0X"))
+            .or_else(|| text.strip_prefix('#'))
+            .is_some();
+        match kind {
+            tn_core::winmenu::WindowKind::Viewer => self.viewer_goto(text),
+            tn_core::winmenu::WindowKind::Editor => {
+                // Смещение — свойство hex-дампа, а не буфера правки: там строки, а не байты.
+                if hex {
+                    return Outcome::Error("not-hex-view".to_string());
+                }
+                match text.parse::<usize>() {
+                    Ok(line) => self.editor_goto_line(line),
+                    Err(_) => Outcome::Error("bad-line: not-a-number".to_string()),
+                }
+            }
+        }
+    }
+
+    /// Один опрос отпечатка файла на два окна (`FM-48`): у просмотра и правки это одно
+    /// правило — «метка не та, и её не принимали кнопкой „Игнорировать“».
+    pub fn watch_text_now(&mut self, kind: tn_core::winmenu::WindowKind) -> bool {
+        let changed = match kind {
+            tn_core::winmenu::WindowKind::Viewer => {
+                let Some(viewer) = self.viewer.as_mut() else {
+                    return false;
+                };
+                // У справки нет файла: «изменился снаружи» означало бы «файла нет»,
+                // и окно врало бы баннером на каждом кадре.
+                if viewer.builtin().is_some() {
+                    viewer.external_change = false;
+                    return false;
+                }
+                match tn_fs::file_stamp(viewer.path()) {
+                    Ok(stamp) => Some(stamp) != viewer.stamp() && Some(stamp) != viewer.ignored_stamp(),
+                    // Файл исчез — это тоже изменение снаружи.
+                    Err(_) => true,
+                }
+            }
+            tn_core::winmenu::WindowKind::Editor => {
+                let Some(editor) = self.editor.as_mut() else {
+                    return false;
+                };
+                // Принятую метку не показываем второй раз: человек уже ответил.
+                match tn_fs::file_stamp(editor.path()) {
+                    Ok(stamp) => stamp != editor.stamp() && Some(stamp) != editor.ignored_stamp(),
+                    Err(_) => true,
+                }
+            }
+        };
+        match kind {
+            tn_core::winmenu::WindowKind::Viewer => {
+                if let Some(viewer) = self.viewer.as_mut() {
+                    viewer.external_change = changed;
+                }
+            }
+            tn_core::winmenu::WindowKind::Editor => {
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.external_change = changed;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Тот же опрос, но не чаще `WATCH_EVERY`: его двигает кадр.
+    pub fn poll_text_watch(&mut self, kind: tn_core::winmenu::WindowKind) -> bool {
+        let now = Instant::now();
+        let last = match kind {
+            tn_core::winmenu::WindowKind::Viewer => {
+                if self.viewer.is_none() {
+                    return false;
+                }
+                self.last_viewer_watch
+            }
+            tn_core::winmenu::WindowKind::Editor => {
+                if self.editor.is_none() {
+                    return false;
+                }
+                self.last_editor_watch
+            }
+        };
+        if now.duration_since(last) < WATCH_EVERY {
+            return false;
+        }
+        match kind {
+            tn_core::winmenu::WindowKind::Viewer => self.last_viewer_watch = now,
+            tn_core::winmenu::WindowKind::Editor => self.last_editor_watch = now,
+        }
+        self.watch_text_now(kind)
+    }
+
+    /// Невидимые символы для показа: пробел `·`, табуляция `→`, конец строки `¶`.
+    /// Одна дверь на оба окна — как у переноса и кегля (`F4-19`, флаг `text_specials`).
+    pub(crate) fn specials_text(&self, text: &str) -> String {
+        if !self.text_specials {
+            return text.to_string();
+        }
+        let mut out = String::with_capacity(text.len() + 1);
+        for ch in text.chars() {
+            out.push(match ch {
+                ' ' => '·',
+                '\t' => '→',
+                other => other,
+            });
+        }
+        out.push('¶');
+        out
+    }
 }
 
 impl TextWindow {
@@ -35,6 +287,9 @@ impl TextWindow {
             query: String::new(),
             encoding,
             line_ending,
+            mixed: false,
+            eols: Vec::new(),
+            ignored_stamp: None,
             truncated,
         }
     }
@@ -57,6 +312,59 @@ impl TextWindow {
 
     pub(crate) fn line_ending(&self) -> tn_fs::LineEnding {
         self.line_ending
+    }
+
+    /// Концы строк разные: `true` — в файле и `CRLF`, и `LF`.
+    pub(crate) fn mixed(&self) -> bool {
+        self.mixed
+    }
+
+    pub(crate) fn set_mixed(&mut self, mixed: bool) {
+        self.mixed = mixed;
+    }
+
+    /// Метка, которую человек принял кнопкой «Игнорировать».
+    pub(crate) fn ignored_stamp(&self) -> Option<tn_fs::FileStamp> {
+        self.ignored_stamp
+    }
+
+    /// Принять текущую метку файла: баннер гаснет, пока файл не изменится снова.
+    pub(crate) fn ignore_stamp(&mut self, stamp: Option<tn_fs::FileStamp>) {
+        self.ignored_stamp = stamp;
+    }
+
+    /// Концы строк файла по номерам строк.
+    pub(crate) fn eols(&self) -> &[tn_fs::LineEnding] {
+        &self.eols
+    }
+
+    /// Что легло в файл: один признак и одна карта концов строк — из записи, а не из догадки.
+    pub(crate) fn set_line_info(&mut self, mixed: bool, eols: Vec<tn_fs::LineEnding>) {
+        self.mixed = mixed;
+        self.eols = eols;
+    }
+
+    /// Концы строк так, как их называет `state`: `mixed` или метка одного стиля.
+    pub(crate) fn line_ending_id(&self) -> &'static str {
+        if self.mixed {
+            "mixed"
+        } else {
+            self.line_ending.label()
+        }
+    }
+
+    /// Концы строк так, как их видит человек в заголовке: `CRLF+LF` вместо `CRLF`.
+    pub(crate) fn line_ending_label(&self) -> &'static str {
+        if self.mixed {
+            "CRLF+LF"
+        } else {
+            self.line_ending.label()
+        }
+    }
+
+    /// Новый путь после «Сохранить как…»: окно продолжает смотреть на новый файл.
+    pub(crate) fn set_path(&mut self, path: PathBuf) {
+        self.path = path;
     }
 
     pub(crate) fn truncated(&self) -> bool {
@@ -104,37 +412,5 @@ impl TextWindow {
             self.scroll = row + 1 - visible;
         }
         self.scroll = self.scroll.min(last);
-    }
-}
-
-impl Shell {
-    /// Выделение окна текста — одно на просмотр и правку, в одном формате:
-    /// `start`/`end` `(строка, колонка)` в символах, плюс `chars`, `lines`, `words`.
-    /// Окно и `state` читают отсюда; второй арифметики нет.
-    pub fn text_selection(
-        &self,
-        kind: tn_core::winmenu::WindowKind,
-    ) -> Option<tn_core::textwin::TextSelection> {
-        match kind {
-            tn_core::winmenu::WindowKind::Editor => {
-                let editor = self.editor.as_ref()?;
-                let (start, end) = editor.buffer().selection()?;
-                let text = editor.buffer().selected_text()?;
-                tn_core::textwin::TextSelection::new(start, end, &text)
-            }
-            tn_core::winmenu::WindowKind::Viewer => {
-                self.viewer.as_ref().and_then(|viewer| viewer.selection())
-            }
-        }
-    }
-
-    /// Выделение просмотра — та же дверь, что `text_selection(Viewer)`.
-    pub fn viewer_selection(&self) -> Option<tn_core::textwin::TextSelection> {
-        self.text_selection(tn_core::winmenu::WindowKind::Viewer)
-    }
-
-    /// Где стоит каретка просмотра; `None` — текстовый курсор выключен (`F6`).
-    pub fn viewer_cursor(&self) -> Option<(usize, usize)> {
-        self.viewer.as_ref().and_then(|viewer| viewer.cursor())
     }
 }

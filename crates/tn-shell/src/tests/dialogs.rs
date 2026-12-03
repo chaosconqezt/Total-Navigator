@@ -136,6 +136,82 @@ fn mass_rename_applies_the_plan_and_undo_returns_the_names() {
 }
 
 #[test]
+fn mass_rename_that_fails_midway_keeps_what_it_renamed_for_undo() {
+    // Ошибка на второй паре не отменяет первую: имена, которые успели смениться, названы
+    // в отчёте и уходят в журнал отмены. Раньше `return` стоял выше `remember_*`, и первое
+    // переименование исчезало вместе с ошибкой — ни отчёта, ни `Ctrl+Z`.
+    let dir = work_dir("mass-rename-fail");
+    for name in ["alpha.txt", "beta.txt"] {
+        std::fs::write(dir.join(name), b"x").expect("файл");
+    }
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    shell.mark_mask("*.txt");
+    assert!(matches!(shell.press("ctrl-m"), Outcome::Question(_)));
+    assert!(matches!(shell.dialog_type("n-"), Outcome::Done));
+    // Второй файл исчезает между превью и `Enter`: план построен по именам, а на диске
+    // его уже нет — ровно тот случай, когда очередь пар идёт наполовину.
+    std::fs::remove_file(dir.join("beta.txt")).expect("убрали второй");
+    let outcome = shell.dialog_accept();
+    let Outcome::Error(text) = outcome else {
+        panic!("ожидали ошибку с отчётом, получили {outcome:?}");
+    };
+    assert!(text.contains("not-found"), "{text}");
+    assert!(dir.join("n-alpha.txt").is_file(), "первая пара выполнена");
+    assert_eq!(shell.undo_steps(), 1, "сделанное попало в журнал отмены");
+
+    shell.press("ctrl-z");
+    shell.wait_jobs(std::time::Duration::from_secs(5));
+    shell.settle_scans();
+    assert!(dir.join("alpha.txt").is_file(), "Ctrl+Z вернул имя");
+    assert!(!dir.join("n-alpha.txt").exists(), "нового имени нет");
+}
+
+#[test]
+fn mass_rename_preview_sees_names_the_pane_does_not_show() {
+    // «Имя занято?» — вопрос к каталогу, а не к проекции: скрытое и отфильтрованное в
+    // `rows` не видно, и превью обещало свободное имя, которое уже занято.
+    let dir = work_dir("mass-rename-hidden");
+    std::fs::write(dir.join("notes.txt"), b"x").expect("файл");
+    std::fs::write(dir.join(".hidden.txt"), b"x").expect("скрытый файл");
+    std::fs::write(dir.join("other.txt"), b"x").expect("файл");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    // Панель показывает `notes.txt`, `other.txt` и не показывает `.hidden-target`.
+    let names: Vec<String> = shell
+        .pane(Side::Left)
+        .rows()
+        .iter()
+        .map(|entry| entry.display().to_string())
+        .collect();
+    assert!(!names.iter().any(|name| name == ".hidden.txt"), "{names:?}");
+
+    cursor_to(&mut shell, "notes.txt");
+    assert!(matches!(shell.press("ctrl-m"), Outcome::Question(_)));
+    // Поле «найти» — третье, «заменить на» — четвёртое. Правило работает с основой имени,
+    // поэтому «notes» превращает `notes.txt` в `.hidden.txt`.
+    for _ in 0..2 {
+        assert_eq!(shell.dialog_step_field(1), Outcome::Done);
+    }
+    assert!(matches!(shell.dialog_type("notes"), Outcome::Done));
+    assert_eq!(shell.dialog_step_field(1), Outcome::Done);
+    assert!(matches!(shell.dialog_type(".hidden"), Outcome::Done));
+    let prompt = shell
+        .dialog()
+        .map(|dialog| dialog.prompt.clone())
+        .unwrap_or_default();
+    assert!(
+        prompt.contains("занято или недопустимо: 1"),
+        "скрытое имя считается занятым: {prompt}"
+    );
+    assert_eq!(
+        shell.dialog_accept(),
+        Outcome::Error("rename-blocked".to_string()),
+        "план с занятым именем не выполняется"
+    );
+}
+
+#[test]
 fn mass_rename_form_moves_between_fields_with_tab_and_keeps_what_was_typed() {
     // `Tab` идёт по полям правила (а не по кнопкам), и набранное не теряется:
     // иначе «префикс + суффикс» пришлось бы вводить в два захода.
@@ -543,5 +619,53 @@ fn delete_question_shows_the_names_of_the_selected_items() {
         dialog.prompt
     );
     assert!(dialog.prompt.ends_with("\n…"), "{}", dialog.prompt);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `FM-52`: `Shift+F6` при открытом переименовании переключает выделение «основа ↔ всё имя»,
+/// а не открывает диалог второй раз. Видно и в модели, и в `state`.
+#[test]
+fn shift_f6_switches_the_rename_selection_without_reopening_the_dialog() {
+    let dir = work_dir("rename-selection");
+    std::fs::write(dir.join("banana.txt"), b"x").expect("файл");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    shell
+        .pane_mut(Side::Left)
+        .set_cursor_to_path(&dir.join("banana.txt"));
+
+    assert!(matches!(
+        shell.dispatch(Command::Rename),
+        Outcome::Question(_)
+    ));
+    let dialog = shell.dialog().expect("переименование открыто");
+    assert_eq!(dialog.text, "banana.txt");
+    assert_eq!(dialog.selection(), Some((0, 6)), "открылось с основой");
+
+    let _ = shell.press("shift-f6");
+    assert_eq!(
+        shell.dialog().expect("диалог").selection(),
+        Some((0, 10)),
+        "второй Shift+F6 — всё имя, а не второй диалог"
+    );
+    assert!(
+        shell
+            .state_json()
+            .to_string()
+            .contains("\"selection\":[0,10]"),
+        "выделение видно в state: {}",
+        shell.state_json()
+    );
+    let _ = shell.press("shift-f6");
+    assert_eq!(
+        shell.dialog().expect("диалог").selection(),
+        Some((0, 6)),
+        "и обратно к основе"
+    );
+    assert_eq!(
+        shell.dialog().expect("диалог").text,
+        "banana.txt",
+        "клавиша не тронула текст"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -398,6 +398,21 @@ impl Shell {
         Outcome::Done
     }
 
+    /// Показ невидимых символов: одно состояние на оба окна (`F4-19`). Дверь есть у обоих
+    /// окон — как у переноса и кегля; кнопка полосы правки — `F4-18`.
+    pub fn specials_set(&mut self, on: bool) -> Outcome {
+        if !self.has_text_window() {
+            return Outcome::Error("no-text-window".to_string());
+        }
+        self.text_specials = on;
+        Outcome::Done
+    }
+
+    /// Переключатель показа невидимых символов: `type specials toggle`.
+    pub fn specials_toggle(&mut self) -> Outcome {
+        self.specials_set(!self.text_specials)
+    }
+
     /// `Alt+Z` и кнопка «перенос» в шапке — одно и то же действие.
     pub fn wrap_toggle(&mut self) -> Outcome {
         if !self.has_text_window() {

@@ -486,10 +486,13 @@ impl Shell {
                 directory: entry.kind() == EntryKind::Dir,
             })
             .collect();
+        // Какие имена уже есть в каталоге — вопрос не к проекции, а к модели: скрытое и
+        // отфильтрованное `rows` не показывает, а `plan` обещает видеть весь каталог. Иначе
+        // `notes.txt → .hidden` выглядело бы свободным и легло бы поверх чужого имени.
         let existing: std::collections::HashSet<String> = pane
-            .rows()
-            .iter()
-            .map(|row| row.display().to_string().to_lowercase())
+            .all_names()
+            .into_iter()
+            .map(|name| name.to_lowercase())
             .collect();
         let count = sources.len();
         self.mass_rename = Some(MassRenameInput { sources, existing });
@@ -530,6 +533,7 @@ impl Shell {
             return Outcome::Error("rename-blocked".to_string());
         }
         let mut report = OpReport::default();
+        let mut failure = None;
         for (from, to) in plan.pairs() {
             let Some(name) = to
                 .file_name()
@@ -544,12 +548,14 @@ impl Shell {
                 }
                 Err(error) => {
                     // Первая же ошибка останавливает очередь: дальше имена уже не те,
-                    // по которым строился план.
-                    self.refresh_both();
-                    return Outcome::Error(error.wire());
+                    // по которым строился план. Уже переименованное остаётся в отчёте и
+                    // в журнале отмены: `Ctrl+Z` вернёт имена, которые успели смениться.
+                    failure = Some(error);
+                    break;
                 }
             }
         }
+        report.error = failure;
         let outcome = report_outcome("mass-rename", &report, report.files);
         self.remember_op("mass-rename", report.clone());
         self.remember_undo("mass-rename", &report, false);

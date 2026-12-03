@@ -432,8 +432,8 @@ fn f4_opens_the_editor_and_f2_writes_the_file_back() {
         answers[2]
     );
     assert!(
-        answers[3].contains("курсор 0:0"),
-        "экран редактора показывает курсор: {}",
+        answers[3].contains("строка 1 из 3 · колонка 1"),
+        "экран редактора показывает место каретки (футер из снимка модели): {}",
         answers[3]
     );
     assert_eq!(answers[4], "ok", "буква ушла в буфер: {}", answers[4]);
@@ -2208,4 +2208,368 @@ fn alt_mnemonics_and_the_menu_by_name_open_the_expected_section() {
     let answers = run(&["menu nosuch", "quit"], &dir);
     assert!(answers[0].starts_with("error: no-section"), "{}", answers[0]);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Смешанные концы строк и «Сохранить как…» в правке — двери протокола (заход 49):
+/// `F2` спрашивает, «Отмена» не пишет, «как было» сохраняет смесь, «к LF» приводит,
+/// `editor save-as` создаёт файл и не затирает существующий.
+#[test]
+fn mixed_line_endings_are_asked_about_and_cancelled_by_the_protocol() {
+    let dir = fixture();
+    let mixed = dir.join("mixed.txt");
+    std::fs::write(&mixed, b"one\r\ntwo\nthree\r\n").unwrap();
+    let open = format!("edit open {}", mixed.display());
+    let answers = run(
+        &[
+            open.as_str(),
+            "state",
+            "edit type X",
+            "editor save",
+            "dialog",
+            "answer cancel",
+            "state",
+            "quit",
+        ],
+        &dir,
+    );
+
+    assert_eq!(answers[0], "ok", "{}", answers[0]);
+    // Смесь видна в состоянии: `line_ending` называет правду, а не одну половину.
+    assert!(
+        answers[1].contains("\"line_ending\":\"mixed\"") && answers[1].contains("\"mixed\":true"),
+        "{}",
+        answers[1]
+    );
+    assert_eq!(answers[2], "ok", "{}", answers[2]);
+    // `F2` не переписывает молча: сперва вопрос, и отказ — кнопкой.
+    assert_eq!(answers[3], "question: Концы строк разные", "{}", answers[3]);
+    assert!(
+        answers[4].contains("kind: confirm-editor-mixed-eol")
+            && answers[4].contains("convert-lf")
+            && answers[4].contains("keep-as-is")
+            && answers[4].contains("[cancel]"),
+        "по умолчанию «Отмена»: {}",
+        answers[4]
+    );
+    assert_eq!(answers[5], "ok", "{}", answers[5]);
+    assert!(
+        answers[6].contains("\"dirty\":true") && answers[6].contains("\"mixed\":true"),
+        "правка осталась, файл не тронут: {}",
+        answers[6]
+    );
+    // «Отмена» действительно ничего не записала.
+    assert_eq!(
+        std::fs::read(&mixed).unwrap(),
+        b"one\r\ntwo\nthree\r\n",
+        "файл не тронут"
+    );
+}
+
+/// Ответы на вопрос о концах строк: «как было» сохраняет смесь, «к LF» приводит файл
+/// к одному стилю; «Сохранить как…» пишет новый файл и не затирает существующий.
+#[test]
+fn mixed_line_endings_are_saved_as_was_or_converted_and_save_as_works() {
+    // «Оставить как было» — каждая строка с прежним концом: файл остался смешанным.
+    let dir = fixture();
+    let mixed = dir.join("mixed.txt");
+    std::fs::write(&mixed, b"one\r\ntwo\nthree\r\n").unwrap();
+    let open = format!("edit open {}", mixed.display());
+    let answers = run(
+        &[
+            open.as_str(),
+            "edit type X",
+            "editor save",
+            "answer keep-as-is",
+            "state",
+            "quit",
+        ],
+        &dir,
+    );
+    assert_eq!(answers[0], "ok", "{}", answers[0]);
+    assert_eq!(answers[1], "ok", "{}", answers[1]);
+    assert_eq!(answers[2], "question: Концы строк разные", "{}", answers[2]);
+    assert_eq!(answers[3], "ok", "{}", answers[3]);
+    assert!(
+        answers[4].contains("\"mixed\":true") && answers[4].contains("\"dirty\":false"),
+        "{}",
+        answers[4]
+    );
+    assert_eq!(
+        std::fs::read(&mixed).unwrap(),
+        b"Xone\r\ntwo\nthree\r\n",
+        "концы строк каждой строки остались прежними"
+    );
+
+    // «Привести к LF» — однородный файл.
+    let dir = fixture();
+    let mixed = dir.join("mixed.txt");
+    std::fs::write(&mixed, b"one\r\ntwo\nthree\r\n").unwrap();
+    let open = format!("edit open {}", mixed.display());
+    let answers = run(
+        &[
+            open.as_str(),
+            "edit type X",
+            "editor save",
+            "answer convert-lf",
+            "state",
+            "quit",
+        ],
+        &dir,
+    );
+    assert_eq!(answers[2], "question: Концы строк разные", "{}", answers[2]);
+    assert_eq!(answers[3], "ok", "{}", answers[3]);
+    assert!(
+        answers[4].contains("\"mixed\":false") && answers[4].contains("\"line_ending\":\"LF\""),
+        "{}",
+        answers[4]
+    );
+    assert_eq!(
+        std::fs::read(&mixed).unwrap(),
+        b"Xone\ntwo\nthree\n",
+        "«Привести к LF» привёл все концы строк"
+    );
+
+    // «Сохранить как…»: новый файл создан, существующий не затёрт, окно на новом пути.
+    let dir = fixture();
+    let source = dir.join("source.txt");
+    std::fs::write(&source, b"one\ntwo\n").unwrap();
+    let busy = dir.join("busy.txt");
+    std::fs::write(&busy, b"keep\n").unwrap();
+    let fresh = dir.join("copy.txt");
+    let open = format!("edit open {}", source.display());
+    let save_as = format!("editor save-as {}", fresh.display());
+    let to_busy = format!("editor save-as {}", busy.display());
+    let answers = run(
+        &[
+            open.as_str(),
+            "edit type X",
+            save_as.as_str(),
+            "state",
+            save_as.as_str(),
+            to_busy.as_str(),
+            "quit",
+        ],
+        &dir,
+    );
+    assert_eq!(answers[0], "ok", "{}", answers[0]);
+    assert_eq!(answers[1], "ok", "{}", answers[1]);
+    assert_eq!(answers[2], "ok", "{}", answers[2]);
+    assert_eq!(std::fs::read(&fresh).unwrap(), b"Xone\ntwo\n");
+    assert_eq!(std::fs::read(&source).unwrap(), b"one\ntwo\n", "исходный цел");
+    assert!(
+        answers[3].contains(&json_string(&fresh)),
+        "state.editor.path — новый путь: {}",
+        answers[3]
+    );
+    assert!(answers[4].starts_with("error: already-exists"), "{}", answers[4]);
+    assert!(answers[5].starts_with("error: already-exists"), "{}", answers[5]);
+    assert_eq!(std::fs::read(&busy).unwrap(), b"keep\n", "чужой файл цел");
+}
+
+/// Ключи блока `state` первого уровня: `{"viewer":{...},"editor":{...}}`. Свой разбор на
+/// десяток строк — чтобы не тащить `serde_json` в тесты `tn-tui` ради одной проверки.
+fn top_level_keys(state: &str, block: &str) -> Vec<String> {
+    // `"viewer":` встречается и в `state.window_menu` — берём тот блок, что начинается
+    // с пути: у окна текста `path` идёт первым полем (это часть контракта `state`).
+    let Some(start) = state.find(&format!("\"{block}\":{{\"path\"")) else {
+        return Vec::new();
+    };
+    let body = &state[start + block.len() + 3..];
+    let mut chars = body.char_indices().peekable();
+    let mut depth = 0i32;
+    let mut expect_key = false;
+    let mut keys = Vec::new();
+    while let Some((_, ch)) = chars.next() {
+        match ch {
+            '{' | '[' => {
+                depth += 1;
+                // Первый `{` — сам блок: следующий ключ его и открывает.
+                expect_key = depth == 1;
+            }
+            '}' | ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            ',' if depth == 1 => expect_key = true,
+            '"' if depth == 1 && expect_key => {
+                let mut key = String::new();
+                while let Some((_, inner)) = chars.next() {
+                    match inner {
+                        '\\' => {
+                            if let Some((_, escaped)) = chars.next() {
+                                key.push(escaped);
+                            }
+                        }
+                        '"' => break,
+                        other => key.push(other),
+                    }
+                }
+                let rest = chars.peek().map(|(index, _)| *index).unwrap_or(body.len());
+                if body[rest..].starts_with(':') {
+                    keys.push(key);
+                }
+                expect_key = false;
+            }
+            _ => {}
+        }
+    }
+    keys
+}
+
+/// Шапка и футер двух окон — из одного снимка модели (заход 51): `state.viewer` и
+/// `state.editor` отвечают одинаковым набором полей, футер называет место и режим,
+/// а показ невидимых символов — одно состояние на оба окна.
+/// Клавиша, назвавшая окно, уходит ему — и фокус переезжает за ней (`FM-48`).
+/// Переход к строке у двух окон один, отказ тоже; у просмотра есть «Игнорировать».
+#[test]
+fn a_key_can_name_its_window_and_a_goto_is_one_door() {
+    let dir = fixture();
+    let path = dir.join("long.txt");
+    let text: String = (1..=40).map(|line| format!("строка {line}\n")).collect();
+    std::fs::write(&path, text.as_bytes()).unwrap();
+    let open_edit = format!("edit open {}", path.display());
+    let open_view = format!("view open {}", path.display());
+    let answers = run(
+        &[
+            open_edit.as_str(),
+            open_view.as_str(),
+            "state",
+            "key @viewer down",
+            "key @viewer down",
+            "state",
+            "key @editor down",
+            "state",
+            "view goto 99",
+            "editor goto 0x80",
+            "view goto 0x40",
+            "view ignore-change",
+            "key @nope down",
+            "quit",
+        ],
+        &dir,
+    );
+
+    assert_eq!(answers[0], "ok", "{}", answers[0]);
+    assert_eq!(answers[1], "ok", "{}", answers[1]);
+    // Просмотр открылся вторым — фокус у него.
+    assert!(answers[2].contains("\"text\":{\"focus\":\"viewer\"}"), "{}", answers[2]);
+    // Стрелка с именем окна листает просмотр, а не правку под ним.
+    assert_eq!(answers[3], "ok", "{}", answers[3]);
+    assert_eq!(answers[4], "ok", "{}", answers[4]);
+    // Фокус в `state` — после `@viewer` он у просмотра, после `@editor` — у правки.
+    assert!(answers[5].contains("\"text\":{\"focus\":\"viewer\"}"), "{}", answers[5]);
+    assert_eq!(answers[6], "ok", "{}", answers[6]);
+    assert!(answers[7].contains("\"text\":{\"focus\":\"editor\"}"), "{}", answers[7]);
+
+    // Отказ перехода у правки и у просмотра — один код на двоих, каждый свой по смыслу:
+    // `0x` — не строка, и правка честно говорит, что hex-вид не у неё.
+    assert_eq!(answers[8], "error: line-out-of-range: 99 (1..=40)", "{}", answers[8]);
+    assert_eq!(answers[9], "error: not-hex-view", "{}", answers[9]);
+    assert_eq!(answers[10], "error: not-a-hex-view", "{}", answers[10]);
+    // Дверь «Игнорировать» у просмотра отвечает так же, как у правки.
+    assert_eq!(answers[11], "ok", "{}", answers[11]);
+    // Опечатка в имени окна — отказ, а не тихая клавиша в первое окно.
+    assert_eq!(answers[12], "error: unknown-window: nope", "{}", answers[12]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn both_text_windows_report_one_set_of_fields_and_show_specials() {
+    let dir = fixture();
+    let path = dir.join("spaces.txt");
+    std::fs::write(&path, b"a b\nc\td\n").unwrap();
+    let open_edit = format!("edit open {}", path.display());
+    let open_view = format!("view open {}", path.display());
+    let answers = run(
+        &[
+            open_edit.as_str(),
+            open_view.as_str(),
+            "state",
+            "editor specials on",
+            "edit",
+            "view",
+            "state",
+            "editor specials off",
+            "edit",
+            "quit",
+        ],
+        &dir,
+    );
+
+    assert_eq!(answers[0], "ok", "{}", answers[0]);
+    assert_eq!(answers[1], "ok", "{}", answers[1]);
+    // Один набор полей: различие окон видно только в значениях, а не в форме ответа.
+    let viewer = top_level_keys(&answers[2], "viewer");
+    let editor = top_level_keys(&answers[2], "editor");
+    assert!(!viewer.is_empty() && !editor.is_empty(), "{}", answers[2]);
+    for key in [
+        "path",
+        "builtin",
+        "lines",
+        "lines_total",
+        "bytes",
+        "scroll",
+        "row",
+        "col",
+        "dirty",
+        "encoding",
+        "encoding_auto",
+        "line_ending",
+        "mixed",
+        "mode",
+        "markup",
+        "raw",
+        "binary",
+        "truncated",
+        "read_only",
+        "external_change",
+        "zoom",
+        "wrap",
+        "specials",
+        "query",
+        "matches",
+        "current",
+        "hit",
+        "selection",
+        "image",
+    ] {
+        assert!(viewer.contains(&key.to_string()), "у просмотра нет {key}: {viewer:?}");
+        assert!(editor.contains(&key.to_string()), "у правки нет {key}: {editor:?}");
+    }
+
+    assert_eq!(answers[3], "ok", "{}", answers[3]);
+    // Правка: пробел `·`, табуляция `→`, конец строки `¶`.
+    assert!(
+        answers[4].contains("a·b¶") && answers[4].contains("c→d¶"),
+        "правка показывает невидимое: {}",
+        answers[4]
+    );
+    // Футер правки собран из снимка: место, кодировка, концы строк, хвост действий.
+    assert!(
+        answers[4].contains("-- строка 1 из 3 · колонка 1 · UTF-8 · LF"),
+        "{}",
+        answers[4]
+    );
+    // Просмотр — тем же флагом модели.
+    assert!(
+        answers[5].contains("a·b¶") && answers[5].contains("c→d¶"),
+        "просмотр показывает невидимое: {}",
+        answers[5]
+    );
+    assert!(
+        answers[5].contains("-- строка 1 из 2 · UTF-8 · LF"),
+        "футер просмотра из снимка: {}",
+        answers[5]
+    );
+    assert!(answers[6].contains("\"specials\":true"), "{}", answers[6]);
+    assert_eq!(answers[6].matches("\"specials\":true").count(), 2, "{}", answers[6]);
+
+    assert_eq!(answers[7], "ok", "{}", answers[7]);
+    assert!(
+        answers[8].contains("a b") && !answers[8].contains("a·b"),
+        "выключили — строки снова как в файле: {}",
+        answers[8]
+    );
 }

@@ -46,9 +46,6 @@ pub struct Editor {
     current: Option<usize>,
     /// Режим «только чтение»: `F2` и смена концов строк отказывают.
     pub(super) readonly: bool,
-    /// Метка, которую человек сознательно принял кнопкой «Игнорировать»:
-    /// баннер внешней правки больше не повторяется, а `F2` всё равно спросит.
-    ignored_stamp: Option<tn_fs::FileStamp>,
     /// Когда текст проверялся в прошлый раз: разбор идёт не на каждую букву.
     pub(super) last_check: Instant,
     /// Где стояла каретка до перехода к ошибке (`F8`): `Shift+F8` возвращает туда.
@@ -56,6 +53,16 @@ pub struct Editor {
 }
 
 impl Editor {
+    /// Метка файла на момент чтения: по ней `watch_text_now` решает, изменился ли файл.
+    pub fn stamp(&self) -> tn_fs::FileStamp {
+        self.stamp
+    }
+
+    /// Метка, которую человек принял кнопкой «Игнорировать».
+    pub fn ignored_stamp(&self) -> Option<tn_fs::FileStamp> {
+        self.window.ignored_stamp()
+    }
+
     pub fn path(&self) -> &Path {
         self.window.path()
     }
@@ -99,6 +106,26 @@ impl Editor {
         self.window.line_ending()
     }
 
+    /// Концы строк разные (`CRLF` и `LF` вперемешку) — при записи спросим, к какому привести.
+    pub fn mixed(&self) -> bool {
+        self.window.mixed()
+    }
+
+    /// Концы строк так, как их называет `state`: `mixed` или метка одного стиля.
+    pub fn line_ending_id(&self) -> &'static str {
+        self.window.line_ending_id()
+    }
+
+    /// Концы строк для заголовка: `CRLF+LF`, а не «CRLF» у смешанного файла.
+    pub fn line_ending_label(&self) -> &'static str {
+        self.window.line_ending_label()
+    }
+
+    /// Сколько строк в файле целиком: `None` — прочитано не всё (`F4-16`).
+    pub fn lines_total(&self) -> Option<usize> {
+        (!self.window.truncated()).then(|| self.buffer.line_count())
+    }
+
     pub fn is_dirty(&self) -> bool {
         self.buffer.is_dirty()
     }
@@ -135,16 +162,26 @@ impl Editor {
         self.buffer.line_count().saturating_sub(visible.max(1))
     }
 
-    /// Видимые строки редактора: номер, текст, признак курсорной строки.
+    /// Видимые строки редактора: номер, текст, тон строки.
+    ///
+    /// Тон в правке — **только** про проверку: строка с ошибкой проверки помечается
+    /// `Log(Error)`, остальные — `Plain`. Журнальный классификатор (`highlight::classify`) здесь
+    /// не зовут: в файле кода или конфига строка `ERROR: …` — это текст программы, а не ошибка
+    /// журнала (`F4-15`). В просмотре `classify` по-прежнему главный — там файл и правда лог.
     pub fn rows(&self, visible: usize) -> Vec<ViewerRow> {
         let visible = visible.max(1);
         let top = self.window.scroll().min(self.max_scroll(visible));
         let end = (top + visible).min(self.buffer.line_count());
+        let error = self.error_line();
         (top..end)
             .map(|index| ViewerRow {
                 number: format!("{:>6}", index + 1),
                 text: self.buffer.line(index).unwrap_or("").to_string(),
-                class: tn_core::highlight::classify(self.buffer.line(index).unwrap_or(""), false),
+                class: if error == Some(index + 1) {
+                    tn_core::highlight::LineClass::Log(tn_core::highlight::LogLevel::Error)
+                } else {
+                    tn_core::highlight::LineClass::Plain
+                },
                 runs: Vec::new(),
             })
             .collect()
@@ -361,16 +398,20 @@ impl Shell {
     /// `finish_editor_question` после «сохранить»/«не сохранять».
     pub(super) fn open_edit_path_now(&mut self, path: &Path) -> Outcome {
         self.pending_open = None;
+        // Открыли правку — следующая клавиша без приставки ей (`state.text.focus`).
+        self.set_text_focus(Some(tn_core::winmenu::WindowKind::Editor));
         self.text_rows[tn_core::winmenu::WindowKind::Editor.index()] = None;
         match tn_fs::read_text_file(path, EDIT_LIMIT) {
             Ok(file) => {
+                let mut window = TextWindow::new(
+                    path.to_path_buf(),
+                    file.encoding,
+                    file.line_ending,
+                    file.truncated,
+                );
+                window.set_line_info(file.mixed, file.eols);
                 self.editor = Some(Editor {
-                    window: TextWindow::new(
-                        path.to_path_buf(),
-                        file.encoding,
-                        file.line_ending,
-                        file.truncated,
-                    ),
+                    window,
                     buffer: tn_core::edit::Buffer::from_text(&file.text),
                     stamp: file.stamp,
                     // Проверка — сразу на открытии: файл уже в памяти, ждать правки
@@ -390,10 +431,13 @@ impl Shell {
                     // открывает файл в режиме «только чтение»: запись идёт через временное имя и
                     // иначе обошла бы атрибут молча (аудит 011, A3). Снять режим — явное решение
                     // человека: «Только чтение» в меню окна, `editor readonly off` в протоколе.
-                    readonly: tn_fs::attributes::read(path)
-                        .map(|attributes| attributes.readonly)
-                        .unwrap_or(false),
-                    ignored_stamp: None,
+                    // Усечённый файл открывается **только на чтение**: иначе человек печатает
+                    // в начало файла и узнаёт про отказ записи лишь по `F2` (`F4-16`). Бит
+                    // «только чтение» файла даёт то же состояние — причина видна в заголовке.
+                    readonly: file.truncated
+                        || tn_fs::attributes::read(path)
+                            .map(|attributes| attributes.readonly)
+                            .unwrap_or(false),
                     last_check: Instant::now(),
                     problem_return: None,
                 });
@@ -420,32 +464,23 @@ impl Shell {
 
     /// Заголовок редактора: путь, кодировка, концы строк, курсор, «изменён».
     pub fn editor_title(&self) -> Option<String> {
-        let editor = self.editor.as_ref()?;
-        let (row, col) = editor.cursor();
-        let mut title = format!(
-            "{} — {} строк, {}, {} · {row}:{col}{}",
-            editor.path().display(),
-            editor.buffer().line_count(),
-            editor.encoding().label(),
-            editor.line_ending().label(),
-            if editor.is_dirty() {
-                " · изменён"
-            } else {
-                ""
-            }
-        );
-        if editor.window.truncated() {
-            title.push_str(" · открыто начало");
-        }
-        if editor.external_change {
-            title.push_str(" · изменён на диске");
-        }
-        Some(title)
+        // Шапка — из общего снимка обоих окон, а не из своей арифметики (`F4-19`).
+        Some(self.text_header(tn_core::winmenu::WindowKind::Editor)?.title())
     }
 
     pub fn editor_rows(&self) -> Vec<ViewerRow> {
         match self.editor.as_ref() {
-            Some(editor) => editor.rows(self.text_rows_count(tn_core::winmenu::WindowKind::Editor)),
+            Some(editor) => {
+                let mut rows =
+                    editor.rows(self.text_rows_count(tn_core::winmenu::WindowKind::Editor));
+                // Невидимые символы — из модели, а не из окна: те же строки рисуют TUI и GPUI.
+                if self.text_specials {
+                    for row in &mut rows {
+                        row.text = self.specials_text(&row.text);
+                    }
+                }
+                rows
+            }
             None => Vec::new(),
         }
     }
@@ -508,26 +543,13 @@ impl Shell {
     /// Сравнить отпечаток файла редактора с тем, что был при чтении: `true` — снаружи
     /// изменилось. Отдельным методом, чтобы тест спрашивал без часов и без кадров.
     pub fn watch_editor_now(&mut self) -> bool {
-        let Some(editor) = self.editor.as_mut() else {
-            return false;
-        };
-        let changed = match tn_fs::file_stamp(editor.window.path()) {
-            // Принятую метку не показываем второй раз: человек уже ответил.
-            Ok(stamp) => stamp != editor.stamp && Some(stamp) != editor.ignored_stamp,
-            // Файл исчез: это тоже изменение снаружи.
-            Err(_) => true,
-        };
-        editor.external_change = changed;
-        changed
+        // Правило одно на оба окна (`FM-48`): метка не та и её не принимали кнопкой.
+        self.watch_text_now(tn_core::winmenu::WindowKind::Editor)
     }
 
     /// Тот же опрос, но не чаще `WATCH_EVERY`: его двигает кадр.
     pub fn poll_editor_watch(&mut self) -> bool {
-        if self.editor.is_none() || self.last_editor_watch.elapsed() < WATCH_EVERY {
-            return false;
-        }
-        self.last_editor_watch = Instant::now();
-        self.watch_editor_now()
+        self.poll_text_watch(tn_core::winmenu::WindowKind::Editor)
     }
 
     /// HEX-цвета открытого файла — палитра в редакторе.
@@ -540,10 +562,24 @@ impl Shell {
 
     /// Пересчитать палитру по тексту: первый заход — на открытии, дальше — после
     /// каждой правки, чтобы список не расходился с файлом.
+    ///
+    /// Считается не всегда: `#` в буфере — единственный повод. Без него цветов нет
+    /// (и `colors` пуст), а `buffer.text()` на файле 1.4 МБ стоит 0.6 мс плюс скан
+    /// 0.9 мс — это цена на **каждую** букву (аудит, проход 2). Проверка строк
+    /// (`contains('#')`) не собирает текст заново и стоит на два порядка дешевле.
     pub fn refresh_editor_colors(&mut self) {
         let Some(editor) = self.editor.as_mut() else {
             return;
         };
+        if !editor
+            .buffer
+            .lines()
+            .iter()
+            .any(|line| line.contains('#'))
+        {
+            editor.colors.clear();
+            return;
+        }
         editor.colors = tn_core::color::scan_hex_colors(&editor.buffer.text());
     }
 
@@ -666,27 +702,39 @@ impl Shell {
         Outcome::Done
     }
 
-    /// Мышь нажата в тексте: каретка в точку, новый якорь там же. Пока тянут —
-    /// `editor_pointer_drag` двигает каретку, якорь стоит; отпустили — выделение готово.
+    /// Нажатие мышью в тексте: каретка под курсором и якорь там же. Протяжка тянет
+    /// выделение от этой точки, поэтому `set_cursor` (без якоря) для клика мало.
     pub fn editor_pointer_down(&mut self, row: usize, col: usize) -> Outcome {
+        self.editor_pointer_click(row, col, 1)
+    }
+
+    /// Клик мышью с числом кликов из события окна: `1` — каретка и якорь под курсором,
+    /// `2` — слово под ним, `3` — логическая строка целиком. Разряд запоминается: протяжка
+    /// после двойного клика растёт по словам, после тройного — по строкам.
+    pub fn editor_pointer_click(&mut self, row: usize, col: usize, clicks: usize) -> Outcome {
         let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Editor);
+        self.text_granularity = tn_core::edit::Granularity::from_clicks(clicks);
+        let granularity = self.text_granularity;
         let Some(editor) = self.editor.as_mut() else {
             return Outcome::Error("no-editor".to_string());
         };
-        editor.buffer.set_cursor(row, col);
-        editor.buffer.clear_selection();
-        editor.buffer.start_selection();
+        // Якорь ставится заново, а не берётся от прошлого выделения: иначе второй
+        // клик после протяжки тянул бы выделение от старой точки.
+        editor.buffer.pointer_down(row, col, granularity);
         editor.follow_cursor(visible);
         Outcome::Done
     }
 
-    /// Мышь тянут по тексту: каретка едет за ней, якорь не сдвигается.
+    /// Протяжка мышью: каретка идёт за курсором, якорь остаётся на месте нажатия.
+    /// Та же пара, что у `Shift+стрелок`, — выделение одно на клавиши и на мышь.
+    /// Разряд берётся от последнего нажатия: после двойного клика тянем по словам.
     pub fn editor_pointer_drag(&mut self, row: usize, col: usize) -> Outcome {
         let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Editor);
+        let granularity = self.text_granularity;
         let Some(editor) = self.editor.as_mut() else {
             return Outcome::Error("no-editor".to_string());
         };
-        editor.buffer.set_cursor(row, col);
+        editor.buffer.pointer_drag(row, col, granularity);
         editor.follow_cursor(visible);
         Outcome::Done
     }
@@ -701,7 +749,102 @@ impl Shell {
             let question = Dialog::editor_overwrite(&self.editor_file_name());
             return self.dialog_open(question);
         }
-        self.save_editor(false)
+        // Смешанные концы строк: записать «как было» можно, но человек должен знать,
+        // что именно останется в файле (`F4-17`). Спрашиваем только у записи в тот же
+        // файл — «Сохранить как…» пишет буфер как есть.
+        let mixed = self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.window.mixed() && !editor.window.truncated());
+        if mixed && !self.editor_read_only() {
+            let question = Dialog::editor_mixed_eol(&self.editor_file_name());
+            return self.dialog_open(question);
+        }
+        self.save_editor_with(false, false)
+    }
+
+    /// «Оставить как было»: запись теми же концами строк, что были в файле, по строкам.
+    /// Смешанный файл остаётся смешанным — человек так и просил, и второй раз его не спрашивают.
+    pub fn editor_save_as_was(&mut self) -> Outcome {
+        self.save_editor_with(false, true)
+    }
+
+    /// «Привести к LF»: концы строк окна меняются на `LF`, затем обычная запись. Чужую правку
+    /// по-прежнему сверяем — режим вопроса про концы строк этой сверки не отменяет.
+    pub fn editor_save_as_lf(&mut self) -> Outcome {
+        if let Outcome::Error(code) = self.editor_set_line_ending("LF") {
+            return Outcome::Error(code);
+        }
+        self.save_editor_with(false, false)
+    }
+
+    /// «Сохранить как…» — диалог с путём нового файла, открытым с текущего.
+    pub fn open_editor_save_as(&mut self) -> Outcome {
+        let Some(editor) = self.editor.as_ref() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        self.dialog_open(Dialog::save_editor_as(editor.window.path()))
+    }
+
+    /// Записать буфер под новым именем: та же кодировка и те же концы строк, что в окне.
+    /// Существующий файл не затирается, исходный остаётся на месте, а окно переезжает на
+    /// новый путь вместе с метками — иначе первая же `F2` писала бы в старый файл (`F4-17`).
+    pub fn editor_save_as(&mut self, target: &Path) -> Outcome {
+        let Some(editor) = self.editor.as_mut() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        if target.as_os_str().is_empty() {
+            return Outcome::Error("bad-path: empty".to_string());
+        }
+        // Усечённый файл — только начало: сохранять его копию под новым именем значило бы
+        // выдать половину файла за целый. Человек может смотреть и копировать, но не писать.
+        if editor.window.truncated() {
+            return Outcome::Error(
+                "truncated-file: saving a partial buffer is disabled".to_string(),
+            );
+        }
+        if target.exists() {
+            return Outcome::Error(
+                tn_fs::FsError::AlreadyExists {
+                    path: target.to_path_buf(),
+                }
+                .wire(),
+            );
+        }
+        let text = editor.buffer.text();
+        let encoding = editor.window.encoding();
+        let line_ending = editor.window.line_ending();
+        let written = match tn_fs::write_text_file_checked(
+            target,
+            &text,
+            encoding,
+            line_ending,
+            None,
+        ) {
+            Ok(written) => written,
+            Err(error) => {
+                self.stats.errors += 1;
+                return Outcome::Error(error.wire());
+            }
+        };
+        // Окно теперь смотрит на новый файл: путь, метки, свёртка и «изменён ли».
+        editor.window.set_path(target.to_path_buf());
+        editor.window.set_mixed(false);
+        editor.stamp = written.stamp;
+        editor.content_hash = tn_fs::content_hash(&written.bytes);
+        editor.bytes.clear();
+        editor.external_change = false;
+        editor.window.ignore_stamp(None);
+        editor.buffer.mark_saved();
+        let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Editor);
+        if let Some(editor) = self.editor.as_mut() {
+            editor.follow_cursor(visible);
+        }
+        // Новый файл — новый сосед в каталоге: панели перечитываются, как после любой записи.
+        self.refresh_both();
+        self.refresh_editor_check();
+        self.refresh_editor_colors();
+        Outcome::Done
     }
 
     /// Имя файла в правке — для заголовка вопроса и `editor title`.
@@ -716,21 +859,25 @@ impl Shell {
     /// Сознательная перезапись (`OverwriteEditor`): человек увидел баннер
     /// «файл изменён снаружи» и решил, что его правка важнее чужой.
     pub fn editor_overwrite(&mut self) -> Outcome {
-        self.save_editor(true)
+        self.save_editor_with(true, true)
     }
 
-    fn save_editor(&mut self, force: bool) -> Outcome {
+    /// `keep_eols` — запись «как было»: концы строк берутся по строкам файла, и смешанный
+    /// файл остаётся смешанным. Иначе пишется один стиль окна (`F4-17`).
+    fn save_editor_with(&mut self, force: bool, keep_eols: bool) -> Outcome {
         let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Editor);
         let Some(editor) = self.editor.as_mut() else {
             return Outcome::Error("no-editor".to_string());
         };
-        if editor.readonly {
-            return Outcome::Error("read-only".to_string());
-        }
+        // Усечённый файл называется своим кодом: «только начало» — точнее, чем «только чтение»,
+        // и человек видит, почему запись не идёт.
         if editor.window.truncated() {
             return Outcome::Error(
                 "truncated-file: saving a partial buffer is disabled".to_string(),
             );
+        }
+        if editor.readonly {
+            return Outcome::Error("read-only".to_string());
         }
         // Сверка идёт перед самой публикацией временного файла: между проверкой и `rename`
         // проходит время записи буфера, и чужую правку в этом окне мы бы молча затёрли (B3).
@@ -740,21 +887,36 @@ impl Shell {
         } else {
             Some(editor.content_hash)
         };
-        match tn_fs::write_text_file_checked(
-            editor.window.path(),
-            &editor.buffer.text(),
-            editor.window.encoding(),
-            editor.window.line_ending(),
-            expected,
-        ) {
+        let result = if keep_eols {
+            tn_fs::write_text_file_keeping_eols(
+                editor.window.path(),
+                &editor.buffer.text(),
+                editor.window.encoding(),
+                editor.window.eols(),
+                editor.window.line_ending(),
+                expected,
+            )
+        } else {
+            tn_fs::write_text_file_checked(
+                editor.window.path(),
+                &editor.buffer.text(),
+                editor.window.encoding(),
+                editor.window.line_ending(),
+                expected,
+            )
+        };
+        match result {
             Ok(written) => {
                 editor.stamp = written.stamp;
                 editor.content_hash = tn_fs::content_hash(&written.bytes);
                 editor.bytes.clear();
                 editor.external_change = false;
-                editor.ignored_stamp = None;
+                editor.window.ignore_stamp(None);
                 editor.buffer.mark_saved();
                 editor.follow_cursor(visible);
+                // В файле теперь ровно те концы строк, что легли при записи: окно берёт их
+                // себе, поэтому следующий `F2` не спрашивает о том, о чём уже ответили.
+                editor.window.set_line_info(written.mixed, written.eols.clone());
                 // Панель обязана увидеть новый размер: перечитываем каталог.
                 self.refresh_both();
                 // Запись — тоже повод проверить: файл мог быть поправлен целиком.
@@ -797,6 +959,12 @@ impl Shell {
         self.editor = None;
         self.text_rows[tn_core::winmenu::WindowKind::Editor.index()] = None;
         let _ = self.window_menu_close(tn_core::winmenu::WindowKind::Editor);
+        // Фокус уходит просмотру, если он открыт: клавиша не должна пропадать в пустоту.
+        self.set_text_focus(
+            self.viewer
+                .is_some()
+                .then_some(tn_core::winmenu::WindowKind::Viewer),
+        );
         Outcome::Done
     }
 
@@ -901,7 +1069,13 @@ impl Shell {
     /// (`read-only`). Раньше половина отвечала `readonly`, а `edit type` и `editor transform`
     /// флаг не спрашивали вовсе — «только чтение» становилось изменённым (находка C).
     fn editor_write_denied(&self) -> Option<Outcome> {
-        if self.editor_read_only() {
+        // Усечённый файл — только начало: писать его нельзя, даже если флаг
+        // «только чтение» человек снял. Код тот же, что у флага: `read-only`.
+        let truncated = self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.window.truncated());
+        if truncated || self.editor_read_only() {
             Some(Outcome::Error("read-only".to_string()))
         } else {
             None
@@ -935,6 +1109,11 @@ impl Shell {
         let Some(editor) = self.editor.as_mut() else {
             return Outcome::Error("no-editor".to_string());
         };
+        // Снять «только чтение» у усечённого файла нельзя: правка ушла бы в начало,
+        // а хвост потерялся бы молча. Код говорит, почему именно.
+        if editor.readonly && editor.window.truncated() {
+            return Outcome::Error("truncated-file: only the beginning is loaded".to_string());
+        }
         editor.readonly = !editor.readonly;
         Outcome::Done
     }
@@ -944,6 +1123,9 @@ impl Shell {
         let Some(editor) = self.editor.as_mut() else {
             return Outcome::Error("no-editor".to_string());
         };
+        if !read_only && editor.window.truncated() {
+            return Outcome::Error("truncated-file: only the beginning is loaded".to_string());
+        }
         editor.readonly = read_only;
         Outcome::Done
     }
@@ -1106,6 +1288,7 @@ impl Shell {
             Ok(file) => {
                 let mut window =
                     TextWindow::new(path, file.encoding, file.line_ending, file.truncated);
+                window.set_line_info(file.mixed, file.eols);
                 // Поиск — часть состояния окна, а не файла: `F5` не забывает «3/7».
                 window.set_query(&query);
                 self.editor = Some(Editor {
@@ -1121,8 +1304,8 @@ impl Shell {
                     encoding_choice: choice,
                     matches: Vec::new(),
                     current: None,
-                    readonly,
-                    ignored_stamp: None,
+                    // Файл, выросший за предел, тоже открыт не весь: печатать в него нельзя.
+                    readonly: file.truncated || readonly,
                     last_check: Instant::now(),
                     problem_return: None,
                 });
@@ -1148,7 +1331,7 @@ impl Shell {
             return Outcome::Error("no-editor".to_string());
         };
         let stamp = tn_fs::file_stamp(editor.window.path()).ok();
-        editor.ignored_stamp = stamp;
+        editor.window.ignore_stamp(stamp);
         editor.external_change = false;
         Outcome::Done
     }
@@ -1419,6 +1602,10 @@ impl Shell {
             }
             _ => return None,
         };
+        // Простое движение снимает выделение — ровно как в просмотре
+        // (`viewer_press_cursor`): иначе после протяжки мышью или `Ctrl+A`
+        // стрелка «тянула` бы выделение дальше вместо того, чтобы его снять (`F4-11`).
+        editor.buffer.clear_selection();
         Some(EditorPress::Continue(pressed))
     }
 
@@ -1496,9 +1683,6 @@ impl Shell {
             "ctrl-e" => Some(EditorPress::Return(self.editor_cycle_encoding())),
             "ctrl-shift-e" => Some(EditorPress::Return(self.editor_toggle_line_ending())),
             "ctrl-r" => Some(EditorPress::Return(self.editor_toggle_read_only())),
-            // Каретка правки есть всегда: `F6` (каретка просмотра) не должна
-            // проваливаться в окно под правкой, когда открыты оба.
-            "f6" => Some(EditorPress::Return(Outcome::Done)),
             "f5" => Some(EditorPress::Return(self.editor_reload())),
             // `F10` — меню этого окна (свернуть/раскрыть); стрелки и `Enter` — слою меню.
             "f10" => Some(EditorPress::Return(
@@ -1597,7 +1781,7 @@ impl Shell {
         let Some(editor) = self.editor.as_ref() else {
             return "none\n".to_string();
         };
-        let (row, col) = editor.cursor();
+        let (row, _col) = editor.cursor();
         let top = editor.window_top(self.text_rows_count(tn_core::winmenu::WindowKind::Editor));
         let error_line = editor.error_line();
         let rows: Vec<String> = self
@@ -1616,22 +1800,27 @@ impl Shell {
                 format!("{caret}{marker}{}  {}", line.number, line.text)
             })
             .collect();
+        let kind = tn_core::winmenu::WindowKind::Editor;
+        // Футер — из того же снимка, что шапка и `state` (`F4-19`): место, режим файла,
+        // проверка разбора и хвост действий правки.
         let check = editor.check_label();
-        // Подсказка называет счёт поиска так же, как шапка просмотра: «найдено 3/7» —
-        // вхождения, и «строка 2 из 9» — где сейчас каретка.
-        let mut footer = match editor.hit() {
-            Some(hit) => format!(
-                "-- найдено {}/{} · строка {hit} из {}",
-                editor.current_match().unwrap_or(0),
-                editor.matches(),
-                editor.buffer().line_count()
-            ),
-            None => format!("-- курсор {row}:{col}"),
+        let hint = if editor.truncated() {
+            format!(
+                "открыто начало ({}): `F3` покажет начало, `F5` перечитает",
+                human_size(editor.buffer().text().len() as u64)
+            )
+        } else {
+            String::new()
         };
-        if !check.is_empty() {
-            footer.push_str(&format!(" · {check}"));
-        }
-        footer.push_str(" · F2 записать · Esc закрыть");
+        let extra = [check, hint]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let footer = self
+            .text_header(kind)
+            .map(|header| header.footer(tn_core::textwin::TextKind::Editor, &extra))
+            .unwrap_or_else(|| "-- F2 записать · Esc закрыть".to_string());
         self.render_screen(TextScreen {
             title: self.editor_title(),
             kind: tn_core::winmenu::WindowKind::Editor,
@@ -1654,10 +1843,7 @@ mod tests {
         // cp1251 без BOM: «йи» в автоопределителе читается как cp1251, но проверять
         // будем не догадку, а выбор человека.
         let (mut shell, _path) = shell_with_editor("encoding-auto", &[0xE9, 0xE8, b'\n']);
-        assert!(
-            shell.editor().expect("правка").encoding_auto(),
-            "открытие — авто"
-        );
+        assert!(shell.editor().expect("правка").encoding_auto(), "открытие — авто");
 
         assert_eq!(
             shell.editor_set_encoding("Windows-1251"),
@@ -1714,10 +1900,7 @@ mod tests {
         let editor = shell.editor().expect("правка");
         assert_eq!(editor.cursor(), before, "каретка не уехала в начало");
         assert_eq!(editor.query(), "o", "запрос поиска на месте");
-        assert!(
-            editor.matches() > 0,
-            "счёт совпадений переживает смену страницы"
-        );
+        assert!(editor.matches() > 0, "счёт совпадений переживает смену страницы");
         assert!(editor.current_match().is_some(), "и текущее осталось");
         assert_eq!(editor.encoding().label(), "Windows-1251");
     }
@@ -1735,18 +1918,11 @@ mod tests {
         assert_eq!(editor.cursor(), (0, 0), "каретка на первом совпадении");
 
         let screen = shell.render_editor();
-        assert!(
-            screen.contains("-- найдено 1/3 · строка 1 из 4"),
-            "{screen}"
-        );
+        assert!(screen.contains("-- найдено 1/3 · строка 1 из 4"), "{screen}");
 
         assert_eq!(shell.editor_next_match(1), Outcome::Done);
         let editor = shell.editor().expect("правка");
-        assert_eq!(
-            editor.cursor(),
-            (0, 4),
-            "второе вхождение — в той же строке"
-        );
+        assert_eq!(editor.cursor(), (0, 4), "второе вхождение — в той же строке");
         assert_eq!(editor.current_match(), Some(2));
         assert_eq!(shell.editor_next_match(1), Outcome::Done);
         assert_eq!(
@@ -2199,8 +2375,13 @@ mod tests {
         }
         let text = shell.window_menu_text(WindowKind::Editor);
         assert!(
-            text.contains("✗ Сохранить как…"),
+            text.contains("✗ Сохранить копию…"),
             "у `✗` нет отметки: {text}"
+        );
+        // «Сохранить как…» с захода 49 работает — отметки `✗` у него больше нет.
+        assert!(
+            !text.contains("✗ Сохранить как…"),
+            "работающий пункт помечен `✗`: {text}"
         );
         assert!(
             text.contains("Перечитать с диска") && text.contains("F5"),
@@ -2211,9 +2392,19 @@ mod tests {
 
         // Пункт без реализации честно отказывает, а не молчит.
         assert!(matches!(
-            shell.window_menu_choose(WindowKind::Editor, "file", 3),
+            shell.window_menu_choose(WindowKind::Editor, "file", 4),
             Outcome::Error(ref error) if error.starts_with("menu-missing")
         ));
+        // «Сохранить как…» открывает диалог пути — тот же, что `editor save-as` без пути.
+        assert!(matches!(
+            shell.window_menu_choose(WindowKind::Editor, "file", 3),
+            Outcome::Question(_)
+        ));
+        assert!(matches!(
+            shell.dialog().map(|dialog| dialog.kind),
+            Some(tn_core::dialog::DialogKind::SaveEditorAs)
+        ));
+        shell.dialog_cancel();
         assert!(matches!(
             shell.window_menu_choose(WindowKind::Editor, "nosuch", 0),
             Outcome::Error(ref error) if error.starts_with("unknown-menu-section")
@@ -2320,20 +2511,6 @@ mod tests {
         assert_eq!(shell.press("f2"), Outcome::Done);
         assert_eq!(std::fs::read(&file).expect("байты"), b"one\ntwo\n");
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Мышь: нажатие ставит якорь, протяжка двигает каретку — выделение живёт в буфере.
-    #[test]
-    fn a_mouse_drag_selects_text_from_the_press_point() {
-        let (mut shell, _path) = shell_with_editor("mouse-selection", b"one two\nthree\n");
-        assert_eq!(shell.editor_pointer_down(0, 0), Outcome::Done);
-        assert_eq!(shell.editor_pointer_drag(0, 3), Outcome::Done);
-        assert_eq!(shell.editor_selection(), Some(((0, 0), (0, 3))));
-        assert_eq!(shell.editor_pointer_drag(1, 5), Outcome::Done);
-        assert_eq!(shell.editor_selection(), Some(((0, 0), (1, 5))));
-        // Новое нажатие сбрасывает старый якорь и начинает выделение заново.
-        assert_eq!(shell.editor_pointer_down(1, 2), Outcome::Done);
-        assert_eq!(shell.editor_selection(), None);
     }
 
     /// Ответ «Сохранить» в вопросе о закрытии, когда файл успели изменить снаружи. Два вопроса
@@ -2469,6 +2646,32 @@ mod tests {
         );
         assert_eq!(shell.dialog_choose(Choice::Overwrite), Outcome::Done);
         assert_eq!(std::fs::read(&path).expect("байты"), b"one\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Палитра пересчитывается только при `#` в буфере: набранный цвет виден, а
+    /// файл без цветов не платит за `text()` на каждую букву (аудит, проход 2).
+    #[test]
+    fn the_palette_follows_typed_colors_and_stays_empty_without_them() {
+        let dir = work_dir("palette-typing");
+        let path = dir.join("notes.txt");
+        std::fs::write(&path, b"one\n").expect("файл");
+        let mut shell = Shell::new(&dir).expect("оболочка");
+        shell.settle_scans();
+        assert_eq!(shell.open_edit_path(&path), Outcome::Done);
+        assert!(shell.editor_colors().is_empty(), "в файле цветов нет");
+
+        // Набрали цвет — он в палитре: правка идёт той же дверью, что буква с клавиатуры.
+        assert_eq!(shell.editor_type("#00FF00 "), Outcome::Done);
+        let colors = shell.editor_colors().to_vec();
+        assert_eq!(colors.len(), 1, "набранный цвет виден: {colors:?}");
+        assert_eq!(colors[0].hex, "#00FF00");
+
+        // Стереть его — палитра пуста, а не помнит вчерашнее.
+        for _ in 0..8 {
+            assert_eq!(shell.press("backspace"), Outcome::Done);
+        }
+        assert!(shell.editor_colors().is_empty(), "цвет стёрт — и в палитре его нет");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2962,19 +3165,12 @@ mod tests {
         let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
         shell.settle_scans();
         assert_eq!(shell.open_edit_path(&file), Outcome::Done);
-        assert!(
-            shell.editor_read_only(),
-            "атрибут файла не прочитан при открытии"
-        );
+        assert!(shell.editor_read_only(), "атрибут файла не прочитан при открытии");
 
         let denied = Outcome::Error("read-only".to_string());
         assert_eq!(shell.editor_type("Q"), denied.clone());
         assert_eq!(shell.editor_save(), denied);
-        assert_eq!(
-            std::fs::read_to_string(&file).expect("текст"),
-            "one\n",
-            "файл с битом изменён"
-        );
+        assert_eq!(std::fs::read_to_string(&file).expect("текст"), "one\n", "файл с битом изменён");
 
         // Явное решение человека — снять режим и записать: атрибут при этом остаётся на месте.
         assert_eq!(shell.editor_set_read_only(false), Outcome::Done);
@@ -2983,16 +3179,9 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).expect("текст"), "Qone\n");
         let mode = {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::metadata(&file)
-                .expect("метаданные")
-                .permissions()
-                .mode()
-                & 0o777
+            std::fs::metadata(&file).expect("метаданные").permissions().mode() & 0o777
         };
-        assert!(
-            mode & 0o222 == 0,
-            "атрибут «только чтение» потерян: {mode:o}"
-        );
+        assert!(mode & 0o222 == 0, "атрибут «только чтение» потерян: {mode:o}");
     }
 
     /// Аудит 011, A2: файл удалили снаружи, человек подтвердил «Заменить на диске» — и получал
@@ -3015,5 +3204,42 @@ mod tests {
         assert_eq!(shell.editor_overwrite(), Outcome::Done);
         assert_eq!(std::fs::read_to_string(&file).expect("текст"), "Qone\n");
         assert!(!shell.editor().expect("правка открыта").is_dirty());
+    }
+
+    /// `F4-15`: правка не красит строку `ERROR:` как ошибку журнала — тон в правке говорит только
+    /// про проверку. Маркер проверки стоит на своей строке и ни на какой другой.
+    #[test]
+    fn the_editor_marks_only_the_check_error_not_log_lines() {
+        let dir = work_dir("editor-no-log-tones");
+        let path = dir.join("notes.txt");
+        std::fs::write(&path, b"ERROR: not a log\nplain\n").expect("файл");
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+        assert!(matches!(shell.open_edit_path(&path), Outcome::Done));
+        let rows = shell.editor_rows();
+        assert_eq!(rows[0].text, "ERROR: not a log", "{rows:?}");
+        assert_eq!(
+            rows[0].class,
+            tn_core::highlight::LineClass::Plain,
+            "строка `ERROR:` в правке — обычный текст, а не ошибка журнала"
+        );
+        assert!(
+            rows.iter()
+                .all(|row| row.class == tn_core::highlight::LineClass::Plain),
+            "ни одна строка правки не окрашена журналом: {rows:?}"
+        );
+
+        // А вот ошибка проверки видна: файл `.json`, сломанный с первой строки.
+        let json = dir.join("broken.json");
+        std::fs::write(&json, b"{ oops\n").expect("файл");
+        assert!(matches!(shell.open_edit_path(&json), Outcome::Done));
+        let rows = shell.editor_rows();
+        assert_eq!(
+            rows.first().map(|row| row.class),
+            Some(tn_core::highlight::LineClass::Log(
+                tn_core::highlight::LogLevel::Error
+            )),
+            "строка с ошибкой проверки помечена: {rows:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

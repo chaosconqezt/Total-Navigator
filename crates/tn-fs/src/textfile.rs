@@ -160,6 +160,12 @@ pub struct TextFile {
     pub stamp: FileStamp,
     pub size: u64,
     pub truncated: bool,
+    /// В файле концы строк разные: есть и `\r\n`, и одиночный `\n`. Текст отдаётся с `\n`
+    /// (как всегда), поэтому без этого признака запись молча сводит файл к одному стилю.
+    pub mixed: bool,
+    /// Концы строк файла по номерам строк — то, чем «оставить как было» возвращает файл
+    /// к прежнему виду, а не сваливает всё к одному стилю.
+    pub eols: Vec<LineEnding>,
 }
 
 /// Результат успешной записи.
@@ -167,6 +173,11 @@ pub struct TextFile {
 pub struct WrittenText {
     pub stamp: FileStamp,
     pub bytes: Vec<u8>,
+    /// Концы строк, которые легли в файл, по номерам строк: окно берёт их себе, чтобы
+    /// следующий `F2` не спрашивал о том, о чём уже ответили.
+    pub eols: Vec<LineEnding>,
+    /// В записанном файле концы строк разные.
+    pub mixed: bool,
 }
 
 /// Предел текста для всех, кто читает файл целиком: показ `F3`, буфер правки `F4` и
@@ -253,6 +264,8 @@ fn read_text_impl(
         text: normalize_newlines(&decoded),
         encoding,
         line_ending: LineEnding::detect(&decoded),
+        mixed: mixed_newlines(&decoded),
+        eols: line_endings(&decoded),
         bytes,
         stamp: stamp_of(&metadata),
         size: metadata.len(),
@@ -282,18 +295,72 @@ pub fn write_text_file_checked(
     line_ending: LineEnding,
     expected: Option<u64>,
 ) -> Result<WrittenText, FsError> {
-    let path = path.as_ref().to_path_buf();
     let bytes = encode_text(text, encoding, line_ending).ok_or_else(|| FsError::Io {
-        path: Some(path.clone()),
+        path: None,
         message: format!("cannot encode text as {}", encoding.label()),
     })?;
+    let eols = line_endings(&line_ending.apply(text));
+    publish_text(path, bytes, eols, expected)
+}
 
+/// Запись «как было»: у каждой строки остаётся её собственный конец — тот, что был в файле.
+/// `eols` — концы строк файла по номерам строк (то, что вернуло чтение), `fallback` — для
+/// строк, которых в файле не было (их дописали). Так смешанный файл остаётся смешанным,
+/// а не превращается в один стиль без спроса.
+pub fn write_text_file_keeping_eols(
+    path: impl AsRef<Path>,
+    text: &str,
+    encoding: TextEncoding,
+    eols: &[LineEnding],
+    fallback: LineEnding,
+    expected: Option<u64>,
+) -> Result<WrittenText, FsError> {
+    let (ended, written_eols) = end_lines(text, eols, fallback);
+    let bytes = encode_raw(&ended, encoding).ok_or_else(|| FsError::Io {
+        path: None,
+        message: format!("cannot encode text as {}", encoding.label()),
+    })?;
+    publish_text(path, bytes, written_eols, expected)
+}
+
+/// Подставляет каждому переводу строки его собственный конец: возвращает готовый текст и
+/// список концов по номерам строк (его же возьмёт окно после записи).
+pub fn end_lines(
+    text: &str,
+    eols: &[LineEnding],
+    fallback: LineEnding,
+) -> (String, Vec<LineEnding>) {
+    let mut ended = String::with_capacity(text.len() + text.len() / 8);
+    let mut written = Vec::new();
+    for (index, line) in text.split('\n').enumerate() {
+        // Последний кусок после `\n` — не строка, а её отсутствие: конец строки ему не нужен.
+        if index > 0 {
+            let eol = eols.get(written.len()).copied().unwrap_or(fallback);
+            ended.push_str(match eol {
+                LineEnding::Lf => "\n",
+                LineEnding::Crlf => "\r\n",
+            });
+            written.push(eol);
+        }
+        ended.push_str(line);
+    }
+    (ended, written)
+}
+
+fn publish_text(
+    path: impl AsRef<Path>,
+    bytes: Vec<u8>,
+    eols: Vec<LineEnding>,
+    expected: Option<u64>,
+) -> Result<WrittenText, FsError> {
+    let path = path.as_ref().to_path_buf();
     write_bytes_atomically_checked(&path, &bytes, expected)?;
-
     let metadata = std::fs::metadata(&path).map_err(|error| FsError::from_io(&error, &path))?;
     Ok(WrittenText {
         stamp: stamp_of(&metadata),
         bytes,
+        mixed: eols.windows(2).any(|pair| pair[0] != pair[1]),
+        eols,
     })
 }
 
@@ -421,9 +488,13 @@ fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
 }
 
 fn encode_text(text: &str, encoding: TextEncoding, line_ending: LineEnding) -> Option<Vec<u8>> {
-    let text = line_ending.apply(text);
+    encode_raw(&line_ending.apply(text), encoding)
+}
+
+/// Кодирование без трогания концов строк: текст уже с теми концами, какие нужны.
+fn encode_raw(text: &str, encoding: TextEncoding) -> Option<Vec<u8>> {
     match encoding {
-        TextEncoding::Utf8 => Some(text.into_bytes()),
+        TextEncoding::Utf8 => Some(text.as_bytes().to_vec()),
         TextEncoding::Utf8Bom => {
             let mut bytes = Vec::with_capacity(3 + text.len());
             bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
@@ -631,6 +702,43 @@ fn fill_temporary(
     Ok(())
 }
 
+/// Смешанные концы строк: в тексте есть и `\r\n`, и одиночный `\n` вне его. Один стиль
+/// (только `\r\n` или только `\n`) смешанным не считается — тогда признак бесполезен.
+/// Концы строк по номерам строк файла: `\r\n` → `CRLF`, одиночный `\n` → `LF`.
+/// Хвост после последнего перевода строки строкой не считается — у него нет конца.
+pub fn line_endings(text: &str) -> Vec<LineEnding> {
+    let bytes = text.as_bytes();
+    let mut eols = Vec::new();
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte != b'\n' {
+            continue;
+        }
+        eols.push(if index > 0 && bytes[index - 1] == b'\r' {
+            LineEnding::Crlf
+        } else {
+            LineEnding::Lf
+        });
+    }
+    eols
+}
+
+pub fn mixed_newlines(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut crlf = false;
+    let mut lone = false;
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte != b'\n' {
+            continue;
+        }
+        if index > 0 && bytes[index - 1] == b'\r' {
+            crlf = true;
+        } else {
+            lone = true;
+        }
+    }
+    crlf && lone
+}
+
 fn normalize_newlines(text: &str) -> String {
     if !text.contains('\r') {
         return text.to_string();
@@ -746,6 +854,46 @@ mod tests {
         assert_eq!(file.text, "hello");
         write_text_file(&path, &file.text, file.encoding, file.line_ending).expect("записано");
         assert_eq!(std::fs::read(&path).expect("байты"), b"\xEF\xBB\xBFhello");
+    }
+
+    /// Смешанные концы строк видны и в тексте, и в файле: по этой метке правка спросит
+    /// перед записью, а подпись скажет «CRLF+LF», а не выберет одну половину (`F4-17`).
+    #[test]
+    fn mixed_line_endings_are_seen_in_the_text_and_in_the_file() {
+        assert!(!mixed_newlines("one\ntwo\n"), "только LF — не смесь");
+        assert!(!mixed_newlines("one\r\ntwo\r\n"), "только CRLF — не смесь");
+        assert!(!mixed_newlines("no line ends at all"), "без переводов строк — не смесь");
+        assert!(mixed_newlines("one\r\ntwo\n"), "CRLF и LF — смесь");
+
+        let path = temp_file("mixed.txt", b"one\r\ntwo\nthree\r\n");
+        let file = read_text_file(&path, 1 << 20).expect("прочитано");
+        assert!(file.mixed, "файл со смесью помечен");
+        // Текст, как всегда, с `\n`; прежние концы строк помнит карта — по номерам строк.
+        assert_eq!(file.text, "one\ntwo\nthree\n");
+        assert_eq!(
+            file.eols,
+            vec![super::LineEnding::Crlf, super::LineEnding::Lf, super::LineEnding::Crlf],
+            "концы строк по номерам строк"
+        );
+        assert!(!file.truncated);
+
+        // Запись «как было» возвращает файл к прежнему виду — смесь остаётся смесью.
+        let written = write_text_file_keeping_eols(
+            &path,
+            &file.text,
+            file.encoding,
+            &file.eols,
+            file.line_ending,
+            None,
+        )
+        .expect("записано");
+        assert_eq!(
+            std::fs::read(&path).expect("байты"),
+            b"one\r\ntwo\nthree\r\n",
+            "файл вернулся к прежним концам строк"
+        );
+        assert!(written.mixed, "смесь осталась смесью");
+        assert_eq!(written.eols, file.eols);
     }
 
     #[test]

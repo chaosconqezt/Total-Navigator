@@ -15,12 +15,15 @@ const PART_DIGITS: usize = 3;
 pub const DEFAULT_PART_SIZE: u64 = 1024 * 1024;
 
 /// Имя части номер `index` (с единицы) для файла `path`.
+///
+/// Имя собирается из `OsStr`, а не из строки: имя с байтами не в UTF-8 (`data-\xFF.bin`) в
+/// `String` не помещается, и `to_string_lossy` подменил бы их на `<FFFD>` — часть получила бы
+/// другое имя, а сборка искала бы не те байты. Строкой имя становится только там, где его
+/// показывают.
 pub fn part_path(path: &Path, index: usize) -> PathBuf {
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    path.with_file_name(format!("{name}.{index:0PART_DIGITS$}"))
+    let mut name = path.file_name().map(|name| name.to_os_string()).unwrap_or_default();
+    name.push(format!(".{index:0PART_DIGITS$}"));
+    path.with_file_name(name)
 }
 
 /// Разбить файл на части по `part_size` байт. Возвращает список частей.
@@ -93,10 +96,13 @@ pub fn split_file_with(
 }
 
 /// Номер части из имени: `file.bin.003` → 3.
+///
+/// Оба разбора (`extension`/`file_stem`) работают с `OsStr`, поэтому имя файла может быть
+/// каким угодно: от части требуется только ASCII-хвост из трёх цифр. Точка в начале имени
+/// частью не делает (`.001` — скрытый файл), это поведение `Path::extension`.
 pub fn part_index(path: &Path) -> Option<usize> {
-    let name = path.file_name()?.to_string_lossy();
-    let (_, suffix) = name.rsplit_once('.')?;
-    if suffix.len() != PART_DIGITS || !suffix.chars().all(|c| c.is_ascii_digit()) {
+    let suffix = path.extension()?.to_str()?;
+    if suffix.len() != PART_DIGITS || !suffix.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
     suffix.parse().ok()
@@ -105,8 +111,7 @@ pub fn part_index(path: &Path) -> Option<usize> {
 /// Имя файла, из которого нарезаны части: `file.bin.003` → `file.bin`.
 pub fn base_of_part(path: &Path) -> Option<PathBuf> {
     part_index(path)?;
-    let name = path.file_name()?.to_string_lossy().into_owned();
-    let stem = name.rsplit_once('.').map(|(base, _)| base.to_string())?;
+    let stem = path.file_stem()?;
     Some(path.with_file_name(stem))
 }
 
@@ -122,11 +127,18 @@ pub fn join_parts(first: &Path) -> Result<PathBuf, FsError> {
 pub fn join_parts_with(first: &Path, control: &dyn crate::ops::Control) -> Result<PathBuf, FsError> {
     let base = base_of_part(first)
         .ok_or_else(|| FsError::Io { path: None, message: "это не часть файла".to_string() })?;
+    let start = part_index(first).unwrap_or(1);
     // Check the selected part before creating the result; never replace an existing file.
     std::fs::File::open(first).map_err(|error| FsError::from_io(&error, first))?;
+    // Ряд проверяется **до** создания результата: дыра в нумерации — отказ, а не файл с
+    // дыркой посередине. Проверка идёт по каталогу, а не по ходу склейки: иначе отказ
+    // случался бы, когда половина уже записана под финальным именем.
+    if let Some(gap) = missing_part(&base, start)? {
+        return Err(FsError::MissingPart { path: part_path(&base, gap), index: gap });
+    }
     let mut target = std::fs::OpenOptions::new().write(true).create_new(true)
         .open(&base).map_err(|error| FsError::from_io(&error, &base))?;
-    let mut index = part_index(first).unwrap_or(1);
+    let mut index = start;
     loop {
         if control.is_cancelled() {
             return Err(FsError::Canceled);
@@ -157,6 +169,32 @@ pub fn join_parts_with(first: &Path, control: &dyn crate::ops::Control) -> Resul
         return Err(FsError::Io { path: None, message: "частей не нашлось".to_string() });
     }
     Ok(base)
+}
+
+/// Номер первой дыры в ряду частей: `Some(n)`, если часть с номером выше есть, а `n` нет.
+///
+/// Склейка шла от выбранной части до первой пропавшей, и «пропавшая» означала «ряд кончился»:
+/// хвост после дыры молча терялся, а файл выглядел собранным. Различить «конец» и «дыру» можно
+/// только по каталогу: если выше есть ещё части, ряд порван, и собирать половину нельзя.
+fn missing_part(base: &Path, start: usize) -> Result<Option<usize>, FsError> {
+    let dir = base.parent().unwrap_or(Path::new(".")).to_path_buf();
+    let mut present = std::collections::BTreeSet::new();
+    let read = std::fs::read_dir(&dir).map_err(|error| FsError::from_io(&error, &dir))?;
+    for item in read {
+        let item = item.map_err(|error| FsError::from_io(&error, &dir))?;
+        let path = item.path();
+        // Чужой ряд и файл с похожим именем не в счёт: сравнивается имя без номера.
+        if base_of_part(&path).as_deref() != Some(base) {
+            continue;
+        }
+        if let Some(index) = part_index(&path)
+            && index >= start
+        {
+            present.insert(index);
+        }
+    }
+    let last = present.last().copied().unwrap_or(start);
+    Ok((start..=last).find(|index| !present.contains(index)))
 }
 
 #[cfg(test)]
@@ -192,17 +230,71 @@ mod tests {
     }
 
     #[test]
-    fn a_gap_in_the_numbering_refuses_to_build_a_broken_file() {
+    fn a_gap_in_the_numbering_refuses_and_names_the_missing_part() {
         let dir = dir("gap");
         let source = dir.join("data.bin");
         std::fs::write(&source, vec![7u8; 500]).expect("файл");
         let parts = split_file(&source, 200).expect("разбили");
         std::fs::remove_file(&parts[1]).expect("убрали середину");
         std::fs::remove_file(&source).expect("убрали исходный");
-        // Хвост после дыры не дописывается: файл собран из 001 и остановился.
-        let joined = join_parts(&parts[0]).expect("сборка идёт до дыры");
-        let size = std::fs::metadata(&joined).expect("метаданные").len();
-        assert_eq!(size, 200, "после дыры не продолжили");
+        // Раньше здесь собирались первые 200 байт и тест это сторожил: файл с дыркой
+        // посередине выглядел собранным. Теперь — отказ до записи, с номером дыры.
+        let error = join_parts(&parts[0]).expect_err("дыра — отказ, а не половина");
+        match error {
+            FsError::MissingPart { path, index } => {
+                assert_eq!(index, 2, "номер дыры — 2");
+                assert_eq!(path, parts[1], "названа та часть, которой нет");
+            }
+            other => panic!("ожидали missing-part, получили {other:?}"),
+        }
+        assert!(
+            !source.exists(),
+            "результат не создан вовсе: половина под финальным именем — это не файл"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_short_tail_is_not_a_gap() {
+        // Сосед без номера части и часть чужого ряда дырой не считаются.
+        let dir = dir("tail");
+        let source = dir.join("data.bin");
+        std::fs::write(&source, vec![3u8; 300]).expect("файл");
+        let parts = split_file(&source, 200).expect("разбили");
+        std::fs::write(dir.join("data.bin.notes"), "не часть".as_bytes()).expect("сосед");
+        std::fs::write(dir.join("other.bin.009"), "чужой ряд".as_bytes()).expect("чужой ряд");
+        std::fs::remove_file(&source).expect("убрали исходный");
+        let joined = join_parts(&parts[0]).expect("ряд цел");
+        assert_eq!(std::fs::read(&joined).expect("читаем").len(), 300);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_name_with_bytes_outside_utf8_survives_split_and_join() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let dir = dir("nonutf8");
+        let mut name = b"data-".to_vec();
+        name.extend_from_slice(&[0xFF, 0xFE]);
+        name.extend_from_slice(b".bin");
+        let source = dir.join(std::ffi::OsString::from_vec(name.clone()));
+        let bytes: Vec<u8> = (0..700u32).map(|value| (value % 241) as u8).collect();
+        std::fs::write(&source, &bytes).expect("файл");
+
+        let parts = split_file(&source, 300).expect("разбили");
+        let part_name = b"data-\xFF\xFE.bin.001".to_vec();
+        assert_eq!(
+            parts[0].file_name().expect("имя").as_encoded_bytes(),
+            part_name.as_slice(),
+            "байты имени части не подменены на U+FFFD"
+        );
+        assert_eq!(base_of_part(&parts[0]).expect("имя файла"), source);
+        assert_eq!(part_index(&parts[1]), Some(2));
+
+        std::fs::remove_file(&source).expect("убрали исходный");
+        let joined = join_parts(&parts[0]).expect("собрали");
+        assert_eq!(std::fs::read(&joined).expect("читаем"), bytes);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

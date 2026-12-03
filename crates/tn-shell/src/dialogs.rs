@@ -276,11 +276,14 @@ impl Shell {
                 | DialogKind::Properties
                 // «Сохранить как…»: путь не подошёл (пустой, существует) — поле остаётся.
                 | DialogKind::SaveViewAs
+                | DialogKind::SaveEditorAs
         );
         let outcome = match dialog.kind {
             DialogKind::Name(NameAction::CreateDir) => self.create_dir_here(&dialog.text),
             DialogKind::Name(NameAction::CreateFile) => self.create_file_here(&dialog.text),
             DialogKind::Name(NameAction::Rename) => self.rename_cursor(&dialog.text),
+            // «Сохранить как…» у правки: пустой путь и существующий файл оставляют поле.
+            DialogKind::SaveEditorAs => self.editor_save_as(Path::new(dialog.text.trim())),
             DialogKind::Mask(MaskAction::Mark) => self.mark_mask(&dialog.text),
             DialogKind::Mask(MaskAction::Unmark) => self.unmark_mask(&dialog.text),
             DialogKind::Confirm(action) => match action {
@@ -291,6 +294,13 @@ impl Shell {
                     };
                     self.delete_selection(mode)
                 }
+                // Смешанные концы строк: «Привести к LF» меняет буфер, затем запись;
+                // «Оставить как было» пишет файл как есть; «Отмена» не пишет ничего.
+                ConfirmAction::EditorMixedEol => match choice {
+                    Choice::ConvertLf => self.editor_save_as_lf(),
+                    Choice::KeepAsIs => self.editor_save_as_was(),
+                    _ => Outcome::Done,
+                },
                 // «Сохранить изменения?» при закрытии правки. «Не сохранять» —
                 // сознательный отказ от правки, «Отмена» оставляет окно как было.
                 ConfirmAction::EditorSave => match choice {

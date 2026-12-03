@@ -3,8 +3,8 @@
 //! Порядок шагов и гарантии — `docs/FS-SAFETY.md`. Что легко потерять при правке:
 //! копия публикуется только целиком (`.tn-part-*` → `sync_all` → `rename`); занятое
 //! назначение не затирается молча (сначала резерв, потом подмена); перенос — `rename`,
-//! копия только на `EXDEV`, источник снимается после того, как копия сброшена и снова
-//! измерена; элементы сверяются по идентичности (`dev+ino`, иначе время рождения и
+//! при недоступном атомарном переносе — копия, источник снимается после сверки (не атомарно
+//! с ней); элементы сверяются по идентичности (`dev+ino`, иначе время рождения и
 //! размер), а не только по имени; отмена останавливает остаток, но не откатывает сделанное.
 
 use std::io::{Read, Write};
@@ -214,6 +214,18 @@ pub struct PendingConflict {
     /// Что именно стояло в назначении, когда человек отвечал. Ответ «заменить» относится к **этому**
     /// элементу, а не к тому, что окажется по пути позже (`FM-53`, №2): расхождение — отказ.
     pub seen: Option<Snapshot>,
+}
+
+/// Конфликт нельзя отдавать на подтверждение без снимка назначения: иначе ответ на него
+/// мог бы разрешить замену произвольной новой записи по тому же пути.
+fn pending_conflict(source: &Path, shot: &Snapshot, target: &Path) -> Result<PendingConflict, FsError> {
+    let seen = snapshot(target)?;
+    Ok(PendingConflict {
+        source: source.to_path_buf(),
+        destination: target.to_path_buf(),
+        both_dirs: shot.is_dir && !shot.is_symlink && seen.is_dir && !seen.is_symlink,
+        seen: Some(seen),
+    })
 }
 
 /// Что человек подтвердил к удалению: запись и, если это каталог, **всё его дерево**.
@@ -705,6 +717,7 @@ fn run_copy_confirmed(
             &mut report,
             Some(given),
             &|| {},
+            &|| {},
             verify,
         ) {
             Ok(part) => part,
@@ -844,12 +857,13 @@ fn one_entry(
         report,
         None,
         &|| {},
+        &|| {},
         verify,
     )
 }
 
-/// То же с окном между сверкой назначения и созданием корня: `during` вызывается ровно там, где
-/// по имени может появиться чужой каталог. Нужен тесту — иначе этот промежуток не воспроизвести.
+/// Тестовые окна: после первичного выбора имени и перед эксклюзивным созданием корня.
+/// На обоих этапах по пути может появиться чужая запись.
 #[allow(clippy::too_many_arguments)]
 fn one_entry_hooked(
     source: &Path,
@@ -860,6 +874,7 @@ fn one_entry_hooked(
     seen: Option<&Snapshot>,
     report: &mut OpReport,
     confirmed: Option<&Confirmed>,
+    after_selection: &dyn Fn(),
     during: &dyn Fn(),
     verify: VerifyMode,
 ) -> Result<OpReport, FsError> {
@@ -908,6 +923,7 @@ fn one_entry_hooked(
         _ => (policy, seen),
     };
 
+    let mut selected_free = false;
     let target = if same_entry(&shot, &candidate) {
         // Копирование элемента в его же каталог: ничего не делаем.
         out.skipped.push(source.to_path_buf());
@@ -930,19 +946,17 @@ fn one_entry_hooked(
         }
         match policy {
             ConflictPolicy::Ask => {
-                out.pending = Some(PendingConflict {
-                    source: source.to_path_buf(),
-                    destination: candidate.clone(),
-                    both_dirs,
-                    seen: snapshot(&candidate).ok(),
-                });
+                out.pending = Some(pending_conflict(source, &shot, &candidate)?);
                 return Ok(out);
             }
             ConflictPolicy::Skip => {
                 out.skipped.push(source.to_path_buf());
                 return Ok(out);
             }
-            ConflictPolicy::KeepBoth => unique_path(destination_dir, &name)?,
+            ConflictPolicy::KeepBoth => {
+                selected_free = true;
+                unique_path(destination_dir, &name)?
+            },
             // «Объединить» и «заменить» целятся в то же имя; разница в том, что
             // «объединить» для пары папка/файл не имеет смысла и отвергается ниже.
             ConflictPolicy::Merge | ConflictPolicy::Overwrite => {
@@ -956,8 +970,10 @@ fn one_entry_hooked(
             }
         }
     } else {
+        selected_free = true;
         candidate
     };
+    after_selection();
 
     // `canonicalize` на Windows возвращает `\\?\C:\...`; без него сравнение не видит, что копия
     // идёт внутрь себя, и обход уходит в рекурсию. Цель может ещё не существовать — тогда
@@ -1000,12 +1016,7 @@ fn one_entry_hooked(
             // (I17), поэтому решает не наша скорость, а выбор человека.
             RenameAttempt::Occupied => match policy {
                 ConflictPolicy::Ask => {
-                    out.pending = Some(PendingConflict {
-                        source: source.to_path_buf(),
-                        destination: target.clone(),
-                        both_dirs: shot.is_dir,
-                        seen: snapshot(&target).ok(),
-                    });
+                    out.pending = Some(pending_conflict(source, &shot, &target)?);
                     return Ok(out);
                 }
                 ConflictPolicy::Skip => {
@@ -1017,12 +1028,34 @@ fn one_entry_hooked(
                 // бы, если бы имя было занято с самого начала.
                 ConflictPolicy::Overwrite | ConflictPolicy::Merge | ConflictPolicy::KeepBoth => {}
             },
-            // Другой том или файловая система без жёстких ссылок: копируем.
+            // Другой том или нет атомарного переноса без замены: копируем.
             RenameAttempt::NeedsCopy => {}
         }
     }
 
-    let existed = std::fs::symlink_metadata(&target).is_ok() && !same_entry(&shot, &target);
+    let target_metadata = match std::fs::symlink_metadata(&target) {
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(FsError::from_io(&error, &target)),
+    };
+    let existed = target_metadata.is_some() && !same_entry(&shot, &target);
+    if selected_free && existed {
+        // Имя заняли после первичного выбора. Нельзя трактовать новый каталог как тот,
+        // на объединение с которым уже ответили: по Ask снова спрашиваем, Skip пропускает,
+        // KeepBoth отказывает вместо молчаливого слияния.
+        match policy {
+            ConflictPolicy::Ask => {
+                out.pending = Some(pending_conflict(source, &shot, &target)?);
+                return Ok(out);
+            }
+            ConflictPolicy::Skip => {
+                out.skipped.push(source.to_path_buf());
+                return Ok(out);
+            }
+            ConflictPolicy::KeepBoth => return Err(FsError::AlreadyExists { path: target }),
+            ConflictPolicy::Overwrite | ConflictPolicy::Merge => {}
+        }
+    }
     let overwriting = existed;
     if policy == ConflictPolicy::Merge && shot.is_dir && existed {
         ensure_disjoint_merge(source, &target)?;
@@ -1084,21 +1117,17 @@ fn one_entry_hooked(
                     // «Спросить» — спрашиваем: ответ относится к тому каталогу, которого человек
                     // не видел, и решать ему.
                     ConflictPolicy::Ask => {
-                        out.pending = Some(PendingConflict {
-                            source: source.to_path_buf(),
-                            destination: target.clone(),
-                            both_dirs: true,
-                            seen: snapshot(&target).ok(),
-                        });
+                        out.pending = Some(pending_conflict(source, &shot, &target)?);
                         return Ok(out);
                     }
                     ConflictPolicy::Skip => {
                         out.skipped.push(source.to_path_buf());
                         return Ok(out);
                     }
-                    // «Заменить», «объединить», «оставить оба» — сознательное решение человека:
-                    // пишем внутрь, и отчёт называет каталог объединённым.
-                    ConflictPolicy::Overwrite | ConflictPolicy::Merge | ConflictPolicy::KeepBoth => {}
+                    // «Оставить оба» не разрешает слияние с внезапно занятым новым именем.
+                    ConflictPolicy::KeepBoth => return Err(FsError::AlreadyExists { path: target }),
+                    // «Заменить» и «объединить» разрешают запись в существующий каталог.
+                    ConflictPolicy::Overwrite | ConflictPolicy::Merge => {}
                 }
             }
         }
@@ -1438,7 +1467,7 @@ enum RenameAttempt {
     Renamed,
     /// Имя назначения занято: перезаписывать нельзя.
     Occupied,
-    /// Быстрый путь не годится (другой том, нет поддержки ссылок) — копировать.
+    /// Быстрый атомарный путь недоступен или другой том — требуется копирование.
     NeedsCopy,
 }
 
@@ -1460,8 +1489,8 @@ fn atomic_rename_no_replace(_source: &Path, _target: &Path) -> Option<std::io::R
     None
 }
 
-/// Перенос внутри тома: атомарное имя без замены, иначе для файла hard link,
-/// а для каталога — проверяемая копия. Проверка существования до `rename` не защита.
+/// Перенос внутри тома: только атомарное имя без замены. Иначе требуется копирование;
+/// пара hard link + unlink не атомарна и могла удалить подменённый источник.
 fn rename_without_overwrite(
     source: &Path,
     target: &Path,
@@ -1472,8 +1501,8 @@ fn rename_without_overwrite(
 
 fn rename_without_overwrite_with(
     source: &Path,
-    target: &Path,
-    is_dir: bool,
+    _target: &Path,
+    _is_dir: bool,
     atomic: Option<std::io::Result<()>>,
 ) -> Result<RenameAttempt, FsError> {
     if let Some(result) = atomic {
@@ -1484,19 +1513,9 @@ fn rename_without_overwrite_with(
             Err(error) => Err(FsError::from_io(&error, source)),
         };
     }
-    if is_dir {
-        return Ok(RenameAttempt::NeedsCopy);
-    }
-    match std::fs::hard_link(source, target) {
-        Ok(()) => {
-            std::fs::remove_file(source).map_err(|error| FsError::from_io(&error, source))?;
-            Ok(RenameAttempt::Renamed)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            Ok(RenameAttempt::Occupied)
-        }
-        Err(_) => Ok(RenameAttempt::NeedsCopy),
-    }
+    // Успешный hard_link не доказывает, что под исходным именем к моменту unlink
+    // всё ещё тот же объект. Не снимаем имя по догадке, даже если ссылки доступны.
+    Ok(RenameAttempt::NeedsCopy)
 }
 
 /// Копирует дерево. Файлы публикуются через `.tn-part-*`; каталоги создаются сразу.
@@ -2383,7 +2402,11 @@ pub fn rename_in_place_os(path: &Path, new_name: &std::ffi::OsStr) -> Result<Pat
 /// Переименование без замены: при недоступном атомарном способе — отказ.
 /// Каталог нельзя неявно копировать: прямое переименование обязано сохранять метаданные.
 fn relocate_without_overwrite(path: &Path, target: &Path, is_dir: bool) -> Result<(), FsError> {
-    match rename_without_overwrite(path, target, is_dir)? {
+    relocate_without_overwrite_with(path, target, is_dir, atomic_rename_no_replace(path, target))
+}
+
+fn relocate_without_overwrite_with(path: &Path, target: &Path, is_dir: bool, atomic: Option<std::io::Result<()>>) -> Result<(), FsError> {
+    match rename_without_overwrite_with(path, target, is_dir, atomic)? {
         RenameAttempt::Renamed => return Ok(()),
         RenameAttempt::Occupied => {
             return Err(FsError::AlreadyExists {
@@ -3042,6 +3065,7 @@ mod tests {
             None,
             &mut report,
             None,
+            &|| {},
             &during,
             VerifyMode::Off,
         )
@@ -3056,6 +3080,59 @@ mod tests {
             std::fs::read(foreign_root.join("theirs.txt")).expect("чужой файл"),
             b"not ours"
         );
+    }
+
+    #[test]
+    fn conflict_requires_a_destination_snapshot_and_uses_its_real_type() {
+        let dir = temp_dir("conflict-snapshot-required");
+        let source = dir.join("source");
+        let target = dir.join("target");
+        std::fs::create_dir(&source).unwrap();
+        let shot = snapshot(&source).unwrap();
+        assert!(matches!(pending_conflict(&source, &shot, &target), Err(FsError::NotFound { .. })));
+        std::fs::write(&target, b"foreign file").unwrap();
+        let pending = pending_conflict(&source, &shot, &target).unwrap();
+        assert!(!pending.both_dirs, "файл не каталог даже если источник — каталог");
+        assert!(pending.seen.is_some());
+        std::fs::remove_file(&target).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        let pending = pending_conflict(&source, &shot, &target).unwrap();
+        assert!(pending.both_dirs);
+        assert!(pending.seen.unwrap().same_element(&snapshot(&target).unwrap()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn directory_appearing_after_selection_is_not_merged_without_an_answer() {
+        for policy in [ConflictPolicy::Ask, ConflictPolicy::Skip, ConflictPolicy::KeepBoth] {
+            for (early, moving) in [(true, false), (true, true), (false, false)] {
+                let dir = temp_dir("foreign-root-both-windows");
+                let source = dir.join("left/tree");
+                let destination = dir.join("right");
+                let target = destination.join("tree");
+                std::fs::create_dir_all(&source).unwrap();
+                std::fs::create_dir_all(&destination).unwrap();
+                std::fs::write(source.join("ours"), b"ours").unwrap();
+                let create = || {
+                    std::fs::create_dir(&target).unwrap();
+                    std::fs::write(target.join("foreign"), b"foreign").unwrap();
+                };
+                let mut outer = OpReport::default();
+                let result = one_entry_hooked(&source, &destination, policy, &CancelToken::new(), moving,
+                    None, &mut outer, None, &|| { if early { create(); } },
+                    &|| { if !early { create(); } }, VerifyMode::Off);
+                match policy {
+                    ConflictPolicy::Ask => assert!(result.unwrap().pending.is_some()),
+                    ConflictPolicy::Skip => assert!(result.unwrap().skipped.contains(&source)),
+                    ConflictPolicy::KeepBoth => assert!(matches!(result, Err(FsError::AlreadyExists { .. }))),
+                    _ => unreachable!(),
+                }
+                assert_eq!(std::fs::read(target.join("foreign")).unwrap(), b"foreign");
+                assert!(!target.join("ours").exists(), "чужой каталог не объединён при {policy:?}, early={early}, moving={moving}");
+                assert_eq!(std::fs::read(source.join("ours")).unwrap(), b"ours");
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
     }
 
     #[test]
@@ -3501,6 +3578,43 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_atomic_file_rename_never_links_and_unlinks_the_source() {
+        let dir = temp_dir("move-file-no-atomic");
+        let source = dir.join("source");
+        let target = dir.join("target");
+        std::fs::write(&source, b"original").unwrap();
+        assert_eq!(rename_without_overwrite_with(&source, &target, false, None).unwrap(), RenameAttempt::NeedsCopy);
+        assert_eq!(std::fs::read(&source).unwrap(), b"original");
+        assert!(std::fs::symlink_metadata(&target).is_err(), "даже временная ссылка не создана");
+        let error = relocate_without_overwrite_with(&source, &target, false, None).unwrap_err();
+        assert!(error.wire().contains("нельзя безопасно переименовать"));
+        assert_eq!(std::fs::read(&source).unwrap(), b"original");
+        assert!(!target.exists());
+        std::fs::write(&target, b"foreign").unwrap();
+        assert_eq!(rename_without_overwrite_with(&source, &target, false, None).unwrap(), RenameAttempt::NeedsCopy);
+        assert_eq!(std::fs::read(&source).unwrap(), b"original");
+        assert_eq!(std::fs::read(&target).unwrap(), b"foreign");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unavailable_atomic_rename_does_not_move_a_symlink_or_its_target() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_dir("move-symlink-no-atomic");
+        let data = dir.join("data");
+        let source = dir.join("source");
+        let target = dir.join("target");
+        std::fs::write(&data, b"foreign").unwrap();
+        symlink(&data, &source).unwrap();
+        assert_eq!(rename_without_overwrite_with(&source, &target, false, None).unwrap(), RenameAttempt::NeedsCopy);
+        assert_eq!(std::fs::read_link(&source).unwrap(), data);
+        assert_eq!(std::fs::read(&data).unwrap(), b"foreign");
+        assert!(std::fs::symlink_metadata(&target).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn unavailable_atomic_directory_rename_requests_copy_without_touching_anything() {
         let dir = temp_dir("move-dir-fallback");
         let source = dir.join("source");
@@ -3678,7 +3792,7 @@ mod tests {
         std::fs::remove_dir(&target).unwrap();
         let mut outer = OpReport::default();
         let report = one_entry_hooked(&source, &destination, ConflictPolicy::Overwrite,
-            &CancelToken::new(), false, Some(&seen), &mut outer, None, &|| {
+            &CancelToken::new(), false, Some(&seen), &mut outer, None, &|| {}, &|| {
                 std::fs::create_dir(&target).unwrap();
                 std::fs::write(target.join("foreign"), b"foreign").unwrap();
             }, VerifyMode::Off).expect("вопрос");

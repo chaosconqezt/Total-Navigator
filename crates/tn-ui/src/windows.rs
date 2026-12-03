@@ -16,7 +16,8 @@ use gpui_kit::{
 };
 
 use crate::dialog::{dialog_layer, theme_button, theme_icon_button};
-use crate::dropdown::{dropdown, dropdown_layer, menu_bar};
+use crate::dropdown::{dropdown, menu_bar};
+use crate::dropdown::dropdown_layer;
 use crate::gui::{
     MENU_BAR_HEIGHT, MENU_MIN_WIDTH, NavigatorRoot, Palette, ansi_color, class_color, fade,
     hex_color, wheel_rows,
@@ -429,19 +430,6 @@ fn chrome_muted(palette: Palette, text: impl Into<SharedString>) -> gpui_kit::Di
 /// `F3` и `F4` — переключатели, потом действия, потом закрытие.
 fn chrome_actions() -> gpui_kit::Div {
     div().flex().flex_row().items_center().gap_1().flex_none()
-}
-
-/// Кнопка-действие шапки: иконка темы `ICON_BUTTON_SIZE` и подсказка с клавишей.
-///
-/// Иконка вместо слова — потому что подпись «Перечитать (F5)» шириной `BUTTON_WIDTH`
-/// в шапке из пяти кнопок выдавливала название файла; название и клавиша живут в
-/// подсказке, а слово остаётся у переключателей — их состояние надо видеть, а не помнить.
-fn chrome_action(
-    id: &'static str,
-    icon: IconName,
-    hint: String,
-) -> gpui_kit::component::button::Button {
-    theme_icon_button(id, icon).outline().tooltip(hint)
 }
 
 /// Левая половина футера: сведения о файле. Место кончается — сведения ужимаются
@@ -1115,14 +1103,10 @@ impl Render for ViewerWindow {
                     .child(
                         chrome_actions()
                             .children((image.is_none()).then(|| {
-                                chrome_action(
-                                    "viewer-search",
-                                    IconName::Search,
-                                    tn_core::menu::tooltip(
+                                theme_icon_button("viewer-search", IconName::Search).outline().tooltip(tn_core::menu::tooltip(
                                         "Найти",
                                         shell.shortcut_label(Command::FindText).as_deref(),
-                                    ),
-                                )
+                                    ))
                                 .on_click(cx.listener(|this, _, _window, cx| {
                                     this.search = Some(String::new());
                                     cx.notify();
@@ -1182,14 +1166,10 @@ impl Render for ViewerWindow {
                                     }))
                             }))
                             .child(
-                                chrome_action(
-                                    "viewer-close",
-                                    IconName::Close,
-                                    tn_core::menu::tooltip(
+                                theme_icon_button("viewer-close", IconName::Close).outline().tooltip(tn_core::menu::tooltip(
                                         "Закрыть",
                                         Some(tn_core::menu::CLOSE_KEY),
-                                    ),
-                                )
+                                    ))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         let closed = this.root.update(cx, |root, cx| {
                                             root.close_viewer();
@@ -1960,13 +1940,7 @@ impl Render for EditorWindow {
                                     })),
                             )
                             .child(
-                                chrome_action(
-                                    "editor-encoding",
-                                    IconName::FileText,
-                                    // У переключения кодировки нет команды в карте клавиш
-                                    // (это дверь `Ctrl+E` и протокол), поэтому клавиша — в подсказке.
-                                    format!("Кодировка · {encoding} · Ctrl+E"),
-                                )
+                                theme_icon_button("editor-encoding", IconName::FileText).outline().tooltip(format!("Кодировка · {encoding} · Ctrl+E"))
                                 .on_click(cx.listener(|this, _, _window, cx| {
                                     this.root.update(cx, |root, cx| {
                                         root.editor_cycle_encoding();
@@ -1976,16 +1950,12 @@ impl Render for EditorWindow {
                                 })),
                             )
                             .child(
-                                chrome_action(
-                                    "editor-eol",
-                                    IconName::Replace,
-                                    tn_core::menu::tooltip(
+                                theme_icon_button("editor-eol", IconName::Replace).outline().tooltip(tn_core::menu::tooltip(
                                         &format!("Концы строк · {line_ending}"),
                                         shell
                                             .shortcut_label(Command::ToggleLineEnding)
                                             .as_deref(),
-                                    ),
-                                )
+                                    ))
                                 .on_click(cx.listener(|this, _, _window, cx| {
                                     this.root.update(cx, |root, cx| {
                                         root.editor_toggle_line_ending();
@@ -2013,14 +1983,10 @@ impl Render for EditorWindow {
                                     })),
                             )
                             .child(
-                                chrome_action(
-                                    "editor-close",
-                                    IconName::Close,
-                                    tn_core::menu::tooltip(
+                                theme_icon_button("editor-close", IconName::Close).outline().tooltip(tn_core::menu::tooltip(
                                         "Закрыть",
                                         Some(tn_core::menu::CLOSE_KEY),
-                                    ),
-                                )
+                                    ))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         let closed = this.root.update(cx, |root, cx| {
                                             // Не вытесняем чужой модальный вопрос вопросом о записи.
@@ -2184,8 +2150,7 @@ impl Render for EditorWindow {
                                         .when(wrap, |this| this.whitespace_normal())
                                         .when(!wrap, |this| this.whitespace_nowrap())
                                         .text_color(color)
-                                        .child(text_line(
-                                            palette,
+                                        .child(text_line(palette,
                                             &text,
                                             caret,
                                             // Границы — в координатах показанной строки: `text`

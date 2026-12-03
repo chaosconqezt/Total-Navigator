@@ -328,6 +328,72 @@ fn restore_refuses_instead_of_pretending() {
 }
 
 #[test]
+fn clean_parts_asks_defaults_to_cancel_and_refuses_a_replaced_file() {
+    let dir = work_dir("panel-clean-race");
+    let part = dir.join(".tn-part-original");
+    let old = dir.join("saved-original");
+    std::fs::write(&part, b"old").unwrap();
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).unwrap();
+    assert!(matches!(shell.clean_parts(), Outcome::Question(_)));
+    let dialog = shell.dialog().unwrap();
+    assert!(dialog.prompt.contains(".tn-part-original"));
+    assert_eq!(dialog.selected_choice(), Some(Choice::Cancel));
+    assert_eq!(shell.dialog_accept(), Outcome::Done);
+    assert_eq!(std::fs::read(&part).unwrap(), b"old");
+    assert!(shell.recovery_pending_parts.is_empty());
+
+    assert!(matches!(shell.clean_parts(), Outcome::Question(_)));
+    std::fs::rename(&part, &old).unwrap();
+    std::fs::write(&part, b"different data").unwrap();
+    assert!(matches!(shell.dialog_choose(Choice::Yes), Outcome::Error(ref text) if text.contains("element-changed")));
+    assert_eq!(std::fs::read(&part).unwrap(), b"different data");
+    assert_eq!(std::fs::read(&old).unwrap(), b"old");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn clean_parts_refuses_a_list_too_long_to_confirm() {
+    let dir = work_dir("panel-clean-too-many");
+    for i in 0..6 { std::fs::write(dir.join(format!(".tn-part-{i}")), b"data").unwrap(); }
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).unwrap();
+    assert!(matches!(shell.clean_parts(), Outcome::Error(ref text) if text.starts_with("too-many-parts:")));
+    assert!(shell.dialog().is_none());
+    for i in 0..6 { assert_eq!(std::fs::read(dir.join(format!(".tn-part-{i}"))).unwrap(), b"data"); }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn another_open_dialog_cannot_be_replaced_by_clean_parts() {
+    let dir = work_dir("panel-clean-dialog");
+    let part = dir.join(".tn-part-file");
+    std::fs::write(&part, b"important").unwrap();
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).unwrap();
+    assert!(matches!(shell.clean_parts(), Outcome::Question(_)));
+    let original = shell.dialog().unwrap().prompt.clone();
+    assert_eq!(shell.clean_parts(), Outcome::Error("dialog-already-open".into()));
+    assert_eq!(shell.dialog().unwrap().prompt, original);
+    assert_eq!(shell.recovery_pending_parts.len(), 1);
+    assert_eq!(shell.dialog_choose(Choice::No), Outcome::Done);
+    assert_eq!(std::fs::read(&part).unwrap(), b"important");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn clean_parts_refuses_symlinks() {
+    let dir = work_dir("panel-clean-symlink");
+    let target = dir.join("valuable");
+    std::fs::write(&target, b"keep").unwrap();
+    let link = dir.join(".tn-part-link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).unwrap();
+    assert!(matches!(shell.clean_parts(), Outcome::Error(ref text) if text.starts_with("recovery-not-a-file:")));
+    assert!(std::fs::symlink_metadata(link).unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read(target).unwrap(), b"keep");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn cleaning_parts_asks_first_and_removes_only_after_yes() {
     let dir = work_dir("recovery-clean");
     let part = dir.join(".tn-part-77");

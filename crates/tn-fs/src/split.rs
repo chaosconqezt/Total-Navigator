@@ -105,11 +105,6 @@ fn split_into(
                 .map_err(|error| FsError::from_io(&error, &part))?;
             written += read as u64;
         }
-        if written == 0 {
-            // Пустой хвост не остаётся файлом: часть без байтов — мусор.
-            let _ = std::fs::remove_file(&part);
-            break;
-        }
         // Часть дописана: из остатка — в сделанное.
         report.parts_left.pop();
         report.files += 1;

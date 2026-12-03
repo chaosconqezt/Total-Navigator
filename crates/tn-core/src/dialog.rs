@@ -608,7 +608,7 @@ impl Dialog {
             // Уборка после аварии: название говорит, что будет, список — что именно.
             ConfirmAction::RecoveryClean => (
                 "Временные файлы",
-                Self::confirm_prompt("Убрать временные файлы", items),
+                format!("Удалить безвозвратно перечисленные имена? Их принадлежность операции не доказана; они могут содержать нужные данные.\n{}", items.join("\n")),
             ),
             ConfirmAction::RecoveryDismiss => (
                 "Скрыть запись восстановления?",
@@ -633,7 +633,7 @@ impl Dialog {
             vec![Choice::Yes, Choice::No, Choice::Cancel],
             None,
         );
-        if action == ConfirmAction::RecoveryDismiss {
+        if matches!(action, ConfirmAction::RecoveryDismiss | ConfirmAction::RecoveryClean) {
             dialog.selected = dialog.choices.iter().position(|choice| *choice == Choice::Cancel).unwrap_or(0);
         }
         dialog
@@ -1392,6 +1392,15 @@ mod tests {
         let dialog = Dialog::editor_overwrite("note.txt");
         assert_eq!(dialog.selected_choice(), Some(Choice::Cancel));
         assert!(dialog.choices.contains(&Choice::Overwrite));
+    }
+
+    #[test]
+    fn cleanup_defaults_to_cancel_and_names_every_candidate() {
+        let names: Vec<String> = (0..5).map(|n| format!("/dir/.tn-part-{n}")).collect();
+        let dialog = Dialog::confirm(ConfirmAction::RecoveryClean, &names);
+        assert_eq!(dialog.selected_choice(), Some(Choice::Cancel));
+        assert!(dialog.prompt.contains("принадлежность операции не доказана"));
+        for name in names { assert!(dialog.prompt.contains(&name)); }
     }
 
     #[test]

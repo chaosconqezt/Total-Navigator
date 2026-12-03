@@ -694,6 +694,9 @@ fn all_buttons_have_strict_fixed_equal_width_centered_label_and_never_expand() {
                 // Цепочка билдера кнопки заканчивается `;` либо концом родительского `.child(...)`.
                 let tail = &source[pos..];
                 let end = tail.find(';').unwrap_or(tail.len().min(600)).min(600);
+                // Граница окна — в байтах, но срез строки не должен разрезать UTF-8.
+                let mut end = end;
+                while !tail.is_char_boundary(end) { end -= 1; }
                 let snippet = &tail[..end];
                 for bad in WIDTH_OR_ALIGN_OVERRIDES {
                     assert!(

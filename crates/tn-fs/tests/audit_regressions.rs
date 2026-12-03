@@ -1347,26 +1347,36 @@ fn saving_a_new_file_never_replaces_one_that_appeared_meanwhile() {
     // проверкой и записью, считался назначением и заменялся без вопроса.
     let f = Fixture::new();
     let target = f.write("right/taken.txt", b"someone else");
-    let attempt = tn_fs::write_text_file_new(&target, "ours", tn_fs::TextEncoding::Utf8, tn_fs::LineEnding::Lf);
-    let message = match attempt {
-        Ok(_) => "записано".to_string(),
-        Err(error) => error.wire(),
+    let error = tn_fs::write_text_file_new(&target, "ours", tn_fs::TextEncoding::Utf8, tn_fs::LineEnding::Lf)
+        .expect_err("занятое имя не заменяется");
+    assert_eq!(error.code(), "already-exists");
+    let temporary = match &error {
+        tn_fs::FsError::WithTemporary { temporary, .. } => temporary.clone(),
+        other => panic!("ошибка не называет кандидат на остаток: {other:?}"),
     };
-    assert!(message.starts_with("already-exists"), "{message}");
+    assert!(error.wire().contains(&temporary.display().to_string()));
     assert_eq!(fs::read(&target).unwrap(), b"someone else", "чужой файл цел");
+    assert_eq!(fs::read(&temporary).unwrap(), b"ours", "неудачная попытка оставлена для проверки");
 
-    // Свободное имя — создаётся, и рядом не остаётся временных имён.
+    // Новое имя публикуется без замены. Атомарный rename не оставляет ещё одной части;
+    // fallback через hard link оставляет её и обязательно называет в предупреждении.
     let fresh = f.path("right/fresh.txt");
-    tn_fs::write_text_file_new(&fresh, "ours", tn_fs::TextEncoding::Utf8, tn_fs::LineEnding::Lf)
+    let written = tn_fs::write_text_file_new(&fresh, "fresh", tn_fs::TextEncoding::Utf8, tn_fs::LineEnding::Lf)
         .expect("новый файл");
-    assert_eq!(fs::read(&fresh).unwrap(), b"ours");
-    let leftovers: Vec<String> = fs::read_dir(f.path("right"))
-        .unwrap()
-        .flatten()
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| name.starts_with(".tn-part-"))
+    assert_eq!(fs::read(&fresh).unwrap(), b"fresh");
+    let leftovers: Vec<PathBuf> = fs::read_dir(f.path("right"))
+        .unwrap().map(|entry| entry.unwrap().path())
+        .filter(|path| path.file_name().unwrap().to_string_lossy().starts_with(".tn-part-"))
         .collect();
-    assert!(leftovers.is_empty(), "{leftovers:?}");
+    assert!(leftovers.contains(&temporary), "первый остаток не удалён: {leftovers:?}");
+    let new_parts: Vec<_> = leftovers.iter().filter(|path| **path != temporary).collect();
+    assert!(new_parts.len() <= 1, "лишние остатки: {new_parts:?}");
+    if let Some(part) = new_parts.first() {
+        assert_eq!(fs::read(part).unwrap(), b"fresh");
+        assert!(written.warnings.iter().any(|warning| warning.contains(&part.display().to_string())), "остаток назван: {:?}", written.warnings);
+    } else {
+        assert!(written.warnings.is_empty(), "rename не требует предупреждения: {:?}", written.warnings);
+    }
 }
 
 #[test]

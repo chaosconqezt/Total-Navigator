@@ -901,13 +901,23 @@ fn overwriting_after_a_conflict_checks_the_destination_for_copy_and_move() {
         assert!(matches!(shell.dialog_choose(choice), Outcome::Queued(_)));
         shell.resume_jobs();
         let result = shell.wait_jobs(std::time::Duration::from_secs(30));
-        assert!(matches!(result, Outcome::Error(_)), "должен быть отказ: {result:?}");
         if replace {
+            assert!(matches!(result, Outcome::Error(_)), "подмена должна быть отклонена: {result:?}");
             assert_eq!(std::fs::read(&target).expect("назначение"), b"new target");
+            assert_eq!(std::fs::read(&source).expect("источник"), b"source");
         } else {
-            assert!(!target.exists(), "исчезнувшее назначение не занято");
+            // Исчезнувшее назначение — свободное имя, а не согласие заменить новый объект.
+            assert_eq!(std::fs::read(&target).expect("новая копия или перенесённый файл"), b"source");
+            if !moving {
+                assert_eq!(result, Outcome::Done);
+                assert_eq!(std::fs::read(&source).expect("источник копии"), b"source");
+            } else if source.exists() {
+                assert!(matches!(result, Outcome::Error(ref text) if text.contains("источник не удалён")), "копирующий перенос: {result:?}");
+                assert_eq!(std::fs::read(&source).unwrap(), b"source");
+            } else {
+                assert_eq!(result, Outcome::Done, "атомарный перенос: {result:?}");
+            }
         }
-        assert_eq!(std::fs::read(&source).expect("источник"), b"source");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1333,17 +1333,21 @@ fn leftovers_of_an_interrupted_copy_are_shown_and_removed_only_on_request() {
     assert!(answers[2].contains(".tn-part-4242-1"), "{}", answers[2]);
     assert!(part.exists(), "без команды остаток остаётся на диске");
 
-    // Второй прогон: явная команда убирает его в обеих панелях.
-    let answers = run(&["clean-parts", "parts", "state", "quit"], &dir);
-    assert_eq!(answers[0], "ok");
-    assert_eq!(answers[1], "parts: none");
-    assert!(!part.exists(), "явная команда убирает остаток");
-    // Обе панели смотрят в один каталог: файл убирает первая, вторая его уже не находит.
-    assert!(
-        answers[2].contains("\"last_op\":{\"kind\":\"clean-parts\",\"files\":1"),
-        "{}",
-        answers[2]
-    );
+    // Второй прогон: команда сначала показывает вопрос и не меняет диск без ответа.
+    let answers = run(&["clean-parts", "dialog", "answer no", "parts", "quit"], &dir);
+    assert!(answers[0].starts_with("question:"), "{}", answers[0]);
+    assert!(answers[1].contains(".tn-part-4242-1"), "{}", answers[1]);
+    assert_eq!(answers[2], "ok");
+    assert!(answers[3].contains(".tn-part-4242-1"));
+    assert!(part.exists());
+
+    // Подтверждённый кандидат сверяется со снимком; обе панели не дублируют удаление.
+    let answers = run(&["clean-parts", "answer yes", "parts", "state", "quit"], &dir);
+    assert!(answers[0].starts_with("question:"), "{}", answers[0]);
+    assert_eq!(answers[1], "ok");
+    assert_eq!(answers[2], "parts: none");
+    assert!(!part.exists());
+    assert!(answers[3].contains("\"last_op\":{\"kind\":\"recovery-clean\",\"files\":1"), "{}", answers[3]);
 }
 
 #[test]

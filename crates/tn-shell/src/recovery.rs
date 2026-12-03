@@ -132,6 +132,9 @@ impl Shell {
     /// «Убрать временные файлы»: сначала вопрос со списком, потом удаление. Молча не удаляется
     /// ничего — это правило `FS-SAFETY.md` §1.5.
     pub fn recovery_clean(&mut self) -> Outcome {
+        if self.dialog.is_some() {
+            return Outcome::Error("dialog-already-open".to_string());
+        }
         let items = match self.recovery_items() {
             Ok(items) => items,
             Err(error) => return Outcome::Error(self.journal_read_error(&error)),
@@ -148,6 +151,22 @@ impl Shell {
             }
             return Outcome::Error("recovery-nothing-to-clean".to_string());
         }
+        self.ask_clean_parts(parts, "recovery-nothing-to-clean")
+    }
+
+    /// Общий вопрос для остатка панели и восстановления; префикс не удостоверяет владение.
+    pub(crate) fn ask_clean_parts(&mut self, parts: Vec<PathBuf>, empty_error: &'static str) -> Outcome {
+        if self.dialog.is_some() {
+            return Outcome::Error("dialog-already-open".to_string());
+        }
+        if parts.is_empty() {
+            return Outcome::Error(empty_error.to_string());
+        }
+        // Диалог без проверенной прокрутки: не подтверждаем длинный список, который может не
+        // поместиться на экране. Кандидаты можно разобрать вручную по одному.
+        if parts.len() > 5 {
+            return Outcome::Error("too-many-parts: больше пяти кандидатов; проверьте и удалите нужные вручную".to_string());
+        }
         let mut confirmed = Vec::with_capacity(parts.len());
         for path in &parts {
             let shot = match tn_fs::ops::snapshot(path) {
@@ -160,9 +179,12 @@ impl Shell {
             }
             confirmed.push(tn_fs::Confirmed { path: path.clone(), shot, tree: None });
         }
-        let names: Vec<String> = parts.iter().map(|path| path.display().to_string()).collect();
-        self.recovery_pending_parts = confirmed;
-        self.dialog_open(Dialog::confirm(ConfirmAction::RecoveryClean, &names))
+        let names: Vec<String> = parts.iter().map(|path| format!("{path:?}")).collect();
+        let outcome = self.dialog_open(Dialog::confirm(ConfirmAction::RecoveryClean, &names));
+        if self.dialog.is_some() {
+            self.recovery_pending_parts = confirmed;
+        }
+        outcome
     }
 
     /// Ответ «да» на вопрос об остатках: удаление окончательное, поэтому список был показан заранее.

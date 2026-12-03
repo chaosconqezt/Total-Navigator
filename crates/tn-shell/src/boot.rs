@@ -42,6 +42,7 @@ impl Shell {
             journal_warning: None,
             journal_of_job: HashMap::new(),
             recovery_pending_parts: Vec::new(),
+            recovery_pending_dismiss: None,
             verify: tn_fs::ops::VerifyMode::Off,
             dupes: None,
             dupe_cache: tn_fs::dupes::HashCache::new(),

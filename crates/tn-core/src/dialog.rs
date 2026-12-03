@@ -53,6 +53,8 @@ pub enum ConfirmAction {
     /// Убрать временные файлы прерванной операции (`FM-62`): список показан заранее, удаление —
     /// только по явному «да».
     RecoveryClean,
+    /// Скрыть запись отчёта, не утверждая, что операция завершилась.
+    RecoveryDismiss,
     /// Заменить сохранённый запрос с тем же именем (`FM-65`, вилка C): «тихо перезаписал» — нет.
     QueryReplace,
 }
@@ -605,6 +607,10 @@ impl Dialog {
                 "Временные файлы",
                 Self::confirm_prompt("Убрать временные файлы", items),
             ),
+            ConfirmAction::RecoveryDismiss => (
+                "Скрыть запись восстановления?",
+                format!("{}\nСкрытие не завершает операцию и не меняет файлы. Другой процесс может ещё работать; проверьте это перед подтверждением.", items.join("\n")),
+            ),
             ConfirmAction::LowSpace => ("Мало места на диске", String::new()),
             // Дубль имени запроса: спрашиваем, а не затираем молча.
             ConfirmAction::QueryReplace => (
@@ -613,7 +619,7 @@ impl Dialog {
             ),
             ConfirmAction::EditorMixedEol => ("Концы строк разные", String::new()),
         };
-        Self::build(
+        let mut dialog = Self::build(
             DialogKind::Confirm(action),
             title,
             prompt,
@@ -623,7 +629,11 @@ impl Dialog {
             // «не да/нет, а ещё и отмена»).
             vec![Choice::Yes, Choice::No, Choice::Cancel],
             None,
-        )
+        );
+        if action == ConfirmAction::RecoveryDismiss {
+            dialog.selected = dialog.choices.iter().position(|choice| *choice == Choice::Cancel).unwrap_or(0);
+        }
+        dialog
     }
 
     /// Предупреждение перед копированием/переносом, когда на целевом томе свободно меньше байт,
@@ -1368,6 +1378,14 @@ impl Dialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_dismiss_defaults_to_cancel_and_explains_the_limit() {
+        let dialog = Dialog::confirm(ConfirmAction::RecoveryDismiss, &["copy · id 1".to_string()]);
+        assert_eq!(dialog.selected_choice(), Some(Choice::Cancel));
+        assert!(dialog.prompt.contains("не завершает операцию"));
+        assert!(dialog.prompt.contains("Другой процесс может ещё работать"));
+    }
 
     #[test]
     fn conflict_offers_merge_only_for_two_directories() {

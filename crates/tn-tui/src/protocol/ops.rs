@@ -260,6 +260,17 @@ pub(super) fn handle(
             }
             "clean" => report(&mut out, shell.recovery_clean()),
             "restore" => report(&mut out, shell.recovery_restore()),
+            other if other == "dismiss" || other.starts_with("dismiss ") => {
+                let mut args = other.split_whitespace().skip(1);
+                let id = args.next().and_then(|s| s.parse::<u64>().ok());
+                let pid = args.next().and_then(|s| s.parse::<u32>().ok());
+                let at = args.next().and_then(|s| s.parse::<u64>().ok());
+                if let (Some(id), Some(pid), Some(at), None) = (id, pid, at, args.next()) {
+                    report(&mut out, shell.recovery_dismiss(id, pid, at));
+                } else {
+                    let _ = writeln!(out, "error: recovery-dismiss-usage: recovery dismiss <id> <pid> <at>");
+                }
+            }
             other => {
                 let _ = writeln!(out, "error: unknown-recovery: {other}");
             }

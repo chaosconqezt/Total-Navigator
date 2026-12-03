@@ -755,6 +755,8 @@ pub struct Shell {
     journal_of_job: HashMap<u64, u64>,
     /// Остатки, показанные в вопросе об удалении: ответ «да» удаляет ровно их.
     recovery_pending_parts: Vec<tn_fs::Confirmed>,
+    /// Показанное в вопросе намерение, повторно сверяется перед скрытием.
+    recovery_pending_dismiss: Option<(journal::Intent, String)>,
     /// Проверка копии после записи (`FM-60`): опция, а не гарантия. `Off` — как было.
     verify: tn_fs::ops::VerifyMode,
     /// Последний отчёт об одинаковых файлах (`FM-61`): группы, пропуски и цена чтения.
@@ -1069,6 +1071,7 @@ fn dialog_kind_id(kind: DialogKind) -> &'static str {
         DialogKind::Confirm(ConfirmAction::LowSpace) => "confirm-low-space",
         DialogKind::Confirm(ConfirmAction::EditorMixedEol) => "confirm-editor-mixed-eol",
         DialogKind::Confirm(ConfirmAction::RecoveryClean) => "confirm-recovery-clean",
+        DialogKind::Confirm(ConfirmAction::RecoveryDismiss) => "confirm-recovery-dismiss",
         DialogKind::Conflict => "conflict",
         DialogKind::Filter => "filter",
         DialogKind::Properties => "properties",

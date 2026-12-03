@@ -125,6 +125,7 @@ pub(super) fn dialog_title_id(dialog: &tn_core::dialog::Dialog) -> &'static str 
         DialogKind::Confirm(ConfirmAction::EditorMixedEol) => "confirm-editor-mixed-eol",
         // «Убрать временные файлы прерванной операции» (`FM-62`).
         DialogKind::Confirm(ConfirmAction::RecoveryClean) => "confirm-recovery-clean",
+        DialogKind::Confirm(ConfirmAction::RecoveryDismiss) => "confirm-recovery-dismiss",
         DialogKind::Conflict => "conflict",
         DialogKind::Filter => "filter",
         DialogKind::Properties => "properties",

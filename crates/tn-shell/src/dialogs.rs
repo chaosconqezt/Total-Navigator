@@ -249,6 +249,7 @@ impl Shell {
         // И вопросы об удалении: снимки относятся к ответу, которого не будет.
         self.pending_delete = None;
         self.recovery_pending_parts.clear();
+        self.recovery_pending_dismiss = None;
         // Форма массового переименования закрыта — её снимок тоже.
         self.mass_rename = None;
         if was_filter {
@@ -293,6 +294,7 @@ impl Shell {
             // и оставленный снимок однажды удалил бы старый выбор (`FM-85`, уточнено аудитом).
             self.pending_delete = None;
             self.recovery_pending_parts.clear();
+            self.recovery_pending_dismiss = None;
             // Форма массового переименования отменена: её снимок больше не нужен.
             self.mass_rename = None;
             if dialog.is_filter() {
@@ -356,6 +358,10 @@ impl Shell {
                 },
                 ConfirmAction::RecoveryClean => match choice {
                     Choice::Yes => self.recovery_clean_now(),
+                    _ => Outcome::Done,
+                },
+                ConfirmAction::RecoveryDismiss => match choice {
+                    Choice::Yes => self.recovery_dismiss_now(),
                     _ => Outcome::Done,
                 },
                 // Смешанные концы строк: «Привести к LF» меняет буфер, затем запись;

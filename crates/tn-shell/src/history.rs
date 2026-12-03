@@ -33,7 +33,11 @@ impl Shell {
         let interrupted: Vec<&journal::HistoryEntry> =
             entries.iter().filter(|entry| entry.interrupted()).collect();
         if interrupted.is_empty() {
-            lines.push("незавершённых операций нет".to_string());
+            if entries.iter().any(|entry| entry.state.as_deref() == Some("dismissed")) {
+                lines.push("нет видимых незавершённых записей; скрытые записи остаются ниже".to_string());
+            } else {
+                lines.push("незавершённых операций нет".to_string());
+            }
         } else {
             lines.push(format!("незавершённое — могло остаться ({}):", interrupted.len()));
             for entry in &interrupted {

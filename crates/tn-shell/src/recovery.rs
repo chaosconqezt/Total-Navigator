@@ -77,7 +77,12 @@ impl Shell {
             Err(error) => return self.journal_read_error(&error),
         };
         if items.is_empty() {
-            return self.journal_warning.clone().unwrap_or_else(|| "незавершённых операций нет".to_string());
+            if let Some(warning) = &self.journal_warning { return warning.clone(); }
+            return match self.journal.has_hidden() {
+                Ok(true) => "нет видимых записей для разбора; скрытые записи остаются в истории".to_string(),
+                Ok(false) => "незавершённых операций нет".to_string(),
+                Err(error) => self.journal_read_error(&error),
+            };
         }
         let mut lines = Vec::new();
         lines.push(format!("журнал: {}", self.journal.path().display()));
@@ -95,6 +100,7 @@ impl Shell {
                     .unwrap_or_else(|| "время неизвестно".to_string()),
                 "начата"
             ));
+            lines.push(format!("   id {} pid {} at {}", intent.id, intent.pid, intent.at));
             lines.push(format!(
                 "   пути: источников {} — на месте {}, назначение {}",
                 known.sources_total,
@@ -169,6 +175,47 @@ impl Shell {
         })
     }
 
+    /// Явно скрыть одно намерение по трём показанным числам, затем спросить человека.
+    /// Это действие не доказывает, что другой процесс уже завершился.
+    pub fn recovery_dismiss(&mut self, id: u64, pid: u32, at: u64) -> Outcome {
+        if self.dialog.is_some() { return Outcome::Error("dialog-already-open".to_string()); }
+        let (items, shown) = match self.journal.dismiss_view() {
+            Ok(view) => view,
+            Err(error) => return Outcome::Error(self.journal_read_error(&error)),
+        };
+        let matches: Vec<_> = items.into_iter().filter(|item| {
+            item.intent.id == id && item.intent.pid == pid && item.intent.at == at
+        }).collect();
+        let item = match matches.as_slice() {
+            [one] => &one.intent,
+            [] => return Outcome::Error("recovery-not-found".to_string()),
+            _ => return Outcome::Error("recovery-ambiguous".to_string()),
+        };
+        if item.pid == std::process::id() {
+            return Outcome::Error("recovery-current-process".to_string());
+        }
+        let mut details = vec![format!("{} · id {} pid {} at {}", item.op, item.id, item.pid, item.at)];
+        details.extend(item.sources.iter().map(|p| format!("источник: {}", p.display())));
+        if let Some(path) = &item.destination {
+            details.push(format!("назначение: {}", path.display()));
+        }
+        self.recovery_pending_dismiss = Some((item.clone(), shown));
+        self.dialog_open(Dialog::confirm(ConfirmAction::RecoveryDismiss, &details))
+    }
+
+    pub(crate) fn recovery_dismiss_now(&mut self) -> Outcome {
+        let Some((item, shown)) = self.recovery_pending_dismiss.take() else {
+            return Outcome::Error("recovery-no-dismiss-selection".to_string());
+        };
+        match self.journal.dismiss(&item, &shown) {
+            Ok(()) => Outcome::Done,
+            Err(error) => {
+                if error == "recovery-journal-write-failed" { self.warn_journal_write(); }
+                Outcome::Error(error.to_string())
+            }
+        }
+    }
+
     /// «Восстановить, где безопасно»: после отказа от файловой отмены (заход 77) возвращать нечего —
     /// содержимое файлов журнал не хранит. Честный отказ лучше воскрешения недописанного файла.
     pub fn recovery_restore(&mut self) -> Outcome {
@@ -210,6 +257,7 @@ impl Shell {
             .map(|(item, known)| {
                 serde_json::json!({
                     "op": item.intent.op,
+                    "id": item.intent.id,
                     "at": item.intent.at,
                     "pid": item.intent.pid,
                     "trash": item.intent.trash,

@@ -24,14 +24,13 @@
 | Файл | Что смотреть | Строки |
 |---|---|---|
 | `crates/tn-shell/src/lib.rs` | `undo_log: Vec<UndoPlan>`, `UNDO_DEPTH` — что сегодня живёт только в памяти | ~604 |
+| `crates/tn-core/src/dialog.rs` `crates/tn-shell/src/journal.rs` `crates/tn-shell/src/recovery.rs` `crates/tn-shell/src/history.rs` `crates/tn-shell/src/dialogs.rs` `crates/tn-shell/src/boot.rs` `crates/tn-shell/src/tests/recovery.rs` `crates/tn-tui/src/protocol/mod.rs` `crates/tn-tui/src/protocol/ops.rs` `crates/tn-tui/tests/protocol.rs` | скрытие только после вопроса, повторная проверка снимка журнала, история и протокол; тесты новой двери | — |
 | `crates/tn-shell/src/{dialogs.rs,queue.rs,boot.rs}` | где журнал пополняется и где сессия начинается | ~230, 238, 633, 79 |
 | `crates/tn-fs/src/ops.rs` | `UndoPlan` (что нужно для отмены), `leftover_parts`, `undo`, `Snapshot` | ~1610–1770, 1263 |
 | `crates/tn-fs/src/config.rs` | `dir()` (`$TN_CONFIG_DIR` → XDG), `read`/`write` — где жить журналу | ~11–62 |
 | `docs/UNDO.md` | :26 глубина и память сессии, :40 «журнал не переживает перезапуск» | эти строки |
 | `docs/FS-SAFETY.md` | §1.5 остатки обязаны быть видны и названы | §1.5 |
 | `docs/HEADLESS.md` | где в `state` появится блок восстановления | — |
-
-Больше в коде ничего не открывать. Нужен адрес, которого нет в таблице — вопрос человеку.
 
 ## Что уже готово и переиспользуется
 
@@ -147,4 +146,4 @@ cargo test -q -p tn-tui --test docs
 - `docs/HEADLESS.md` — блок `state.recovery`.
 - `docs/FS-SAFETY.md` §1.5 — остатки теперь имеют действие, а не только видимость (без новых гарантий).
 
-**Осталось:** уникальные ID, связь ожидания и продолжений, явное закрытие отчёта; предупреждения не переживают перезапуск, части не привязаны к операциям. После оборванной строки следующая запись отделяется (регрессии в `journal.rs`, `tests/recovery.rs`): стенд журнала — 12 тестов, полный `cargo test` заблокирован отсутствующей темой.
+**Осталось:** уникальные ID, связь ожидания и продолжений; предупреждения не переживают перезапуск, части не привязаны к операциям. `recovery dismiss` скрывает выбранное только по подтверждению, не записывает итог и не меняет файлы; собственный PID отказывает, чужой процесс человек проверяет сам. Код: `tn-core/src/dialog.rs`, `tn-shell/src/{journal,recovery,history,dialogs,boot,lib}.rs`, `tn-tui/src/protocol/{ops,mod}.rs`; тесты: `journal.rs`, `tn-shell/src/tests/recovery.rs`, `tn-tui/tests/protocol.rs`. Полный `cargo test` заблокирован отсутствующей темой.

@@ -2744,6 +2744,33 @@ fn the_recovery_door_reports_what_the_journal_knows() {
 }
 
 #[test]
+fn recovery_dismiss_is_explicit_and_does_not_modify_files() {
+    let dir = fixture();
+    let config = dir.join(".config");
+    std::fs::create_dir_all(&config).unwrap();
+    let source = dir.join("source.bin");
+    let part = dir.join(".tn-part-91");
+    std::fs::write(&source, b"source").unwrap();
+    std::fs::write(&part, b"part").unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let line = format!("{{\"kind\":\"intent\",\"id\":91,\"op\":\"move\",\"sources\":[{}],\"destination\":{},\"trash\":false,\"at\":{now},\"pid\":1}}\n", json_string(&source), json_string(&dir));
+    std::fs::write(config.join("operations.jsonl"), line).unwrap();
+    let dismiss = format!("recovery dismiss 91 1 {now}");
+    let answers = run(&["recovery", &dismiss, "state", "answer no", "state", &dismiss, "answer yes", "state", "history-list", "quit"], &dir);
+    assert!(answers[0].contains(&format!("id 91 pid 1 at {now}")));
+    assert!(answers[2].contains("confirm-recovery-dismiss"));
+    assert!(answers[4].contains("\"recovery\":{\"count\":1"));
+    assert!(answers[7].contains("\"recovery\":null"));
+    assert!(answers[8].contains("скрыто человеком; исход неизвестен"));
+    assert_eq!(std::fs::read(&source).unwrap(), b"source");
+    assert_eq!(std::fs::read(&part).unwrap(), b"part");
+    let restarted = run(&["state", "history-list", "quit"], &dir);
+    assert!(restarted[0].contains("\"recovery\":null"));
+    assert!(restarted[1].contains("скрыто человеком; исход неизвестен"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn the_verify_door_sets_the_option_and_names_bad_names() {
     // `FM-60`: проверка копии — опция, и она видна машине. Дверь без аргумента отвечает значением,
     // с аргументом — ставит; неизвестное имя — отказ, а не «включил, как понял».

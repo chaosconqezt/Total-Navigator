@@ -306,6 +306,84 @@ fn recovery_cleanup_refuses_a_part_replaced_after_the_question() {
 }
 
 #[test]
+fn dismiss_requires_confirmation_preserves_files_and_survives_restart() {
+    let dir = work_dir("recovery-dismiss");
+    let source = dir.join("source");
+    let part = dir.join(".tn-part-77");
+    std::fs::write(&source, b"source").expect("источник");
+    std::fs::write(&part, b"part").expect("остаток");
+    let path = dir.join("operations.jsonl");
+    let item = journal::Intent { id: 91, op: "move".to_string(), sources: vec![source.clone()],
+        destination: Some(dir.clone()), trash: false, at: journal::now(), pid: 1 };
+    assert!(journal::Journal::at(path.clone()).intent(&item));
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    shell.journal = journal::Journal::at(path.clone());
+    assert!(shell.recovery_text().contains(&format!("id 91 pid 1 at {}", item.at)));
+    assert!(matches!(shell.recovery_dismiss(item.id, item.pid, item.at), Outcome::Question(_)));
+    assert_eq!(shell.dialog().and_then(Dialog::selected_choice), Some(Choice::Cancel));
+    assert!(shell.dialog().expect("вопрос").prompt.contains("Другой процесс может ещё работать"));
+    assert_eq!(shell.recovery_dismiss(item.id, item.pid, item.at), Outcome::Error("dialog-already-open".to_string()));
+    assert_eq!(shell.dialog_accept(), Outcome::Done, "Enter по умолчанию отменяет");
+    assert_eq!(shell.recovery_items().expect("журнал").len(), 1);
+    assert!(matches!(shell.recovery_dismiss(item.id, item.pid, item.at), Outcome::Question(_)));
+    assert_eq!(shell.dialog_choose(Choice::No), Outcome::Done);
+    assert_eq!(shell.recovery_items().expect("журнал").len(), 1);
+    assert!(matches!(shell.recovery_dismiss(item.id, item.pid, item.at), Outcome::Question(_)));
+    assert_eq!(shell.dialog_choose(Choice::Yes), Outcome::Done);
+    assert!(shell.recovery_items().expect("журнал").is_empty());
+    assert!(shell.recovery_text().contains("скрытые записи остаются в истории"));
+    assert_eq!(std::fs::read(source).expect("источник"), b"source");
+    assert_eq!(std::fs::read(part).expect("остаток"), b"part");
+    assert!(shell.history_text().contains("скрыто человеком; исход неизвестен"));
+    let mut restarted = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    restarted.journal = journal::Journal::at(path);
+    assert!(restarted.recovery_items().expect("журнал").is_empty());
+    assert!(restarted.history_text().contains("скрыто человеком; исход неизвестен"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn dismiss_rechecks_the_selected_intent_after_the_question() {
+    let dir = work_dir("recovery-dismiss-stale");
+    let path = dir.join("operations.jsonl");
+    let journal = journal::Journal::at(path.clone());
+    let item = journal::Intent { id: 92, op: "copy".to_string(), sources: vec![dir.join("source")],
+        destination: None, trash: false, at: journal::now(), pid: 1 };
+    assert!(journal.intent(&item));
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    shell.journal = journal::Journal::at(path);
+    assert!(matches!(shell.recovery_dismiss(item.id, item.pid, item.at), Outcome::Question(_)));
+    assert!(journal.result(item.id, "done"));
+    assert_eq!(shell.dialog_choose(Choice::Yes), Outcome::Error("recovery-changed".to_string()));
+    assert!(!shell.history_text().contains("скрыто человеком"));
+    assert!(shell.history_text().contains("сделано"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn dismiss_refuses_a_current_process_or_an_ambiguous_selector() {
+    let dir = work_dir("recovery-dismiss-ambiguous");
+    let path = dir.join("operations.jsonl");
+    let journal = journal::Journal::at(path.clone());
+    let item = journal::Intent { id: 93, op: "copy".to_string(), sources: vec![dir.join("a")],
+        destination: None, trash: false, at: journal::now(), pid: 1 };
+    let mut other = item.clone();
+    other.sources = vec![dir.join("b")];
+    let mut current = item.clone();
+    current.id = 94;
+    current.pid = std::process::id();
+    assert!(journal.intent(&item));
+    assert!(journal.intent(&other));
+    assert!(journal.intent(&current));
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    shell.journal = journal::Journal::at(path);
+    assert_eq!(shell.recovery_dismiss(item.id, item.pid, item.at), Outcome::Error("recovery-ambiguous".to_string()));
+    assert_eq!(shell.recovery_dismiss(current.id, current.pid, current.at), Outcome::Error("recovery-current-process".to_string()));
+    assert_eq!(shell.recovery_items().expect("журнал").len(), 3);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn a_queued_copy_is_closed_when_its_job_finishes() {
     let left = work_dir("recovery-copy-left");
     let right = work_dir("recovery-copy-right");

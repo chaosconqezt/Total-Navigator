@@ -86,7 +86,7 @@ pub(crate) struct Known {
 }
 
 /// Запись истории: одна операция, как её след в журнале (`FM-82`). `state` — то слово, которое
-/// записал итог (`done`, `failed`, `cleaned`, …); `None` — итога нет, то есть операция прервана.
+/// записал итог (`done`, `failed`, `cleaned`, …) или отметку `dismissed`; `None` — итога нет.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HistoryEntry {
     pub id: u64,
@@ -95,12 +95,13 @@ pub(crate) struct HistoryEntry {
     pub destination: Option<PathBuf>,
     pub trash: bool,
     pub at: u64,
+    pub pid: u32,
     pub state: Option<String>,
 }
 
 impl HistoryEntry {
     /// Итог словом — одним для журнала, отчёта и протокола. Незавершённое называется
-    /// «итог не записан», а не «в работе»: операции этой уже нет.
+    /// «итог не записан», а не догадкой о завершении операции.
     pub(crate) fn mark(&self) -> &'static str {
         match self.state.as_deref() {
             None => "итог не записан",
@@ -110,8 +111,14 @@ impl HistoryEntry {
             Some("canceled") => "отменено",
             Some("partial") => "частично",
             Some("pending") => "ожидало решения; продолжение неизвестно",
+            Some("dismissed") => "скрыто человеком; исход неизвестен",
             Some(_) => "итог записан",
         }
+    }
+
+    /// Скрытие отчёта не является итогом: поздний итог всё ещё относится к этому намерению.
+    fn awaits_result(&self) -> bool {
+        self.interrupted() || self.state.as_deref() == Some("dismissed")
     }
 
     /// Без окончательного итога: ожидание решения тоже может прерваться при закрытии процесса.
@@ -194,68 +201,87 @@ impl Journal {
         self.append(json!({"kind": "result", "id": id, "state": state, "at": now()}))
     }
 
-    /// Записи «начал и не закончил» — то, что разбирается при старте.
-    pub(crate) fn interrupted(&self) -> std::io::Result<Vec<Interrupted>> {
-        let text = self.read()?;
-        let mut open: Vec<Intent> = Vec::new();
+    /// Неоконченные намерения, включая скрытые: скрытие не должно менять сопоставление итогов.
+    fn unresolved_text(text: &str) -> Vec<(Intent, bool)> {
+        let mut open: Vec<(Intent, bool)> = Vec::new();
         for line in text.lines() {
-            let Ok(value) = serde_json::from_str::<Value>(line) else {
-                // Битый хвост — это как раз то, что оставляет падение посреди записи. Молча
-                // выбрасываем: остальные строки читаются дальше, и журнал не «портится целиком».
-                continue;
-            };
+            let Ok(value) = serde_json::from_str::<Value>(line) else { continue; };
             match value["kind"].as_str() {
                 Some("intent") => {
-                    let Some(id) = value["id"].as_u64() else {
-                        continue;
-                    };
-                    let at = value["at"].as_u64().unwrap_or(0);
-                    if now().saturating_sub(at) > JOURNAL_AGE {
-                        // Старое не разбираем: то, что случилось месяц назад, уже не «авария».
-                        continue;
+                    if let Some(intent) = parse_intent(&value)
+                        && now().saturating_sub(intent.at) <= JOURNAL_AGE
+                    {
+                        open.push((intent, false));
                     }
-                    let sources = value["sources"]
-                        .as_array()
-                        .map(|items| {
-                            items
-                                .iter()
-                                .filter_map(|item| item.as_str())
-                                .map(PathBuf::from)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    open.push(Intent {
-                        id,
-                        op: value["op"].as_str().unwrap_or("?").to_string(),
-                        sources,
-                        destination: value["destination"].as_str().map(PathBuf::from),
-                        trash: value["trash"].as_bool().unwrap_or(false),
-                        at,
-                        pid: value["pid"].as_u64().unwrap_or(0) as u32,
-                    });
                 }
-                Some("result") => {
-                    // Ожидание ответа не завершает исходную операцию: после падения исходы
-                    // оставшихся действий неизвестны, даже если часть уже успела выполниться.
-                    if value["state"].as_str() == Some("pending") {
-                        continue;
-                    }
+                Some("result") if value["state"].as_str() != Some("pending") => {
                     if let Some(id) = value["id"].as_u64() {
-                        // ID повторяются после перезапуска. Итог закрывает только ранее открытое
-                        // намерение; если одновременно открыто несколько с тем же ID, нельзя
-                        // угадать, к какому он относится, — оставляем оба на разбор.
                         let candidates: Vec<usize> = open.iter().enumerate()
-                            .filter_map(|(index, intent)| (intent.id == id).then_some(index))
+                            .filter_map(|(index, (intent, _))| (intent.id == id).then_some(index))
                             .collect();
-                        if candidates.len() == 1 {
-                            open.remove(candidates[0]);
-                        }
+                        if candidates.len() == 1 { open.remove(candidates[0]); }
+                    }
+                }
+                Some("dismiss") => {
+                    if let Some(target) = parse_dismiss_target(&value["target"]) {
+                        let candidates: Vec<usize> = open.iter().enumerate()
+                            .filter_map(|(index, (intent, _))| (intent == &target).then_some(index))
+                            .collect();
+                        if candidates.len() == 1 { open[candidates[0]].1 = true; }
                     }
                 }
                 _ => {}
             }
         }
-        Ok(open.into_iter().map(|intent| Interrupted { intent }).collect())
+        open
+    }
+
+    fn unresolved(&self) -> std::io::Result<Vec<(Intent, bool)>> {
+        Ok(Self::unresolved_text(&self.read()?))
+    }
+
+    /// Один снимок для списка и подтверждения: даже идентичное повторное намерение после вопроса
+    /// не подменяет увиденное. При любом изменении журнала до ответа потребуется новый вопрос.
+    pub(crate) fn dismiss_view(&self) -> std::io::Result<(Vec<Interrupted>, String)> {
+        let text = self.read()?;
+        let visible = Self::unresolved_text(&text).into_iter()
+            .filter_map(|(intent, hidden)| (!hidden).then_some(Interrupted { intent }))
+            .collect();
+        Ok((visible, text))
+    }
+
+    /// Скрытые записи остаются в журнале и участвуют в связывании итогов, но не в отчёте.
+    pub(crate) fn interrupted(&self) -> std::io::Result<Vec<Interrupted>> {
+        Ok(self.unresolved()?.into_iter().filter_map(|(intent, hidden)| {
+            (!hidden).then_some(Interrupted { intent })
+        }).collect())
+    }
+
+    pub(crate) fn has_hidden(&self) -> std::io::Result<bool> {
+        Ok(self.unresolved()?.iter().any(|(_, hidden)| *hidden))
+    }
+
+    /// Под кооперативным замком ещё раз сверить показанное намерение и дописать только отметку
+    /// скрытия; файл операции не меняется, окончания операции эта отметка не доказывает.
+    pub(crate) fn dismiss(&self, expected: &Intent, shown: &str) -> Result<(), &'static str> {
+        if !self.writable { return Err("recovery-journal-unavailable"); }
+        if expected.pid == std::process::id() { return Err("recovery-current-process"); }
+        let Some(_guard) = self.try_write_lock() else { return Err("recovery-journal-busy"); };
+        let current = self.read().map_err(|_| "recovery-journal-read-failed")?;
+        if current != shown { return Err("recovery-changed"); }
+        let open = Self::unresolved_text(&current);
+        let matches: Vec<_> = open.iter().filter(|(intent, _)| intent == expected).collect();
+        match matches.as_slice() {
+            [(_, false)] => {}
+            [] => return Err("recovery-changed"),
+            [_] => return Err("recovery-already-dismissed"),
+            _ => return Err("recovery-ambiguous"),
+        }
+        let value = json!({"kind":"dismiss", "at":now(), "target":intent_value(expected)});
+        if !self.append_locked_with_sync(value, |file| file.sync_data()) {
+            return Err("recovery-journal-write-failed");
+        }
+        Ok(())
     }
 
     /// История операций — **только чтение** (`FM-82`): ни одной записи, ни одного изменения на диске.
@@ -267,9 +293,20 @@ impl Journal {
             let Ok(value) = serde_json::from_str::<Value>(line) else {
                 continue;
             };
-            let Some(id) = value["id"].as_u64() else {
+            if value["kind"].as_str() == Some("dismiss") {
+                if let Some(target) = parse_dismiss_target(&value["target"]) {
+                    let matches: Vec<usize> = entries.iter().enumerate()
+                        .filter_map(|(index, entry)| (entry.awaits_result()
+                            && entry.id == target.id && entry.pid == target.pid && entry.at == target.at
+                            && entry.op == target.op && entry.sources == target.sources
+                            && entry.destination == target.destination && entry.trash == target.trash)
+                            .then_some(index))
+                        .collect();
+                    if matches.len() == 1 { entries[matches[0]].state = Some("dismissed".to_string()); }
+                }
                 continue;
-            };
+            }
+            let Some(id) = value["id"].as_u64() else { continue; };
             match value["kind"].as_str() {
                 Some("intent") => {
                     let age = now().saturating_sub(value["at"].as_u64().unwrap_or(0));
@@ -292,18 +329,22 @@ impl Journal {
                         destination: value["destination"].as_str().map(PathBuf::from),
                         trash: value["trash"].as_bool().unwrap_or(false),
                         at: value["at"].as_u64().unwrap_or(0),
+                        pid: value["pid"].as_u64().unwrap_or(0) as u32,
                         state: None,
                     });
                 }
                 Some("result") => {
                     let candidates: Vec<usize> = entries.iter().enumerate()
                         .filter_map(|(index, entry)| {
-                            (entry.id == id && entry.interrupted()).then_some(index)
+                            (entry.id == id && entry.awaits_result()).then_some(index)
                         })
                         .collect();
                     if candidates.len() == 1 {
-                        entries[candidates[0]].state =
-                            value["state"].as_str().map(|state| state.to_string());
+                        let entry = &mut entries[candidates[0]];
+                        let state = value["state"].as_str();
+                        if !(entry.state.as_deref() == Some("dismissed") && state == Some("pending")) {
+                            entry.state = state.map(str::to_string);
+                        }
                     }
                 }
                 _ => {}
@@ -385,6 +426,14 @@ impl Journal {
         }
         // Не ждём занятый замок в потоке оболочки: запись не подтверждена и будет предупреждение.
         let Some(_guard) = self.try_write_lock() else { return false; };
+        self.append_locked_with_sync(value, sync)
+    }
+
+    /// Вызывается только при удерживаемой блокировке журнала.
+    fn append_locked_with_sync<F>(&self, value: Value, sync: F) -> bool
+    where
+        F: FnOnce(&std::fs::File) -> std::io::Result<()>,
+    {
         let Ok(mut file) = std::fs::OpenOptions::new()
             .create(true)
             .read(true)
@@ -435,6 +484,33 @@ impl Journal {
         }
         Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "не удалось занять временное имя журнала"))
     }
+}
+
+/// Один формат ссылки на намерение для записи и проверки отметки скрытия.
+fn intent_value(intent: &Intent) -> Value {
+    json!({"id":intent.id, "op":intent.op,
+        "sources":intent.sources.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+        "destination":intent.destination.as_ref().map(|p| p.display().to_string()),
+        "trash":intent.trash, "at":intent.at, "pid":intent.pid})
+}
+
+fn parse_dismiss_target(value: &Value) -> Option<Intent> {
+    let intent = parse_intent(value)?;
+    // Повреждённая или неполная отметка не должна скрывать запись по значениям по умолчанию.
+    (intent_value(&intent) == *value).then_some(intent)
+}
+
+fn parse_intent(value: &Value) -> Option<Intent> {
+    Some(Intent {
+        id: value["id"].as_u64()?,
+        op: value["op"].as_str().unwrap_or("?").to_string(),
+        sources: value["sources"].as_array().map(|items| items.iter()
+            .filter_map(|item| item.as_str()).map(PathBuf::from).collect()).unwrap_or_default(),
+        destination: value["destination"].as_str().map(PathBuf::from),
+        trash: value["trash"].as_bool().unwrap_or(false),
+        at: value["at"].as_u64().unwrap_or(0),
+        pid: value["pid"].as_u64().unwrap_or(0) as u32,
+    })
 }
 
 /// Секунды от `UNIX_EPOCH`: одно представление времени на журнал и на отчёт.
@@ -541,6 +617,105 @@ mod tests {
         assert_eq!(journal.interrupted().expect("чтение журнала").len(), 2, "неизвестно, к какому намерению относится итог");
         assert!(journal.history().expect("чтение журнала").iter().all(|entry| entry.state.is_none()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dismiss_hides_only_the_report_and_retains_the_later_result() {
+        let dir = dir("dismiss");
+        let journal = Journal::at(dir.join(JOURNAL_NAME));
+        let item = intent(71, vec![dir.join("source")]);
+        assert!(journal.intent(&item));
+        assert_eq!(journal.dismiss(&item, &journal.read().expect("журнал")), Ok(()));
+        assert!(journal.interrupted().expect("журнал").is_empty());
+        let history = journal.history().expect("история");
+        assert_eq!(history[0].mark(), "скрыто человеком; исход неизвестен");
+        assert!(journal.result(71, "pending"));
+        assert!(journal.interrupted().expect("журнал").is_empty());
+        assert_eq!(journal.history().expect("история")[0].state.as_deref(), Some("dismissed"));
+        assert!(journal.result(71, "done"));
+        assert_eq!(journal.history().expect("история")[0].state.as_deref(), Some("done"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hidden_intents_still_prevent_ambiguous_results_from_closing_other_operations() {
+        let dir = dir("dismiss-collision");
+        let journal = Journal::at(dir.join(JOURNAL_NAME));
+        let first = intent(72, vec![dir.join("first")]);
+        let second = intent(72, vec![dir.join("second")]);
+        assert!(journal.intent(&first));
+        assert!(journal.intent(&second));
+        assert_eq!(journal.dismiss(&first, &journal.read().expect("журнал")), Ok(()));
+        assert!(journal.result(72, "done"));
+        let open = journal.interrupted().expect("журнал");
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].intent, second, "чужое намерение не закрыто неоднозначным итогом");
+        let history = journal.history().expect("история");
+        assert!(history.iter().any(|entry| entry.sources == first.sources && entry.state.as_deref() == Some("dismissed")));
+        assert!(history.iter().any(|entry| entry.sources == second.sources && entry.state.is_none()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dismiss_refuses_ambiguous_changed_current_or_locked_intents() {
+        let dir = dir("dismiss-refusal");
+        let journal = Journal::at(dir.join(JOURNAL_NAME));
+        let item = intent(73, vec![dir.join("source")]);
+        assert!(journal.intent(&item));
+        let guard = journal.try_write_lock().expect("замок");
+        assert_eq!(journal.dismiss(&item, &journal.read().expect("журнал")), Err("recovery-journal-busy"));
+        drop(guard);
+        let mut current = intent(74, vec![dir.join("current")]);
+        current.pid = std::process::id();
+        assert!(journal.intent(&current));
+        assert_eq!(journal.dismiss(&current, &journal.read().expect("журнал")), Err("recovery-current-process"));
+        assert!(journal.intent(&item));
+        assert_eq!(journal.dismiss(&item, &journal.read().expect("журнал")), Err("recovery-ambiguous"));
+        let mut changed = item.clone();
+        changed.sources = vec![dir.join("different")];
+        assert_eq!(journal.dismiss(&changed, &journal.read().expect("журнал")), Err("recovery-changed"));
+        assert_eq!(journal.interrupted().expect("журнал").len(), 3);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_incomplete_dismiss_marker_does_not_hide_a_real_intent() {
+        let dir = dir("dismiss-malformed");
+        let journal = Journal::at(dir.join(JOURNAL_NAME));
+        let mut item = intent(76, vec![]);
+        item.op = "?".to_string();
+        assert!(journal.intent(&item));
+        assert!(journal.append(json!({"kind":"dismiss", "at":now(), "target":{"id":76,"at":item.at,"pid":item.pid}})));
+        assert_eq!(journal.interrupted().expect("журнал").len(), 1);
+        assert!(journal.history().expect("история")[0].interrupted());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_result_between_question_and_dismiss_is_not_hidden_or_rewritten() {
+        let dir = dir("dismiss-stale");
+        let journal = Journal::at(dir.join(JOURNAL_NAME));
+        let item = intent(75, vec![dir.join("source")]);
+        assert!(journal.intent(&item));
+        let (_, shown) = journal.dismiss_view().expect("снимок");
+        assert!(journal.result(75, "done"));
+        assert_eq!(journal.dismiss(&item, &shown), Err("recovery-changed"));
+        assert_eq!(journal.history().expect("история")[0].state.as_deref(), Some("done"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_identical_recreated_intent_does_not_replace_the_confirmed_one() {
+        let dir = dir("dismiss-recreated");
+        let journal = Journal::at(dir.join(JOURNAL_NAME));
+        let item = intent(77, vec![dir.join("source")]);
+        assert!(journal.intent(&item));
+        let (_, shown) = journal.dismiss_view().expect("снимок");
+        assert!(journal.result(77, "done"));
+        assert!(journal.intent(&item));
+        assert_eq!(journal.dismiss(&item, &shown), Err("recovery-changed"));
+        assert_eq!(journal.interrupted().expect("журнал").len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Битый хвост (падение посреди записи) не портит весь журнал.

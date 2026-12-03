@@ -473,8 +473,8 @@ fn dialogs_controls_and_buttons_come_strictly_from_gpui_kit_and_theme() {
             "dropdown.rs" => 3, // раздел, строка меню и подложка закрытия по клику вне
             "gui.rs" => 1,      // только список файлов панели (нижняя полоса F1..F10 — штатный Button)
             // Холсты текста: строки редактора, строки просмотра (выделение мышью 1x/2x/3x
-            // в `F3`, заход 59) и строка палитры HEX-цветов.
-            "windows.rs" => 3,
+            // в `F3`, заход 59), строка палитры HEX-цветов и общий трек F3/F4.
+            "windows.rs" => 4,
             _ => 0,
         };
         if mouse_downs > allowed_mouse_downs {
@@ -868,4 +868,19 @@ fn dropdown_backdrop_blocks_input_and_closes_the_menu() {
     assert!(layer.contains(".on_scroll("));
     assert!(layer.matches("cx.stop_propagation()").count() >= 2);
     assert!(layer.contains(".child(content)"));
+}
+
+/// Трек общий для F3/F4; границы берутся после раскладки, а не из высоты строки.
+/// Это проверка подключения по исходнику, а не доказательство доставки событий в окне.
+#[test]
+fn text_scrollbars_use_measured_tracks_and_separate_window_drags() {
+    let windows = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/windows.rs"))
+        .expect("windows.rs читается");
+    assert!(windows.contains(".on_children_prepainted("));
+    assert!(windows.contains("ScrollTrack::new("));
+    assert!(windows.contains("viewer-scrollbar") && windows.contains("editor-scrollbar"));
+    assert!(windows.contains("root.viewer_scroll_fraction(fraction)"));
+    assert!(windows.contains("root.editor_scroll_fraction(fraction)"));
+    assert_eq!(windows.matches("scroll_pointer_move(this, event,").count(), 2);
+    assert_eq!(windows.matches("this.scroll_pointer.grab.get().is_none()").count(), 2);
 }

@@ -1001,6 +1001,12 @@ fn menu_panel(
         self.status = status_text(&outcome);
     }
 
+    /// Позиция ползунка правки переводится в верх окна в модели.
+    pub(crate) fn editor_scroll_fraction(&mut self, fraction: f64) {
+        let outcome = self.shell.editor_scroll_fraction(fraction);
+        self.status = status_text(&outcome);
+    }
+
     /// Клик по тексту — каретка на строку и колонку, обе с нуля — теперь идёт
     /// дверью `editor_pointer_click`: клик ставит и якорь, иначе мышью не выделить.
     /// Число кликов (один, два, три) решает модель: каретка, слово или строка (`F4-11`).
@@ -1105,6 +1111,12 @@ fn menu_panel(
     /// Колесо в окне просмотра: строки двигает та же модель, что у протокола.
     pub(crate) fn scroll_viewer(&mut self, rows: isize) {
         let outcome = self.shell.viewer_scroll(rows);
+        self.status = status_text(&outcome);
+    }
+
+    /// Позиция ползунка просмотра переводится в верх окна в модели.
+    pub(crate) fn viewer_scroll_fraction(&mut self, fraction: f64) {
+        let outcome = self.shell.viewer_scroll_fraction(fraction);
         self.status = status_text(&outcome);
     }
 

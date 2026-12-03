@@ -189,38 +189,117 @@ fn ansi_line(palette: Palette, text: &str, wrap: bool) -> gpui_kit::Div {
     line
 }
 
-/// Вертикальный скроллбар для оконного показа строк: модель двигает окно
-/// строками, а полоса показывает, где это окно стоит в файле.
-fn scroll_bar(
+/// Геометрия трека приходит после раскладки, а место захвата живёт между кадрами.
+#[derive(Clone, Default)]
+struct ScrollPointer {
+    bounds: std::rc::Rc<std::cell::Cell<Option<(f32, f32)>>>,
+    grab: std::rc::Rc<std::cell::Cell<Option<f64>>>,
+}
+
+trait ScrollHost: Sized + 'static {
+    fn scroll_pointer(&self) -> &ScrollPointer;
+    fn scroll_fraction(&mut self, fraction: f64, cx: &mut Context<Self>);
+}
+
+/// Движение обрабатывается на корне окна, а не только над узким треком:
+/// при выходе указателя в текст захват не пропадает и текст не выделяется.
+fn scroll_pointer_move<V: ScrollHost>(
+    this: &mut V,
+    event: &gpui_kit::MouseMoveEvent,
+    total: usize,
+    visible: usize,
+    scroll: usize,
+    cx: &mut Context<V>,
+) {
+    let pointer = this.scroll_pointer().clone();
+    if event.pressed_button != Some(gpui_kit::MouseButton::Left) {
+        pointer.grab.set(None);
+        return;
+    }
+    let (Some(grab), Some((top, height))) = (pointer.grab.get(), pointer.bounds.get()) else {
+        return;
+    };
+    let y = f64::from(f32::from(event.position.y) - top);
+    if let Some(fraction) = tn_core::textwin::ScrollTrack::new(height.into(), total, visible, scroll)
+        .and_then(|track| track.fraction(y, grab))
+    {
+        this.scroll_fraction(fraction, cx);
+    }
+}
+
+/// Полоса измеряет реальный трек после раскладки. И рисунок, и мышь пользуются
+/// одной геометрией; при изменении высоты запрашивается следующий кадр.
+fn scroll_bar<V: ScrollHost>(
+    id: &'static str,
     palette: Palette,
     total: usize,
     visible: usize,
     scroll: usize,
-    track_height: f32,
-) -> gpui_kit::Div {
-    let total = total.max(1);
-    let visible = visible.clamp(1, total);
-    let track = track_height.max(1.0);
-    let thumb_height = (track * visible as f32 / total as f32).clamp(24.0_f32.min(track), track);
-    let travel = (track - thumb_height).max(0.0);
-    let last = total.saturating_sub(visible).max(1);
-    let thumb_top = travel * (scroll.min(last) as f32 / last as f32);
+    pointer: ScrollPointer,
+    cx: &mut Context<V>,
+) -> impl IntoElement {
+    let height = pointer
+        .bounds
+        .get()
+        .map(|(_, height)| height)
+        .unwrap_or(0.0);
+    let track = tn_core::textwin::ScrollTrack::new(height.into(), total, visible, scroll);
+    let measured = pointer.clone();
+    let weak = cx.weak_entity();
     div()
+        .id(id)
         .flex_none()
-        .relative()
         .w(px(SCROLLBAR_WIDTH))
         .h_full()
-        .overflow_hidden()
         .bg(fade(palette.border, 0.5))
+        .on_children_prepainted(move |bounds, _window, cx| {
+            let next = bounds.first().map(|bounds| {
+                (f32::from(bounds.origin.y), f32::from(bounds.size.height))
+            });
+            let old_height = measured.bounds.get().map(|(_, height)| height);
+            measured.bounds.set(next);
+            if old_height != next.map(|(_, height)| height) {
+                let weak = weak.clone();
+                cx.defer(move |cx| {
+                    let _ = weak.update(cx, |_this, cx| cx.notify());
+                });
+            }
+        })
+        .on_mouse_down(
+            gpui_kit::MouseButton::Left,
+            cx.listener(move |this: &mut V, event: &gpui_kit::MouseDownEvent, _window, cx| {
+                let pointer = this.scroll_pointer().clone();
+                pointer.grab.set(None);
+                let Some((top, height)) = pointer.bounds.get() else {
+                    return;
+                };
+                let Some(track) =
+                    tn_core::textwin::ScrollTrack::new(height.into(), total, visible, scroll)
+                else {
+                    return;
+                };
+                let y = f64::from(f32::from(event.position.y) - top);
+                let Some(grab) = track.grab_offset(y) else {
+                    return;
+                };
+                pointer.grab.set(Some(grab));
+                if let Some(fraction) = track.fraction(y, grab) {
+                    this.scroll_fraction(fraction, cx);
+                }
+            }),
+        )
+        // Единственный ребёнок занимает весь трек — его реальные границы измеряются выше.
         .child(
-            div()
-                .absolute()
-                .right(px(2.))
-                .top(px(thumb_top))
-                .w(px(6.))
-                .h(px(thumb_height))
-                .rounded(px(gpui_kit_theme::RADIUS_CONTROL))
-                .bg(palette.text_muted),
+            div().relative().w_full().h_full().overflow_hidden().children(track.map(|track| {
+                div()
+                    .absolute()
+                    .right(px(2.))
+                    .top(px(track.thumb_top as f32))
+                    .w(px(6.))
+                    .h(px(track.thumb_height as f32))
+                    .rounded(px(gpui_kit_theme::RADIUS_CONTROL))
+                    .bg(palette.text_muted)
+            })),
         )
 }
 
@@ -615,6 +694,7 @@ pub struct ViewerWindow {
     root: gpui_kit::Entity<NavigatorRoot>,
     focus: FocusHandle,
     focus_initialized: bool,
+    scroll_pointer: ScrollPointer,
     /// Смена модели (поиск, прокрутка из другого окна, вотчер) обязана дойти до
     /// этого окна: чтение `Entity` в `render` само подписки не создаёт.
     _root_changes: gpui_kit::Subscription,
@@ -654,6 +734,7 @@ impl ViewerWindow {
             root,
             focus,
             focus_initialized: false,
+            scroll_pointer: ScrollPointer::default(),
             _root_changes: root_changes,
             search: None,
             section_x: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
@@ -787,6 +868,20 @@ impl ViewerWindow {
         } else {
             cx.notify();
         }
+    }
+}
+
+impl ScrollHost for ViewerWindow {
+    fn scroll_pointer(&self) -> &ScrollPointer {
+        &self.scroll_pointer
+    }
+
+    fn scroll_fraction(&mut self, fraction: f64, cx: &mut Context<Self>) {
+        self.root.update(cx, |root, cx| {
+            root.viewer_scroll_fraction(fraction);
+            cx.notify();
+        });
+        cx.notify();
     }
 }
 
@@ -925,7 +1020,6 @@ impl Render for ViewerWindow {
         let raw_key = shell
             .shortcut_label(Command::ToggleViewerRaw)
             .unwrap_or_default();
-        let track_height = line_height(zoom) * rows_visible as f32;
         // Ширина моноширинного знака: по ней окно переводит `x` мыши в колонку. Числа
         // выделения считает модель — окно только передаёт точку.
         let char_width = base * zoom.scale() * MONO_ADVANCE;
@@ -976,6 +1070,7 @@ impl Render for ViewerWindow {
         let hint = format!("Ctrl+F поиск · Alt+Z перенос · {raw_hint}F5 перечитать");
 
         div()
+            .id("viewer-window-body")
             .relative()
             .flex()
             .flex_col()
@@ -985,6 +1080,12 @@ impl Render for ViewerWindow {
             .text_size(px(CHROME_SIZE))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
+            .on_mouse_move(cx.listener(move |this, event: &gpui_kit::MouseMoveEvent, _window, cx| {
+                scroll_pointer_move(this, event, line_count, rows_visible, scroll, cx);
+            }))
+            .on_mouse_up(gpui_kit::MouseButton::Left, cx.listener(|this, _, _window, _cx| {
+                this.scroll_pointer.grab.set(None);
+            }))
             // Колесо листает файл так же, как `wheel down 3` в протоколе: строки считает модель, окно только
             // пересылает. С `Ctrl` колесо делает то же, что `Ctrl+±`: кегль текста, а не прокрутка.
             // Разметка листается так же, как текст: строки у обоих режимов одни и те же.
@@ -1164,6 +1265,7 @@ impl Render for ViewerWindow {
                                           event: &gpui_kit::MouseDownEvent,
                                           _window,
                                           cx| {
+                                        this.scroll_pointer.grab.set(None);
                                         this.click_text(
                                             row_abs,
                                             f32::from(event.position.x),
@@ -1180,7 +1282,9 @@ impl Render for ViewerWindow {
                                       event: &gpui_kit::MouseMoveEvent,
                                       _window,
                                       cx| {
-                                    if event.pressed_button == Some(gpui_kit::MouseButton::Left) {
+                                    if this.scroll_pointer.grab.get().is_none()
+                                        && event.pressed_button == Some(gpui_kit::MouseButton::Left)
+                                    {
                                         this.drag_text(
                                             row_abs,
                                             f32::from(event.position.x),
@@ -1256,11 +1360,13 @@ impl Render for ViewerWindow {
                         .w_full()
                         .child(text_column)
                         .child(scroll_bar(
+                            "viewer-scrollbar",
                             palette,
                             line_count,
                             rows_visible,
                             scroll,
-                            track_height,
+                            self.scroll_pointer.clone(),
+                            cx,
                         ))
                         .into_any_element()
                 }
@@ -1457,6 +1563,7 @@ pub struct EditorWindow {
     root: gpui_kit::Entity<NavigatorRoot>,
     focus: FocusHandle,
     focus_initialized: bool,
+    scroll_pointer: ScrollPointer,
     /// Проверка, внешняя правка и курсор меняются в модели — окно обязано
     /// услышать это, а не ждать следующего нажатия.
     _root_changes: gpui_kit::Subscription,
@@ -1538,6 +1645,7 @@ impl EditorWindow {
             root,
             focus,
             focus_initialized: false,
+            scroll_pointer: ScrollPointer::default(),
             _root_changes: root_changes,
             _tab_interceptor: tab_interceptor,
             section_x: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
@@ -1624,6 +1732,20 @@ impl EditorWindow {
         } else {
             cx.notify();
         }
+    }
+}
+
+impl ScrollHost for EditorWindow {
+    fn scroll_pointer(&self) -> &ScrollPointer {
+        &self.scroll_pointer
+    }
+
+    fn scroll_fraction(&mut self, fraction: f64, cx: &mut Context<Self>) {
+        self.root.update(cx, |root, cx| {
+            root.editor_scroll_fraction(fraction);
+            cx.notify();
+        });
+        cx.notify();
     }
 }
 
@@ -1757,9 +1879,9 @@ impl Render for EditorWindow {
         } else {
             cursor_col.saturating_sub(visible_cols.saturating_sub(1))
         };
-        let track_height = line_height(zoom) * rows_visible as f32;
 
         div()
+            .id("editor-window-body")
             .relative()
             .flex()
             .flex_col()
@@ -1769,6 +1891,12 @@ impl Render for EditorWindow {
             .text_size(px(CHROME_SIZE))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
+            .on_mouse_move(cx.listener(move |this, event: &gpui_kit::MouseMoveEvent, _window, cx| {
+                scroll_pointer_move(this, event, total, rows_visible, top, cx);
+            }))
+            .on_mouse_up(gpui_kit::MouseButton::Left, cx.listener(|this, _, _window, _cx| {
+                this.scroll_pointer.grab.set(None);
+            }))
             // Колесо листает файл, как `editor scroll down 3` в протоколе;
             // с `Ctrl` — меняет кегль теми же шагами, что `Ctrl+±`.
             .on_scroll(
@@ -2004,6 +2132,7 @@ impl Render for EditorWindow {
                                                   event: &gpui_kit::MouseDownEvent,
                                                   _window,
                                                   cx| {
+                                                this.scroll_pointer.grab.set(None);
                                                 this.click_text(
                                                     number,
                                                     f32::from(event.position.x),
@@ -2022,8 +2151,8 @@ impl Render for EditorWindow {
                                               event: &gpui_kit::MouseMoveEvent,
                                               _window,
                                               cx| {
-                                            if event.pressed_button
-                                                == Some(gpui_kit::MouseButton::Left)
+                                            if this.scroll_pointer.grab.get().is_none()
+                                                && event.pressed_button == Some(gpui_kit::MouseButton::Left)
                                             {
                                                 this.drag_text(
                                                     number,
@@ -2094,11 +2223,13 @@ impl Render for EditorWindow {
                             }).collect::<Vec<_>>()),
                     )
                     .child(scroll_bar(
+                        "editor-scrollbar",
                         palette,
                         total,
                         rows_visible,
                         top,
-                        track_height,
+                        self.scroll_pointer.clone(),
+                        cx,
                     ))
                     .children(colors),
             )

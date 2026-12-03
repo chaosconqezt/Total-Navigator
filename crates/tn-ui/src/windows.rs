@@ -1560,12 +1560,15 @@ impl EditorWindow {
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let modifiers = event.keystroke.modifiers;
-        let text = chord_text(Press::new(
-            &event.keystroke.key,
-            modifiers.control,
-            modifiers.alt,
-            modifiers.shift,
-        ));
+        let text = crate::input::editor_key_text(
+            Press::new(
+                &event.keystroke.key,
+                modifiers.control,
+                modifiers.alt,
+                modifiers.shift,
+            ),
+            modifiers.platform,
+        );
         // Ввод, клавиши правки, кегль и перенос решает модель (`tn-shell`):
         // здесь только пересылка — так окно и протокол не расходятся.
         let Some(text) = text else { return };
@@ -1945,8 +1948,8 @@ impl Render for EditorWindow {
                                     .flex()
                                     .flex_row()
                                     .w_full()
-                                    .h(row_height)
-                                    .items_center()
+                                    .when(wrap, |this| this.items_start().py_1())
+                                    .when(!wrap, |this| this.h(row_height).items_center())
                                     .px_2()
                                     // Клик ставит каретку на строку и колонку: та же
                                     // дверь модели, что у `editor goto`, только с колонкой.
@@ -2003,6 +2006,7 @@ impl Render for EditorWindow {
                                 .child(
                                     div()
                                         .flex_1()
+                                        .min_w(px(0.))
                                         .overflow_hidden()
                                         .when(wrap, |this| this.whitespace_normal())
                                         .when(!wrap, |this| this.whitespace_nowrap())
@@ -2157,7 +2161,7 @@ fn color_strip(
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(140.))
+            .w(px(COLOR_STRIP_WIDTH))
             .bg(palette.panel)
             .border_l_1()
             .border_color(palette.border)

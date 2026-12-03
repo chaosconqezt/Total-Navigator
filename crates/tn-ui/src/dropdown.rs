@@ -123,6 +123,9 @@ pub(crate) fn dropdown<V: 'static>(
         .flex()
         .flex_col()
         .bg(palette.panel)
+        // Разделители и недоступные пункты тоже перекрывают список под меню.
+        .occlude()
+        .border_t_1()
         .border_l_1()
         .border_r_1()
         .border_b_1()

@@ -609,6 +609,7 @@ pub(crate) fn palette_layer<V: 'static>(
     shell: &Shell,
     palette: Palette,
     cx: &mut Context<V>,
+    on_close: impl Fn(&mut V, &mut Context<V>) + 'static,
 ) -> Option<gpui_kit::Div> {
     let state = shell.palette()?;
     let theme = cx.theme();
@@ -617,7 +618,7 @@ pub(crate) fn palette_layer<V: 'static>(
     let radius_control = theme.radius;
     let radius_surface = theme.radius_lg;
 
-    let header = header_bar("Палитра команд".to_string(), palette, None, cx);
+    let header = header_bar("Палитра команд".to_string(), palette, Some(Rc::new(on_close)), cx);
     let mut body = div()
         .max_h(px(DIALOG_BODY_MAX_HEIGHT))
         .overflow_y_scrollbar()
@@ -669,6 +670,7 @@ pub(crate) fn keys_layer<V: 'static>(
     shell: &Shell,
     palette: Palette,
     cx: &mut Context<V>,
+    on_close: impl Fn(&mut V, &mut Context<V>) + 'static,
 ) -> Option<gpui_kit::Div> {
     let state = shell.keys_screen()?;
     let theme = cx.theme();
@@ -677,7 +679,7 @@ pub(crate) fn keys_layer<V: 'static>(
     let radius_control = theme.radius;
     let radius_surface = theme.radius_lg;
 
-    let header = header_bar("Горячие клавиши".to_string(), palette, None, cx);
+    let header = header_bar("Горячие клавиши".to_string(), palette, Some(Rc::new(on_close)), cx);
     let prompt = if state.capturing {
         "нажмите новую клавишу (Esc — отмена)".to_string()
     } else {
@@ -701,8 +703,10 @@ pub(crate) fn keys_layer<V: 'static>(
 
     let rows = shell.keys_rows();
     let mut list = div().flex().flex_col().gap_0p5();
-    for (index, row) in rows.iter().skip(state.selected).take(12).enumerate() {
-        let active = index == 0;
+    // Сохраняем строки перед выбранной, вместо того чтобы обрезать список на курсоре.
+    let start = state.selected.saturating_sub(6).min(rows.len().saturating_sub(12));
+    for (index, row) in rows.iter().skip(start).take(12).enumerate() {
+        let active = start + index == state.selected;
         let chord = row
             .chord
             .map(|value| value.label())

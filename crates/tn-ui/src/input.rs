@@ -116,6 +116,19 @@ pub fn typed_char(key: &str, shift: bool) -> Option<char> {
     }
 }
 
+/// Клавиша редактора: сначала привязка, затем отдельный печатный знак без модификаторов
+/// команды. Путь через `press_in` сохраняет приоритет диалогов и меню над редактором.
+/// Это запасной путь по имени клавиши, а не полноценный ввод раскладки или IME.
+pub fn editor_key_text(press: Press<'_>, platform: bool) -> Option<String> {
+    chord_text(press).or_else(|| {
+        if press.ctrl || press.alt || platform {
+            None
+        } else {
+            typed_char(press.key, press.shift).map(|ch| ch.to_string())
+        }
+    })
+}
+
 /// Почему окно пока не должно завершать приложение по запросу модели.
 /// Выход не отменяет незавершённую работу и не выбрасывает текст без решения человека.
 pub fn quit_block_reason(dialog_open: bool, editor_dirty: bool, open_jobs: usize) -> Option<&'static str> {
@@ -207,6 +220,20 @@ mod tests {
         assert_eq!(typed_char("f3", false), None);
         assert_eq!(typed_char("escape", false), None);
         assert_eq!(typed_char("", false), None);
+    }
+
+    #[test]
+    fn editor_punctuation_reaches_the_layered_key_path_without_claiming_shortcuts() {
+        for ch in ['.', ',', ':', ';', '_', '=', '(', ')', '[', ']', '"', '\''] {
+            let key = ch.to_string();
+            assert_eq!(editor_key_text(Press::new(&key, false, false, false), false), Some(key));
+        }
+        assert_eq!(editor_key_text(Press::new(".", true, false, false), false), None);
+        assert_eq!(editor_key_text(Press::new(".", false, true, false), false), None);
+        assert_eq!(editor_key_text(Press::new(".", false, false, false), true), None);
+        assert_eq!(editor_key_text(Press::new("f5", false, false, false), false).as_deref(), Some("f5"));
+        assert_eq!(editor_key_text(Press::new("x", true, false, false), false).as_deref(), Some("ctrl-x"));
+        assert_eq!(editor_key_text(Press::new("left", false, false, false), false).as_deref(), Some("left"));
     }
 
     #[test]

@@ -229,6 +229,9 @@ fn row_element(
     row_div = row_div.child(
         div()
             .flex_1()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .whitespace_nowrap()
             .pl_1()
             .text_color(text)
             .child(row.name.clone()),
@@ -240,12 +243,20 @@ fn row_element(
             .child(
                 div()
                     .w(px(96.))
+                    .flex_shrink_0()
+                    .flex()
+                    .justify_end()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
                     .text_color(palette.text_muted)
                     .child(row.size.clone()),
             )
             .child(
                 div()
                     .w(px(132.))
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
                     .text_color(palette.text_muted)
                     .child(row.date.clone()),
             );
@@ -272,7 +283,14 @@ fn pane_header(pane: &Pane, palette: Palette, summary: &str) -> impl IntoElement
         // Активная — мягкий тент акцента под текстом, пассивная — без заливки
         // и без подчёркивания: высота одинакова, ничего не скачет при `Tab`.
         .when(pane.active, |this| this.bg(fade(palette.accent, PANE_HEADER_TINT)))
-        .child(pane.path.clone())
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(pane.path.clone()),
+        )
         // Сводка модели длиннее прежней своей подписи: в узкой панели она
         // обрезается, а не выпихивает путь за край.
         .child(
@@ -1408,8 +1426,15 @@ impl Render for NavigatorRoot {
                     .child(summary_text(&self.shell, Side::Right)),
             );
         let menu_open = self.menu_panel(palette, viewport, f32::from(window.viewport_size().height), cx);
-        let palette_open = palette_layer(&self.shell, palette, cx);
-        let keys_open = keys_layer(&self.shell, palette, cx);
+        let palette_open = palette_layer(&self.shell, palette, cx, |this, cx| {
+            this.send_key("escape");
+            cx.notify();
+        });
+        let keys_open = keys_layer(&self.shell, palette, cx, |this, cx| {
+            let outcome = this.shell.keys_close();
+            this.status = status_text(&outcome);
+            cx.notify();
+        });
         let dialog_open = self.dialog_panel(palette, cx);
 
         div()

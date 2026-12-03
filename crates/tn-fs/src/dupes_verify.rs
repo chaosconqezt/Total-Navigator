@@ -1,16 +1,155 @@
 //! Проверка двух выбранных записей перед будущим удалением дубликатов.
 //!
-//! Это только чтение: сама очередь удаления пока отключена. Linux удерживает O_PATH-дескриптор,
-//! проверяет тип и личность и открывает именно его через проверенный procfs. Остальные платформы
-//! отказывают, пока для них нет столь же проверенного способа.
+//! План строится без файлового ввода-вывода из снимков поиска; выполнение повторно сравнивает
+//! файлы перед каждым шагом и отправляет только выбранные записи в корзину. Дверь оболочки пока
+//! отключена до интеграции очереди. Linux удерживает O_PATH-дескриптор и открывает именно его
+//! через проверенный procfs. На остальных платформах проверка отказывает.
 
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::error::FsError;
-use crate::ops::{self, Control, FileId, Snapshot};
+use crate::ops::{self, Confirmed, Control, DeleteMode, FileId, OpReport, Snapshot};
 
 const CHUNK: usize = 64 * 1024;
+// Защищает планы в разных очередях одного процесса. Другие процессы и обычные удаления
+// не участвуют в блокировке, поэтому это не заменяет повторную проверку каждой пары.
+static REMOVAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Неизменяемый план: для каждой выбранной записи — своя оставляемая физическая копия.
+/// Пути в отчёте не считаются доказательством: во время выполнения идёт новая сверка.
+#[derive(Clone, Debug)]
+pub struct RemovalPlan {
+    pairs: Vec<(Snapshot, Snapshot)>,
+}
+
+impl RemovalPlan {
+    /// Только работа с памятью, без повторного снятия метаданных и чтения файлов.
+    /// Весь набор проверяется заранее: нельзя оставить копию, чей inode выбран где-то ещё.
+    pub fn new(report: &crate::dupes::DupeReport, targets: &[PathBuf]) -> Result<Self, FsError> {
+        if targets.is_empty() {
+            return Err(FsError::Unsupported { what: "не выбраны дубликаты" });
+        }
+        let mut index = HashMap::new();
+        for (group_id, group) in report.groups.iter().enumerate() {
+            for member in &group.members {
+                if index.insert(member.path.as_path(), (group_id, member)).is_some() {
+                    return Err(FsError::Unsupported { what: "неоднозначный путь в отчёте дубликатов" });
+                }
+            }
+        }
+        let mut selected_paths = HashSet::new();
+        let mut selected_ids = HashSet::new();
+        let mut selected = Vec::with_capacity(targets.len());
+        for path in targets {
+            if !selected_paths.insert(path.as_path()) {
+                return Err(FsError::Unsupported { what: "путь выбран больше одного раза" });
+            }
+            let (group_id, member) = index.get(path.as_path())
+                .ok_or_else(|| FsError::NotFound { path: path.clone() })?;
+            if member.same_link {
+                return Err(FsError::Unsupported { what: "выбрано повторное имя той же записи" });
+            }
+            let shot = report.snapshots.get(path).filter(|shot| shot.path == *path)
+                .ok_or_else(|| changed(path))?;
+            if shot.is_dir || shot.is_symlink || !matches!(shot.id, FileId::Inode { .. }) || shot.modified.is_none() {
+                return Err(FsError::Unsupported { what: "нет надёжного снимка выбранного файла" });
+            }
+            if !selected_ids.insert(shot.id.clone()) {
+                return Err(FsError::Unsupported { what: "выбрано несколько имён одной записи" });
+            }
+            selected.push((shot, *group_id));
+        }
+        // Для каждой группы ищем копию только раз: даже полный отчёт на 10 000 файлов
+        // не должен превращать обработчик команды в квадратичное сравнение путей.
+        let mut keepers: HashMap<usize, &Snapshot> = HashMap::new();
+        let mut pairs = Vec::with_capacity(selected.len());
+        for (target, group_id) in selected {
+            let keeper = if let Some(keeper) = keepers.get(&group_id) {
+                *keeper
+            } else {
+                let keeper = report.groups[group_id].members.iter()
+                    .filter(|member| !selected_paths.contains(member.path.as_path()))
+                    .filter_map(|member| report.snapshots.get(&member.path).filter(|shot| shot.path == member.path))
+                    .find(|shot| !shot.is_dir && !shot.is_symlink && shot.modified.is_some()
+                        && matches!(shot.id, FileId::Inode { .. }) && !selected_ids.contains(&shot.id))
+                    .ok_or(FsError::Unsupported { what: "нет отдельной оставляемой копии" })?;
+                keepers.insert(group_id, keeper);
+                keeper
+            };
+            pairs.push((target.clone(), keeper.clone()));
+        }
+        Ok(Self { pairs })
+    }
+
+    /// Выполнять только в рабочем потоке: чтение файлов может быть долгим. Никаких режимов
+    /// безвозвратного удаления нет. При ошибке после успеха отчёт перечисляет удалённые пути.
+    /// Проверка и системная корзина не атомарны с внешними изменениями файлов или каталогов.
+    /// Планы внутри процесса выполняются последовательно; другие процессы и обычные файловые
+    /// операции в блокировке не участвуют и могут изменить оставляемую копию.
+    pub fn execute(&self, control: &dyn Control) -> Result<OpReport, FsError> {
+        self.execute_with(control, |target, control| {
+            ops::remove_exact(std::slice::from_ref(target), DeleteMode::Trash, control)
+        })
+    }
+
+    fn execute_with(
+        &self,
+        control: &dyn Control,
+        mut remove: impl FnMut(&Confirmed, &dyn Control) -> Result<OpReport, FsError>,
+    ) -> Result<OpReport, FsError> {
+        let _guard = loop {
+            if control.is_cancelled() {
+                return Ok(OpReport { canceled: true, ..OpReport::default() });
+            }
+            match REMOVAL_LOCK.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                Err(std::sync::TryLockError::Poisoned(_)) => return Err(FsError::Io {
+                    path: None, message: "блокировка проверки дубликатов повреждена".to_string(),
+                }),
+            }
+        };
+        let mut total = OpReport::default();
+        for (target, keeper) in &self.pairs {
+            let result = (|| {
+                if control.is_cancelled() { return Err(FsError::Canceled); }
+                if !verify_pair(target, keeper, control)? {
+                    return Err(FsError::ChangedOnDisk { path: target.path.clone() });
+                }
+                // Последняя проверка оставляемой копии перед корзиной; она не атомарна с ней.
+                if !keeper.still_same() { return Err(changed(&keeper.path)); }
+                if control.is_cancelled() { return Err(FsError::Canceled); }
+                let confirmed = Confirmed { path: target.path.clone(), shot: target.clone(), tree: None };
+                remove(&confirmed, control)
+            })();
+            match result {
+                Err(FsError::Canceled) => { total.canceled = true; return Ok(total); }
+                Err(error) if total.items() > 0 => { total.error = Some(error); return Ok(total); }
+                Err(error) => return Err(error),
+                Ok(mut one) => {
+                    total.files += one.files;
+                    total.dirs += one.dirs;
+                    total.bytes += one.bytes;
+                    total.removed.append(&mut one.removed);
+                    total.notes.append(&mut one.notes);
+                    if one.canceled { total.canceled = true; return Ok(total); }
+                    if let Some(error) = one.error { total.error = Some(error); return Ok(total); }
+                    // remove_exact для одного файла не должен вернуть пустой успех или конфликт.
+                    if one.pending.is_some() || one.files != 1 || total.removed.last() != Some(&target.path) {
+                        let error = FsError::Io { path: Some(target.path.clone()), message: "неполный ответ корзины".to_string() };
+                        if total.items() == 0 { return Err(error); }
+                        total.error = Some(error);
+                        return Ok(total);
+                    }
+                }
+            }
+        }
+        Ok(total)
+    }
+}
+
 
 /// Сравнить две *ранее выбранные* записи по байтам. `false` — содержимое не совпало;
 /// ошибка — объект изменился, не читается, отменён или безопасное открытие недоступно.
@@ -144,6 +283,214 @@ mod tests {
         }
     }
     impl Drop for Temp { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+
+    fn report(shots: &[Snapshot]) -> crate::dupes::DupeReport {
+        let mut report = crate::dupes::DupeReport::default();
+        let mut seen = HashSet::new();
+        let members = shots.iter().map(|shot| {
+            report.snapshots.insert(shot.path.clone(), shot.clone());
+            crate::dupes::DupeMember { path: shot.path.clone(), same_link: !seen.insert(shot.id.clone()) }
+        }).collect();
+        report.groups.push(crate::dupes::DupeGroup { size: shots[0].size, sha256: String::new(), empty: false, members });
+        report
+    }
+
+    fn simulated_trash(target: &Confirmed, _: &dyn Control) -> Result<OpReport, FsError> {
+        // Только тестовая подмена: в настоящем коде всегда вызывается remove_exact с Trash.
+        if !target.shot.still_same() { return Err(changed(&target.path)); }
+        fs::remove_file(&target.path).map_err(|error| FsError::from_io(&error, &target.path))?;
+        Ok(OpReport { files: 1, bytes: target.shot.size, removed: vec![target.path.clone()], ..OpReport::default() })
+    }
+
+    #[test]
+    fn plan_refuses_aliases_and_selecting_all_physical_copies() {
+        let dir = Temp::new();
+        let a = dir.file("a", b"abc");
+        let b = dir.file("b", b"abc");
+        let hard = dir.0.join("hard");
+        fs::hard_link(&a.path, &hard).unwrap();
+        let hard = ops::snapshot(&hard).unwrap();
+        let report = report(&[a.clone(), hard.clone(), b.clone()]);
+        assert!(RemovalPlan::new(&report, &[a.path.clone(), b.path.clone()]).is_err(), "не оставить за копию alias выбранной записи");
+        assert!(RemovalPlan::new(&report, &[hard.path.clone()]).is_err(), "same_link нельзя выбирать");
+        assert!(RemovalPlan::new(&report, &[a.path.clone(), a.path.clone()]).is_err());
+        assert!(RemovalPlan::new(&report, &[dir.0.join("unknown")]).is_err());
+        assert!(RemovalPlan::new(&report, &[a.path.clone()]).is_ok());
+        let mut broken = report.clone();
+        broken.snapshots.remove(&b.path);
+        assert!(RemovalPlan::new(&broken, &[a.path.clone()]).is_err(), "нет снимка независимой копии");
+    }
+
+    #[test]
+    fn plan_excludes_selected_inode_even_if_it_appears_in_another_group() {
+        let dir = Temp::new();
+        let a = dir.file("a", b"abc");
+        let b = dir.file("b", b"abc");
+        let c = dir.file("c", b"abc");
+        let alias = dir.0.join("alias");
+        fs::hard_link(&b.path, &alias).unwrap();
+        let alias = ops::snapshot(&alias).unwrap();
+        let mut r = report(&[a.clone(), alias.clone()]);
+        let r2 = report(&[b.clone(), c.clone()]);
+        r.groups.extend(r2.groups);
+        r.snapshots.extend(r2.snapshots);
+        assert!(RemovalPlan::new(&r, &[a.path.clone(), b.path.clone()]).is_err());
+    }
+
+    #[test]
+    fn plan_verifies_every_pair_and_reports_successful_steps() {
+        let dir = Temp::new();
+        let a = dir.file("a", b"abc");
+        let b = dir.file("b", b"abc");
+        let c = dir.file("c", b"abc");
+        let plan = RemovalPlan::new(&report(&[a.clone(), b.clone(), c.clone()]), &[a.path.clone(), b.path.clone()]).unwrap();
+        let result = plan.execute_with(&ops::CancelToken::new(), simulated_trash).unwrap();
+        assert_eq!(result.removed, vec![a.path.clone(), b.path.clone()]);
+        assert_eq!(result.files, 2);
+        assert_eq!(result.state(), ops::OpState::Done);
+        assert_eq!(fs::read(&c.path).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn mismatch_and_disappearing_keeper_are_fail_closed() {
+        let dir = Temp::new();
+        let a = dir.file("a", b"abc");
+        let b = dir.file("b", b"abd");
+        let plan = RemovalPlan::new(&report(&[a.clone(), b.clone()]), &[a.path.clone()]).unwrap();
+        assert!(matches!(plan.execute_with(&ops::CancelToken::new(), simulated_trash), Err(FsError::ChangedOnDisk { .. })));
+        assert!(a.path.exists());
+        fs::remove_file(&b.path).unwrap();
+        assert!(plan.execute_with(&ops::CancelToken::new(), simulated_trash).is_err());
+        assert!(a.path.exists());
+    }
+
+    #[test]
+    fn keeper_change_after_first_step_reports_partial_and_stops() {
+        let dir = Temp::new();
+        let a = dir.file("a", b"abc");
+        let b = dir.file("b", b"abc");
+        let c = dir.file("c", b"abc");
+        let plan = RemovalPlan::new(&report(&[a.clone(), b.clone(), c.clone()]), &[a.path.clone(), b.path.clone()]).unwrap();
+        let result = plan.execute_with(&ops::CancelToken::new(), |target, control| {
+            let result = simulated_trash(target, control);
+            fs::write(&c.path, b"changed").unwrap();
+            result
+        }).unwrap();
+        assert_eq!(result.removed, vec![a.path.clone()]);
+        assert_eq!(result.state(), ops::OpState::Partial);
+        assert!(result.error.is_some());
+        assert!(b.path.exists());
+    }
+
+    #[test]
+    fn cancellation_after_first_step_preserves_partial_removal_list() {
+        let dir = Temp::new();
+        let a = dir.file("a", b"abc");
+        let b = dir.file("b", b"abc");
+        let c = dir.file("c", b"abc");
+        let plan = RemovalPlan::new(&report(&[a.clone(), b.clone(), c.clone()]), &[a.path.clone(), b.path.clone()]).unwrap();
+        let token = ops::CancelToken::new();
+        let result = plan.execute_with(&token, |target, control| {
+            let result = simulated_trash(target, control);
+            token.cancel();
+            result
+        }).unwrap();
+        assert_eq!(result.removed, vec![a.path.clone()]);
+        assert!(result.canceled);
+        assert!(b.path.exists() && c.path.exists());
+    }
+
+    #[test]
+    fn concurrent_plans_in_the_same_process_are_serialized() {
+        let dir = Temp::new();
+        let a = dir.file("a", b"abc");
+        let b = dir.file("b", b"abc");
+        let report = report(&[a.clone(), b.clone()]);
+        let first = RemovalPlan::new(&report, &[a.path.clone()]).unwrap();
+        let second = RemovalPlan::new(&report, &[b.path.clone()]).unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (second_tx, second_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let thread = scope.spawn(move || first.execute_with(&ops::CancelToken::new(), |target, control| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                simulated_trash(target, control)
+            }));
+            entered_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            let other = scope.spawn(|| {
+                let outcome = second.execute_with(&ops::CancelToken::new(), simulated_trash);
+                second_tx.send(()).unwrap();
+                outcome
+            });
+            assert!(second_rx.recv_timeout(std::time::Duration::from_millis(100)).is_err());
+            release_tx.send(()).unwrap();
+            assert!(thread.join().unwrap().is_ok());
+            assert!(other.join().unwrap().is_err());
+        });
+        assert_eq!(fs::read(&b.path).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn waiting_for_another_plan_can_be_canceled() {
+        let dir = Temp::new();
+        let a = dir.file("a", b"abc");
+        let b = dir.file("b", b"abc");
+        let report = report(&[a.clone(), b.clone()]);
+        let first = RemovalPlan::new(&report, &[a.path.clone()]).unwrap();
+        let second = RemovalPlan::new(&report, &[b.path.clone()]).unwrap();
+        let token = ops::CancelToken::new();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let owner = scope.spawn(move || first.execute_with(&ops::CancelToken::new(), |target, control| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                simulated_trash(target, control)
+            }));
+            entered_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            let waiter = scope.spawn(|| second.execute_with(&token, simulated_trash));
+            token.cancel();
+            let result = waiter.join().unwrap().unwrap();
+            assert!(result.canceled && result.removed.is_empty());
+            release_tx.send(()).unwrap();
+            assert!(owner.join().unwrap().is_ok());
+        });
+        assert!(b.path.exists());
+    }
+
+    #[test]
+    fn trash_failure_after_success_reports_partial() {
+        let dir = Temp::new();
+        let a = dir.file("a", b"abc");
+        let b = dir.file("b", b"abc");
+        let c = dir.file("c", b"abc");
+        let plan = RemovalPlan::new(&report(&[a.clone(), b.clone(), c.clone()]), &[a.path.clone(), b.path.clone()]).unwrap();
+        let mut calls = 0;
+        let result = plan.execute_with(&ops::CancelToken::new(), |target, control| {
+            calls += 1;
+            if calls == 1 { simulated_trash(target, control) } else {
+                Err(FsError::TrashUnavailable { message: "test".to_string() })
+            }
+        }).unwrap();
+        assert_eq!(result.removed, vec![a.path.clone()]);
+        assert_eq!(result.state(), ops::OpState::Partial);
+        assert!(matches!(result.error, Some(FsError::TrashUnavailable { .. })));
+        assert!(b.path.exists() && c.path.exists());
+    }
+
+    #[test]
+    fn queued_plans_cannot_both_remove_the_last_copies() {
+        let dir = Temp::new();
+        let a = dir.file("a", b"abc");
+        let b = dir.file("b", b"abc");
+        let report = report(&[a.clone(), b.clone()]);
+        let first = RemovalPlan::new(&report, &[a.path.clone()]).unwrap();
+        let second = RemovalPlan::new(&report, &[b.path.clone()]).unwrap();
+        first.execute_with(&ops::CancelToken::new(), simulated_trash).unwrap();
+        assert!(second.execute_with(&ops::CancelToken::new(), simulated_trash).is_err());
+        assert_eq!(fs::read(&b.path).unwrap(), b"abc");
+    }
 
     #[test]
     fn bytes_and_distinct_identities_are_required() {

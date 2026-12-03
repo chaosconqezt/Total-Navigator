@@ -511,6 +511,61 @@ pub fn regular_file(path: &Path) -> Result<std::fs::Metadata, FsError> {
     Ok(metadata)
 }
 
+/// На Linux чтение закрепляется за проверенным обычным файлом, не открывая подменённые
+/// FIFO или устройства. procfs тоже проверяется и удерживается за дескриптор.
+#[cfg(target_os = "linux")]
+fn open_regular_for_copy(path: &Path) -> Result<std::fs::File, FsError> {
+    open_regular_for_copy_with(path, || {})
+}
+
+#[cfg(target_os = "linux")]
+fn open_regular_for_copy_with(path: &Path, before_open: impl FnOnce()) -> Result<std::fs::File, FsError> {
+    // Поддерживаем источники-ссылки, используемые просмотрщиком: фиксируем разрешённый путь.
+    let resolved = std::fs::canonicalize(path).map_err(|error| FsError::from_io(&error, path))?;
+    let metadata = std::fs::symlink_metadata(&resolved).map_err(|error| FsError::from_io(&error, path))?;
+    if !metadata.file_type().is_file() {
+        return Err(FsError::ElementChanged { path: path.to_path_buf() });
+    }
+    let expected = snapshot_from_metadata(&resolved, &metadata);
+    open_regular_snapshot_with(&expected, path, before_open)
+}
+
+#[cfg(target_os = "linux")]
+fn open_regular_snapshot_with(expected: &Snapshot, display: &Path, before_open: impl FnOnce()) -> Result<std::fs::File, FsError> {
+    use std::os::fd::AsRawFd;
+    use rustix::fs::{self, Mode, OFlags};
+    let path = display;
+    let resolved = &expected.path;
+    before_open();
+    let err = |error: rustix::io::Errno| FsError::from_io(&std::io::Error::from_raw_os_error(error.raw_os_error()), path);
+    let handle = std::fs::File::from(fs::open(resolved, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()).map_err(err)?);
+    let check = |file: &std::fs::File| -> Result<(), FsError> {
+        let meta = file.metadata().map_err(|error| FsError::from_io(&error, path))?;
+        if !meta.file_type().is_file() || !expected.same_element(&snapshot_from_metadata(resolved, &meta)) {
+            return Err(FsError::ElementChanged { path: path.to_path_buf() });
+        }
+        Ok(())
+    };
+    check(&handle)?;
+    let dir = fs::open("/proc/self/fd", OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).map_err(err)?;
+    const PROC_SUPER_MAGIC: u64 = 0x9fa0;
+    if fs::fstatfs(&dir).map_err(err)?.f_type as u64 != PROC_SUPER_MAGIC {
+        return Err(FsError::Unsupported { what: "нет проверенного procfs для безопасного чтения источника" });
+    }
+    let fd = fs::openat(&dir, handle.as_raw_fd().to_string().as_str(),
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC, Mode::empty()).map_err(err)?;
+    let file = std::fs::File::from(fd);
+    check(&file)?;
+    Ok(file)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_regular_for_copy(path: &Path) -> Result<std::fs::File, FsError> {
+    // На этих ОС между проверкой типа и открытием остаётся гонка.
+    regular_file(path)?;
+    std::fs::File::open(path).map_err(|error| FsError::from_io(&error, path))
+}
+
 /// Копирует элементы в каталог `destination`.
 pub fn copy(
     sources: &[PathBuf],
@@ -1095,6 +1150,7 @@ fn one_entry_hooked(
             RootClaim::Ours => {
                 created_root = true;
                 out.created.push(target.clone());
+                note_created_directory(&mut out, &target);
             }
             RootClaim::Foreign => {
                 foreign_root = true;
@@ -1164,22 +1220,6 @@ fn one_entry_hooked(
         report.canceled = true;
         return Ok(out);
     }
-    if created_root {
-        // Права корня — после детей, как и в `copy_tree`: у каталога 0555 копия не смогла бы
-        // записать в себя ни одного ребёнка.
-        let permissions = match std::fs::metadata(source) {
-            Ok(metadata) => metadata.permissions(),
-            Err(error) => {
-                out.error = Some(FsError::from_io(&error, source));
-                return Ok(out);
-            }
-        };
-        if let Err(error) = std::fs::set_permissions(&target, permissions) {
-            out.error = Some(FsError::from_io(&error, &target));
-            return Ok(out);
-        }
-    }
-
     if moving {
         // 6. Проверка источника перед снятием: тот ли элемент, что читали.
         // Отказы сверки уходят в отчёт, а не мимо него: уже сделанная копия должна попасть
@@ -1304,8 +1344,24 @@ enum RootClaim {
     Foreign,
 }
 
+// Новый каталог с закрытыми правами: выставлять права позже по имени небезопасно,
+// а выставлять их раньше может открыть содержимое или запретить создание детей.
+fn create_private_directory(path: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
+fn note_created_directory(report: &mut OpReport, path: &Path) {
+    report.notes.push(format!("проверьте права нового каталога {}: права источника автоматически не перенесены", path.display()));
+}
+
 fn claim_root(target: &Path) -> Result<RootClaim, FsError> {
-    match std::fs::create_dir(target) {
+    match create_private_directory(target) {
         Ok(()) => Ok(RootClaim::Ours),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(RootClaim::Foreign),
         Err(error) => Err(FsError::from_io(&error, target)),
@@ -1403,14 +1459,23 @@ fn verify_move_copy(
             if !copy_type.is_file() || !same_size(original, &copy) {
                 return Err(mismatch());
             }
-            // Перед открытием отказываем специальным файлам и ссылкам; между проверкой и open
-            // остаётся системная гонка, поэтому враждебная подмена ещё не исключена полностью.
+            // До сравнения отказываем специальным файлам и ссылкам. На Linux открываем
+            // именно снимки через O_PATH; на других ОС между проверкой и open остаётся гонка.
             let source_meta = std::fs::symlink_metadata(&original.path)
                 .map_err(|error| FsError::from_io(&error, &original.path))?;
             if !source_meta.file_type().is_file() {
                 return Err(FsError::ElementChanged { path: original.path.clone() });
             }
-            if !equal_file_bytes(&original.path, &copy, control)? {
+            let copy_shot = snapshot_from_metadata(&copy, &metadata);
+            #[cfg(target_os = "linux")]
+            let equal = {
+                let input = open_regular_snapshot_with(original, &original.path, || {})?;
+                let output = open_regular_snapshot_with(&copy_shot, &copy, || {})?;
+                equal_open_files(input, output, &original.path, &copy, control)?
+            };
+            #[cfg(not(target_os = "linux"))]
+            let equal = equal_file_bytes(&original.path, &copy, control)?;
+            if !equal || !copy_shot.still_same() {
                 return Err(mismatch());
             }
         }
@@ -1422,8 +1487,18 @@ fn verify_move_copy(
 }
 
 pub(crate) fn equal_file_bytes(source: &Path, target: &Path, control: &dyn Control) -> Result<bool, FsError> {
-    let mut input = std::fs::File::open(source).map_err(|error| FsError::from_io(&error, source))?;
-    let mut copy = std::fs::File::open(target).map_err(|error| FsError::from_io(&error, target))?;
+    #[cfg(target_os = "linux")]
+    let open = |path: &Path| -> Result<std::fs::File, FsError> {
+        let meta = std::fs::symlink_metadata(path).map_err(|error| FsError::from_io(&error, path))?;
+        if !meta.file_type().is_file() { return Err(FsError::ElementChanged { path: path.to_path_buf() }); }
+        open_regular_snapshot_with(&snapshot_from_metadata(path, &meta), path, || {})
+    };
+    #[cfg(not(target_os = "linux"))]
+    let open = |path: &Path| std::fs::File::open(path).map_err(|error| FsError::from_io(&error, path));
+    equal_open_files(open(source)?, open(target)?, source, target, control)
+}
+
+fn equal_open_files(mut input: std::fs::File, mut copy: std::fs::File, source: &Path, target: &Path, control: &dyn Control) -> Result<bool, FsError> {
     let mut left = vec![0u8; 256 * 1024];
     let mut right = vec![0u8; left.len()];
     loop {
@@ -1572,8 +1647,8 @@ fn copy_tree(
     }
 
     if shot.is_dir {
-        let created = match std::fs::create_dir(target) {
-            Ok(()) => true,
+        match create_private_directory(target) {
+            Ok(()) => note_created_directory(report, target),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 // Каталог был не нашим: внутрь пишем поверх чужого, и это надо назвать сразу,
                 // а не после успеха всего дерева (`FM-74`, №3). Корень, который **мы** только что
@@ -1582,10 +1657,15 @@ fn copy_tree(
                 if !root.is_some_and(|facts| facts.ours_root) {
                     OpReport::name_once(&mut report.merged, target);
                 }
-                false
             }
             Err(e) => return Err(FsError::from_io(&e, target)),
         };
+        // Не считать ссылку или файл существующим каталогом, даже если create_dir сказал EEXIST.
+        // Повторная проверка в конце лишь обнаруживает часть подмен, не защищая проход атомарно.
+        let target_dir = snapshot(target)?;
+        if !target_dir.is_dir || target_dir.is_symlink {
+            return Err(FsError::ElementChanged { path: target.to_path_buf() });
+        }
         report.dirs += 1;
         let reader = std::fs::read_dir(source).map_err(|error| FsError::from_io(&error, source))?;
         for child in reader {
@@ -1602,15 +1682,20 @@ fn copy_tree(
                 return Ok(false);
             }
         }
-        // Права каталога — **после** детей, а не до них: у каталога, доступного только на чтение
-        // (0555 — диск, чужой архив), копия получила бы права источника сразу и не дала бы записать
-        // в себя ни одного ребёнка. У существующего каталога права не трогаем: там лежит и чужое.
-        if created {
-            let permissions = std::fs::metadata(source)
-                .map_err(|e| FsError::from_io(&e, source))?
-                .permissions();
-            std::fs::set_permissions(target, permissions)
-                .map_err(|e| FsError::from_io(&e, target))?;
+        // Не менять права по имени: после создания его могли заменить чужой записью.
+        // Потеря исходного каталога после копирования не должна выглядеть успехом.
+        if !shot.still_same() {
+            return Err(FsError::ElementChanged { path: source.to_path_buf() });
+        }
+        let current = snapshot(target).map_err(|_| FsError::ElementChanged { path: target.to_path_buf() })?;
+        let same_id = match (&target_dir.id, &current.id) {
+            (FileId::Fallback { .. }, FileId::Fallback { .. }) => true,
+            (before, after) => before == after,
+        };
+        if !current.is_dir || current.is_symlink || !same_id
+            || matches!((target_dir.created, current.created), (Some(a), Some(b)) if a != b)
+        {
+            return Err(FsError::ElementChanged { path: target.to_path_buf() });
         }
         return Ok(true);
     }
@@ -1841,9 +1926,8 @@ fn write_part(
     report: &mut OpReport,
     verify: VerifyMode,
 ) -> Result<(PathBuf, bool), FsError> {
-    // FIFO под именем источника заблокировал бы `open` навсегда — отказ до него.
-    regular_file(source)?;
-    let mut input = std::fs::File::open(source).map_err(|error| FsError::from_io(&error, source))?;
+    // На Linux тип и личность проверяются на закреплённом дескрипторе, не по двум именам.
+    let mut input = open_regular_for_copy(source)?;
     // Временное имя создаётся только эксклюзивно: `File::create` заменил бы чужой
     // файл с таким именем и пошёл бы по подложенной ссылке. Имя предсказуемо,
     // поэтому на редком совпадении берём следующее, а не перезаписываем.
@@ -1891,7 +1975,7 @@ fn write_part(
     }
     // Права меняем на открытом дескрипторе созданного файла, а не на имени части:
     // путь могли заменить ссылкой на чужой файл во время копирования.
-    if let Ok(metadata) = std::fs::metadata(source)
+    if let Ok(metadata) = input.metadata()
         && let Err(error) = output.set_permissions(metadata.permissions())
     {
         leftover!(FsError::from_io(&error, &part));
@@ -2548,6 +2632,187 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("каталог теста");
         dir
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn copy_source_substitution_does_not_open_a_symlink_fifo_or_other_file() {
+        use std::os::unix::fs::symlink;
+        for replacement in ["symlink", "symlink-original", "fifo", "file"] {
+            let dir = temp_dir("copy-source-swap");
+            let source = dir.join("source");
+            let foreign = dir.join("foreign");
+            std::fs::write(&source, b"ours").unwrap();
+            std::fs::write(&foreign, b"foreign").unwrap();
+            let result = open_regular_for_copy_with(&source, || {
+                std::fs::rename(&source, dir.join("original")).unwrap();
+                match replacement {
+                    "symlink" => symlink(&foreign, &source).unwrap(),
+                    "symlink-original" => symlink(dir.join("original"), &source).unwrap(),
+                    "fifo" => rustix::fs::mkfifoat(rustix::fs::CWD, &source, rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR).unwrap(),
+                    _ => std::fs::write(&source, b"evil").unwrap(),
+                }
+            });
+            assert!(matches!(result, Err(FsError::ElementChanged { .. })), "{replacement}: {result:?}");
+            assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign");
+            assert_eq!(std::fs::read(dir.join("original")).unwrap(), b"ours");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn copy_source_symlink_can_be_read_but_keeps_the_selected_file_open() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_dir("copy-source-link");
+        let source = dir.join("source");
+        let link = dir.join("link");
+        std::fs::write(&source, b"original").unwrap();
+        symlink(&source, &link).unwrap();
+        let mut file = open_regular_for_copy(&link).unwrap();
+        std::fs::rename(&source, dir.join("moved")).unwrap();
+        std::fs::write(&source, b"other").unwrap();
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"original");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_copy_never_chmods_a_substituted_root_or_child() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        struct Swap { path: PathBuf, moved: PathBuf, foreign: PathBuf, done: AtomicBool }
+        impl Control for Swap {
+            fn is_cancelled(&self) -> bool { false }
+            fn add_file(&self) {
+                if !self.done.swap(true, Ordering::SeqCst) {
+                    std::fs::rename(&self.path, &self.moved).unwrap();
+                    symlink(&self.foreign, &self.path).unwrap();
+                }
+            }
+        }
+        for nested in [false, true] {
+            let dir = temp_dir("directory-chmod-swap");
+            let source = dir.join("source");
+            let dest = dir.join("destination");
+            let foreign = dir.join("foreign");
+            std::fs::create_dir_all(source.join("inner")).unwrap();
+            std::fs::create_dir(&dest).unwrap();
+            std::fs::create_dir(&foreign).unwrap();
+            std::fs::write(source.join("inner/file"), b"ours").unwrap();
+            std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(source.join("inner"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&foreign, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let target = dest.join("source");
+            let swapped = if nested { target.join("inner") } else { target.clone() };
+            let control = Swap { path: swapped.clone(), moved: dir.join("saved-dir"), foreign: foreign.clone(), done: AtomicBool::new(false) };
+            let result = copy(&[source.clone()], &dest, ConflictPolicy::Ask, &control).unwrap();
+            assert!(result.error.is_some(), "подмену нужно назвать: {result:?}");
+            assert_eq!(std::fs::metadata(&foreign).unwrap().permissions().mode() & 0o777, 0o700);
+            assert!(std::fs::symlink_metadata(&swapped).unwrap().file_type().is_symlink());
+            assert_eq!(std::fs::read(source.join("inner/file")).unwrap(), b"ours");
+            assert!(result.notes.iter().any(|note| note.contains("права нового каталога")));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn move_verification_rejects_an_identical_copy_replaced_while_being_read() {
+        use std::sync::atomic::AtomicUsize;
+        struct Replace { path: PathBuf, calls: AtomicUsize }
+        impl Control for Replace {
+            fn is_cancelled(&self) -> bool {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                    std::fs::rename(&self.path, self.path.with_extension("old-copy")).unwrap();
+                    std::fs::write(&self.path, b"same bytes").unwrap();
+                }
+                false
+            }
+        }
+        let dir = temp_dir("move-copy-substitution");
+        let source = dir.join("source");
+        let target = dir.join("target");
+        std::fs::write(&source, b"same bytes").unwrap();
+        std::fs::write(&target, b"same bytes").unwrap();
+        let shot = snapshot(&source).unwrap();
+        let control = Replace { path: target.clone(), calls: AtomicUsize::new(0) };
+        let result = verify_move_copy(&source, &target, &shot, None, &control);
+        assert!(result.is_err(), "совпадающие байты другой записи — не та же копия");
+        assert_eq!(std::fs::read(&source).unwrap(), b"same bytes");
+        assert_eq!(std::fs::read(target.with_extension("old-copy")).unwrap(), b"same bytes");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_symlink_at_nested_destination_is_never_used_as_a_directory() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_dir("directory-link-existing");
+        let source = dir.join("source");
+        let foreign = dir.join("foreign");
+        let target = dir.join("target");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&foreign).unwrap();
+        std::fs::write(source.join("child"), b"ours").unwrap();
+        symlink(&foreign, &target).unwrap();
+        let mut report = OpReport::default();
+        let result = copy_tree(&source, &target, &CancelToken::new(), &mut report, true, None, VerifyMode::Off);
+        assert!(matches!(result, Err(FsError::ElementChanged { .. })));
+        assert!(!foreign.join("child").exists());
+        assert_eq!(std::fs::read(source.join("child")).unwrap(), b"ours");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copied_file_permissions_come_from_the_open_input_not_a_substituted_path() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        struct Swap { source: PathBuf, foreign: PathBuf, done: AtomicBool }
+        impl Control for Swap {
+            fn is_cancelled(&self) -> bool { false }
+            fn add_bytes(&self, _: u64) {
+                if !self.done.swap(true, Ordering::SeqCst) {
+                    std::fs::rename(&self.source, self.source.with_extension("original")).unwrap();
+                    symlink(&self.foreign, &self.source).unwrap();
+                }
+            }
+        }
+        let dir = temp_dir("file-permission-source-swap");
+        let source = dir.join("source");
+        let foreign = dir.join("foreign");
+        std::fs::write(&source, b"private").unwrap();
+        std::fs::write(&foreign, b"foreign").unwrap();
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&foreign, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let control = Swap { source: source.clone(), foreign: foreign.clone(), done: AtomicBool::new(false) };
+        let mut report = OpReport::default();
+        let (part, complete) = write_part(&source, dir.join("part"), &control, &mut report, VerifyMode::Off).unwrap();
+        assert!(complete);
+        assert_eq!(std::fs::read(&part).unwrap(), b"private");
+        assert_eq!(std::fs::metadata(&part).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(&foreign).unwrap().permissions().mode() & 0o777, 0o644);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copied_directories_are_private_and_report_that_permissions_were_not_copied() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("private-copy-dirs");
+        let source = dir.join("source");
+        let dest = dir.join("destination");
+        std::fs::create_dir_all(source.join("inner")).unwrap();
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::write(source.join("inner/file"), b"payload").unwrap();
+        let result = copy(&[source], &dest, ConflictPolicy::Ask, &CancelToken::new()).unwrap();
+        assert!(result.error.is_none(), "{result:?}");
+        for path in [dest.join("source"), dest.join("source/inner")] {
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+            assert!(result.notes.iter().any(|note| note.contains(&path.display().to_string())));
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Тестовый «пульт» операции: считает блоки, байты и файлы и умеет

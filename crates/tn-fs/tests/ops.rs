@@ -304,7 +304,7 @@ fn device(path: &Path) -> u64 {
 
 #[cfg(unix)]
 #[test]
-fn a_read_only_tree_is_copied_whole_and_stays_read_only() {
+fn a_read_only_tree_is_copied_whole_with_private_directory_permissions() {
     // Каталог 0555 — это диск, чужой архив, корень из чужой системы. Копия
     // получала права источника **до** копирования детей и не могла записать в
     // себя ни одного: F5 падал `permission-denied` на ровном месте.
@@ -327,12 +327,12 @@ fn a_read_only_tree_is_copied_whole_and_stays_read_only() {
     // Вернуть права до проверок: без них не убрать каталог за собой.
     fs::set_permissions(&source, fs::Permissions::from_mode(0o755)).expect("права обратно");
     let copy = target.join("src");
-    // Права копии — как у источника (0555): вернём запись, иначе не убрать за собой.
-    if let Ok(meta) = fs::symlink_metadata(&copy) {
-        let mode = meta.permissions().mode() & 0o777;
-        let _ = fs::set_permissions(&copy, fs::Permissions::from_mode(mode | 0o700));
-    }
     let report = report.expect("копия read-only дерева обязана получиться");
+    assert!(report.error.is_none(), "копирование не должно завершаться ошибкой: {report:?}");
+    assert_eq!(fs::symlink_metadata(&copy).unwrap().permissions().mode() & 0o077, 0,
+        "каталог не должен открывать содержимое другим пользователям");
+    assert!(report.notes.iter().any(|note| note.contains(&copy.display().to_string()) && note.contains("права")),
+        "новые права нужно явно назвать: {report:?}");
     assert_eq!(report.files, 2, "оба файла на месте");
     assert_eq!(report.dirs, 2, "оба каталога на месте");
     assert!(copy.join("note.txt").is_file());

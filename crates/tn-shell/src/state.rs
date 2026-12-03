@@ -32,7 +32,9 @@ impl Shell {
                 self.active == Side::Left,
                 self.branch[0],
                 &self.branch_failed[0],
+                self.scan_failed[0].as_deref(),
                 self.free_space(Side::Left),
+                self.search_panel[0].as_ref(),
             ),
             "right": pane_json(
                 self.right.active(),
@@ -40,7 +42,9 @@ impl Shell {
                 self.active == Side::Right,
                 self.branch[1],
                 &self.branch_failed[1],
+                self.scan_failed[1].as_deref(),
                 self.free_space(Side::Right),
+                self.search_panel[1].as_ref(),
             ),
             "dialog": self.dialog_state_json(),
             "menu": self.menu_state_json(),
@@ -54,10 +58,22 @@ impl Shell {
             "quick": self.quick_json(),
             "last_op": self.last_op_json(),
             "jobs": self.jobs_json(),
+            // Что прервалось в прошлый раз (`FM-62`): `null`, когда разбирать нечего.
+            "recovery": self.recovery_json(),
+            // Одинаковые файлы (`FM-61`): `null`, пока отчёта нет. Отчёт — данные, а не действие:
+            // группы, пропуски с причинами и цена чтения числом.
+            "dupes": self.dupes_json(),
             // Куда уйдёт клавиша без приставки: `viewer`, `editor` или `null` (`FM-48`).
             // Поле читают агент и тесты: `key @viewer …` не должен быть догадкой.
             "text": json!({
                 "focus": self.text_focus().map(|kind| kind.id()),
+                // Ширина окна, которому сейчас идёт клавиша; без фокуса — умолчание модели.
+                // Без неё `view`/`frame` нечем считать перенос (`FM-45`).
+                "cols": self
+                    .text_focus()
+                    .map(|kind| self.text_cols(kind))
+                    .unwrap_or(DEFAULT_TEXT_COLS),
+                "wrap": self.text_wrap,
             }),
             "viewer": self.viewer_state_json(),
             "editor": self.editor_state_json(),
@@ -79,6 +95,8 @@ impl Shell {
                 "hide_inactive": self.layout.hide_inactive,
                 "equal": self.layout.equal,
             },
+            // Настройка передачи, а не факт: с ней уйдут задачи, поставленные после переключения.
+            "transfer": { "verify": self.verify.id() },
             "sync": self.sync_dirs,
             "watching": self.watching,
             "excludes": self.exclude_list,
@@ -300,9 +318,81 @@ impl Shell {
                     Some(pending) => Value::String(pending.destination.display().to_string()),
                     None => Value::Null,
                 },
+                // Итог одним словом и оговорка (например, «полнота ряда не подтверждена»):
+                // считает их движок, а не каждая дверь по-своему (`FM-84`, `FM-72`, №5).
+                "state": super::props::state_word(last.report.state()),
+                "note": match last.report.notes.first() {
+                    Some(note) => Value::String(note.clone()),
+                    None => Value::Null,
+                },
+                // Проверка копии (`FM-60`): сколько не сошлось и что именно — по одному полю на
+                // строку, чтобы агент отвечал данными, а не «наверное, скопировалось».
+                "verify_failed": last
+                    .report
+                    .verify_failed
+                    .iter()
+                    .map(|failed| {
+                        json!({
+                            "path": failed.path.display().to_string(),
+                            "what": failed.what.id(),
+                            "text": failed.what.text(),
+                        })
+                    })
+                    .collect::<Vec<Value>>(),
             }),
             None => Value::Null,
         }
+    }
+
+    /// Блок `dupes` (`FM-61`): группы одинаковых файлов и причины пропусков.
+    fn dupes_json(&self) -> Value {
+        let Some(report) = self.dupes.as_ref() else {
+            return Value::Null;
+        };
+        json!({
+            "state": super::props::state_word(report.state()),
+            "summary": report.summary(),
+            "limited": report.limited,
+            "canceled": report.canceled,
+            "read_files": report.read_files,
+            "read_bytes": report.read_bytes,
+            "unique": report.unique,
+            "groups": report
+                .groups
+                .iter()
+                .map(|group| {
+                    json!({
+                        "size": group.size,
+                        "sha256": group.sha256,
+                        "empty": group.empty,
+                        "copies": group.copies(),
+                        "files": group
+                            .members
+                            .iter()
+                            .map(|member| {
+                                json!({
+                                    "path": member.path.display().to_string(),
+                                    "same_link": member.same_link,
+                                })
+                            })
+                            .collect::<Vec<Value>>(),
+                    })
+                })
+                .collect::<Vec<Value>>(),
+            // Причины словами: «пропущен: менялся» — это не «уникальный» (`FM-61`).
+            "skipped": report
+                .skipped
+                .iter()
+                .map(|skip| {
+                    json!({
+                        "path": skip.path.display().to_string(),
+                        "why": skip.why.id(),
+                        "text": skip.why.text(),
+                        "detail": skip.detail,
+                    })
+                })
+                .collect::<Vec<Value>>(),
+        })
     }
 
     /// Блок `current_job` контракта `state`.
@@ -375,6 +465,10 @@ impl Shell {
             "wrap": header.wrap,
             // Показ невидимых символов: `·`, `→`, `¶` (`F4-19`).
             "specials": header.specials,
+            // Сдвиг и ширина — числами (`FM-45`): `view right 10` двигает строки, и протокол
+            // обязан видеть то же окно, что человек.
+            "hscroll": self.text_hscroll(kind),
+            "cols": self.text_cols(kind),
             "query": self.text_query(kind),
             // Поиск: совпадения — вхождения (`F4-13`), `0` и `null` — «не искали» или «не нашли».
             "matches": header.matches,
@@ -410,6 +504,19 @@ impl Shell {
             }
             tn_core::winmenu::WindowKind::Editor => {
                 self.editor.as_ref().map(|editor| editor.scroll()).unwrap_or(0)
+            }
+        }
+    }
+
+    /// Сдвиг окна по горизонтали: у правки он ограничен кареткой (`effective_hscroll`), иначе
+    /// человек правил бы текст, которого не видит.
+    fn text_hscroll(&self, kind: tn_core::winmenu::WindowKind) -> usize {
+        match kind {
+            tn_core::winmenu::WindowKind::Viewer => {
+                self.viewer.as_ref().map(|viewer| viewer.hscroll()).unwrap_or(0)
+            }
+            tn_core::winmenu::WindowKind::Editor => {
+                self.editor.as_ref().map(|editor| editor.effective_hscroll()).unwrap_or(0)
             }
         }
     }
@@ -509,6 +616,17 @@ impl Shell {
 
     /// Блок `search` контракта `state`.
     fn search_state_json(&self) -> Value {
+        // Сохранённые запросы (`FM-65`): сколько и как зовут — чтобы агент не угадывал имена
+        // по файлу, а видел то же, что человек в списке.
+        let saved = json!({
+            "count": self.saved_queries.len(),
+            "names": self.saved_queries.iter().map(|query| query.name.clone()).collect::<Vec<_>>(),
+            "path": self.queries_path.display().to_string(),
+            "note": self.queries_note,
+        });
+        // Строка о том, что случилось: ошибка файла запросов главнее события списка — её человек
+        // ещё не видел.
+        let note = self.queries_note.clone().or_else(|| self.search.note.clone());
         match &self.search.report {
             Some(report) => json!({
                 "running": self.search.job.is_some(),
@@ -521,6 +639,8 @@ impl Shell {
                 "truncated": report.truncated,
                 "cancelled": report.cancelled,
                 "failed": report.failed.len(),
+                "saved": saved,
+                "note": note,
             }),
             None => json!({
                 "running": self.search.job.is_some(),
@@ -533,6 +653,8 @@ impl Shell {
                 "truncated": false,
                 "cancelled": false,
                 "failed": 0,
+                "saved": saved,
+                "note": note,
             }),
         }
     }
@@ -545,7 +667,9 @@ fn pane_json(
     active: bool,
     branch: bool,
     branch_failed: &[(PathBuf, String)],
+    scan_failed: Option<&str>,
     free: Option<u64>,
+    virtual_panel: Option<&SearchPanel>,
 ) -> Value {
     json!({
         "path": pane.location().display().to_string(),
@@ -560,6 +684,9 @@ fn pane_json(
         // Каталоги, которые не прочитались при обходе ветки. `0` — ветка
         // прочитана целиком; список — в подсказке, здесь только счёт.
         "branch_failed": branch_failed.len(),
+        // Почему список этой панели неполон (`FM-55`, №10): чтение упало после первой партии.
+        // `null` — каталог прочитан до конца. Строка — та же, что в подсказке.
+        "scan_partial": scan_failed,
         "view": pane.view().id(),
         "marked_only": pane.marked_only(),
         "summary": pane.summary(),
@@ -572,6 +699,28 @@ fn pane_json(
             "active": tabs.active_index(),
             "locked": tabs.active_lock() == 1,
             "partial": tabs.active_lock() == 2,
+        },
+        // Панель показывает список поиска (`FM-69`): `null` — обычный каталог. В блоке лежат
+        // пути строк, а не только подписи: по подписи `sub/a.txt` агент не нашёл бы файл.
+        "virtual": match virtual_panel {
+            Some(panel) => json!({
+                "kind": "search",
+                "root": panel.query.root.display().to_string(),
+                "mask": panel.query.mask,
+                "content": panel.query.content,
+                "subdirs": panel.query.subdirs,
+                "hits": panel.report.hits.len(),
+                "truncated": panel.report.truncated,
+                "cancelled": panel.report.cancelled,
+                "failed": panel.report.failed.len(),
+                // Список сейчас пересчитывается: строки ещё старые, но это не «обновилось».
+                "updating": panel.job.is_some(),
+                "rows": pane.rows().iter().map(|entry| json!({
+                    "path": entry.path().display().to_string(),
+                    "display": entry.display(),
+                })).collect::<Vec<_>>(),
+            }),
+            None => Value::Null,
         },
         "history": {"length": pane.history().len(), "index": pane.history_index()},
         "marks": {"count": pane.marked_count(), "bytes": pane.marked_bytes()},

@@ -3,6 +3,34 @@
 //! по кругу и прокрутка с ограничением у них дословно одни. Выбор следующего совпадения сюда не
 //! вошёл: просмотр листает список, правка ищет ближайшее к каретке.
 
+/// Сложить строку по ширине окна: куски по `cols` знаков.
+///
+/// Перенос — состояние **строк**, а не окна (`FM-45`): и `view`, и `frame`, и окно показывают один
+/// и тот же материал, посчитанный здесь. Пустая строка — один пустой кусок: иначе строка исчезла бы
+/// из окна, и высота поехала бы. `cols` меньше единицы считается единицей — иначе деление на ноль
+/// и бесконечный цикл.
+pub fn fold(line: &str, cols: usize) -> Vec<String> {
+    let cols = cols.max(1);
+    if line.is_empty() {
+        return vec![String::new()];
+    }
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = Vec::with_capacity(chars.len().div_ceil(cols));
+    for chunk in chars.chunks(cols) {
+        out.push(chunk.iter().collect());
+    }
+    out
+}
+
+/// Сдвинуть строку по горизонтали: срезать первые `skip` знаков. Шире строки — пусто: окно
+/// за краем текста ничего не выдумывает.
+pub fn shift(line: &str, skip: usize) -> String {
+    if skip == 0 {
+        return line.to_string();
+    }
+    line.chars().skip(skip).collect()
+}
+
 /// Все вхождения `query` по строкам: `(строка, колонка)` с нуля.
 /// Регистр не важен — так ищут оба окна (`KEYS.md`: поиск один на `F3` и `Ctrl+F`). Пустой запрос
 /// не находит ничего: «найти пустое» — не поиск, а сброс, и совпадение в каждой строке было бы ложью.
@@ -486,5 +514,33 @@ mod header_tests {
         assert!(sheet
             .footer(TextKind::Viewer, "строк: 3 · слов: 9")
             .ends_with("Esc — назад"));
+    }
+}
+
+#[cfg(test)]
+mod fold_tests {
+    use super::{fold, shift};
+
+    /// `FM-45`: строка ломается по ширине окна, и ни один знак не теряется.
+    #[test]
+    fn a_long_line_is_folded_by_the_width_of_the_window() {
+        assert_eq!(fold("abcdefg", 3), vec!["abc", "def", "g"]);
+        assert_eq!(fold("abc", 3), vec!["abc"]);
+        assert_eq!(fold("", 3), vec![""], "пустая строка остаётся строкой");
+        assert_eq!(
+            fold("файл", 2),
+            vec!["фа", "йл"],
+            "знаки, а не байты: кириллица режется по буквам"
+        );
+        assert_eq!(fold("abc", 0), vec!["a", "b", "c"], "нулевая ширина — единица");
+    }
+
+    /// Сдвиг срезает начало и не выдумывает текст за краем.
+    #[test]
+    fn a_shift_cuts_the_start_and_nothing_more() {
+        assert_eq!(shift("abcdef", 2), "cdef");
+        assert_eq!(shift("abcdef", 0), "abcdef");
+        assert_eq!(shift("ab", 5), "", "за краем — пусто");
+        assert_eq!(shift("файл", 2), "йл");
     }
 }

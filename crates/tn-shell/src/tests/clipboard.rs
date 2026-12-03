@@ -131,3 +131,50 @@ fn columns_save_ansi_writes_crlf_and_ascii_only() {
     assert!(text.ends_with("\r\n"), "перевод строки `\\r\\n`: {text}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn finishing_a_paste_does_not_clear_a_clipboard_that_changed_meanwhile() {
+    // Приёмка `FM-89`, пункт 4: правило «буфер чистится, только если он всё ещё про эту вставку»
+    // проверялось юнит-тестом чистой функции `clipboard_after_paste`. Через очередь проверки не
+    // было: вызов на месте мог исчезнуть, а тест остался бы зелёным (найдено при закрытии).
+    let left = work_dir("paste-clipboard-left");
+    let right = work_dir("paste-clipboard-right");
+    std::fs::write(left.join("a.txt"), b"a").expect("файл");
+    std::fs::write(left.join("b.txt"), b"b").expect("второй файл");
+    let mut shell = Shell::with_scans(&left, &right, ScanPool::default()).expect("оболочка");
+    shell.settle_scans();
+
+    // Вырезали a.txt и поставили вставку в правую панель — задача ждёт в очереди.
+    shell
+        .pane_mut(Side::Left)
+        .set_cursor_to_path(&left.join("a.txt"));
+    assert_eq!(shell.clipboard_set(true), Outcome::Done);
+    shell.pause_jobs();
+    assert_eq!(shell.dispatch(Command::SwitchPane), Outcome::Done);
+    assert!(
+        matches!(shell.dispatch(Command::Paste), Outcome::Queued(_)),
+        "вставка встала в очередь"
+    );
+
+    // Пока она ждёт, человек вырезал другое: буфер теперь про b.txt.
+    assert_eq!(shell.dispatch(Command::SwitchPane), Outcome::Done);
+    shell
+        .pane_mut(Side::Left)
+        .set_cursor_to_path(&left.join("b.txt"));
+    assert_eq!(shell.clipboard_set(true), Outcome::Done);
+
+    assert!(matches!(shell.resume_jobs(), Outcome::Done));
+    assert_eq!(
+        shell.wait_jobs(std::time::Duration::from_secs(30)),
+        Outcome::Done,
+        "вставка a.txt закончилась"
+    );
+    assert!(right.join("a.txt").exists(), "перенос состоялся");
+
+    let kept = shell.clipboard().expect("новый буфер обязан уцелеть");
+    assert_eq!(kept.paths, vec![left.join("b.txt")], "в буфере — b.txt");
+    assert!(kept.cut, "вырезание не превратилось в копию");
+
+    let _ = std::fs::remove_dir_all(&left);
+    let _ = std::fs::remove_dir_all(&right);
+}

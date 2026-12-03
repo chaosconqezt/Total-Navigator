@@ -410,6 +410,48 @@ fn split_and_join_run_from_the_dialog_and_restore_the_bytes() {
 }
 
 #[test]
+fn a_split_in_the_queue_answers_with_the_same_report_as_a_copy() {
+    // `FM-84`: разбиение и склейка отвечают `OpReport`, как копия и удаление, — итог в `last_op`
+    // называет готовые части, а не только их число.
+    let dir = work_dir("split-report");
+    std::fs::write(dir.join("payload.bin"), vec![9u8; 700]).expect("файл");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    cursor_to(&mut shell, "payload.bin");
+    assert!(matches!(shell.dispatch(Command::SplitFile), Outcome::Question(_)));
+    shell.dialog_select_all();
+    shell.dialog_type("300");
+    assert!(matches!(shell.dialog_accept(), Outcome::Queued(_)));
+    shell.wait_jobs(std::time::Duration::from_secs(30));
+    shell.settle_scans();
+
+    let last = shell.last_op.as_ref().expect("итог операции записан");
+    assert_eq!(last.kind, "split");
+    assert_eq!(last.report.created.len(), 3, "три части названы по имени");
+    assert_eq!(last.report.state(), tn_fs::OpState::Done);
+    for part in &last.report.created {
+        assert!(part.exists(), "часть на диске: {}", part.display());
+    }
+    assert!(last.report.parts_left.is_empty(), "остатка нет");
+
+    // Склейка с дырой в нумерации: второй части нет, третья есть — отказ, и он говорит, что не
+    // сделано ничего (`.002` убирается: после разбиения он на месте).
+    // Исходник разбиения остаётся на месте — убираем, иначе склейке некуда писать.
+    std::fs::remove_file(dir.join("payload.bin")).expect("убрать исходник");
+    std::fs::remove_file(dir.join("payload.bin.002")).expect("убрать середину");
+    shell.settle_scans();
+    cursor_to(&mut shell, "payload.bin.001");
+    assert!(matches!(shell.dispatch(Command::JoinFiles), Outcome::Queued(_)));
+    shell.wait_jobs(std::time::Duration::from_secs(30));
+    let last = shell.last_op.as_ref().expect("итог склейки записан");
+    let text = last.report.summary().expect("отказ назван");
+    assert!(text.starts_with("missing-part"), "{text}");
+    assert_eq!(last.report.state(), tn_fs::OpState::Failed, "не сделано ничего");
+    assert!(!dir.join("payload.bin").exists(), "половины файла не появилось");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn alt_mnemonics_open_the_named_section_not_the_numbered_one() {
     // Мнемоника — про имя раздела: разделы переставлялись (round 53–56), и
     // клавиша не должна открывать «то, что теперь на этом месте».
@@ -713,3 +755,27 @@ fn shift_f6_switches_the_rename_selection_without_reopening_the_dialog() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_refused_delete_question_leaves_no_confirmation_behind() {
+    // Аудит к `FM-85`: `Esc` снимок выбрасывал, а «Нет» — нет. Открытый после этого вопрос об
+    // удалении без нового снимка мог сработать по старому выбору.
+    let dir = work_dir("delete-refused");
+    for name in ["one.txt", "two.txt"] {
+        std::fs::write(dir.join(name), b"x").expect("файл");
+    }
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    shell
+        .pane_mut(Side::Left)
+        .set_cursor_to_path(&dir.join("one.txt"));
+    assert!(matches!(shell.dispatch(Command::Delete), Outcome::Question(_)));
+    assert!(shell.pending_delete.is_some(), "подтверждение ждёт ответа");
+    assert!(matches!(shell.dialog_choose(Choice::No), Outcome::Done));
+    assert!(
+        shell.pending_delete.is_none(),
+        "отказ означает, что подтверждения больше нет"
+    );
+    assert!(dir.join("one.txt").exists(), "файл на месте");
+}
+

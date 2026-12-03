@@ -416,3 +416,352 @@ fn a_directory_we_cannot_look_into_is_an_error_not_a_free_name() {
         "закрытый каталог — отказ, а не «имя свободно»: {result:?}"
     );
 }
+
+/// `FM-56`, дыра 4: ошибка на середине **переноса** — в отчёте и уехавшее, и ошибка.
+/// Для копии и удаления это держалось тестом; для переноса — нет, а именно здесь ошибка означает,
+/// что часть файлов уже **не на старом месте**, и отчёт обязан называть и то, и другое.
+#[test]
+fn a_move_that_fails_in_the_middle_names_what_left_the_source_and_why_it_stopped() {
+    let temp = TempDir::new("move-middle");
+    let source_dir = temp.join("src");
+    let dest_dir = temp.join("dst");
+    fs::create_dir_all(&source_dir).unwrap();
+    fs::create_dir_all(&dest_dir).unwrap();
+    let first = temp.file("src/a.txt", "first");
+    // Второй элемент не переносится: по его имени в назначении лежит **каталог** — файл поверх
+    // каталога не кладётся, и это отказ, а не замена (`FS-SAFETY.md` §4).
+    let second = temp.file("src/b.txt", "second");
+    fs::create_dir_all(dest_dir.join("b.txt")).unwrap();
+    fs::write(dest_dir.join("b.txt/keep.txt"), "чужое").unwrap();
+
+    let paths = vec![first.clone(), second.clone()];
+    let report = ops::move_entries(&paths, &dest_dir, ConflictPolicy::Overwrite, &cancel_fresh())
+        .expect("отчёт, а не отказ");
+    assert!(
+        report.error.is_some(),
+        "ошибка названа: {report:?}"
+    );
+    assert_eq!(report.moved.len(), 1, "уехал ровно один: {report:?}");
+    assert_eq!(report.moved[0].0, first, "назван тот, что уехал");
+    assert!(!first.exists(), "первый ушёл с исходного места");
+    assert!(dest_dir.join("a.txt").exists(), "первый лежит в назначении");
+    assert_eq!(
+        report.state(),
+        ops::OpState::Partial,
+        "часть сделана — «готово» здесь было бы ложью"
+    );
+    assert!(second.exists(), "второй остался на месте");
+    assert_eq!(
+        fs::read_to_string(dest_dir.join("b.txt/keep.txt")).unwrap(),
+        "чужое",
+        "чужой каталог под тем же именем цел"
+    );
+}
+
+/// `FM-56`, дыра 6: отказ записи **в назначение** (каталог без права записи).
+/// Прежде проверялось только чтение источника (`0o000` на источник) — то есть отказ приходил
+/// раньше, чем начиналась запись, и «что видно после отказа записи» не проверял никто.
+#[cfg(unix)]
+#[test]
+fn a_copy_into_a_destination_without_write_permission_leaves_the_source_untouched() {
+    use std::os::unix::fs::PermissionsExt;
+    if running_as_root() {
+        // root проходит сквозь права — сценарий не воспроизводится, и это надо сказать вслух.
+        eprintln!("пропуск: под root права 0o000 не останавливают запись");
+        return;
+    }
+    let temp = TempDir::new("dest-readonly");
+    let source_dir = temp.join("src");
+    let dest_dir = temp.join("locked");
+    fs::create_dir_all(&source_dir).unwrap();
+    fs::create_dir_all(&dest_dir).unwrap();
+    let source = temp.file("src/note.txt", "важное");
+    fs::set_permissions(&dest_dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+    let outcome = ops::copy(std::slice::from_ref(&source), &dest_dir, ConflictPolicy::Ask, &cancel_fresh());
+    // Права возвращаем до всех проверок: временный каталог должен убираться.
+    fs::set_permissions(&dest_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Отказ приходит как `Err`: запись не началась вовсе, и отчёта о сделанном нет. Это второй вид
+    // «ничего не сделано» рядом с `OpReport { error, .. }` — тот, что бывает после первого шага.
+    let error = outcome.expect_err("отказ записи в назначение — ошибка, а не «готово»");
+    let named = error.path().map(Path::to_path_buf).unwrap_or_default();
+    assert!(
+        named.starts_with(&dest_dir),
+        "ошибка называет место отказа, а не что попало: {error:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&source).unwrap(),
+        "важное",
+        "источник цел байт в байт"
+    );
+    let names: Vec<String> = fs::read_dir(&dest_dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(names.is_empty(), "в назначении ничего не появилось: {names:?}");
+}
+
+/// «Я root?». Отдельной зависимости нет: читаем ответ `id -u` — под root права `0o000` не мешают
+/// записи, и сценарий просто не воспроизводится.
+#[cfg(unix)]
+fn running_as_root() -> bool {
+    std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim() == "0")
+        .unwrap_or(false)
+}
+
+/// `FM-56`, дыра 5: настоящее `ENOSPC`. Модель `LowSpace` проверена (`tn-shell`), а честный путь —
+/// маленький `tmpfs` — в этой песочнице не монтируется: нет прав суперпользователя. Тест остаётся
+/// `#[ignore]` с причиной, чтобы его мог запустить человек на своей машине, а не «зелёным».
+#[test]
+#[ignore = "нужен tmpfs: `mount -t tmpfs -o size=1M` требует root, а песочница не root (дыра 5 к FM-56)"]
+fn filling_a_tiny_volume_reports_no_space_instead_of_half_a_file() {
+    let target = std::env::var("TN_TINY_VOLUME")
+        .expect("TN_TINY_VOLUME=/точка/маленького/tmpfs — куда писать до заполнения");
+    let temp = TempDir::new("enospc");
+    let source = temp.file("big.bin", &"x".repeat(4 * 1024 * 1024));
+    let report = ops::copy(std::slice::from_ref(&source), Path::new(&target), ConflictPolicy::Ask, &cancel_fresh())
+        .expect("отчёт, а не паника");
+    assert!(report.error.is_some(), "нехватка места названа: {report:?}");
+    assert_eq!(report.files, 0, "половина файла не выдаётся за файл");
+}
+
+// ---- Проверка копии после записи (`FM-60`) ------------------------------------------------
+
+/// `Control`, который на N-м блоке портит уже записанную часть: обрезает её или меняет в ней
+/// байт. Так изображается порча без mock-файловой системы — и без единого приватного хука.
+struct Damaging {
+    dir: PathBuf,
+    at_block: usize,
+    tick: std::sync::atomic::AtomicUsize,
+    /// `true` — обрезать часть, `false` — испортить байт, не меняя размер.
+    truncate: bool,
+}
+
+impl Damaging {
+    fn new(dir: PathBuf, at_block: usize, truncate: bool) -> Self {
+        Self {
+            dir,
+            at_block,
+            tick: std::sync::atomic::AtomicUsize::new(0),
+            truncate,
+        }
+    }
+
+    fn damage(&self) {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with(".tn-part-") {
+                continue;
+            }
+            let path = entry.path();
+            if self.truncate {
+                if let Ok(file) = fs::OpenOptions::new().write(true).open(&path) {
+                    let len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+                    let _ = file.set_len(len / 2);
+                }
+            } else {
+                let Ok(mut bytes) = fs::read(&path) else {
+                    continue;
+                };
+                if let Some(byte) = bytes.last_mut() {
+                    *byte = byte.wrapping_add(1);
+                }
+                let _ = fs::write(&path, bytes);
+            }
+            return;
+        }
+    }
+}
+
+impl tn_fs::ops::Control for Damaging {
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+
+    fn add_bytes(&self, _bytes: u64) {
+        let tick = self
+            .tick
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        // Портим на каждом блоке начиная с N-го: тогда порча видна и после последней записи,
+        // а не затирается следующей (обрезанный файл дописывается с прежнего смещения).
+        if tick >= self.at_block {
+            self.damage();
+        }
+    }
+}
+
+/// Файл в несколько блоков: порча должна попасть в середину записи, а не в её начало.
+fn multi_block_file(temp: &TempDir, name: &str) -> PathBuf {
+    let path = temp.join(name);
+    let mut body = Vec::with_capacity(1024 * 1024);
+    for index in 0..(1024 * 1024 / 4) {
+        body.extend_from_slice(&(index as u32).to_le_bytes());
+    }
+    fs::write(&path, &body).expect("файл в мегабайт");
+    path
+}
+
+#[test]
+fn a_damaged_part_is_never_published_and_the_leftover_is_named() {
+    // Приёмка `FM-60`: «скопировано» без сверки — догадка. Часть записи испорчена (обрезана),
+    // значит имени назначения не занимать, а остаток назвать: иначе испорченная копия выглядит
+    // готовой, а `.tn-part-*` никто не найдёт (`FS-SAFETY.md` §1.5).
+    let temp = TempDir::new("verify-damage");
+    let source_dir = temp.join("src");
+    let dest_dir = temp.join("dst");
+    fs::create_dir_all(&source_dir).unwrap();
+    fs::create_dir_all(&dest_dir).unwrap();
+    let source = multi_block_file(&temp, "big.bin");
+    let control = Damaging::new(dest_dir.clone(), 2, true);
+
+    // Отчёт приходит вместе с ошибкой, а не вместо неё: на диске остался `.tn-part-*`, и молчать
+    // об этом нельзя (договор `OpReport`, `FS-SAFETY.md` §1.5).
+    let report = ops::copy_with(
+        std::slice::from_ref(&source),
+        &dest_dir,
+        ConflictPolicy::Ask,
+        &control,
+        ops::VerifyMode::Size,
+    )
+    .expect("отчёт, а не голый отказ");
+    let error = report.error.clone().expect("отказ назван в отчёте");
+    assert_eq!(error.code(), "verify-failed", "{error}");
+    assert_eq!(report.files, 0, "ни один файл не считается скопированным");
+    assert_eq!(report.verify_failed.len(), 1, "{:?}", report.verify_failed);
+    assert_eq!(report.parts_left.len(), 1, "остаток назван");
+    assert_eq!(report.state(), ops::OpState::Partial, "не «готово» и не «ничего»");
+    assert!(!dest_dir.join("big.bin").exists(), "имя назначения не занято");
+    let leftovers: Vec<String> = fs::read_dir(&dest_dir)
+        .expect("каталог")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(leftovers.len(), 1, "остался ровно один остаток: {leftovers:?}");
+    assert!(leftovers[0].starts_with(".tn-part-"), "{leftovers:?}");
+}
+
+#[test]
+fn a_damaged_byte_of_the_same_size_is_caught_by_the_checksum() {
+    // Та же порча, но размер не меняется: без свёртки её не видно вовсе — «размер тот же, значит
+    // скопировалось». CRC-32 ловит, и в отчёте названо, что именно не сошлось.
+    let temp = TempDir::new("verify-bytes");
+    let source_dir = temp.join("src");
+    let dest_dir = temp.join("dst");
+    fs::create_dir_all(&source_dir).unwrap();
+    fs::create_dir_all(&dest_dir).unwrap();
+    let source = multi_block_file(&temp, "big.bin");
+    let control = Damaging::new(dest_dir.clone(), 2, false);
+
+    let report = ops::copy_with(
+        std::slice::from_ref(&source),
+        &dest_dir,
+        ConflictPolicy::Ask,
+        &control,
+        ops::VerifyMode::SizeCrc32,
+    )
+    .expect("отчёт, а не голый отказ");
+    let error = report.error.clone().expect("отказ назван в отчёте");
+    assert_eq!(error.code(), "verify-failed", "{error}");
+    assert!(
+        matches!(
+            report.verify_failed.first().map(|one| &one.what),
+            Some(ops::VerifyWhat::Crc32 { .. })
+        ),
+        "названо, что не сошлось: {:?}",
+        report.verify_failed
+    );
+    assert_eq!(report.files, 0);
+    assert!(!dest_dir.join("big.bin").exists(), "имя назначения не занято");
+}
+
+#[test]
+fn a_size_only_check_lets_a_same_size_damage_through() {
+    // Граница обещания, названная в карточке: `Size` сверяет только размер. Тот же испорченный
+    // байт при `Size` проходит — это не баг, а цена дешёвой проверки, и она здесь зафиксирована,
+    // чтобы никто не считал `Size` доказательством «байты те».
+    let temp = TempDir::new("verify-size-only");
+    let source_dir = temp.join("src");
+    let dest_dir = temp.join("dst");
+    fs::create_dir_all(&source_dir).unwrap();
+    fs::create_dir_all(&dest_dir).unwrap();
+    let source = multi_block_file(&temp, "big.bin");
+    let control = Damaging::new(dest_dir.clone(), 2, false);
+
+    let report = ops::copy_with(
+        std::slice::from_ref(&source),
+        &dest_dir,
+        ConflictPolicy::Ask,
+        &control,
+        ops::VerifyMode::Size,
+    )
+    .expect("размер совпал: с точки зрения `Size` копия годная");
+    assert_eq!(report.files, 1);
+    assert!(report.verify_failed.is_empty());
+    assert_eq!(
+        fs::read(dest_dir.join("big.bin")).expect("копия").len(),
+        fs::read(&source).expect("источник").len(),
+        "размер тот же — именно поэтому `Size` тут молчит"
+    );
+}
+
+#[test]
+fn off_changes_nothing_and_promises_nothing() {
+    // Приёмка `FM-60`, пункт 1: `Off` не меняет ни одного числа в отчёте и ни одного байта на диске.
+    let temp = TempDir::new("verify-off");
+    let source_dir = temp.join("src");
+    let dest_dir = temp.join("dst");
+    fs::create_dir_all(&source_dir).unwrap();
+    fs::create_dir_all(&dest_dir).unwrap();
+    let source = multi_block_file(&temp, "big.bin");
+
+    let report = ops::copy_with(
+        std::slice::from_ref(&source),
+        &dest_dir,
+        ConflictPolicy::Ask,
+        &crate::cancel_fresh(),
+        ops::VerifyMode::Off,
+    )
+    .expect("копия");
+    assert_eq!(report.files, 1);
+    assert!(report.verify_failed.is_empty(), "проверок не было — и отчёта о них тоже");
+    assert!(report.notes.is_empty(), "оговорок нет: снимок источника не снимался");
+    assert!(dest_dir.join("big.bin").exists());
+}
+
+#[test]
+fn verify_mode_names_are_one_grammar_for_every_door() {
+    // Подписи разбираются одинаково из меню, протокола и тестов: `crc32` и `size-crc32` — одно.
+    assert_eq!(ops::VerifyMode::parse("off"), Some(ops::VerifyMode::Off));
+    assert_eq!(ops::VerifyMode::parse(""), Some(ops::VerifyMode::Off));
+    assert_eq!(ops::VerifyMode::parse("size"), Some(ops::VerifyMode::Size));
+    assert_eq!(
+        ops::VerifyMode::parse("crc32"),
+        Some(ops::VerifyMode::SizeCrc32)
+    );
+    assert_eq!(
+        ops::VerifyMode::parse("size-crc32"),
+        Some(ops::VerifyMode::SizeCrc32)
+    );
+    assert_eq!(
+        ops::VerifyMode::parse("SHA-256"),
+        Some(ops::VerifyMode::SizeSha256)
+    );
+    assert_eq!(ops::VerifyMode::parse("md5"), None, "неизвестное — отказ");
+    for mode in [
+        ops::VerifyMode::Off,
+        ops::VerifyMode::Size,
+        ops::VerifyMode::SizeCrc32,
+        ops::VerifyMode::SizeSha256,
+    ] {
+        assert_eq!(ops::VerifyMode::parse(mode.id()), Some(mode));
+    }
+}

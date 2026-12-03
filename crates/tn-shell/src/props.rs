@@ -5,29 +5,33 @@
 use super::*;
 
 /// Что ответить на операцию: конфликт и ошибка должны быть слышны, а не тонуть в `ok`.
+///
+/// Текст собирает движок (`OpReport::summary`), состояние считает он же (`OpReport::state`): здесь
+/// только перевод в `Outcome`. Второй сборки строки в оболочке больше нет — иначе правила расходились
+/// бы молча (`FM-84`, №4).
 pub(crate) fn report_outcome(kind: &str, report: &OpReport, planned: usize) -> Outcome {
     let _ = (kind, planned);
-    if let Some(error) = &report.error {
-        return Outcome::Error(format!(
-            "{}; partial operation, сделанное перечислено в отчёте",
-            error.wire()
-        ));
+    if report.state() == tn_fs::OpState::Done {
+        return Outcome::Done;
     }
-    if let Some(pending) = &report.pending {
-        return Outcome::Error(format!("needs-decision: {}", pending.destination.display()));
+    // Итог, который нельзя назвать словами движка (например, `partial` без остатка и без ошибки),
+    // всё равно называется: молчание читалось бы как «всё хорошо».
+    Outcome::Error(
+        report
+            .summary()
+            .unwrap_or_else(|| state_word(report.state()).to_string()),
+    )
+}
+
+/// Слово состояния для протокола и строки статуса: одно и то же во всех дверях.
+/// Итог операции словом — одно место на `state`, отчёт и протокол (`FM-84`).
+pub fn state_word(state: tn_fs::OpState) -> &'static str {
+    match state {
+        tn_fs::OpState::Done => "done",
+        tn_fs::OpState::Canceled => "canceled",
+        tn_fs::OpState::Failed => "failed",
+        tn_fs::OpState::Partial => "partial",
     }
-    // Отмена и остаток называются вместе: человек должен увидеть и то, что работа
-    // прервана, и то, что в каталоге теперь лежит недописанный `.tn-part-*`.
-    if report.canceled {
-        return match report.parts_left.first() {
-            Some(part) => Outcome::Error(format!("canceled; parts-left: {}", part.display())),
-            None => Outcome::Error("canceled".to_string()),
-        };
-    }
-    if let Some(part) = report.parts_left.first() {
-        return Outcome::Error(format!("parts-left: {}", part.display()));
-    }
-    Outcome::Done
 }
 
 /// Правило из полей формы: порядок полей задан `dialog::RENAME_FIELD_LABELS`.

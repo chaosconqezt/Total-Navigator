@@ -478,22 +478,27 @@ impl Shell {
                 _ => return Outcome::Error("empty-pane".to_string()),
             }
         }
+        // Имя отдаётся правилу как есть, байтами (`RenameSource::new`): на Unix имя бывает вне
+        // UTF-8, и строка показа, из которой пересобрано имя, заменила бы байт на `EF BF BD`
+        // (`FM-75`). Правило, которое без текста не выразить, даёт строку `Invalid` в превью и не
+        // выполняется вовсе — отказ виден до `Enter`, а не после.
         let sources: Vec<tn_fs::massrename::RenameSource> = entries
             .iter()
-            .map(|entry| tn_fs::massrename::RenameSource {
-                path: entry.path().to_path_buf(),
-                name: entry.display().to_string(),
-                directory: entry.kind() == EntryKind::Dir,
+            .map(|entry| {
+                tn_fs::massrename::RenameSource::new(
+                    entry.path().to_path_buf(),
+                    entry.name().to_os_string(),
+                    entry.kind() == EntryKind::Dir,
+                )
             })
             .collect();
         // Какие имена уже есть в каталоге — вопрос не к проекции, а к модели: скрытое и
         // отфильтрованное `rows` не показывает, а `plan` обещает видеть весь каталог. Иначе
         // `notes.txt → .hidden` выглядело бы свободным и легло бы поверх чужого имени.
-        let existing: std::collections::HashSet<String> = pane
-            .all_names()
-            .into_iter()
-            .map(|name| name.to_lowercase())
-            .collect();
+        // Имена соседей — как есть: приводятся к нужному регистру внутри `plan`, по правилам тома
+        // назначения (`FM-55`, №9). Прежде панель сама опускала их в нижний регистр, и на Linux
+        // `README.txt` с соседом `Readme.txt` считался занятым именем.
+        let existing: std::collections::HashSet<String> = pane.all_names().into_iter().collect();
         let count = sources.len();
         self.mass_rename = Some(MassRenameInput { sources, existing });
         let outcome = self.dialog_open(Dialog::mass_rename(count));
@@ -535,13 +540,11 @@ impl Shell {
         let mut report = OpReport::default();
         let mut failure = None;
         for (from, to) in plan.pairs() {
-            let Some(name) = to
-                .file_name()
-                .map(|name| name.to_string_lossy().to_string())
-            else {
+            let Some(name) = to.file_name().map(|name| name.to_os_string()) else {
                 continue;
             };
-            match ops::rename_in_place(&from, &name) {
+            // Имя на диск идёт байтами: у не-UTF-8 имени строка потеряла бы исходные байты.
+            match ops::rename_in_place_os(&from, &name) {
                 Ok(path) => {
                     report.files += 1;
                     report.moved.push((from, path));

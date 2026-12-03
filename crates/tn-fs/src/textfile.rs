@@ -229,6 +229,15 @@ pub fn read_text_file_forced(
     read_text_impl(path, limit, chosen, true)
 }
 
+/// Прочитано не всё? Решается по **трём** числам: сколько было на диске до чтения, сколько
+/// прочитано и сколько стало после. Одного «до» мало: файл, выросший между `metadata` и чтением,
+/// выглядел бы полным (аудит к `FM-73`). Числа разложены отдельной функцией, чтобы правило можно
+/// было проверить без гонки с файлом.
+fn read_is_truncated(read: usize, before: u64, after: u64, limit: u64) -> bool {
+    let read = read as u64;
+    read > limit || before > limit || after > read
+}
+
 fn read_text_impl(
     path: impl AsRef<Path>,
     limit: u64,
@@ -242,11 +251,20 @@ fn read_text_impl(
 
     let file = std::fs::File::open(&path).map_err(|error| FsError::from_io(&error, &path))?;
     let mut bytes = Vec::new();
-    file.take(limit)
+    // Читаем на байт больше предела: иначе «усечено» решается только по метаданным, снятым
+    // **до** чтения. Файл, выросший в этом промежутке, давал полный по виду буфер, в котором
+    // лежало начало, — и «Сохранить как…» делал неполную копию, ничего не сказав (аудит к `FM-73`).
+    // `&File` тоже читается: файл нужен после чтения, чтобы спросить его размер.
+    (&file)
+        .take(limit.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|error| FsError::from_io(&error, &path))?;
-
-    let truncated = metadata.len() > limit;
+    let after = file.metadata().map(|meta| meta.len()).unwrap_or(metadata.len());
+    let limited = limit as usize;
+    let truncated = read_is_truncated(bytes.len(), metadata.len(), after, limit);
+    if bytes.len() > limited {
+        bytes.truncate(limited);
+    }
     let encoding = match chosen {
         Some(TextEncoding::Utf8) if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) => TextEncoding::Utf8Bom,
         Some(encoding) => encoding,
@@ -329,6 +347,33 @@ pub fn write_text_file_checked(
     publish_text(path, bytes, eols, expected)
 }
 
+/// Запись **нового** файла: занятое имя — отказ, и решает это публикация, а не `exists()` до неё.
+///
+/// Прежде «Сохранить как…» проверяло имя и звало обычную запись с `expected = None`. Файл, появившийся
+/// между проверкой и записью, считался «существующим назначением» и заменялся без вопроса — то есть
+/// «сохранить копию» тихо стирало чужое (аудит к `FM-73`).
+pub fn write_text_file_new(
+    path: impl AsRef<Path>,
+    text: &str,
+    encoding: TextEncoding,
+    line_ending: LineEnding,
+) -> Result<WrittenText, FsError> {
+    let bytes = encode_text(text, encoding, line_ending).ok_or_else(|| FsError::Io {
+        path: None,
+        message: format!("cannot encode text as {}", encoding.label()),
+    })?;
+    let eols = line_endings(&line_ending.apply(text));
+    let path = path.as_ref().to_path_buf();
+    write_bytes_new(&path, &bytes)?;
+    let stamp = file_stamp(&path)?;
+    Ok(WrittenText {
+        stamp,
+        bytes,
+        eols,
+        mixed: false,
+    })
+}
+
 /// Запись «как было»: у каждой строки остаётся её собственный конец — тот, что был в файле.
 /// `eols` — концы строк файла по номерам строк (то, что вернуло чтение), `fallback` — для
 /// строк, которых в файле не было (их дописали). Так смешанный файл остаётся смешанным,
@@ -347,6 +392,34 @@ pub fn write_text_file_keeping_eols(
         message: format!("cannot encode text as {}", encoding.label()),
     })?;
     publish_text(path, bytes, written_eols, expected)
+}
+
+/// «Сохранить как…» для файла со смешанными концами строк: копия получает **ту же карту** концов
+/// строк, что у исходника. Обычная `F2` для смешанного файла спрашивает («оставить как было» /
+/// «привести к LF»), а «Сохранить как…» молча приводила копию к одному стилю — то есть байты копии
+/// отличались от байтов файла, из которого её сделали (аудит к `FM-73`). Имя занимается так же, как
+/// в `write_text_file_new`: решает публикация, а не проверка.
+pub fn write_text_file_new_keeping_eols(
+    path: impl AsRef<Path>,
+    text: &str,
+    encoding: TextEncoding,
+    eols: &[LineEnding],
+    fallback: LineEnding,
+) -> Result<WrittenText, FsError> {
+    let (ended, written_eols) = end_lines(text, eols, fallback);
+    let bytes = encode_raw(&ended, encoding).ok_or_else(|| FsError::Io {
+        path: None,
+        message: format!("cannot encode text as {}", encoding.label()),
+    })?;
+    let path = path.as_ref().to_path_buf();
+    write_bytes_new(&path, &bytes)?;
+    let metadata = std::fs::metadata(&path).map_err(|error| FsError::from_io(&error, &path))?;
+    Ok(WrittenText {
+        stamp: stamp_of(&metadata),
+        mixed: written_eols.windows(2).any(|pair| pair[0] != pair[1]),
+        eols: written_eols,
+        bytes,
+    })
 }
 
 /// Подставляет каждому переводу строки его собственный конец: возвращает готовый текст и
@@ -434,6 +507,43 @@ pub fn file_stamp(path: impl AsRef<Path>) -> Result<FileStamp, FsError> {
 /// Декодирует байты выбранной кодировкой и нормализует EOL.
 pub fn decode_file_bytes(bytes: &[u8], encoding: TextEncoding) -> String {
     normalize_newlines(&decode_bytes(bytes, encoding))
+}
+
+/// То же, но без права терять байты: если выбранная кодировка не описывает содержимое, — отказ.
+///
+/// `from_utf8_lossy` превращает невалидный байт в `U+FFFD`, и обратная запись даёт **другие байты**:
+/// `caf E9` становится `caf EF BF BD`. При открытии такой файл уже отклоняется, но смена кодировки в
+/// открытом окне шла через мягкий разбор и портила текст при первом же `F2` (аудит к `FM-73`).
+pub fn decode_file_bytes_strict(bytes: &[u8], encoding: TextEncoding) -> Result<String, FsError> {
+    let clean = match encoding {
+        TextEncoding::Utf8 => std::str::from_utf8(bytes).is_ok(),
+        TextEncoding::Utf8Bom => {
+            std::str::from_utf8(bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)).is_ok()
+        }
+        TextEncoding::Utf16Le | TextEncoding::Utf16Be => utf16_has_no_lone_surrogates(bytes),
+        other => other
+            .codec()
+            .map(|codec| !codec.decode_without_bom_handling(bytes).1)
+            .unwrap_or(false),
+    };
+    if !clean {
+        return Err(FsError::Io {
+            path: None,
+            message: format!("байты не читаются как {}: текст остался бы испорченным", encoding.label()),
+        });
+    }
+    Ok(normalize_newlines(&decode_bytes(bytes, encoding)))
+}
+
+/// Нечётная длина или одиночный суррогат — байты не UTF-16.
+fn utf16_has_no_lone_surrogates(bytes: &[u8]) -> bool {
+    let (chunks, rest) = bytes.as_chunks::<2>();
+    if !rest.is_empty() {
+        return false;
+    }
+    let units: Vec<u16> = chunks.iter().map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]])).collect();
+    let big: Vec<u16> = chunks.iter().map(|chunk| u16::from_be_bytes([chunk[0], chunk[1]])).collect();
+    String::from_utf16(&units).is_ok() || String::from_utf16(&big).is_ok()
 }
 
 /// Определяет кодировку по BOM, валидному UTF-8 или статистике.
@@ -629,6 +739,28 @@ fn write_bytes_atomically_checked(
         return Err(error);
     }
     Ok(Published::Renamed)
+}
+
+/// Публикация **нового** файла: `.tn-part-*` → сброс → `rename` без замены. Имя, занятое кем-то за
+/// время записи, даёт `already-exists`, а не тихую подмену.
+fn write_bytes_new(path: &Path, contents: &[u8]) -> Result<(), FsError> {
+    let parent = path.parent().ok_or_else(|| FsError::Io {
+        path: Some(path.to_path_buf()),
+        message: "у файла нет каталога".to_string(),
+    })?;
+    std::fs::create_dir_all(parent).map_err(|error| FsError::from_io(&error, parent))?;
+    let (temporary, mut file) = create_temporary(parent, path)?;
+    let result = (|| -> Result<(), FsError> {
+        // Прав у нового файла взять неоткуда: `create_temporary` ставит 0600 — закрытый по умолчанию.
+        fill_temporary(&mut file, contents, None, path)?;
+        drop(file);
+        crate::ops::publish_without_overwrite(&temporary, path)
+    })();
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Файл удалили снаружи, человек сказал «Заменить на диске»: тот же путь — временно, затем `rename`.
@@ -1007,6 +1139,35 @@ mod tests {
         assert_eq!(std::fs::metadata(&first).expect("метаданные").nlink(), 2, "ссылка потеряна");
     }
 
+    /// `FM-78`: путь «на месте» — единственный, где атомарности нет, и это не догадка: при нём не
+    /// создаётся временное имя вовсе, то есть двухфазной публикации нет. Тест краснеет, если файл с
+    /// `nlink > 1` начнут писать через `rename`.
+    #[cfg(unix)]
+    #[test]
+    fn an_in_place_save_of_a_hard_linked_file_publishes_nothing_so_a_crash_could_leave_half() {
+        let first = temp_file("linked-half.txt", b"hello\n");
+        let dir = first.parent().expect("каталог").to_path_buf();
+        let second = dir.join("linked-half-b.txt");
+        std::fs::hard_link(&first, &second).expect("жёсткая ссылка");
+
+        let published =
+            write_bytes_atomically_checked(&first, b"brave new world\n", None).expect("записано");
+
+        assert_eq!(published, Published::InPlace, "файл с двумя именами пишется на месте");
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .expect("каталог")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".tn-part-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "временного имени не было вовсе — значит и публикации через `rename` тоже: {leftovers:?}"
+        );
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(std::fs::metadata(&second).expect("метаданные").nlink(), 2, "оба имени на месте");
+    }
+
     /// На месте — не значит «поверх чужой правки»: сверка содержимого работает и там.
     #[cfg(unix)]
     #[test]
@@ -1120,5 +1281,30 @@ mod tests {
 
         assert!(matches!(result, Err(FsError::NotFound { .. })), "{result:?}");
         assert!(std::fs::symlink_metadata(&link).expect("ссылка жива").file_type().is_symlink());
+    }
+}
+
+#[cfg(test)]
+mod truncation_tests {
+    use super::read_is_truncated;
+
+    /// Аудит к `FM-73`/`FM-90`: файл вырос между `metadata` и чтением. На диске было 64 байта
+    /// (предел не превышен), прочитали 65-й — файл стал 9 МиБ. По одному «до» такой буфер выглядел
+    /// полным, и «Сохранить как…» делал неполную копию молча.
+    #[test]
+    fn a_file_that_grew_while_we_read_it_is_called_truncated() {
+        assert!(read_is_truncated(65, 64, 9 * 1024 * 1024, 64));
+    }
+
+    #[test]
+    fn a_file_that_was_already_over_the_limit_is_truncated() {
+        assert!(read_is_truncated(65, 700, 700, 64));
+    }
+
+    /// Обычный маленький файл усечённым не называется: иначе `F4` открывал бы всё «только для чтения».
+    #[test]
+    fn a_file_that_fits_is_not_truncated() {
+        assert!(!read_is_truncated(50, 50, 50, 64));
+        assert!(!read_is_truncated(64, 64, 64, 64));
     }
 }

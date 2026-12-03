@@ -22,6 +22,10 @@ pub enum NameAction {
     CreateDir,
     CreateFile,
     Rename,
+    /// Имя сохранённого запроса (`FM-65`): «Сохранить запрос как…».
+    QuerySave,
+    /// Новое имя существующего запроса — запрос не файл, спрашивается только имя.
+    QueryRename,
 }
 
 /// Что делает диалог маски.
@@ -46,6 +50,11 @@ pub enum ConfirmAction {
     EditorMixedEol,
     /// На целевом томе свободно меньше байт, чем объём копируемых элементов: «Продолжить?».
     LowSpace,
+    /// Убрать временные файлы прерванной операции (`FM-62`): список показан заранее, удаление —
+    /// только по явному «да».
+    RecoveryClean,
+    /// Заменить сохранённый запрос с тем же именем (`FM-65`, вилка C): «тихо перезаписал» — нет.
+    QueryReplace,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -512,6 +521,8 @@ impl Dialog {
             NameAction::CreateDir => ("Новый каталог", "Имя каталога:"),
             NameAction::CreateFile => ("Новый файл", "Имя файла:"),
             NameAction::Rename => ("Переименовать", "Новое имя:"),
+            NameAction::QuerySave => ("Сохранить запрос", "Имя запроса:"),
+            NameAction::QueryRename => ("Переименовать запрос", "Новое имя запроса:"),
         };
         Self::build(
             DialogKind::Name(action),
@@ -589,7 +600,17 @@ impl Dialog {
             ConfirmAction::EditorSave => ("Сохранить изменения?", String::new()),
             ConfirmAction::EditorOverwrite => ("Файл изменён снаружи", String::new()),
             ConfirmAction::EditorReload => ("Перечитать с диска?", String::new()),
+            // Уборка после аварии: название говорит, что будет, список — что именно.
+            ConfirmAction::RecoveryClean => (
+                "Временные файлы",
+                Self::confirm_prompt("Убрать временные файлы", items),
+            ),
             ConfirmAction::LowSpace => ("Мало места на диске", String::new()),
+            // Дубль имени запроса: спрашиваем, а не затираем молча.
+            ConfirmAction::QueryReplace => (
+                "Заменить запрос?",
+                Self::confirm_prompt("Запрос с таким именем уже есть — заменить", items),
+            ),
             ConfirmAction::EditorMixedEol => ("Концы строк разные", String::new()),
         };
         Self::build(

@@ -2,6 +2,36 @@
 //! Чистые функции без ввода-вывода, поэтому их же используют диалоги создания и переименования до
 //! обращения к диску.
 
+/// Байты имени: ключ адресации записи. На Unix имя — это байты, и два разных не-UTF-8 имени
+/// должны оставаться разными ключами (`FM-75`). На Windows `std` не отдаёт WTF-16 наружу, и там
+/// ключом остаётся потерянная копия — различие названо в `docs/FS-SAFETY.md` §5.
+#[cfg(unix)]
+pub fn name_key(name: &std::ffi::OsStr) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    name.as_bytes().to_vec()
+}
+
+#[cfg(unix)]
+pub fn name_from_key(bytes: &[u8]) -> std::ffi::OsString {
+    use std::os::unix::ffi::OsStringExt;
+    std::ffi::OsString::from_vec(bytes.to_vec())
+}
+
+#[cfg(not(unix))]
+pub fn name_key(name: &std::ffi::OsStr) -> Vec<u8> {
+    name.to_string_lossy().into_owned().into_bytes()
+}
+
+#[cfg(not(unix))]
+pub fn name_from_key(bytes: &[u8]) -> std::ffi::OsString {
+    std::ffi::OsString::from(String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// Имя для экрана. Только показ: адресация — по `name_key`, иначе два не-UTF-8 имени сливаются.
+pub fn shown_name(name: &std::ffi::OsStr) -> String {
+    name.to_string_lossy().into_owned()
+}
+
 /// Чем плохо имя. Каждый случай — отдельный вариант: текст пишет вьюха.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NameProblem {
@@ -17,6 +47,8 @@ pub enum NameProblem {
     /// `.` и `..` — это не имена, а ссылки на каталоги: с ними «новое имя»
     /// означает выход из текущей папки (песочницы).
     DotOrDotDot,
+    /// Нулевой байт: им обрывается имя в системных вызовах, поэтому он запрещён везде.
+    NulByte,
 }
 
 const WINDOWS_RESERVED: &[&str] = &[
@@ -181,5 +213,47 @@ mod tests {
         assert_eq!(check_unix_name("a/b"), Err(NameProblem::PathSeparator));
         assert_eq!(check_unix_name("ok name.txt"), Ok(()));
         assert_eq!(check_unix_name(&"я".repeat(128)), Err(NameProblem::TooLong));
+    }
+}
+
+/// Правила для имени, которое **не читается как UTF-8**: то, что имеет смысл для байтов.
+/// Строковые правила (`check_name`) к такому имени не применить — они принимают `&str`, а
+/// приведение к строке заменило бы байт на `U+FFFD` и «исправило» имя (`FM-75`).
+pub fn check_name_bytes(bytes: &[u8]) -> Result<(), NameProblem> {
+    if bytes.is_empty() {
+        return Err(NameProblem::Empty);
+    }
+    if bytes.contains(&0) {
+        return Err(NameProblem::NulByte);
+    }
+    if bytes.contains(&b'/') {
+        return Err(NameProblem::PathSeparator);
+    }
+    #[cfg(windows)]
+    if bytes.contains(&b'\\') || bytes.contains(&b':') {
+        return Err(NameProblem::PathSeparator);
+    }
+    if bytes == b"." || bytes == b".." {
+        return Err(NameProblem::DotOrDotDot);
+    }
+    if bytes.len() > 255 {
+        return Err(NameProblem::TooLong);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod byte_tests {
+    use super::{check_name_bytes, NameProblem};
+
+    /// `FM-75`: байтовое имя проверяется байтовыми правилами, а не строковыми.
+    #[test]
+    fn a_byte_name_is_checked_without_reading_it_as_text() {
+        assert_eq!(check_name_bytes(b"caf\xE9.txt"), Ok(()));
+        assert_eq!(check_name_bytes(b""), Err(NameProblem::Empty));
+        assert_eq!(check_name_bytes(b"a/b"), Err(NameProblem::PathSeparator));
+        assert_eq!(check_name_bytes(b"a\0b"), Err(NameProblem::NulByte));
+        assert_eq!(check_name_bytes(b".."), Err(NameProblem::DotOrDotDot));
+        assert_eq!(check_name_bytes(&[b'x'; 256]), Err(NameProblem::TooLong));
     }
 }

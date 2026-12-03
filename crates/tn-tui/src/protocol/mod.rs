@@ -108,6 +108,9 @@ pub(super) fn dialog_title_id(dialog: &tn_core::dialog::Dialog) -> &'static str 
         DialogKind::Name(NameAction::CreateDir) => "create-dir",
         DialogKind::Name(NameAction::CreateFile) => "create-file",
         DialogKind::Name(NameAction::Rename) => "rename",
+        // Имя запроса — не имя файла: у `state.dialog.kind` своё слово (`FM-65`).
+        DialogKind::Name(NameAction::QuerySave) => "query-save",
+        DialogKind::Name(NameAction::QueryRename) => "query-rename",
         DialogKind::Mask(MaskAction::Mark) => "mark-mask",
         DialogKind::Mask(MaskAction::Unmark) => "unmark-mask",
         DialogKind::Confirm(ConfirmAction::TrashDelete) => "confirm-delete",
@@ -116,9 +119,12 @@ pub(super) fn dialog_title_id(dialog: &tn_core::dialog::Dialog) -> &'static str 
         DialogKind::Confirm(ConfirmAction::EditorSave) => "confirm-editor-save",
         DialogKind::Confirm(ConfirmAction::EditorOverwrite) => "confirm-editor-overwrite",
         DialogKind::Confirm(ConfirmAction::EditorReload) => "confirm-editor-reload",
+        DialogKind::Confirm(ConfirmAction::QueryReplace) => "confirm-query-replace",
         DialogKind::Confirm(ConfirmAction::LowSpace) => "confirm-low-space",
         // «Концы строк разные» — вопрос перед `F2` (`F4-17`).
         DialogKind::Confirm(ConfirmAction::EditorMixedEol) => "confirm-editor-mixed-eol",
+        // «Убрать временные файлы прерванной операции» (`FM-62`).
+        DialogKind::Confirm(ConfirmAction::RecoveryClean) => "confirm-recovery-clean",
         DialogKind::Conflict => "conflict",
         DialogKind::Filter => "filter",
         DialogKind::Properties => "properties",

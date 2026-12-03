@@ -246,6 +246,12 @@ pub enum Command {
     DirSize,
     /// Поиск файлов по маске и содержимому (`Alt+F7`).
     SearchFiles,
+    /// Показать попадания поиска панелью (`Ctrl+Shift+P`): из неё работают отметки и `F5`/`F6`.
+    SearchToPanel,
+    /// Сохранить условия поиска под именем (`Ctrl+Shift+S`).
+    SearchSaveQuery,
+    /// Список сохранённых запросов: запуск, удаление, переименование (`Alt+Shift+F7`).
+    SearchQueries,
     MarkUpExtend,
     MarkDownExtend,
     MenuOpen,
@@ -370,6 +376,9 @@ impl Command {
         Command::CleanParts,
         Command::DirSize,
         Command::SearchFiles,
+        Command::SearchToPanel,
+        Command::SearchSaveQuery,
+        Command::SearchQueries,
         Command::MarkUpExtend,
         Command::MarkDownExtend,
         Command::MenuOpen,
@@ -550,6 +559,9 @@ impl Command {
             Command::CleanParts => "clean_parts",
             Command::DirSize => "dir_size",
             Command::SearchFiles => "search_files",
+            Command::SearchToPanel => "search_to_panel",
+            Command::SearchSaveQuery => "search_save_query",
+            Command::SearchQueries => "search_queries",
             Command::MarkUpExtend => "mark_up_extend",
             Command::MarkDownExtend => "mark_down_extend",
             Command::MenuOpen => "menu_open",

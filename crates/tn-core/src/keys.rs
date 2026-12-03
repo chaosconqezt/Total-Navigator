@@ -554,6 +554,13 @@ pub fn default_bindings() -> Vec<(Chord, Command)> {
     // «Быстрый просмотр» — `Ctrl+Q`, как в TC.
     bind("ctrl-q", Command::QuickView);
     bind("alt-f7", Command::SearchFiles);
+    // «Показать попадания панелью» — наша клавиша (в TC это кнопка в окне результатов):
+    // `Ctrl+Shift+P` рядом с `Alt+F7`, чтобы не отбирать ничего у поиска.
+    bind("ctrl-shift-p", Command::SearchToPanel);
+    // Сохранение условий поиска: `Ctrl+S` занят фильтром, поэтому с `Shift`.
+    bind("ctrl-shift-s", Command::SearchSaveQuery);
+    // Список сохранённых запросов: та же `F7`, что у поиска, но с `Alt+Shift`.
+    bind("alt-shift-f7", Command::SearchQueries);
     bind("ctrl-l", Command::DirSize);
     bind("space", Command::DirSize);
     bind("shift-up", Command::MarkUpExtend);

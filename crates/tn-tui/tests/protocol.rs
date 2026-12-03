@@ -2467,14 +2467,14 @@ fn a_key_can_name_its_window_and_a_goto_is_one_door() {
     assert_eq!(answers[0], "ok", "{}", answers[0]);
     assert_eq!(answers[1], "ok", "{}", answers[1]);
     // Просмотр открылся вторым — фокус у него.
-    assert!(answers[2].contains("\"text\":{\"focus\":\"viewer\"}"), "{}", answers[2]);
+    assert!(answers[2].contains("\"focus\":\"viewer\""), "{}", answers[2]);
     // Стрелка с именем окна листает просмотр, а не правку под ним.
     assert_eq!(answers[3], "ok", "{}", answers[3]);
     assert_eq!(answers[4], "ok", "{}", answers[4]);
     // Фокус в `state` — после `@viewer` он у просмотра, после `@editor` — у правки.
-    assert!(answers[5].contains("\"text\":{\"focus\":\"viewer\"}"), "{}", answers[5]);
+    assert!(answers[5].contains("\"focus\":\"viewer\""), "{}", answers[5]);
     assert_eq!(answers[6], "ok", "{}", answers[6]);
-    assert!(answers[7].contains("\"text\":{\"focus\":\"editor\"}"), "{}", answers[7]);
+    assert!(answers[7].contains("\"focus\":\"editor\""), "{}", answers[7]);
 
     // Отказ перехода у правки и у просмотра — один код на двоих, каждый свой по смыслу:
     // `0x` — не строка, и правка честно говорит, что hex-вид не у неё.
@@ -2585,4 +2585,392 @@ fn both_text_windows_report_one_set_of_fields_and_show_specials() {
         "выключили — строки снова как в файле: {}",
         answers[8]
     );
+}
+
+/// `FM-45`: перенос и сдвиг — состояние строк, а не окна. Протокол обязан видеть то же окно, что
+/// человек: `view` печатает сложенные строки, `view right` двигает их, `state` называет числа.
+#[test]
+fn wrap_and_shift_are_visible_in_the_view_and_in_the_state() {
+    let dir = fixture();
+    std::fs::write(dir.join("long.txt"), "abcdefghij\nкороткая\n").unwrap();
+
+    let open = format!("view open {}", dir.join("long.txt").display());
+    let answers = run(
+        &[
+            open.as_str(),
+            "view",
+            "view cols 4",
+            "cmd toggle_wrap",
+            "view",
+            "state",
+            "cmd toggle_wrap",
+            "view right 3",
+            "view",
+            "state",
+            "cmd toggle_wrap",
+            "state",
+        ],
+        &dir,
+    );
+    let plain = &answers[1];
+    assert!(plain.contains("abcdefghij"), "строка как есть: {plain:?}");
+
+    let wrapped = &answers[4];
+    assert!(
+        wrapped.contains("abcd") && wrapped.contains("efgh") && wrapped.contains("ij"),
+        "строка сложена по ширине окна: {wrapped:?}"
+    );
+    assert!(
+        !wrapped.contains("abcdefghij"),
+        "целой строки в окне уже нет — перенос применён: {wrapped:?}"
+    );
+    let state = &answers[5];
+    assert!(
+        state.contains("\"cols\":4"),
+        "ширина окна в state: {state}"
+    );
+    assert!(
+        state.contains("\"wrap\":true"),
+        "перенос в state: {state}"
+    );
+
+    let shifted = &answers[8];
+    assert!(
+        shifted.contains("defghij"),
+        "строки сдвинулись: {shifted:?}"
+    );
+    assert!(
+        !shifted.contains("abcdefghij"),
+        "начала строки уже нет: {shifted:?}"
+    );
+    let state = &answers[9];
+    assert!(
+        state.contains("\"hscroll\":3"),
+        "сдвиг в state: {state}"
+    );
+
+    // Перенос включили — сдвиг обнулился: строка уже сломана по краю.
+    let state = &answers[11];
+    assert!(
+        state.contains("\"hscroll\":0"),
+        "перенос обнуляет сдвиг: {state}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `FM-45`: у правки сдвиг появляется впервые, и каретка не уезжает за край окна.
+#[test]
+fn the_editor_has_a_shift_too_and_the_caret_stays_visible() {
+    let dir = fixture();
+    std::fs::write(dir.join("note.txt"), "abcdefghij\n").unwrap();
+
+    let open = format!("edit open {}", dir.join("note.txt").display());
+    let answers = run(&[open.as_str(), "editor right 4", "state"], &dir);
+    let state = &answers[2];
+    assert!(
+        state.contains("\"hscroll\":"),
+        "у правки есть сдвиг: {state}"
+    );
+    // Каретка стоит на первом знаке, поэтому окно остаётся на ней: `rows` рисует сдвиг
+    // `effective_hscroll`, и он равен нулю. Человек не правит текст, которого не видит.
+    assert!(
+        state.contains("\"hscroll\":0"),
+        "каретка держит окно: {state}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_recovery_door_reports_what_the_journal_knows() {
+    // `FM-62`: после падения видно, что началось, — но не обещание отмены. Дверь отвечает
+    // словами и строками, `state.recovery` — числами, а «восстановить» честно отказывает.
+    let dir = fixture();
+    let answers = run(&["recovery", "state", "quit"], &dir);
+    assert_eq!(
+        answers[0], "незавершённых операций нет",
+        "пустой журнал назван словами: {}",
+        answers[0]
+    );
+    assert!(
+        answers[1].contains("\"recovery\":null"),
+        "разбирать нечего — блок `null`: {}",
+        answers[1]
+    );
+
+    // Намерение без итога — так выглядит журнал машины, у которой выдернули питание.
+    let config = dir.join(".config");
+    std::fs::create_dir_all(&config).unwrap();
+    let source = dir.join("half.bin");
+    std::fs::write(&source, b"half").unwrap();
+    // Время — сейчас: старше 30 дней журнал подрезается при старте, и запись бы исчезла.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let line = format!(
+        "{{\"kind\":\"intent\",\"id\":1,\"op\":\"copy\",\"sources\":[{}],\"destination\":{},\"trash\":false,\"at\":{now},\"pid\":1}}\n",
+        json_string(&source),
+        json_string(&dir)
+    );
+    std::fs::write(config.join("operations.jsonl"), line).unwrap();
+
+    let answers = run(&["recovery", "state", "recovery restore", "quit"], &dir);
+    assert!(
+        answers[0].contains("copy"),
+        "отчёт называет операцию: {}",
+        answers[0]
+    );
+    assert!(
+        answers[0].contains("отчёт, а не обещание отмены"),
+        "и говорит, чего он не обещает: {}",
+        answers[0]
+    );
+    assert!(
+        answers[1].contains("\"recovery\":{\"count\":1"),
+        "незавершённое видно числом: {}",
+        answers[1]
+    );
+    assert!(
+        answers[1].contains("\"sources_left\":1"),
+        "источник на месте — это тоже число: {}",
+        answers[1]
+    );
+    assert!(
+        answers[2].starts_with("error: restore-impossible:"),
+        "восстановление отказывает, а не обещает: {}",
+        answers[2]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_verify_door_sets_the_option_and_names_bad_names() {
+    // `FM-60`: проверка копии — опция, и она видна машине. Дверь без аргумента отвечает значением,
+    // с аргументом — ставит; неизвестное имя — отказ, а не «включил, как понял».
+    let dir = fixture();
+    let answers = run(&["verify", "verify crc32", "state", "verify md5", "quit"], &dir);
+    assert_eq!(answers[0], "verify: off", "по умолчанию проверки нет");
+    assert_eq!(answers[1], "ok");
+    assert!(
+        answers[2].contains("\"transfer\":{\"verify\":\"size-crc32\"}"),
+        "настройка видна в `state`: {}",
+        answers[2]
+    );
+    assert_eq!(answers[3], "error: unknown-verify: md5");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_history_door_shows_what_was_done_and_changes_nothing() {
+    // `FM-82`: история — отчёт. Сначала удаление (журнал получает намерение и итог), потом история:
+    // операция названа, а каталог после чтения истории тот же.
+    let dir = fixture();
+    std::fs::write(dir.join("gone.txt"), b"x").expect("файл");
+    let before: Vec<String> = std::fs::read_dir(&dir)
+        .expect("каталог")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    let answers = run(
+        &["mark gone.txt", "delete permanent", "history-list", "screen"],
+        &dir,
+    );
+    assert_eq!(answers[0], "ok", "файл отмечен");
+    assert_eq!(answers[1], "ok", "удаление прошло");
+    let history = &answers[2];
+    assert!(history.contains("журнал: "), "журнал назван: {history}");
+    assert!(history.contains("удаление окончательное"), "операция названа: {history}");
+    assert!(
+        history.contains("ничего не меняет"),
+        "обещание названо и здесь: {history}"
+    );
+    // История не вернула удалённый файл и ничего не создала.
+    assert!(!dir.join("gone.txt").exists(), "удалённое не вернулось само");
+    let after: Vec<String> = std::fs::read_dir(&dir)
+        .expect("каталог")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        // `.config` — каталог настроек (в тестах это сам фикстурный каталог): журнал пишет
+        // удаление, а не чтение истории.
+        .filter(|name| name != ".config" && !name.ends_with(".jsonl"))
+        .collect();
+    let mut expected = before.clone();
+    expected.retain(|name| name != "gone.txt");
+    assert_eq!(after, expected, "каталог не изменился от чтения истории");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_trash_doors_answer_with_a_reason_not_with_silence() {
+    // `FM-77`: три честных ответа на «что в корзине» — список, «ничего нет» или причина, почему
+    // корзины нет. Пустого ответа без слов не бывает, и «вернуть» без причины не отказывает.
+    let dir = fixture();
+    let answers = run(
+        &[
+            "trash-list",
+            "trash-restore /nonexistent/tn-not-in-trash.txt",
+            "trash-restore",
+        ],
+        &dir,
+    );
+    let list = &answers[0];
+    assert!(
+        list == "trash: none"
+            || list.starts_with("trash\t")
+            || list.starts_with("error: trash-unavailable"),
+        "ответ назван словами: {list}"
+    );
+    let restore = &answers[1];
+    if restore.starts_with("error: trash-unavailable") {
+        // Корзины нет вовсе — и это сказано, а не выдано за «нечего возвращать».
+    } else {
+        assert!(
+            restore.contains("failed\t/nonexistent/tn-not-in-trash.txt\tmissing"),
+            "неизвестный путь — строка отчёта с причиной: {restore}"
+        );
+        assert!(restore.contains("state: failed"), "итог назван: {restore}");
+    }
+    assert_eq!(answers[2], "error: nothing-selected", "без путей — отказ");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_dupes_doors_give_a_report_and_refuse_to_delete_by_guess() {
+    // `FM-61`: поиск — отчёт (группы в `state.dupes`), удаление — только названными путями и
+    // только в корзину. «Удалить все дубли» одной командой здесь нет намеренно.
+    let dir = fixture();
+    std::fs::write(dir.join("twin-1.txt"), b"same bytes").expect("файл");
+    std::fs::write(dir.join("twin-2.txt"), b"same bytes").expect("файл");
+    let answers = run(
+        &[
+            "dupes-remove b.txt",
+            "dupes",
+            "wait",
+            "dupes show",
+            "state",
+            "dupes-remove b.txt",
+        ],
+        &dir,
+    );
+    assert_eq!(answers[0], "error: no-dupes-report", "без отчёта удалять нечего");
+    assert!(answers[1].starts_with("queued: "), "поиск идёт задачей: {}", answers[1]);
+    let report = &answers[3];
+    // В фикстуре есть и другие одинаковые файлы по одному байту: проверяем не число групп, а то,
+    // что наши близнецы — в одной группе.
+    assert_eq!(
+        report
+            .lines()
+            .filter(|line| line.contains("twin-1.txt"))
+            .count(),
+        1
+    );
+    let twins: Vec<&str> = report
+        .lines()
+        .filter(|line| line.contains("twin-"))
+        .collect();
+    assert_eq!(twins.len(), 2, "оба близнеца названы: {report}");
+    assert!(report.contains("групп одинаковых:"), "{report}");
+    assert!(
+        answers[4].contains("\"dupes\":{\"state\":\"done\""),
+        "отчёт виден машине: {}",
+        answers[4]
+    );
+    assert_eq!(
+        answers[5], "error: not-in-report: b.txt",
+        "путь не из отчёта не удаляется (дверь берёт путь как назвали)"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_search_panel_and_saved_queries_work_through_the_protocol() {
+    // Слитая пара (`FM-69` + `FM-65`): попадания панелью и сохранённые условия. Двери — одной
+    // семьёй, потому что вход у них один: запрос, которым собрана панель, и есть то, что
+    // сохраняется в файл.
+    let dir = fixture();
+    std::fs::create_dir_all(dir.join("sub")).expect("каталог");
+    std::fs::write(dir.join("sub").join("hit.txt"), b"needle\n").expect("файл");
+    let answers = run(
+        &[
+            "search *.txt",                  // 0: обход в очередь
+            "wait",                          // 1
+            "search panel",                  // 2: попадания панелью
+            "state",                         // 3: виртуальная панель с путями
+            "search save мои txt",           // 4: сохранить условия
+            "search saved",                  // 5: список запросов
+            "state",                         // 6: строки списка и имена в `state`
+            "search run мои txt",            // 7: запуск того же запроса
+            "wait",                          // 8
+            "search rename мои txt -> логи", // 9
+            "search drop логи",              // 10
+            "state",                         // 11
+            "search panel off",              // 12: панель снова каталог
+        ],
+        &dir,
+    );
+    // Поиск ставится в очередь, но дверь отвечает `ok`: работа видна в `state.jobs`.
+    assert_eq!(answers[0], "ok", "поиск принят: {}", answers[0]);
+    assert_eq!(answers[2], "ok", "попадания показаны панелью");
+    assert!(
+        answers[3].contains("\"virtual\":{\"kind\":\"search\""),
+        "панель названа списком поиска: {}",
+        answers[3]
+    );
+    assert!(
+        answers[3].contains("sub/hit.txt") || answers[3].contains("sub\\\\hit.txt"),
+        "агент видит путь строки, а не только подпись: {}",
+        answers[3]
+    );
+    assert_eq!(answers[4], "ok", "запрос сохранён");
+    assert!(
+        answers[5].starts_with("question:"),
+        "список запросов открыт окном: {}",
+        answers[5]
+    );
+    assert!(
+        answers[6].contains("мои txt"),
+        "имя запроса видно и в списке, и в `state.search.saved`: {}",
+        answers[6]
+    );
+    assert_eq!(
+        answers[7], "ok",
+        "запуск сохранённого запроса идёт тем же путём, что `search`: {}",
+        answers[7]
+    );
+    assert_eq!(answers[9], "ok", "переименование запроса");
+    assert_eq!(answers[10], "ok", "удаление запроса");
+    let state = &answers[11];
+    assert!(state.contains("\"saved\":{\"count\":0"), "запись ушла: {state}");
+    assert_eq!(answers[12], "ok", "список снят с панели");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_search_door_refuses_a_missing_name_and_a_rename_without_an_arrow() {
+    let dir = fixture();
+    let answers = run(
+        &[
+            "search run нет-такого",
+            "search drop нет-такого",
+            "search rename без-стрелки",
+            "quit",
+        ],
+        &dir,
+    );
+    assert!(
+        answers[0].starts_with("error: saved-query-unknown: нет-такого"),
+        "пропавшее имя названо: {}",
+        answers[0]
+    );
+    assert!(
+        answers[1].starts_with("error: saved-query-unknown: нет-такого"),
+        "удалять нечего — и это сказано: {}",
+        answers[1]
+    );
+    assert!(
+        answers[2].starts_with("error: rename-needs-arrow"),
+        "дверь не угадывает, где кончается старое имя: {}",
+        answers[2]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

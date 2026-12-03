@@ -15,23 +15,34 @@ impl Shell {
         if sources.is_empty() {
             return Outcome::Error("nothing-selected".to_string());
         }
-        self.run_transfer(kind, sources, destination, policy, moving)
+        // Источники запоминаются **здесь**, в момент выбора: пока задача ждёт очереди или висит на
+        // конфликте, по тому же пути может оказаться другой файл — и перенос унёс бы его
+        // (`FS-SAFETY.md` §3, аудит к `FM-89`).
+        let confirmed = match crate::tools::confirm_all(sources) {
+            Ok(confirmed) => confirmed,
+            Err(error) => {
+                self.stats.errors += 1;
+                return Outcome::Error(error.wire());
+            }
+        };
+        let id = self.jobs.enqueue_transfer_confirmed(
+            kind,
+            moving,
+            confirmed,
+            destination.to_path_buf(),
+            policy,
+            false,
+        );
+        let entry = self.journal_intent(kind, sources, Some(destination), false);
+        self.link_journal(id, entry);
+        Outcome::Queued(id)
     }
 
     /// Передача ставится в очередь, а не выполняется здесь: поток интерфейса не ждёт
     /// диск (M6, I12). Итог придёт в `drain_jobs` — с `wait` его дождётся агент,
     /// а человек увидит прогресс в строке состояния.
-    pub(crate) fn run_transfer(
-        &mut self,
-        kind: &'static str,
-        sources: &[PathBuf],
-        destination: &Path,
-        policy: ConflictPolicy,
-        moving: bool,
-    ) -> Outcome {
-        self.run_transfer_opts(kind, sources, destination, policy, moving, false)
-    }
-
+    ///
+    /// Источники идут в задачу **снимками** (`transfer`): очередь помнит элемент, а не имя.
     pub(crate) fn run_transfer_opts(
         &mut self,
         kind: &'static str,
@@ -65,6 +76,10 @@ impl Shell {
             ignore_space,
             seen,
         );
+        // Намерение пишется здесь, до очереди: упавшая посреди копии машина оставит после себя
+        // запись, по которой видно и пути, и назначение (`FM-62`).
+        let entry = self.journal_intent(kind, sources, Some(destination), false);
+        self.link_journal(id, entry);
         self.stats.scans += 0;
         Outcome::Queued(id)
     }
@@ -241,7 +256,20 @@ impl Shell {
     /// Разобрать один итог задачи. Отдельной функцией, потому что у итога два потребителя: команда
     /// (`drain_jobs` — разбирает всё до конца) и кадр окна (`tick_budgeted` — сколько успевает за
     /// бюджет). Правила применения у них обязаны быть одни, иначе `wait` и окно покажут разное.
-    pub(crate) fn take_job_result(&mut self, finished: jobs::Finished) -> Option<Outcome> {
+    pub(crate) fn take_job_result(&mut self, mut finished: jobs::Finished) -> Option<Outcome> {
+        // Итог задачи закрывает её запись в журнале: намерение без итога после перезапуска
+        // читалось бы как «операция прервалась», хотя она закончилась (`FM-62`).
+        let state = if finished.result.is_ok() { "done" } else { "failed" };
+        self.close_journal_of_job(finished.id, state);
+        // Прежде чем разбирать итог — решается судьба остатка, который ждал именно его.
+        self.continue_after_first_step(&mut finished);
+        // Один вопрос за раз: если этот итог хочет диалог, а диалог уже открыт, итог ждёт своей
+        // очереди. Иначе второй вопрос заменял первый вместе с его `pending_op` — человек терял
+        // вопрос, на который собирался ответить (аудит к `FM-89`, №2).
+        if self.dialog.is_some() && result_wants_a_dialog(&finished) {
+            self.held_results.push_back(finished);
+            return None;
+        }
         {
             // Быстрый просмотр: содержимое того файла, что заказали. Если курсор
             // уже ушёл дальше — ответ устарел, и показывать его нельзя.
@@ -286,6 +314,12 @@ impl Shell {
             // Итог — список попаданий; `cancelled` и `truncated` видны в `state`.
             if let Some(report) = finished.search.clone() {
                 self.search.job = None;
+                // Пересчёт списка на панели (`FM-69`): строки заменяются, диалог не открывается —
+                // человек просил «обновить», а не новый список попаданий.
+                if self.apply_panel_search(finished.id, &report) {
+                    self.search.report = Some(report);
+                    return Some(Outcome::Done);
+                }
                 let items: Vec<String> = report.hits.iter().map(|hit| hit.line_text()).collect();
                 let summary = report.summary();
                 self.search.report = Some(report);
@@ -315,25 +349,47 @@ impl Shell {
                 let _ = self.dialog_open(Dialog::report(&title, lines.join("\n"), None));
                 return Some(Outcome::Done);
             }
+            // Одинаковые файлы (`FM-61`): отчёт ничего не меняет на диске, поэтому ни журнала
+            // операций, ни `last_op` — только группы, которые теперь видны в `state` и дверью.
+            if let Some(done) = finished.dupes.clone() {
+                self.dupes = Some(done.report.clone());
+                self.dupe_cache = done.cache;
+                let summary = done.report.summary();
+                let body = done.report.lines().join("\n");
+                let _ = self.dialog_open(Dialog::report("Одинаковые файлы", body, Some(summary)));
+                return Some(Outcome::Done);
+            }
             // Отчёт из рабочего потока — сравнение файлов и каталогов, проверка `.sfv`,
             // разбиение и склейка (аудит 011, A4): окно отчёта, как у сумм. Разбиение и
             // склейка меняли диск — панели перечитываются, итог пишется в `last_op`.
             if let Some(report) = finished.report.clone() {
                 return Some(match report {
                     Ok(done) => {
-                        if let Some((kind, files)) = done.last_op {
-                            self.remember_op(kind, OpReport {
-                                files,
-                                ..OpReport::default()
-                            });
-                        }
                         if done.refresh {
                             self.refresh_both();
                         }
                         if done.dialog {
                             let _ = self.dialog_open(Dialog::report(&done.title, done.body, done.context));
                         }
-                        Outcome::Done
+                        // Итог берётся у движка, а не собирается из счётчика: «прервано посреди»
+                        // и «осталось на диске» видны и в `last_op`, и в ответе (`FM-84`).
+                        match (done.last_op, done.report) {
+                            (Some((kind, _)), Some(report)) => {
+                                self.remember_op(kind, report.clone());
+                                report_outcome(kind, &report, report.items())
+                            }
+                            (Some((kind, files)), None) => {
+                                self.remember_op(
+                                    kind,
+                                    OpReport {
+                                        files,
+                                        ..OpReport::default()
+                                    },
+                                );
+                                Outcome::Done
+                            }
+                            (None, _) => Outcome::Done,
+                        }
                     }
                     Err(error) => Outcome::Error(error.wire()),
                 });
@@ -343,6 +399,7 @@ impl Shell {
                     kind: finished.kind,
                     moving: finished.moving,
                     remaining: finished.sources.clone(),
+                    confirmed: finished.confirmed.clone(),
                     destination: finished.destination.clone(),
                     policy: finished.policy,
                     seen: None,
@@ -363,10 +420,7 @@ impl Shell {
                     // иначе второй Ctrl+V «вернул» бы уже перенесённые файлы.
                     if finished.kind == "cut-paste" && report.pending.is_none() && !report.canceled
                     {
-                        let still_there = finished.sources.iter().all(|path| path.exists());
-                        if !still_there {
-                            self.clipboard = None;
-                        }
+                        self.clipboard = clipboard_after_paste(self.clipboard.take(), &finished.sources);
                     }
                     if let Some(pending) = report.pending.clone() {
                         let index = finished
@@ -378,6 +432,13 @@ impl Shell {
                             kind: finished.kind,
                             moving: finished.moving,
                             remaining: finished.sources[index..].to_vec(),
+                            // Снимки едут вместе с остатком: продолжение после конфликта должно
+                            // сверять выбранный элемент, а не имя (`FM-89`, аудит 03.12).
+                            confirmed: finished
+                                .confirmed
+                                .as_ref()
+                                .and_then(|all| all.get(index..).map(<[tn_fs::Confirmed]>::to_vec))
+                                .filter(|slice| !slice.is_empty()),
                             destination: finished.destination.clone(),
                             policy: ConflictPolicy::Ask,
                             seen: pending.seen.clone(),
@@ -401,6 +462,64 @@ impl Shell {
                     Some(Outcome::Error(error.wire()))
                 }
             }
+        }
+    }
+
+    /// Показать следующий отложенный итог — после того как диалог закрыт ответом.
+    pub(crate) fn resume_held_results(&mut self) -> Option<Outcome> {
+        if self.dialog.is_some() {
+            return None;
+        }
+        let finished = self.held_results.pop_front()?;
+        self.take_job_result(finished)
+    }
+
+    /// Остаток ставится в очередь только после **успеха** первого шага (аудит к `FM-89`, №3).
+    /// Отказ первого файла остаток не пускает, а отчёт говорит, сколько элементов осталось: человек
+    /// видит «не сделано», а не «частично» без объяснения.
+    fn continue_after_first_step(&mut self, finished: &mut jobs::Finished) {
+        let Some(rest) = self.pending_rest.clone() else {
+            return;
+        };
+        if rest.after != finished.id {
+            return;
+        }
+        self.pending_rest = None;
+        let went_well = finished
+            .result
+            .as_ref()
+            .is_ok_and(|report| report.error.is_none() && report.pending.is_none() && !report.canceled);
+        if went_well {
+            match rest.confirmed {
+                Some(confirmed) => {
+                    self.jobs.enqueue_transfer_confirmed(
+                        rest.kind,
+                        rest.moving,
+                        confirmed,
+                        rest.destination,
+                        ConflictPolicy::Ask,
+                        true,
+                    );
+                }
+                None => {
+                    self.jobs.enqueue_transfer_seen(
+                        rest.kind,
+                        rest.moving,
+                        rest.sources,
+                        rest.destination,
+                        ConflictPolicy::Ask,
+                        true,
+                        None,
+                    );
+                }
+            }
+            return;
+        }
+        if let Ok(report) = &mut finished.result {
+            report.notes.push(format!(
+                "остаток не перенесён: {} элемент(ов) — первый шаг не удался",
+                rest.sources.len()
+            ));
         }
     }
 
@@ -477,33 +596,59 @@ impl Shell {
             );
         }
 
-        // Ответ касается одного элемента: он идёт своей задачей, а остаток —
-        // следующей. Очередь FIFO, поэтому порядок тот же, и про следующий
-        // конфликт движок спросит снова (политика остатка — `Ask`).
+        // Ответ касается одного элемента: он идёт своей задачей, а остаток — **после его итога**.
+        // Прежде остаток ставился в очередь сразу, двумя независимыми задачами: отказ первого файла
+        // не мешал продолжению, и «не сделано» превращалось в «расставили половину»
+        // (аудит к `FM-89`, №3).
         let Some(head) = pending.remaining.first().cloned() else {
             return Outcome::Done;
         };
-        let first = self.run_transfer_seen(
-            pending.kind,
-            &[head],
-            &pending.destination,
-            policy,
-            pending.moving,
-            true,
-            seen,
-        );
+        // Первый шаг идёт по снимку выбора, если он есть: ответ относится к элементу, который
+        // человек видел (`FM-89`, №1).
+        let head_confirmed = pending.confirmed.as_ref().and_then(|all| all.first().cloned());
         let rest: Vec<PathBuf> = pending.remaining[1..].to_vec();
+        let rest_confirmed = pending
+            .confirmed
+            .as_ref()
+            .and_then(|all| all.get(1..).map(<[tn_fs::Confirmed]>::to_vec))
+            .filter(|slice| !slice.is_empty());
+        let first = match head_confirmed {
+            Some(one) => {
+                let id = self.jobs.enqueue_transfer_confirmed(
+                    pending.kind,
+                    pending.moving,
+                    vec![one],
+                    pending.destination.clone(),
+                    policy,
+                    true,
+                );
+                Outcome::Queued(id)
+            }
+            None => self.run_transfer_seen(
+                pending.kind,
+                &[head],
+                &pending.destination,
+                policy,
+                pending.moving,
+                true,
+                seen,
+            ),
+        };
         if rest.is_empty() {
             return first;
         }
-        self.run_transfer_opts(
-            pending.kind,
-            &rest,
-            &pending.destination,
-            ConflictPolicy::Ask,
-            pending.moving,
-            true,
-        );
+        // Остаток ждёт итога первого шага: успех — очередь продолжается, отказ — остаток не едет,
+        // а отчёт называет, сколько осталось.
+        if let Outcome::Queued(id) = first {
+            self.pending_rest = Some(PendingRest {
+                after: id,
+                kind: pending.kind,
+                moving: pending.moving,
+                sources: rest,
+                confirmed: rest_confirmed,
+                destination: pending.destination.clone(),
+            });
+        }
         first
     }
 
@@ -513,6 +658,21 @@ impl Shell {
         let Some(pending) = self.pending_op.take() else {
             return Outcome::Error("no-pending-operation".to_string());
         };
+        // Продолжение идёт по тем же снимкам выбора, что и сама операция: пока человек отвечал на
+        // вопрос о месте, по пути источника мог оказаться другой файл (аудит к `FM-89`, №1).
+        // `ignore_space` при этом не теряется: человек уже согласился продолжать, а снапшоты
+        // проверяются отдельно от него.
+        if let Some(confirmed) = pending.confirmed.clone() {
+            let id = self.jobs.enqueue_transfer_confirmed(
+                pending.kind,
+                pending.moving,
+                confirmed,
+                pending.destination.clone(),
+                pending.policy,
+                true,
+            );
+            return Outcome::Queued(id);
+        }
         self.run_transfer_opts(
             pending.kind,
             &pending.remaining,
@@ -582,4 +742,100 @@ impl Shell {
             self.request_scan(side, &path, false, false);
         }
     }
+}
+
+/// Что остаётся в буфере обмена после завершившейся вставки.
+///
+/// Правило узкое намеренно (аудит к `FM-89`): буфер чистится, только если он всё ещё про **эту**
+/// вставку. Пока задача шла, человек мог скопировать или вырезать другое — и старое правило
+/// (`self.clipboard = None`, как только хоть один исходный путь исчез) стирало новое содержимое,
+/// к которому задача отношения не имела. Оставшиеся исходники остаются вырезанными: повторять
+/// вставку — обычное дело, и отнимать её из-за одного исчезнувшего пути нельзя.
+fn clipboard_after_paste(
+    clipboard: Option<crate::Clipboard>,
+    sources: &[std::path::PathBuf],
+) -> Option<crate::Clipboard> {
+    let mut clipboard = clipboard?;
+    if !clipboard.cut || clipboard.paths != sources {
+        return Some(clipboard);
+    }
+    clipboard.paths.retain(|path| path.exists());
+    if clipboard.paths.is_empty() {
+        None
+    } else {
+        Some(clipboard)
+    }
+}
+
+#[cfg(test)]
+mod clipboard_tests {
+    use super::clipboard_after_paste;
+    use crate::Clipboard;
+    use std::path::PathBuf;
+
+    fn cut(paths: &[&str]) -> Clipboard {
+        Clipboard {
+            paths: paths.iter().map(PathBuf::from).collect(),
+            cut: true,
+        }
+    }
+
+    /// Человек вырезал один набор, а вставка другого уже идёт — его новый буфер не трогают.
+    #[test]
+    fn a_finished_paste_does_not_clear_someone_elses_clipboard() {
+        let mine = cut(&["/nowhere/b.txt"]);
+        let kept = clipboard_after_paste(Some(mine.clone()), &[PathBuf::from("/nowhere/a.txt")]);
+        assert_eq!(kept, Some(mine), "буфер про другой набор остаётся как был");
+    }
+
+    /// Копирование (не вырезание) переживает любую вставку: удалять из него нечего.
+    #[test]
+    fn a_copy_clipboard_is_never_emptied_by_a_paste() {
+        let copied = Clipboard {
+            paths: vec![PathBuf::from("/nowhere/a.txt")],
+            cut: false,
+        };
+        assert_eq!(
+            clipboard_after_paste(Some(copied.clone()), &[PathBuf::from("/nowhere/a.txt")]),
+            Some(copied)
+        );
+    }
+
+    /// Свой вырезанный набор: исчезнувшие пути уходят, оставшиеся остаются вырезанными.
+    #[test]
+    fn paths_that_are_still_there_stay_cut() {
+        let dir = std::env::temp_dir().join(format!("tn-clip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("каталог");
+        let stays = dir.join("stays.txt");
+        let gone = dir.join("gone.txt");
+        std::fs::write(&stays, b"x").expect("файл");
+        let result = clipboard_after_paste(
+            Some(Clipboard {
+                paths: vec![stays.clone(), gone.clone()],
+                cut: true,
+            }),
+            &[stays.clone(), gone.clone()],
+        );
+        assert_eq!(
+            result.map(|clipboard| clipboard.paths),
+            Some(vec![stays]),
+            "один исчезнувший путь не отнимает буфер целиком"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Нужен ли этому итогу диалог: вопрос о конфликте, предупреждение о месте, окно отчёта или
+/// сводка сумм. Итоги без диалога (замер, поиск, эскизы, быстрый просмотр) разбираются всегда —
+/// держать их значило бы остановить прогресс из-за открытого вопроса.
+fn result_wants_a_dialog(finished: &jobs::Finished) -> bool {
+    if finished.low_space.is_some() || finished.digest.is_some() {
+        return true;
+    }
+    if let Some(Ok(done)) = &finished.report
+        && done.dialog
+    {
+        return true;
+    }
+    matches!(&finished.result, Ok(report) if report.pending.is_some())
 }

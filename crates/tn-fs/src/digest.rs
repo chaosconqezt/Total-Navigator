@@ -83,6 +83,34 @@ pub fn checksums_with(
     })
 }
 
+/// Только SHA-256, потоком и с той же отменой. Нужно там, где остальные суммы лишние:
+/// поиск одинаковых файлов (`FM-61`) сравнивает содержимое, а CRC-32 и MD5 ему не нужны —
+/// а MD5 в этой связке самый медленный из трёх.
+pub fn sha256_with(
+    path: impl AsRef<Path>,
+    control: &dyn crate::ops::Control,
+) -> Result<String, FsError> {
+    let path = path.as_ref();
+    crate::ops::regular_file(path)?;
+    let file = std::fs::File::open(path).map_err(|error| FsError::from_io(&error, path))?;
+    let mut reader = BufReader::new(file);
+    let mut sha = Sha256::new();
+    let mut buffer = vec![0u8; CHUNK];
+    loop {
+        if control.is_cancelled() {
+            return Err(FsError::Canceled);
+        }
+        let read = reader
+            .read(&mut buffer)
+            .map_err(|error| FsError::from_io(&error, path))?;
+        if read == 0 {
+            break;
+        }
+        sha.update(&buffer[..read]);
+    }
+    Ok(hex(&sha.finalize()))
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02X}")).collect()
 }
@@ -94,11 +122,34 @@ pub struct SfvEntry {
     pub crc32: String,
 }
 
+/// Строка `.sfv`, которую не удалось прочитать. Молча пропустить её значило бы назвать проверку
+/// полной, когда часть списка не проверена (`FM-55`, №13).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SfvSkip {
+    /// Номер строки с единицы — человеку нужно найти её в файле.
+    pub line: usize,
+    pub text: String,
+}
+
+/// Разобранный список: что поняли и что не поняли.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SfvList {
+    pub entries: Vec<SfvEntry>,
+    pub skipped: Vec<SfvSkip>,
+}
+
 /// Разобрать `.sfv`: `C0FFEE00  file.bin` или `file.bin C0FFEE00`.
+/// Только элементы: строки, которые не разобрались, видны в `parse_sfv_detailed`.
 pub fn parse_sfv(text: &str) -> Vec<SfvEntry> {
-    let mut entries = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
+    parse_sfv_detailed(text).entries
+}
+
+/// То же, но с названными неразобранными строками. Пустая строка и комментарий (`;…`) — не
+/// «не разобрано»: это законный пропуск, и жаловаться на него нечего.
+pub fn parse_sfv_detailed(text: &str) -> SfvList {
+    let mut list = SfvList::default();
+    for (index, raw) in text.lines().enumerate() {
+        let line = raw.trim();
         if line.is_empty() || line.starts_with(';') {
             continue;
         }
@@ -111,17 +162,25 @@ pub fn parse_sfv(text: &str) -> Vec<SfvEntry> {
         } else if let Some((name, last)) = line.rsplit_once(char::is_whitespace) {
             (last, name.trim_end())
         } else {
+            list.skipped.push(SfvSkip {
+                line: index + 1,
+                text: line.to_string(),
+            });
             continue;
         };
         if !is_crc(crc32) || name.is_empty() {
+            list.skipped.push(SfvSkip {
+                line: index + 1,
+                text: line.to_string(),
+            });
             continue;
         }
-        entries.push(SfvEntry {
+        list.entries.push(SfvEntry {
             name: name.trim_start_matches('*').to_string(),
             crc32: crc32.to_ascii_uppercase(),
         });
     }
-    entries
+    list
 }
 
 /// Итог проверки одного файла из `.sfv`.
@@ -149,8 +208,39 @@ impl VerifyRow {
     }
 }
 
+/// Итог проверки списка: строки по файлам и строки, которые не разобрались.
+///
+/// `skipped` не пусто — значит проверка **неполная**, и об этом обязан сказать отчёт, а не человек,
+/// заметивший это сам (`FM-55`, №13).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VerifyReport {
+    pub rows: Vec<VerifyRow>,
+    pub skipped: Vec<SfvSkip>,
+}
+
+impl VerifyReport {
+    /// Список прочитан целиком: ни одной неразобранной строки.
+    pub fn complete(&self) -> bool {
+        self.skipped.is_empty()
+    }
+
+    /// Строка о неразобранном — одна, для отчёта. `None` — разобрано всё.
+    pub fn skipped_note(&self) -> Option<String> {
+        if self.skipped.is_empty() {
+            return None;
+        }
+        let first = &self.skipped[0];
+        Some(format!(
+            "строки не разобраны: {} (первая — строка {}: «{}»)",
+            self.skipped.len(),
+            first.line,
+            first.text
+        ))
+    }
+}
+
 /// Проверить файлы по `.sfv` без отмены. Имена ищутся рядом со списком.
-pub fn verify_sfv(list: impl AsRef<Path>) -> Result<Vec<VerifyRow>, FsError> {
+pub fn verify_sfv(list: impl AsRef<Path>) -> Result<VerifyReport, FsError> {
     verify_sfv_with(list, &crate::ops::CancelToken::new())
 }
 
@@ -159,13 +249,14 @@ pub fn verify_sfv(list: impl AsRef<Path>) -> Result<Vec<VerifyRow>, FsError> {
 pub fn verify_sfv_with(
     list: impl AsRef<Path>,
     control: &dyn crate::ops::Control,
-) -> Result<Vec<VerifyRow>, FsError> {
+) -> Result<VerifyReport, FsError> {
     let list = list.as_ref();
     crate::ops::regular_file(list)?;
     let text = std::fs::read_to_string(list).map_err(|error| FsError::from_io(&error, list))?;
     let base: PathBuf = list.parent().unwrap_or(Path::new(".")).to_path_buf();
+    let parsed = parse_sfv_detailed(&text);
     let mut rows = Vec::new();
-    for entry in parse_sfv(&text) {
+    for entry in parsed.entries {
         if control.is_cancelled() {
             return Err(FsError::Canceled);
         }
@@ -189,7 +280,10 @@ pub fn verify_sfv_with(
             }),
         }
     }
-    Ok(rows)
+    Ok(VerifyReport {
+        rows,
+        skipped: parsed.skipped,
+    })
 }
 
 #[cfg(test)]
@@ -252,7 +346,9 @@ mod tests {
             "CBF43926  good.txt\nCBF43926  bad.txt\nCBF43926  gone.txt\n",
         )
         .expect("список");
-        let rows = verify_sfv(&list).expect("проверка");
+        let report = verify_sfv(&list).expect("проверка");
+        assert!(report.complete(), "все строки разобраны");
+        let rows = &report.rows;
         assert_eq!(rows.len(), 3);
         assert!(rows[0].ok(), "{}", rows[0].line());
         assert_eq!(rows[1].problem, Some("bad"));
@@ -300,6 +396,36 @@ mod tests {
         let result = checksums_with(&path, &control);
 
         assert!(matches!(result, Err(FsError::Canceled)), "{result:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `FM-55`, №13: строка, которую не разобрали, называется, а не выбрасывается молча.
+    #[test]
+    fn a_line_that_cannot_be_read_is_named_instead_of_dropped() {
+        let text = "; комментарий — не строка данных\n\nCBF43926 file.bin\nмусор без суммы\n";
+        let parsed = parse_sfv_detailed(text);
+        assert_eq!(parsed.entries.len(), 1, "одна строка разобрана: {parsed:?}");
+        assert_eq!(parsed.skipped.len(), 1, "одна не разобрана: {parsed:?}");
+        assert_eq!(parsed.skipped[0].line, 4, "номер строки с единицы");
+        assert_eq!(parsed.skipped[0].text, "мусор без суммы");
+    }
+
+    /// Список с мусорной строкой даёт отчёт, который говорит «неполная проверка».
+    #[test]
+    fn a_list_with_a_bad_line_says_the_check_is_incomplete() {
+        let dir = dir("sfv-skip");
+        std::fs::write(dir.join("file.bin"), b"data").expect("файл");
+        let crc = checksums(&dir.join("file.bin")).expect("сумма").crc32;
+        let list = dir.join("list.sfv");
+        std::fs::write(&list, format!("{crc} file.bin\nэто не строка списка\n")).expect("список");
+
+        let report = verify_sfv(&list).expect("проверка");
+        assert_eq!(report.rows.len(), 1, "хорошая строка проверена");
+        assert!(report.rows[0].ok(), "сумма совпала");
+        assert!(!report.complete(), "проверка неполная");
+        let note = report.skipped_note().expect("строка о пропуске");
+        assert!(note.contains("строки не разобраны: 1"), "{note}");
+        assert!(note.contains("строка 2"), "{note}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

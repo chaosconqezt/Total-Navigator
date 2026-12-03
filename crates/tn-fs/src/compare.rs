@@ -291,7 +291,16 @@ pub fn compare_dirs(
     Ok(rows)
 }
 
-fn read_names(path: &Path) -> Result<std::collections::BTreeMap<String, bool>, FsError> {
+/// Запись каталога: имя как есть и признак каталога. Имя хранится `OsString`, а не строкой:
+/// два разных не-UTF-8 имени не должны сливаться в один ключ (`FM-75`).
+struct Named {
+    name: std::ffi::OsString,
+    is_dir: bool,
+}
+
+/// Ключ карты — **байты** имени (`names::name_key`), значение — сама запись. Строка для экрана
+/// строится отдельно (`names::shown_name`), уже после того, как нужная запись найдена.
+fn read_names(path: &Path) -> Result<std::collections::BTreeMap<Vec<u8>, Named>, FsError> {
     let mut map = std::collections::BTreeMap::new();
     let dir = std::fs::read_dir(path).map_err(|error| FsError::from_io(&error, path))?;
     for entry in dir {
@@ -300,7 +309,11 @@ fn read_names(path: &Path) -> Result<std::collections::BTreeMap<String, bool>, F
             .file_type()
             .map(|kind| kind.is_dir())
             .unwrap_or(false);
-        map.insert(entry.file_name().to_string_lossy().to_string(), is_dir);
+        let name = entry.file_name();
+        map.insert(
+            crate::names::name_key(&name),
+            Named { name, is_dir },
+        );
     }
     Ok(map)
 }
@@ -315,23 +328,31 @@ fn compare_level(
 ) -> Result<(), FsError> {
     let left_names = read_names(left)?;
     let right_names = read_names(right)?;
-    let mut names: Vec<&String> = left_names.keys().chain(right_names.keys()).collect();
-    names.sort();
-    names.dedup();
-    for name in names {
-        let relative = prefix.join(name);
-        let shown = relative.display().to_string();
-        match (left_names.get(name), right_names.get(name)) {
+    let mut keys: Vec<&Vec<u8>> = left_names.keys().chain(right_names.keys()).collect();
+    keys.sort();
+    keys.dedup();
+    for key in keys {
+        // Имя берём у той стороны, где запись есть: путь строится от `OsString`, а не от
+        // строки с заменителем.
+        let name = left_names
+            .get(key)
+            .or_else(|| right_names.get(key))
+            .map(|named| named.name.clone())
+            .expect("ключ есть хотя бы с одной стороны");
+        let relative = prefix.join(&name);
+        let shown = relative.to_string_lossy().into_owned();
+        let left_is_dir = left_names.get(key).map(|named| named.is_dir);
+        let right_is_dir = right_names.get(key).map(|named| named.is_dir);
+        match (left_is_dir, right_is_dir) {
             (Some(left_dir), Some(right_dir)) if left_dir != right_dir => rows.push(DirDiffRow {
                 name: shown,
                 state: "type",
                 note: "слева каталог, справа файл (или наоборот)".to_string(),
             }),
             (Some(_), Some(_)) => {
-                let left_path = left.join(name);
-                let right_path = right.join(name);
-                let is_dir = left_names[name];
-                if is_dir {
+                let left_path = left.join(&name);
+                let right_path = right.join(&name);
+                if left_is_dir == Some(true) {
                     if recursive {
                         let mut nested = Vec::new();
                         compare_level(&left_path, &right_path, &relative, recursive, hide_same, &mut nested)?;
@@ -431,5 +452,30 @@ mod dir_tests {
         assert_eq!(deep.len(), 1, "{deep:?}");
         assert!(deep[0].name.contains("sub"), "путь от корня: {}", deep[0].name);
         let _ = std::fs::remove_dir_all(left.parent().expect("корень"));
+    }
+
+    /// `FM-75`: два имени, различающиеся только не-UTF-8 байтом, — две разные записи. Прежде ключом
+    /// была строка с заменителем (`U+FFFD`), обе сливались в одну, и сравнение читало не ту запись:
+    /// файлы с одинаковым содержимым попадали в «не отличается», хотя справа лежит другое имя.
+    #[cfg(unix)]
+    #[test]
+    fn names_differing_by_a_raw_byte_stay_two_records() {
+        use std::os::unix::ffi::OsStrExt;
+        let (left, right) = dirs("raw-bytes");
+        let one = std::ffi::OsStr::from_bytes(b"caf\xE9.txt");
+        let two = std::ffi::OsStr::from_bytes(b"caf\xE8.txt");
+        std::fs::write(left.join(one), b"same body").expect("левый");
+        std::fs::write(right.join(two), b"same body").expect("правый");
+
+        let rows = compare_dirs(&left, &right, false, true).expect("сравнение");
+        let states: Vec<&str> = rows.iter().map(|row| row.state).collect();
+        assert_eq!(
+            states,
+            vec!["right", "left"],
+            "два разных имени — две записи (порядок — по байтам, `\\xE8` раньше `\\xE9`): {rows:?}"
+        );
+        // На экране оба показываются одинаково — это и есть цена «показа строкой», но адресация
+        // по байтам уже разная, и содержимое читается у своей записи.
+        assert_eq!(rows[0].name, rows[1].name, "показ строкой у обоих одинаков");
     }
 }

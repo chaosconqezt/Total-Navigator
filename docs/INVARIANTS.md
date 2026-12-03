@@ -120,6 +120,15 @@ stops_the_engine…`, `pause_keeps_the_job_waiting_and_cancel_takes_it_out_befor
 **Проверка:** тест разбирает реестр в `HashMap<Command, Vec<key>>` и сверяет с `default_bindings()`:
 множество, порядок primary, TC-клавиши.
 
+## I13б. Ошибка не стирает сделанного
+
+Механизм — `FsError` внутри `OpReport`, а не вместо него: отчёт называет сделанное (`files`, `dirs`,
+`created`, `removed`, `moved`, `overwritten`, `merged`) и остаток (`parts_left`), а итог читается из
+`OpReport::state()`. Одно толкование на все операции — копию, перенос, удаление, разбиение, склейку
+(`FM-74`, `FM-84`). Доказано: `a_remove_that_fails_on_a_later_path_names_what_was_already_deleted`,
+`a_child_edited_after_the_copy_stops_the_move`, `a_canceled_split_names_the_parts_it_already_made`,
+`a_canceled_join_names_the_half_made_file`, `the_four_states_of_an_operation_are_told_apart`.
+
 ## I14. Меню — карта возможностей, а не склад
 
 Команда в дереве меню не больше одного раза. Раздел показывается, только если в нём есть рабочий
@@ -174,10 +183,15 @@ escape_closes_the_viewer_before_it_touches_the_filter, the_viewer_finds_a_line_a
 вопрос `confirm-editor-save` с кнопками «Сохранить» / «Не сохранять» / «Отмена»; файл, изменённый
 снаружи, не перезаписывается без согласия — вопрос `confirm-editor-overwrite`. `F5` на грязном буфере
 тоже спрашивает (`confirm-editor-reload`), и по умолчанию выбран отказ. Запись атомарная (временное
-имя + `rename`), поэтому оборванная запись не оставляет половину файла.
+имя + `rename`), поэтому оборванная запись не оставляет половину файла — **кроме файла с жёсткими
+ссылками**: при `nlink > 1` (Unix) правка идёт **на месте**, в тот же inode, иначе второе имя молча
+осталось бы со старым содержимым. Публикации в этом пути нет вовсе, и обрыв посреди записи может
+оставить файл недописанным; на Windows `nlink` не читается, там путь один — замена имени (`FM-78`).
 
 **Проверка:** `tn-fs::textfile::{cyrillic_windows_1251_is_recognized_and_written_back_the_same,
-crlf_survives_a_round_trip, writing_leaves_no_temporary_file_behind}`, `tn-shell` (запись с CRLF,
+crlf_survives_a_round_trip, writing_leaves_no_temporary_file_behind,
+a_hard_linked_file_is_written_in_place_so_every_name_sees_the_edit,
+an_in_place_save_of_a_hard_linked_file_publishes_nothing_so_a_crash_could_leave_half}`, `tn-shell` (запись с CRLF,
 вопросы о внешней правке, о закрытии и о перечитывании, клавиши в редакторе), протокол и окно
 `f4_opens_the_editor_and_f2_writes_the_file_back`,
 `closing_a_dirty_editor_asks_and_answers_through_the_protocol`.

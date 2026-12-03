@@ -7,14 +7,19 @@
 
 mod clipboard;
 mod dialogs;
+mod dupes;
 mod editor;
 mod focus;
 mod header;
+mod history;
 mod layout;
+mod measure;
 mod ops;
 mod pane;
 mod pointer;
 mod preview;
+mod recovery;
+mod panel;
 mod search;
 mod thumbs;
 mod view;

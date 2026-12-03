@@ -133,6 +133,211 @@ impl SearchReport {
     }
 }
 
+/// Сколько сохранённых запросов держим (`FM-65`, вилка B).
+pub const SAVED_LIMIT: usize = 100;
+
+/// Где искать сохранённому запросу: в панели на момент запуска или в названном каталоге.
+///
+/// «Текущая панель» — умолчание: запрос через месяц должен искать там, где человек стоит сейчас,
+/// а не там, где стоял он. Названный путь живёт сам по себе и обязан быть назван, если исчез.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Root {
+    Panel,
+    Path(PathBuf),
+}
+
+impl Root {
+    /// Каталог обхода: для панели — её каталог на момент запуска.
+    pub fn dir(&self, panel: &Path) -> PathBuf {
+        match self {
+            Root::Panel => panel.to_path_buf(),
+            Root::Path(path) => path.clone(),
+        }
+    }
+
+    /// Строкой — для списка и `state`: `текущая панель` или путь.
+    pub fn text(&self) -> String {
+        match self {
+            Root::Panel => "текущая панель".to_string(),
+            Root::Path(path) => path.display().to_string(),
+        }
+    }
+}
+
+/// Сохранённый запрос: имя и условия. Результатов здесь нет и быть не может — поиск остаётся
+/// поиском, а файл настроек не превращается в индекс (`FM-65`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedQuery {
+    pub name: String,
+    pub mask: String,
+    /// Текст в содержимом; `None` — искать только по имени.
+    pub content: Option<String>,
+    /// Только этот каталог, без подкаталогов (у `SearchQuery` это `subdirs: false`).
+    pub shallow: bool,
+    pub root: Root,
+}
+
+impl SavedQuery {
+    /// Сохранить текущие условия. Корень становится «текущая панель», если искали ровно в ней:
+    /// тогда запрос следует за человеком. Искали в другом каталоге — сохраняется путь, иначе
+    /// запрос молча начал бы искать не там.
+    pub fn from_query(name: &str, query: &SearchQuery, panel: &Path) -> Self {
+        let root = if query.root == panel {
+            Root::Panel
+        } else {
+            Root::Path(query.root.clone())
+        };
+        Self {
+            name: name.trim().to_string(),
+            mask: query.mask.clone(),
+            content: query.content.clone(),
+            shallow: !query.subdirs,
+            root,
+        }
+    }
+
+    /// Условия поиска на момент запуска: `panel` — каталог активной панели.
+    pub fn to_query(&self, panel: &Path) -> SearchQuery {
+        let mut query = SearchQuery::new(self.root.dir(panel), &self.mask);
+        if self.shallow {
+            query = query.shallow();
+        }
+        if let Some(content) = self.content.as_deref() {
+            query = query.with_content(content);
+        }
+        query
+    }
+
+    /// Строка списка: `имя — маска @ корень` (и «в содержимом», если искали в нём).
+    pub fn line(&self) -> String {
+        let content = match self.content.as_deref() {
+            Some(text) => format!(" · в тексте «{text}»"),
+            None => String::new(),
+        };
+        let shallow = if self.shallow { " · без подкаталогов" } else { "" };
+        format!(
+            "{} — {} @ {}{content}{shallow}",
+            self.name,
+            self.mask,
+            self.root.text()
+        )
+    }
+}
+
+/// Имя файла сохранённых запросов рядом с настройками: тот же каталог, тот же атомарный `write`.
+pub fn queries_path() -> PathBuf {
+    crate::config::dir().join("queries.json")
+}
+
+/// Что прочиталось из файла запросов: сами запросы и — если файл битый — причина.
+///
+/// Битый файл не роняет старт: пустой список плюс строка «файл запросов не прочитан» — как
+/// `keys_note` у настроек клавиш. Молча стереть чужой файл было бы хуже: человек узнает,
+/// что его запросы не прочитаны, а не решит, что их не было.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SavedQueries {
+    pub queries: Vec<SavedQuery>,
+    pub note: Option<String>,
+}
+
+/// Прочитать файл запросов. Нет файла — пустой список без причины: это «ещё не сохраняли».
+pub fn load_queries(path: &Path) -> SavedQueries {
+    match crate::config::read(path) {
+        Ok(None) => SavedQueries::default(),
+        Ok(Some(text)) => match parse_queries(&text) {
+            Ok(queries) => SavedQueries {
+                queries,
+                note: None,
+            },
+            Err(why) => SavedQueries {
+                queries: Vec::new(),
+                note: Some(format!("файл запросов не прочитан: {why}")),
+            },
+        },
+        Err(error) => SavedQueries {
+            queries: Vec::new(),
+            note: Some(format!("файл запросов не прочитан: {error}")),
+        },
+    }
+}
+
+/// Записать файл запросов атомарно (`config::write`: временное имя → `rename`).
+pub fn save_queries(path: &Path, queries: &[SavedQuery]) -> Result<(), FsError> {
+    crate::config::write(path, &queries_text(queries))
+}
+
+/// Текст файла: версия и список. Версия — чтобы формат можно было менять, не угадывая по форме.
+pub fn queries_text(queries: &[SavedQuery]) -> String {
+    use serde_json::json;
+    let list: Vec<serde_json::Value> = queries
+        .iter()
+        .map(|query| {
+            json!({
+                "name": query.name,
+                "mask": query.mask,
+                "content": query.content,
+                "shallow": query.shallow,
+                "root": match &query.root {
+                    Root::Panel => json!({ "kind": "panel" }),
+                    Root::Path(path) => json!({ "kind": "path", "path": path.display().to_string() }),
+                },
+            })
+        })
+        .collect();
+    let mut text = serde_json::to_string_pretty(&json!({ "version": 1, "queries": list }))
+        .unwrap_or_else(|_| "{\"version\":1,\"queries\":[]}".to_string());
+    text.push('\n');
+    text
+}
+
+/// Разобрать текст файла. Ошибка — строкой: она поедет в `state.search.note` целиком.
+pub fn parse_queries(text: &str) -> Result<Vec<SavedQuery>, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|error| error.to_string())?;
+    let list = value
+        .get("queries")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "нет списка queries".to_string())?;
+    let mut out = Vec::with_capacity(list.len());
+    for (index, item) in list.iter().enumerate() {
+        let name = item
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| format!("запись {index}: нет имени"))?;
+        let mask = item
+            .get("mask")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| format!("запись {index}: нет маски"))?;
+        let root = match item.get("root") {
+            Some(root) if root.get("kind").and_then(serde_json::Value::as_str) == Some("panel") => {
+                Root::Panel
+            }
+            Some(root) => {
+                let path = root
+                    .get("path")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| format!("запись {index}: корень без пути"))?;
+                Root::Path(PathBuf::from(path))
+            }
+            None => return Err(format!("запись {index}: нет корня")),
+        };
+        out.push(SavedQuery {
+            name: name.to_string(),
+            mask: mask.to_string(),
+            content: item
+                .get("content")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string),
+            shallow: item
+                .get("shallow")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            root,
+        });
+    }
+    Ok(out)
+}
+
 /// Найти файлы. Работа идёт до конца или до отмены — вызывается из очереди задач.
 pub fn search(query: &SearchQuery, control: &dyn Control) -> SearchReport {
     let mut report = SearchReport::default();
@@ -171,7 +376,12 @@ pub fn search(query: &SearchQuery, control: &dyn Control) -> SearchReport {
 
             // Симлинк — не каталог и не файл для обхода: `metadata` развернула бы
             // ссылку, а разворачивать её здесь нельзя.
-            let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+            let kind = entry.file_type().ok();
+            let is_dir = kind.map(|kind| kind.is_dir()).unwrap_or(false);
+            // Поиск по содержимому ссылку не открывает: за ней может быть файл вне корня, который
+            // человек не выбирал (`FS-SAFETY.md` §7, `FM-54`, №4). По имени ссылка остаётся
+            // попаданием, и размер у неё — свой, из `metadata()` записи, а не у цели.
+            let is_link = kind.map(|kind| kind.is_symlink()).unwrap_or(false);
             let hidden = path
                 .file_name()
                 .map(|name| name.to_string_lossy().starts_with('.'))
@@ -204,6 +414,9 @@ pub fn search(query: &SearchQuery, control: &dyn Control) -> SearchReport {
                     text: None,
                 }),
                 Some(text) => {
+                    if is_link {
+                        continue;
+                    }
                     if let Some((line, source)) = first_line_with(&path, text) {
                         report.hits.push(SearchHit {
                             path,

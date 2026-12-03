@@ -11,8 +11,10 @@ workspace = true
 chardetng.workspace = true
 encoding_rs.workspace = true
 tn-core.workspace = true
-trash = "5"
+# `freedesktop` включает `trash::os_limited`: без него есть только «в корзину», но не «что в ней».
+trash = { version = "5", features = ["freedesktop"] }
 crc32fast.workspace = true
 md-5.workspace = true
 sha2.workspace = true
+serde_json.workspace = true
 image.workspace = true

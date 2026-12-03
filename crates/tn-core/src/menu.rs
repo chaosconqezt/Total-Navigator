@@ -239,6 +239,10 @@ pub const SECTIONS: &[MenuSection] = &[
         entries: &[
             MenuEntry::Missing("Список команд", ""),
             MenuEntry::Item(Command::SearchFiles),
+            // Две двери к тому же поиску: попадания панелью и сохранённые условия (`FM-69`, `FM-65`).
+            MenuEntry::Item(Command::SearchToPanel),
+            MenuEntry::Item(Command::SearchSaveQuery),
+            MenuEntry::Item(Command::SearchQueries),
             MenuEntry::Missing("Синхронизировать каталоги…", ""),
             MenuEntry::Separator,
             MenuEntry::Missing("Права доступа", ""),
@@ -586,6 +590,9 @@ pub fn title(command: Command) -> &'static str {
         Command::CleanParts => "Убрать остатки операций",
         Command::DirSize => "Подсчитать занимаемое место",
         Command::SearchFiles => "Поиск файлов…",
+        Command::SearchToPanel => "Попадания панелью",
+        Command::SearchSaveQuery => "Сохранить запрос как…",
+        Command::SearchQueries => "Сохранённые запросы…",
         Command::MarkUpExtend => "Отметить вверх",
         Command::MarkDownExtend => "Отметить вниз",
         Command::MenuOpen => "Меню",

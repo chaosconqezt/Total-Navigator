@@ -100,6 +100,27 @@ pub(super) fn handle(
                     shell.goto_text(tn_core::winmenu::WindowKind::Editor, arg)
                 }
                 "goto" => Outcome::Error("bad-line: empty".to_string()),
+                // Ширина окна правки и сдвиг по горизонтали (`FM-45`): то же, что `cols` у
+                // просмотра. Без числа `left`/`right` шагают на 4 знака — как `Alt+←`/`Alt+→`.
+                "cols" => match arg.parse::<usize>() {
+                    Ok(cols) => {
+                        shell.set_text_cols(tn_core::winmenu::WindowKind::Editor, Some(cols));
+                        Outcome::Done
+                    }
+                    Err(_) => Outcome::Error(format!("bad-cols: {arg}")),
+                },
+                "left" | "right" => {
+                    let step = arg
+                        .parse::<isize>()
+                        .map(|step| step.abs().max(1))
+                        .unwrap_or(4);
+                    let delta = if rest.starts_with("left") {
+                        -step
+                    } else {
+                        step
+                    };
+                    shell.editor_shift_horizontal(delta)
+                }
                 "encoding" => shell.editor_set_encoding(arg),
                 // Следующая кодировка по списку: то, что делает клик в шапке.
                 "encoding-next" => shell.editor_cycle_encoding(),
@@ -196,7 +217,7 @@ pub(super) fn handle(
                 }
                 // Отказ — той же формы, что у `view`: агент видит, что можно.
                 _ => Outcome::Error(
-                    "usage: editor [reload|reload-force|save|save-as <путь>|overwrite|goto <строка>|specials on|off|toggle|scroll up|down [строк]|encoding <метка>|encoding-next|eol <метка>|toggle-eol|copy|cut|paste|select all|clear|readonly on|off|toggle|ignore-change|watch]"
+                    "usage: editor [reload|reload-force|save|save-as <путь>|overwrite|goto <строка>|cols <знаков>|left|right [знаков]|specials on|off|toggle|scroll up|down [строк]|encoding <метка>|encoding-next|eol <метка>|toggle-eol|copy|cut|paste|select all|clear|readonly on|off|toggle|ignore-change|watch]"
                         .to_string(),
                 ),
             };
@@ -267,6 +288,27 @@ pub(super) fn handle(
                 "problem" => report(&mut out, shell.viewer_next_problem(1)),
                 "problem-prev" => report(&mut out, shell.viewer_next_problem(-1)),
                 // Возможности окна `F3` из первой версии.
+                // Ширина окна просмотра: от неё зависит перенос (`FM-45`).
+                "cols" => {
+                    let outcome = match arg.parse::<usize>() {
+                        Ok(cols) => {
+                            shell.set_text_cols(tn_core::winmenu::WindowKind::Viewer, Some(cols));
+                            Outcome::Done
+                        }
+                        Err(_) => Outcome::Error(format!("bad-cols: {arg}")),
+                    };
+                    report(&mut out, outcome);
+                }
+                // Сдвиг по горизонтали: то же, что `Alt+←`/`Alt+→` в окне. При переносе — отказ
+                // `wrap-on`: строка уже сломана по краю.
+                "left" | "right" => {
+                    let step = arg
+                        .parse::<isize>()
+                        .map(|step| step.abs().max(1))
+                        .unwrap_or(4);
+                    let delta = if sub == "left" { -step } else { step };
+                    report(&mut out, shell.viewer_shift_horizontal(delta));
+                }
                 "reload" => report(&mut out, shell.viewer_reload()),
                 // Явный опрос отпечатка: тест и агент не ждут `WATCH_EVERY`.
                 "watch" => {

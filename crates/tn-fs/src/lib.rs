@@ -10,6 +10,7 @@
 pub mod busy;
 pub mod drives;
 pub mod digest;
+pub mod dupes;
 pub mod error;
 pub mod image;
 pub mod link;
@@ -25,6 +26,7 @@ pub mod scan;
 pub mod quick;
 pub mod search;
 pub mod thumb;
+pub mod trashcan;
 pub mod split;
 pub mod textfile;
 pub mod watch;
@@ -32,14 +34,18 @@ pub mod watch;
 pub use compare::{compare_dirs, compare_files, CompareReport, DirDiffRow};
 pub use busy::{busy_note, BUSY_NOTE};
 pub use drives::{drive_label, drives, root_of};
-pub use digest::{checksums, checksums_with, parse_sfv, verify_sfv, Checksums, VerifyRow};
+pub use digest::{
+    checksums, checksums_with, parse_sfv, parse_sfv_detailed, verify_sfv, Checksums, SfvList,
+    SfvSkip, VerifyReport, VerifyRow,
+};
 pub use error::FsError;
 pub use image::{image_info, info_of, probe_image, ImageInfo};
 pub use link::{create_shortcut, permissions, set_permissions, shortcut_name, Perms};
 pub use names::{check_name, check_windows_name, NameProblem};
 pub use ops::{
-    copy_file_as, measure, regular_file, remove_exact, snapshot, CancelToken, ConflictPolicy,
-    Control, DeleteMode, NameRules, OpReport, Snapshot,
+    confirm, copy_file_as, measure, regular_file, remove_exact, snapshot, CancelToken, Confirmed,
+    ConflictPolicy,
+    Control, DeleteMode, NameRules, OpReport, OpState, Snapshot,
 };
 pub use split::{base_of_part, join_parts, part_index, part_path, split_file, DEFAULT_PART_SIZE};
 pub use scan::{
@@ -47,8 +53,10 @@ pub use scan::{
 };
 pub use paged::{PagedFile, PREVIEW_PAGE_LINES};
 pub use textfile::{
-    content_hash, decode_file_bytes, detect_encoding, file_content_hash, file_stamp,
-    read_text_file, read_text_file_as, read_text_file_forced, write_text_file,
+    content_hash, decode_file_bytes, decode_file_bytes_strict, detect_encoding, file_content_hash,
+    file_stamp,
+    read_text_file, read_text_file_as, read_text_file_forced, write_text_file, write_text_file_new,
+    write_text_file_new_keeping_eols,
     write_text_file_checked, write_text_file_keeping_eols, FileStamp,
     LineEnding, TextEncoding, TextFile, WrittenText, TEXT_LIMIT,
 };

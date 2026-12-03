@@ -66,6 +66,10 @@ pub struct Pane {
     /// Отметки такими, какими они были до начала диапазона (`Shift+↑/↓`): без этого снимка
     /// обратный ход не снимал бы отметки — в TC `Shift+↑` после `Shift+↓` сужает выбор.
     range_base: Option<HashSet<PathBuf>>,
+    /// Показывать строку `..`. Список попаданий поиска — не каталог (`FM-69`), и перехода «наверх»
+    /// у него нет: панель, которая притворяется папкой, предлагает уйти в каталог, которого не
+    /// показывала. В каталоге флаг всегда `true`.
+    show_parent: bool,
 }
 
 /// Больше 512 шагов назад никто не ходит, а память конечна.
@@ -91,7 +95,26 @@ impl Pane {
             marks: HashSet::new(),
             mark_anchor: None,
             range_base: None,
+            show_parent: true,
         }
+    }
+
+    /// Строка `..` есть или нет: `false` — панель показывает список, а не каталог (`FM-69`).
+    /// Пересобирает список сразу: флаг без пересборки означал бы «строки другие, а вид прежний».
+    pub fn set_parent_row(&mut self, show: bool) {
+        if self.show_parent == show {
+            return;
+        }
+        self.show_parent = show;
+        if !show && self.cursor > 0 && self.cursor == self.rows.len().saturating_sub(1) {
+            // Курсор стоял на `..` — уводим его на первую строку списка.
+            self.cursor = usize::from(!self.rows.is_empty());
+        }
+        self.rebuild(true);
+    }
+
+    pub fn shows_parent(&self) -> bool {
+        self.show_parent
     }
 
     pub fn location(&self) -> &Path {
@@ -107,6 +130,8 @@ impl Pane {
         self.entries.clear();
         self.rows.clear();
         self.cursor = 0;
+        // Новый каталог — снова каталог: строка `..` возвращается.
+        self.show_parent = true;
         // Цель курсора принадлежит каталогу файла: в другом каталоге она не нужна.
         self.focus = None;
     }
@@ -993,7 +1018,9 @@ impl Pane {
             .collect();
 
         rows.sort_by(|a, b| compare_entries(a, b, &self.sort));
-        rows.insert(0, FileEntry::parent_row(&self.location));
+        if self.show_parent {
+            rows.insert(0, FileEntry::parent_row(&self.location));
+        }
 
 
         self.rows = rows;
@@ -1566,5 +1593,46 @@ mod tests {
         assert!(!pane.toggle_mark_at_cursor(), "сняли отметку с a.txt");
         assert_eq!(pane.mark_anchor(), None, "снятие отметки сбрасывает якорь");
     }
-}
 
+    // ---- Замеры вместо памяти (`FM-58`) -------------------------------------
+
+    /// Бюджет «первого экрана» на каталоге в 100 000 имён: сортировка, фильтр и построение списка
+    /// строк. Число — факт замера 02.12 плюс половина (правило карточки: порог по факту, иначе тест
+    /// краснеет на чужом железе и его отключают).
+    const FIRST_SCREEN_BUDGET: std::time::Duration = std::time::Duration::from_millis(50);
+
+    /// Медиана из пяти прогонов: одно число — это скорость случайного кадра, а не стоимость пути.
+    fn median_of_five(mut runs: Vec<std::time::Duration>) -> std::time::Duration {
+        runs.sort();
+        runs[runs.len() / 2]
+    }
+
+    #[test]
+    #[ignore = "замер: cargo test --release -p tn-core -- --ignored --nocapture"]
+    fn the_first_screen_of_a_hundred_thousand_names_stays_within_its_budget() {
+        // Что мерим: путь «прочитали каталог → человек видит строки». Это то, что выглядит как
+        // «зависло»: бюджет в коде есть (первые партии скана), проверки не было.
+        let names: Vec<FileEntry> = (0..100_000)
+            .map(|number| entry(&format!("file-{number:06}.txt")))
+            .collect();
+        let mut runs = Vec::with_capacity(5);
+        for _ in 0..5 {
+            // Клон готовится **вне** замера: мерим построение строк, а не копирование входа.
+            let batch = names.clone();
+            let mut pane = Pane::new(PathBuf::from("/tmp"));
+            let start = std::time::Instant::now();
+            pane.set_entries(batch);
+            let spent = start.elapsed();
+            // Строка `..` — тоже строка списка: сравниваем не «ровно 100 000», а «не меньше».
+        assert!(pane.rows().len() >= 100_000, "строки построены");
+            runs.push(spent);
+        }
+        let fact = median_of_five(runs);
+        // Число печатается всегда: замер без названного числа — дневник, а не отчёт.
+        println!("первая выдача на 100 000 имён: {fact:?}, бюджет {FIRST_SCREEN_BUDGET:?}");
+        assert!(
+            fact <= FIRST_SCREEN_BUDGET,
+            "первая выдача строк на 100 000 имён: {fact:?}, бюджет {FIRST_SCREEN_BUDGET:?}"
+        );
+    }
+}

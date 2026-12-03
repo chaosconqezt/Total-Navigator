@@ -99,6 +99,13 @@ impl Shell {
             .map(|dialog| dialog.dirty())
             .unwrap_or(false);
         // Переименование: второй `Shift+F6` не открывает диалог заново, а прыгает выделением.
+        // Список сохранённых запросов: `Delete` и `Shift+F6` здесь про запросы, а не про файлы
+        // панели (`FM-65`). Иначе клавиша ушла бы в общий диспетчер и тронула файлы под списком.
+        let is_queries = self.pending_pick == Some(crate::PickAction::SavedQuery)
+            && self
+                .dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.kind == tn_core::dialog::DialogKind::Pick);
         let is_rename = self
             .dialog
             .as_ref()
@@ -138,6 +145,9 @@ impl Shell {
             // Переименование (`FM-52`): `Shift+F6` при открытом окне переключает выделение
             // «основа ↔ всё имя». Диалог забирает клавишу сам (I20) — до панели она не доходит.
             "shift-f6" if is_rename => Some(self.dialog_toggle_rename_selection()),
+            // Запрос — не файл: удаление без подтверждения, переименование — только имени.
+            "delete" | "del" | "f8" if is_queries => Some(self.saved_query_delete()),
+            "f6" | "shift-f6" if is_queries => Some(self.saved_query_rename()),
             "escape" => Some(self.dialog_cancel()),
             "enter" => Some(self.dialog_accept()),
             // В свойствах `Tab` ходит по строкам таблицы: кнопок две, и доскакать

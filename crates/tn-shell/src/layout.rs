@@ -196,6 +196,8 @@ impl Shell {
                 self.pane_mut(self.active).set_cursor_to_path(&path);
                 outcome
             }
+            // Сохранённые запросы: строка списка — `имя — маска @ корень`.
+            PickAction::SavedQuery => self.saved_query_run(&chosen),
             // «Переключить файл»: строка списка — путь (с пометкой `● ` у текущего).
             PickAction::ViewFile => {
                 let chosen = chosen.strip_prefix("● ").unwrap_or(chosen.as_str());
@@ -239,21 +241,34 @@ impl Shell {
             other => other.to_string(),
         };
         let content = content.trim().to_string();
-        let mut query = SearchQuery::new(root.clone(), &mask);
+        let mut query = SearchQuery::new(root, &mask);
         if !subdirs {
             query = query.shallow();
         }
         if !content.is_empty() {
             query = query.with_content(&content);
         }
+        self.search_run(query)
+    }
+
+    /// Запуск готового запроса: окно поиска и сохранённый запрос идут **одним** путём —
+    /// очередь, прогресс, отмена, `state.search` (`FM-65`). Второго механизма нет.
+    pub fn search_run(&mut self, query: SearchQuery) -> Outcome {
+        self.dialog = None;
+        self.pending_pick = None;
+        let state = SearchState {
+            root: query.root.clone(),
+            mask: query.mask.clone(),
+            content: query.content.clone().unwrap_or_default(),
+            subdirs: query.subdirs,
+            job: None,
+            report: None,
+            note: None,
+        };
         let id = self.jobs.enqueue_search(query);
         self.search = SearchState {
-            root,
-            mask,
-            content,
-            subdirs,
             job: Some(id),
-            report: None,
+            ..state
         };
         self.last_job = None;
         Outcome::Done

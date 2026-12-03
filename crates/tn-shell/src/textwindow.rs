@@ -14,6 +14,9 @@ pub(crate) struct TextWindow {
     path: PathBuf,
     /// Верх окна: с какой строки начинается экран.
     scroll: usize,
+    /// Сдвиг по горизонтали, в знаках: `Alt+←`/`Alt+→` (`FM-45`). Живёт здесь, потому что
+    /// «начало строки срезано» — свойство окна, а не одного просмотра; у правки его прежде не было.
+    hscroll: usize,
     /// Запрос поиска: им же заполняется форма, его повторяют `F3` и `n`.
     query: String,
     encoding: tn_fs::TextEncoding,
@@ -284,6 +287,7 @@ impl TextWindow {
         Self {
             path,
             scroll: 0,
+            hscroll: 0,
             query: String::new(),
             encoding,
             line_ending,
@@ -300,6 +304,29 @@ impl TextWindow {
 
     pub(crate) fn scroll(&self) -> usize {
         self.scroll
+    }
+
+    pub(crate) fn hscroll(&self) -> usize {
+        self.hscroll
+    }
+
+    pub(crate) fn set_hscroll(&mut self, hscroll: usize) {
+        self.hscroll = hscroll;
+    }
+
+    /// Сдвинуть окно по горизонтали: `Alt+←`/`Alt+→`. `false` — сдвигать некуда, и это честный
+    /// отказ, а не тишина (`FM-45`). `limit` — длина самой длинной строки: дальше двигать нечего.
+    pub(crate) fn shift_horizontal(&mut self, delta: isize, limit: usize) -> bool {
+        let next = if delta < 0 {
+            self.hscroll.saturating_sub(delta.unsigned_abs())
+        } else {
+            (self.hscroll + delta as usize).min(limit)
+        };
+        if next == self.hscroll {
+            return false;
+        }
+        self.hscroll = next;
+        true
     }
 
     pub(crate) fn query(&self) -> &str {

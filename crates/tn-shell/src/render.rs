@@ -114,8 +114,14 @@ impl Shell {
         } else {
             "  (inactive)"
         };
+        // Список поиска — не каталог (`FM-69`): шапка называет это словом, без новых цветов.
+        let virtual_mark = if self.search_panel[side.index()].is_some() {
+            "  [список поиска]"
+        } else {
+            ""
+        };
         format!(
-            "{role} {name}  {path}  sort={key}{arrow}  filter={filter}{suffix}",
+            "{role} {name}  {path}{virtual_mark}  sort={key}{arrow}  filter={filter}{suffix}",
             name = side.id(),
             path = pane.location().display(),
             key = pane.sort().key.id(),
@@ -204,6 +210,11 @@ impl Shell {
         }
         // Счёт размера идёт в фоне; «считаю» — это то, что человек вправе знать,
         // иначе прочерк в колонке выглядит как «тут ничего нет».
+        // Строка о списке поиска и о файле запросов: оба события человек узнаёт здесь, а не
+        // догадывается по изменившемуся экрану (`FM-69`, `FM-65`).
+        if let Some(note) = self.queries_note.as_ref().or(self.search.note.as_ref()) {
+            status.push_str(&format!(" · {note}"));
+        }
         if let Some(path) = &self.measuring {
             let name = path
                 .file_name()

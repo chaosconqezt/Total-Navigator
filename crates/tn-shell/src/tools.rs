@@ -191,6 +191,16 @@ impl Shell {
         let Some(entry) = self.pane(self.active).cursor_entry().cloned() else {
             return Outcome::Error("empty-pane".to_string());
         };
+        // У ссылки своих прав нет: `chmod` идёт по ссылке и меняет чужой файл. Отказ — до диалога,
+        // с объяснением, а не «применил как понял» (`FS-SAFETY.md` §7, `FM-54`, №3).
+        if tn_fs::link::is_symlink(entry.path()) {
+            return Outcome::Error(
+                tn_fs::FsError::SymlinkAttributes {
+                    path: entry.path().to_path_buf(),
+                }
+                .wire(),
+            );
+        }
         // На Unix диалог показывает права (`rwxr-xr-x`), на Windows — четыре атрибута
         // TC (`r--a`). Различие живёт в `tn_fs::attributes`, а не во вьюхе.
         let current = match tn_fs::attributes::current_text(entry.path()) {
@@ -421,8 +431,14 @@ impl Shell {
         self.text_wrap = !self.text_wrap;
         // Перенос включили — сдвиг по горизонтали обнуляется: иначе окно
         // показывало бы середину строки, которая уже сломана по краю.
-        if self.text_wrap && let Some(viewer) = self.viewer.as_mut() {
-            viewer.hscroll = 0;
+        // Обнуляется у **обоих** окон (`FM-45`): у правки сдвиг теперь тоже есть.
+        if self.text_wrap {
+            if let Some(viewer) = self.viewer.as_mut() {
+                viewer.text_window_mut().set_hscroll(0);
+            }
+            if let Some(editor) = self.editor.as_mut() {
+                editor.text_window_mut().set_hscroll(0);
+            }
         }
         Outcome::Done
     }
@@ -464,6 +480,22 @@ impl Shell {
         }
         self.clipboard = Some(Clipboard { paths, cut });
         Outcome::Done
+    }
+
+    /// Опция «проверить после записи» (`FM-60`): `off`, `size`, `crc32`, `sha256`. Действует на
+    /// задачи, поставленные после переключения, — уже идущая копия не меняет правила на ходу.
+    pub fn set_verify(&mut self, name: &str) -> Outcome {
+        let Some(mode) = tn_fs::ops::VerifyMode::parse(name) else {
+            return Outcome::Error(format!("unknown-verify: {name}"));
+        };
+        self.verify = mode;
+        self.jobs.set_verify(mode);
+        Outcome::Done
+    }
+
+    /// Текущая опция — для строки статуса и протокола.
+    pub fn verify_mode(&self) -> tn_fs::ops::VerifyMode {
+        self.verify
     }
 
     pub fn clipboard_clear(&mut self) -> Outcome {
@@ -512,42 +544,151 @@ impl Shell {
         self.transfer("move", &sources, &destination, policy, true)
     }
 
-    /// Удаление по выбранному прямо сейчас: снимок берётся **здесь**, в момент выбора, потому что
-    /// пока открыт вопрос «удалить?» или задача ждёт очереди, по тому же пути может оказаться
+    /// Удаление по выбранному прямо сейчас: подтверждение берётся **здесь**, в момент выбора, потому
+    /// что пока открыт вопрос «удалить?» или задача ждёт очереди, по тому же пути может оказаться
     /// другой файл (`FS-SAFETY.md` §3, `FM-80`).
     pub fn delete_selection(&mut self, mode: DeleteMode) -> Outcome {
         let sources = self.selection(self.active);
         if sources.is_empty() {
             return Outcome::Error("nothing-selected".to_string());
         }
-        let mut targets = Vec::with_capacity(sources.len());
-        for path in sources {
-            match ops::snapshot(&path) {
-                Ok(shot) => targets.push((path, shot)),
-                Err(error) => {
-                    self.stats.errors += 1;
-                    self.refresh_both();
-                    return Outcome::Error(error.wire());
-                }
+        match confirm_all(&sources) {
+            Ok(targets) => self.delete_exact(targets, mode),
+            Err(error) => {
+                self.stats.errors += 1;
+                self.refresh_both();
+                Outcome::Error(error.wire())
             }
         }
-        self.delete_exact(targets, mode)
     }
 
-    /// Удаление по готовым снимкам: их снял либо выбор, либо вопрос об удалении (`FM-85`).
-    /// Расхождение — отказ `element-changed`, ничего не удалено.
-    pub fn delete_exact(
+    /// Начать поиск одинаковых файлов по содержимому (`FM-61`). Кандидаты — файлы активной
+    /// панели (её список и её размеры, без обхода дерева): отчёт отвечает про то, что человек
+    /// видит, а не про весь диск.
+    pub fn find_duplicates(&mut self, confirm: tn_fs::dupes::Confirm) -> Outcome {
+        let paths: Vec<PathBuf> = self
+            .pane(self.active)
+            .rows()
+            .iter()
+            .filter(|entry| entry.kind() == tn_core::EntryKind::File && !entry.is_hidden())
+            .map(|entry| entry.path().to_path_buf())
+            .collect();
+        if paths.is_empty() {
+            return Outcome::Error("nothing-to-compare".to_string());
+        }
+        let cache = std::mem::take(&mut self.dupe_cache);
+        let id = self.jobs.enqueue_dupes(paths, confirm, cache);
+        Outcome::Queued(id)
+    }
+
+    /// Последний отчёт об одинаковых файлах — для строки статуса и протокола.
+    pub fn duplicate_report(&self) -> Option<&tn_fs::dupes::DupeReport> {
+        self.dupes.as_ref()
+    }
+
+    /// Удалить выбранные элементы отчёта — **только в корзину** и только те, что в отчёте есть.
+    ///
+    /// Никакого «удалить все дубли»: пути называет человек. Отказ `last-copy` — когда после
+    /// удаления в группе не осталось бы ни одной копии: это была бы потеря единственного файла,
+    /// а не уборка.
+    pub fn remove_duplicates(&mut self, targets: &[PathBuf]) -> Outcome {
+        if targets.is_empty() {
+            return Outcome::Error("nothing-selected".to_string());
+        }
+        let Some(report) = self.dupes.clone() else {
+            return Outcome::Error("no-dupes-report".to_string());
+        };
+        // Каждый путь обязан быть в отчёте: иначе это обычное удаление, и пусть идёт обычной дверью.
+        for target in targets {
+            let Some(group) = report
+                .groups
+                .iter()
+                .find(|group| group.members.iter().any(|member| member.path == *target))
+            else {
+                return Outcome::Error(format!("not-in-report: {}", target.display()));
+            };
+            if group
+                .members
+                .iter()
+                .any(|member| member.path == *target && member.same_link)
+            {
+                // «Та же ссылка» — не дубликат: удаление одного имени ничего не освободит.
+                return Outcome::Error(format!("same-link: {}", target.display()));
+            }
+            let left = group
+                .members
+                .iter()
+                .filter(|member| !member.same_link && !targets.contains(&member.path))
+                .count();
+            if left == 0 {
+                return Outcome::Error(format!("last-copy: {}", target.display()));
+            }
+        }
+        let outcome = self.delete_exact(
+            targets
+                .iter()
+                .filter_map(|path| {
+                    tn_fs::ops::snapshot(path)
+                        .ok()
+                        .map(|shot| tn_fs::Confirmed {
+                            path: path.clone(),
+                            shot,
+                            tree: None,
+                        })
+                })
+                .collect(),
+            DeleteMode::Trash,
+        );
+        // Убранное из отчёта тоже убирается: отчёт показывает диск, а не историю.
+        if let Some(report) = self.dupes.as_mut() {
+            for group in report.groups.iter_mut() {
+                group.members.retain(|member| !targets.contains(&member.path));
+            }
+            report.groups.retain(|group| group.members.len() > 1);
+        }
+        outcome
+    }
+
+    /// Что лежит в системной корзине (`FM-77`). Недоступная корзина — отказ с причиной, а не
+    /// пустой список: «вернуть нельзя» и «там ничего нет» — разные факты.
+    pub fn trash_items(&mut self) -> Result<Vec<tn_fs::trashcan::TrashedItem>, tn_fs::FsError> {
+        tn_fs::trashcan::list()
+    }
+
+    /// Вернуть записи корзины на их места. Замены не бывает: место занято — строка отчёта,
+    /// а не перезапись чужого файла (`FS-SAFETY.md` §3, §7).
+    pub fn trash_restore(
         &mut self,
-        targets: Vec<(std::path::PathBuf, ops::Snapshot)>,
-        mode: DeleteMode,
-    ) -> Outcome {
+        targets: &[PathBuf],
+    ) -> Result<tn_fs::trashcan::RestoreReport, tn_fs::FsError> {
+        // Дверь синхронная и короткая: отменять посреди некому, токен пустой. У долгих операций
+        // отмена своя (очередь), и это видно по `left` в отчёте.
+        let report = tn_fs::trashcan::restore(targets, &tn_fs::ops::CancelToken::new())?;
+        // Панели показывают то, что стало с диском: вернувшийся файл появляется сам.
+        self.refresh_both();
+        Ok(report)
+    }
+
+    /// Удаление по готовым подтверждениям: их снял либо выбор, либо вопрос об удалении (`FM-85`).
+    /// Расхождение — отказ `element-changed`, ничего не удалено. У каталога сверяется всё дерево:
+    /// файл, появившийся внутри после вопроса, тоже не должен исчезнуть без спроса.
+    pub fn delete_exact(&mut self, targets: Vec<tn_fs::Confirmed>, mode: DeleteMode) -> Outcome {
         if targets.is_empty() {
             return Outcome::Error("nothing-selected".to_string());
         }
         let planned = targets.len();
-        self.finish_planned("delete", planned, |cancel| {
+        // Намерение в журнал — до работы: если процесс упадёт посередине, после перезапуска
+        // будет видно, что удаление начиналось (`FM-62`). Запись не отменяет удаление.
+        let paths: Vec<PathBuf> = targets.iter().map(|seen| seen.path.clone()).collect();
+        let entry = self.journal_intent("delete", &paths, None, mode == DeleteMode::Trash);
+        let outcome = self.finish_planned("delete", planned, |cancel| {
             ops::remove_exact(&targets, mode, cancel)
-        })
+        });
+        match &outcome {
+            Outcome::Error(_) => self.journal_result(entry, "failed"),
+            _ => self.journal_result(entry, "done"),
+        }
+        outcome
     }
 
     pub fn create_dir_here(&mut self, name: &str) -> Outcome {
@@ -612,4 +753,13 @@ impl Shell {
     }
 
     // ---- Диалоги --------------------------------------------------------
+}
+
+/// Подтвердить к удалению весь набор: по одному элементу — снимок записи, по каталогу — ещё и дерево.
+pub(crate) fn confirm_all(paths: &[std::path::PathBuf]) -> Result<Vec<tn_fs::Confirmed>, tn_fs::FsError> {
+    let mut targets = Vec::with_capacity(paths.len());
+    for path in paths {
+        targets.push(tn_fs::confirm(path)?);
+    }
+    Ok(targets)
 }

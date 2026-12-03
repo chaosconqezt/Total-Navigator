@@ -510,6 +510,42 @@ fn the_roadmap_backlog_names_every_open_card() {
 }
 
 #[test]
+fn the_window_view_names_every_card_that_needs_a_live_window() {
+    // `**Проверка:**` — где закрывается карточка: `тест` (по умолчанию) или `окно` — только человеком
+    // на живой машине. Список `roadmap/GUI_roadmap.md` — вид из этих карточек; забыли пересобрать —
+    // тест скажет. Опечатка в значении (`окна`, `GUI`) — тоже отказ: иначе карточка молча выпадает
+    // из очереди «посмотреть руками».
+    let allowed = ["—", "тест", "окно"];
+    let mut problems = Vec::new();
+    let mut window_cards = Vec::new();
+    for (id, (name, text)) in open_cards() {
+        match card_field(&text, "Проверка") {
+            None => {}
+            Some(value) if !allowed.contains(&value.as_str()) => problems.push(format!(
+                "{id} ({name}): `**Проверка:** {value}` — допустимо `—`, `тест` или `окно`"
+            )),
+            Some(value) if value == "окно" => window_cards.push(id),
+            Some(_) => {}
+        }
+    }
+    let text = fs::read_to_string(root().join("roadmap/GUI_roadmap.md")).expect("GUI-вид читается");
+    let begin = text.find("<!-- gui:begin").expect("в GUI-виде есть метка gui:begin");
+    let end = text.find("<!-- gui:end").expect("в GUI-виде есть метка gui:end");
+    let block = &text[begin..end];
+    for id in &window_cards {
+        if !block.contains(&format!("**{id}**")) {
+            problems.push(format!("{id}: проверяется в окне, но в `roadmap/GUI_roadmap.md` его нет"));
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "вид «что проверяется в окне» не сходится:\n{}\n\
+         Пересоберите вид: `python3 scripts/cards.py --roadmap`.",
+        problems.join("\n")
+    );
+}
+
+#[test]
 fn a_closed_card_leaves_the_queue() {
     let mut closed = Vec::new();
     for (id, (name, text)) in open_cards() {

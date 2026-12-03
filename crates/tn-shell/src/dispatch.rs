@@ -114,6 +114,10 @@ impl Shell {
             Command::CursorLeft => self.cursor_step(side, -1, 0),
             Command::CursorRight => self.cursor_step(side, 1, 0),
             Command::Activate => {
+                // Панель показывает список поиска: `Enter` уводит к файлу в настоящий каталог.
+                if self.search_panel[side.index()].is_some() {
+                    return Some(self.search_panel_activate(side));
+                }
                 let Some(entry) = self.pane(side).cursor_entry().cloned() else {
                     return Some(Outcome::Done);
                 };
@@ -131,6 +135,11 @@ impl Shell {
                 let path = self.pane(side).location().to_path_buf();
                 self.request_scan(side, &path, false, true);
                 Outcome::Done
+            }
+            // Список поиска — тоже не каталог: первый `Backspace` выходит из него, а не уезжает
+            // в родительский каталог корня поиска.
+            Command::Leave if self.search_panel[side.index()].is_some() => {
+                self.search_panel_close(side)
             }
             Command::Leave if self.branch[side.index()] => {
                 self.branch[side.index()] = false;
@@ -195,6 +204,11 @@ impl Shell {
                 Outcome::Done
             }
             Command::Refresh => {
+                // В списке попаданий «обновить» — перезапуск того же поиска (`FM-69`, вилка A):
+                // чтение каталога превратило бы панель в каталог, а она не он.
+                if self.search_panel[side.index()].is_some() {
+                    return Some(self.search_panel_refresh(side));
+                }
                 // Перечитывание не пишет в историю: путь тот же.
                 let path = self.pane(side).location().to_path_buf();
                 match self.load(side, &path, false) {
@@ -462,7 +476,14 @@ impl Shell {
                 }
             }
             Command::SearchFiles => self.search_open(),
+            Command::SearchToPanel => self.search_to_panel(),
+            Command::SearchSaveQuery => self.search_save_query(),
+            Command::SearchQueries => self.search_queries(),
             Command::ClearFilter => {
+                // `Esc` в списке поиска закрывает список: ближнее — то, что показано на панели.
+                if self.search_panel[side.index()].is_some() {
+                    return Some(self.search_panel_close(side));
+                }
                 let had_filter = !self.pane(side).filter().is_empty();
                 self.pane_mut(side).set_filter(String::new());
                 // `Esc`, которому больше нечего снимать, останавливает поиск —
@@ -675,14 +696,11 @@ impl Shell {
         if paths.is_empty() {
             return Outcome::Error("nothing-selected".to_string());
         }
-        let mut targets = Vec::with_capacity(paths.len());
-        for path in paths {
-            match ops::snapshot(&path) {
-                Ok(shot) => targets.push((path, shot)),
-                Err(error) => return Outcome::Error(error.wire()),
-            }
-        }
-        let names = selection_names(&targets.iter().map(|(path, _)| path.clone()).collect::<Vec<_>>());
+        let targets = match super::tools::confirm_all(&paths) {
+            Ok(targets) => targets,
+            Err(error) => return Outcome::Error(error.wire()),
+        };
+        let names = selection_names(&paths);
         let outcome = self.dialog_open(Dialog::confirm(action, &names));
         if self.dialog.is_some() {
             self.pending_delete = Some(targets);

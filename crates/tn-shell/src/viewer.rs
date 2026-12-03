@@ -67,7 +67,6 @@ pub struct Viewer {
     has_ansi: bool,
     /// Сдвиг по горизонтали в знаках, когда перенос выключен (`Alt+←`/`Alt+→`).
     /// Без него длинная строка уходит за правый край и её конец не достать.
-    pub(super) hscroll: usize,
     /// Сколько знаков в самой длинной строке — предел сдвига. Считается один раз на
     /// открытие: раньше перебирался весь файл на каждое `Alt+←`/`Alt+→` (аудит, проход 2).
     /// Строки после открытия не меняются — `F5` строит новый `Viewer`.
@@ -288,7 +287,6 @@ impl ViewerData {
             ansi: self.has_ansi,
             ansi_touched: false,
             has_ansi: self.has_ansi,
-            hscroll: 0,
             widest,
             cursor: false,
             caret: (0, 0),
@@ -329,7 +327,6 @@ impl Viewer {
             ansi: false,
             ansi_touched: false,
             has_ansi: false,
-            hscroll: 0,
             widest: 0,
             cursor: false,
             caret: (0, 0),
@@ -463,7 +460,12 @@ impl Viewer {
 
     /// Сдвиг по горизонтали в знаках — окно срезает его с начала строки.
     pub fn hscroll(&self) -> usize {
-        self.hscroll
+        self.window.hscroll()
+    }
+
+    /// Общее окно просмотра — для дверей ширины и сдвига со стороны модели.
+    pub(crate) fn text_window_mut(&mut self) -> &mut TextWindow {
+        &mut self.window
     }
 
     // ---- текстовый курсор и выделение ---------------------------------
@@ -730,16 +732,7 @@ impl Viewer {
     /// когда сдвигать некуда — тогда это честный отказ, а не тишина.
     fn shift_horizontal(&mut self, delta: isize) -> bool {
         let limit = self.widest_line();
-        let next = if delta < 0 {
-            self.hscroll.saturating_sub(delta.unsigned_abs())
-        } else {
-            (self.hscroll + delta as usize).min(limit)
-        };
-        if next == self.hscroll {
-            return false;
-        }
-        self.hscroll = next;
-        true
+        self.window.shift_horizontal(delta, limit)
     }
 
     pub fn query(&self) -> &str {
@@ -836,8 +829,10 @@ impl Viewer {
             .and_then(|index| self.matches.get(index).copied())
     }
 
-    /// Видимые строки. Окно задаёт модель (`window_rows`), а не вьюха.
-    pub fn rows(&self, visible: usize) -> Vec<ViewerRow> {
+    /// Видимые строки — **как их видно** (`FM-45`): при переносе логическая строка ломается по
+    /// `cols`, при выключенном переносе сдвиг срезает её начало. Окно и протокол берут одно и то же
+    /// отсюда, поэтому «в окне одно, в `view` другое» невозможно по построению.
+    pub fn rows(&self, visible: usize, wrap: bool, cols: usize) -> Vec<ViewerRow> {
         let visible = visible.max(1);
         if self.image.is_some() {
             // Карточка: формат, размеры, размер файла и честная строка о том,
@@ -867,7 +862,7 @@ impl Viewer {
                 runs: Vec::new(),
             }];
         }
-        let end = (self.window.scroll() + visible).min(self.lines.len());
+        let end = (self.window.scroll() + visible.min(self.lines.len())).min(self.lines.len());
         let mut rows: Vec<ViewerRow> = (self.window.scroll()..end)
             .map(|index| {
                 // `.md` показывается разметкой: маркеры скрыты, куски (жирный, курсив, код, ссылка)
@@ -887,13 +882,37 @@ impl Viewer {
                         Vec::new(),
                     ),
                 };
-                ViewerRow {
-                    number: format!("{:>6}", index + 1),
-                    text,
-                    class: self.classes.get(index).copied().unwrap_or_default(),
-                    runs,
+                let class = self.classes.get(index).copied().unwrap_or_default();
+                // Один источник строк для окна и протокола (`FM-45`): перенос ломает строку по
+                // ширине окна, сдвиг срезает начало. Номер строки — только у первого куска:
+                // продолжение принадлежит той же строке файла.
+                if wrap {
+                    let mut folded = tn_core::textwin::fold(&text, cols);
+                    let mut parts = Vec::with_capacity(folded.len());
+                    for (part_index, part) in folded.drain(..).enumerate() {
+                        parts.push(ViewerRow {
+                            number: if part_index == 0 {
+                                format!("{:>6}", index + 1)
+                            } else {
+                                String::new()
+                            },
+                            text: part,
+                            class,
+                            runs: Vec::new(),
+                        });
+                    }
+                    parts
+                } else {
+                    vec![ViewerRow {
+                        number: format!("{:>6}", index + 1),
+                        text: tn_core::textwin::shift(&text, self.window.hscroll()),
+                        class,
+                        runs,
+                    }]
                 }
             })
+            .flatten()
+            .take(visible)
             .collect();
         // Пояснение о неполном файле — только если в окне есть свободная строка:
         // иначе строк стало бы `visible + 1`, и окно считало бы высоту неверно.
@@ -1766,7 +1785,7 @@ impl Shell {
             _ if viewer.binary() && viewer.image.is_none() => {
                 let visible = self.viewer_rows_count();
                 viewer
-                    .rows(visible)
+                    .rows(visible, self.text_wrap, self.text_cols_count(tn_core::winmenu::WindowKind::Viewer))
                     .iter()
                     .map(|row| row.text.as_str())
                     .collect::<Vec<_>>()
@@ -2017,7 +2036,9 @@ impl Shell {
         let result = if viewer.binary() {
             tn_fs::copy_file_as(&source, target).map(|_| ())
         } else {
-            tn_fs::write_text_file(
+            // Как и «Сохранить как…» в правке: новый файл, а не замена появившегося
+            // (аудит к `FM-73`).
+            tn_fs::write_text_file_new(
                 target,
                 &viewer.plain_text(),
                 viewer.encoding(),
@@ -2060,8 +2081,13 @@ impl Shell {
     pub fn viewer_rows(&self) -> Vec<ViewerRow> {
         match self.viewer.as_ref() {
             Some(viewer) => {
-                let mut rows =
-                    viewer.rows(self.text_rows_count(tn_core::winmenu::WindowKind::Viewer));
+                // Перенос и ширина — состояние модели (`FM-45`), поэтому строки считаются здесь,
+                // а не в окне: `view`, `frame` и GPUI получают один и тот же материал.
+                let mut rows = viewer.rows(
+                    self.text_rows_count(tn_core::winmenu::WindowKind::Viewer),
+                    self.text_wrap,
+                    self.text_cols_count(tn_core::winmenu::WindowKind::Viewer),
+                );
                 // Невидимые символы — из модели (`text_specials`), а не из окна: и TUI,
                 // и GPUI рисуют эти же строки (`F4-19`).
                 if self.text_specials {
@@ -2087,6 +2113,25 @@ impl Shell {
     /// Сколько строк файла видно в просмотре — сокращение для читаемости.
     fn viewer_rows_count(&self) -> usize {
         self.text_rows_count(tn_core::winmenu::WindowKind::Viewer)
+    }
+
+    /// Ширина окна текста в знаках: без неё перенос строк считать нечем (`FM-45`).
+    pub(super) fn text_cols_count(&self, kind: tn_core::winmenu::WindowKind) -> usize {
+        self.text_cols[kind.index()]
+            .unwrap_or(DEFAULT_TEXT_COLS)
+            .max(1)
+    }
+
+    /// Окно сообщает свою ширину: `view cols <n>`, `editor cols <n>` или настоящая ширина окна
+    /// в GPUI. `None` возвращает умолчание.
+    pub fn set_text_cols(&mut self, kind: tn_core::winmenu::WindowKind, cols: Option<usize>) {
+        // Ширина — состояние модели: ею считается перенос, и она же уходит в `state` (`FM-45`).
+        self.text_cols[kind.index()] = cols.map(|cols| cols.clamp(1, 500));
+    }
+
+    /// Сколько знаков видно в окне текста — то же число, что уходит в окно и в `state`.
+    pub fn text_cols(&self, kind: tn_core::winmenu::WindowKind) -> usize {
+        self.text_cols_count(kind)
     }
 
     /// Отдельное окно `F3`/`F4` сообщает, сколько строк текста оно вмещает.
@@ -2125,6 +2170,23 @@ impl Shell {
     /// `Alt+←`/`Alt+→`: сдвиг окна просмотра по горизонтали.
     /// Только без переноса: при переносе строка ломается по краю, и сдвиг срезал бы её начало,
     /// показывая середину вместо целого.
+    /// `Alt+←`/`Alt+→` в правке: сдвиг появляется у неё впервые (`FM-45`). Правило то же, что
+    /// у просмотра: при переносе сдвиг не нужен — строка уже сломана по краю.
+    pub fn editor_shift_horizontal(&mut self, delta: isize) -> Outcome {
+        if self.text_wrap {
+            return Outcome::Error("wrap-on".to_string());
+        }
+        let Some(editor) = self.editor.as_mut() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        let widest = editor.widest_line();
+        if editor.shift_horizontal(delta, widest) {
+            Outcome::Done
+        } else {
+            Outcome::Error("no-shift".to_string())
+        }
+    }
+
     pub fn viewer_shift_horizontal(&mut self, delta: isize) -> Outcome {
         if self.text_wrap {
             return Outcome::Error("wrap-on".to_string());
@@ -2847,7 +2909,7 @@ mod tests {
         );
 
         // Показ идёт по разметке: маркеры скрыты, номера строк — по файлу.
-        let rows = shell.viewer().expect("просмотр открыт").rows(20);
+        let rows = shell.viewer().expect("просмотр открыт").rows(20, false, 80);
         assert_eq!(rows[0].text, "Title", "решётка не показывается");
         assert_eq!(rows[2].text, "plain text");
         assert_eq!(rows[4].text, "│ quote", "цитата без `>`");
@@ -2875,7 +2937,7 @@ mod tests {
             shell
                 .viewer()
                 .expect("просмотр открыт")
-                .rows(5)
+                .rows(5, false, 80)
                 .iter()
                 .all(|row| row.runs.is_empty()),
             "у обычного текста разметки нет"
@@ -2921,14 +2983,14 @@ mod tests {
             "по умолчанию — красивый рендер"
         );
         assert_eq!(
-            shell.viewer().expect("просмотр открыт").rows(20)[0].text,
+            shell.viewer().expect("просмотр открыт").rows(20, false, 80)[0].text,
             "Title",
             "маркер заголовка скрыт"
         );
 
         assert_eq!(shell.viewer_toggle_raw(), Outcome::Done);
         assert!(shell.viewer_raw_enabled(), "исходник включён");
-        let raw = shell.viewer().expect("просмотр открыт").rows(20);
+        let raw = shell.viewer().expect("просмотр открыт").rows(20, false, 80);
         assert_eq!(raw[0].text, "# Title", "исходник с маркером");
         assert_eq!(raw[2].text, "plain **text**", "инлайн не разобран");
         assert_eq!(

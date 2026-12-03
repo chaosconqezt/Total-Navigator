@@ -65,7 +65,12 @@ pub struct Work {
     pub trash: bool,
     /// Удаление идёт по снимкам, снятым **в момент выбора**: по пути, который выбрал человек,
     /// к моменту удаления может оказаться другой элемент (`FS-SAFETY.md` §3, `FM-80`).
-    pub exact: Option<Vec<tn_fs::ops::Snapshot>>,
+    /// Подтверждённые к удалению элементы: запись и, для каталога, всё дерево (`FM-80`, аудит).
+    pub exact: Option<Vec<tn_fs::Confirmed>>,
+    /// **Источники** передачи по снимкам, снятым в момент выбора: пока задача ждёт в очереди или
+    /// висит на конфликте, по тому же пути может оказаться другой файл — перенос унёс бы его
+    /// (`FM-89`, аудит 03.12). `None` — задача поставлена без снимков (протокол, отчёт).
+    pub confirmed: Option<Vec<tn_fs::Confirmed>>,
     /// Счёт размера каталога: обход дерева — тоже файловая работа.
     pub measure: Option<PathBuf>,
     /// Контрольные суммы: файлы, которые надо посчитать. Работа идёт в том же
@@ -81,7 +86,30 @@ pub struct Work {
     /// Эскизы: файлы, для которых надо сделать миниатюры, и их отпечатки
     /// (размер и время правки из строки панели — без файловых вызовов).
     pub thumbs: Option<Vec<ThumbRequest>>,
+    /// Поиск одинаковых файлов (`FM-61`): кандидаты и режим подтверждения. Чтение — здесь,
+    /// в рабочем потоке: отчёт по тысяче файлов не имеет права идти в потоке окна.
+    pub dupes: Option<DupeWork>,
+    /// Проверять ли копию после записи (`FM-60`): опция, снятая с оболочки в момент постановки.
+    /// В задаче, а не в настройке очереди: пока задача ждёт, человек может переключить опцию, а
+    /// работа обязана идти так, как было решено при постановке.
+    pub verify: tn_fs::ops::VerifyMode,
     pub progress: Arc<Progress>,
+}
+
+/// Задача «найти одинаковые файлы» (`FM-61`): кандидаты из панели и кэш свёрток, который
+/// возвращается назад — кэш живёт в памяти сессии (`HashCache`), а работу делает другой поток.
+#[derive(Clone, Debug)]
+pub struct DupeWork {
+    pub paths: Vec<PathBuf>,
+    pub confirm: tn_fs::dupes::Confirm,
+    pub cache: tn_fs::dupes::HashCache,
+}
+
+/// Итог поиска одинаковых файлов вместе с обновлённым кэшем.
+#[derive(Clone, Debug)]
+pub struct DupeDone {
+    pub report: tn_fs::dupes::DupeReport,
+    pub cache: tn_fs::dupes::HashCache,
 }
 
 /// Какая работа с отчётом заказана. Параметры копируются в задачу целиком — поток не держит
@@ -118,6 +146,9 @@ pub struct ReportDone {
     pub refresh: bool,
     /// Запись в `last_op`: вид операции и число элементов.
     pub last_op: Option<(&'static str, usize)>,
+    /// Итог операции, если она что-то меняла на диске: разбиение и склейка отвечают им же, что и
+    /// копия (`FM-84`). Раньше здесь был только счётчик, и «прервано посреди» терялось.
+    pub report: Option<OpReport>,
 }
 
 /// Живой прогресс задачи: байты и файлы, плюс кнопка «стоп».
@@ -192,8 +223,13 @@ pub struct Finished {
     pub quick: Option<Result<QuickView, FsError>>,
     /// Готовые эскизы: путь, отпечаток и миниатюра (или причина отказа).
     pub thumbs: Vec<ThumbAnswer>,
+    /// Источники со снимками выбора (`FM-89`): нужны, чтобы продолжение после конфликта
+    /// сверяло элемент, а не имя. `None` — задача поставлена без снимков.
+    pub confirmed: Option<Vec<tn_fs::Confirmed>>,
     /// Итог работы с отчётом: `None`, если это была не такая задача.
     pub report: Option<Result<ReportDone, FsError>>,
+    /// Итог поиска одинаковых файлов: `None`, если это была не такая задача.
+    pub dupes: Option<DupeDone>,
 }
 
 impl Finished {
@@ -206,6 +242,7 @@ impl Finished {
             destination: work.destination.clone(),
             policy: work.policy,
             trash: work.trash,
+            confirmed: work.confirmed.clone(),
             low_space: None,
             result,
             measure: None,
@@ -214,6 +251,7 @@ impl Finished {
             quick: None,
             thumbs: Vec::new(),
             report: None,
+            dupes: None,
         }
     }
 }
@@ -306,20 +344,53 @@ fn real_runner(work: &Work) -> Result<OpReport, FsError> {
     // Удаление — по снимкам из задачи (`FM-80`): по выбранному пути могло оказаться другое,
     // и снимать «то, что сейчас по пути» нельзя.
     if let Some(exact) = work.exact.as_ref() {
-        let targets: Vec<(PathBuf, tn_fs::ops::Snapshot)> =
-            work.sources.iter().cloned().zip(exact.iter().cloned()).collect();
         let mode = if work.trash {
             ops::DeleteMode::Trash
         } else {
             ops::DeleteMode::Permanent
         };
-        return ops::remove_exact(&targets, mode, control);
+        return ops::remove_exact(exact, mode, control);
     }
     let seen = work.seen.as_ref();
-    let report = if work.moving {
-        ops::move_seen(&work.sources, &work.destination, work.policy, control, seen)?
+    // Источники, подтверждённые при выборе: сверяются перед работой, расхождение — отказ
+    // `element-changed`, ничего не перенесено (`FM-89`).
+    let report = if let Some(confirmed) = work.confirmed.as_ref() {
+        if work.moving {
+            ops::move_confirmed_with(
+                confirmed,
+                &work.destination,
+                work.policy,
+                control,
+                work.verify,
+            )?
+        } else {
+            ops::copy_confirmed_with(
+                confirmed,
+                &work.destination,
+                work.policy,
+                control,
+                seen,
+                work.verify,
+            )?
+        }
+    } else if work.moving {
+        ops::move_seen_with(
+            &work.sources,
+            &work.destination,
+            work.policy,
+            control,
+            seen,
+            work.verify,
+        )?
     } else {
-        ops::copy_seen(&work.sources, &work.destination, work.policy, control, seen)?
+        ops::copy_seen_with(
+            &work.sources,
+            &work.destination,
+            work.policy,
+            control,
+            seen,
+            work.verify,
+        )?
     };
     Ok(report)
 }
@@ -354,6 +425,8 @@ pub struct Jobs {
     next_id: u64,
     paused: bool,
     free_probe: Arc<std::sync::Mutex<FreeSpaceFn>>,
+    /// Проверка копии после записи (`FM-60`): сюда её ставит оболочка, отсюда она едет в задачу.
+    verify: tn_fs::ops::VerifyMode,
 }
 
 impl Jobs {
@@ -369,6 +442,16 @@ impl Jobs {
         if let Ok(mut guard) = self.free_probe.lock() {
             *guard = probe;
         }
+    }
+
+    /// Включить или выключить проверку копии после записи (`FM-60`). Действует на задачи,
+    /// поставленные **после** переключения.
+    pub fn set_verify(&mut self, verify: tn_fs::ops::VerifyMode) {
+        self.verify = verify;
+    }
+
+    pub fn verify(&self) -> tn_fs::ops::VerifyMode {
+        self.verify
     }
 }
 
@@ -451,6 +534,10 @@ fn run_work(
     }
     if let Some(report) = work.report.as_ref() {
         let finished = run_report(&work, report);
+        return results.send(Event::Done(Box::new(finished))).is_ok();
+    }
+    if let Some(dupes) = work.dupes.as_ref() {
+        let finished = run_dupes(&work, dupes);
         return results.send(Event::Done(Box::new(finished))).is_ok();
     }
     // Проверка свободного места на целевом томе — до записи первого байта.
@@ -548,6 +635,27 @@ fn run_search(work: &Work, query: &SearchQuery) -> Finished {
     finished
 }
 
+/// Поиск одинаковых файлов: чтение — здесь, отчёт и кэш возвращаются в оболочку.
+fn run_dupes(work: &Work, dupes: &DupeWork) -> Finished {
+    let control: &dyn Control = work.progress.as_ref();
+    let mut cache = dupes.cache.clone();
+    let report = tn_fs::dupes::find(&dupes.paths, control, &mut cache, dupes.confirm);
+    let result = if report.canceled {
+        Err(FsError::Canceled)
+    } else {
+        Ok(OpReport {
+            files: report.groups.len(),
+            ..OpReport::default()
+        })
+    };
+    let mut finished = Finished::from_work(work, result);
+    finished.moving = false;
+    finished.destination = PathBuf::new();
+    finished.trash = false;
+    finished.dupes = Some(DupeDone { report, cache });
+    finished
+}
+
 /// Работа с отчётом: чтение файлов — здесь, в рабочем потоке; окно только показывает итог.
 /// Отмена спрашивается там, где работа идёт по многим файлам или кускам (проверка `.sfv`,
 /// разбиение, сравнение); отказ по отмене — `Canceled`, как у копии.
@@ -577,18 +685,29 @@ fn run_report_task(report: &ReportWork, control: &dyn Control) -> Result<ReportD
                 dialog: true,
                 refresh: false,
                 last_op: None,
+                report: None,
             })
         }
         ReportWork::Verify(list) => {
-            let rows = tn_fs::digest::verify_sfv_with(list, control)?;
-            let body = if rows.is_empty() {
-                "список пуст: проверять нечего".to_string()
+            let checked = tn_fs::digest::verify_sfv_with(list, control)?;
+            let rows = &checked.rows;
+            let mut body = if rows.is_empty() {
+                if checked.complete() {
+                    "список пуст: проверять нечего".to_string()
+                } else {
+                    // Ни одной строки не разобрали: это не «проверять нечего», это «список не прочитан».
+                    "список не разобран: проверять нечего — ни одной строки не поняли".to_string()
+                }
             } else {
                 let bad = rows.iter().filter(|row| !row.ok()).count();
                 let mut lines: Vec<String> = rows.iter().map(tn_fs::VerifyRow::line).collect();
                 lines.push(format!("итого: {} файлов, расхождений {bad}", rows.len()));
                 lines.join("\n")
             };
+            // Проверка, в которой часть списка не прочитана, не называется полной (`FM-55`, №13).
+            if let Some(note) = checked.skipped_note() {
+                body.push_str(&format!("\n{note}\nпроверка неполная: эти строки не проверены"));
+            }
             Ok(ReportDone {
                 title: "Проверить CRC-суммы".to_string(),
                 body,
@@ -596,28 +715,32 @@ fn run_report_task(report: &ReportWork, control: &dyn Control) -> Result<ReportD
                 dialog: true,
                 refresh: false,
                 last_op: None,
+                report: None,
             })
         }
         ReportWork::Split { path, part } => {
-            let parts = tn_fs::split::split_file_with(path, *part, control)?;
+            // Ошибка не уносит сделанного: отчёт назовёт готовые части и остаток (`FM-84`).
+            let report = tn_fs::split::split_file_with(path, *part, control);
             Ok(ReportDone {
                 title: String::new(),
                 body: String::new(),
                 context: None,
                 dialog: false,
                 refresh: true,
-                last_op: Some(("split", parts.len())),
+                last_op: Some(("split", report.created.len())),
+                report: Some(report),
             })
         }
         ReportWork::Join(first) => {
-            tn_fs::split::join_parts_with(first, control)?;
+            let report = tn_fs::split::join_parts_with(first, control);
             Ok(ReportDone {
                 title: String::new(),
                 body: String::new(),
                 context: None,
                 dialog: false,
                 refresh: true,
-                last_op: Some(("join", 1)),
+                last_op: Some(("join", report.created.len())),
+                report: Some(report),
             })
         }
         ReportWork::CompareDirs {
@@ -645,6 +768,7 @@ fn run_report_task(report: &ReportWork, control: &dyn Control) -> Result<ReportD
                 dialog: true,
                 refresh: false,
                 last_op: None,
+                report: None,
             })
         }
     }
@@ -736,23 +860,19 @@ impl Jobs {
             next_id: 0,
             paused: false,
             free_probe,
+            verify: tn_fs::ops::VerifyMode::Off,
         })
     }
 
     /// Удаление в очередь. `targets` — пары «путь + снимок на момент выбора»: задача помнит
     /// элемент, а не имя (`FS-SAFETY.md` §3, `FM-80`). `trash` — корзина (`F8`) или
     /// окончательное удаление (`Shift+Delete`).
-    pub fn enqueue_delete(
-        &mut self,
-        targets: Vec<(PathBuf, tn_fs::ops::Snapshot)>,
-        trash: bool,
-    ) -> u64 {
+    pub fn enqueue_delete(&mut self, targets: Vec<tn_fs::Confirmed>, trash: bool) -> u64 {
         let mut sources = Vec::with_capacity(targets.len());
-        let mut exact = Vec::with_capacity(targets.len());
-        for (path, shot) in targets {
-            sources.push(path);
-            exact.push(shot);
+        for given in &targets {
+            sources.push(given.path.clone());
         }
+        let exact = targets;
         self.enqueue_work(
             "delete",
             false,
@@ -818,12 +938,56 @@ impl Jobs {
             ignore_space,
             trash: false,
             exact: None,
+            confirmed: None,
             measure: None,
             digest: None,
             search: None,
             quick: None,
             report: None,
             thumbs: None,
+            dupes: None,
+            verify: self.verify,
+            progress: Arc::new(Progress::new()),
+        };
+        let id = work.id;
+        self.queued.push_back(work);
+        self.pump();
+        id
+    }
+
+    /// Передача по снимкам выбора: источники запоминаются такими, какими их выбрали
+    /// (`tn_fs::confirm`), а не «что лежит по пути к моменту выполнения» (`FM-89`).
+    pub fn enqueue_transfer_confirmed(
+        &mut self,
+        kind: &'static str,
+        moving: bool,
+        confirmed: Vec<tn_fs::Confirmed>,
+        destination: PathBuf,
+        policy: ConflictPolicy,
+        ignore_space: bool,
+    ) -> u64 {
+        self.next_id += 1;
+        let sources: Vec<PathBuf> = confirmed.iter().map(|given| given.path.clone()).collect();
+        let work = Work {
+            id: self.next_id,
+            kind,
+            moving,
+            sources,
+            destination,
+            policy,
+            seen: None,
+            ignore_space,
+            trash: false,
+            exact: None,
+            confirmed: Some(confirmed),
+            measure: None,
+            digest: None,
+            search: None,
+            quick: None,
+            report: None,
+            thumbs: None,
+            dupes: None,
+            verify: self.verify,
             progress: Arc::new(Progress::new()),
         };
         let id = work.id;
@@ -863,12 +1027,55 @@ impl Jobs {
             ignore_space: false,
             trash: false,
             exact: None,
+            confirmed: None,
             measure: None,
             digest: None,
             search: None,
             quick: None,
             report: Some(report),
             thumbs: None,
+            dupes: None,
+            verify: tn_fs::ops::VerifyMode::Off,
+            progress: Arc::new(Progress::new()),
+        };
+        let id = work.id;
+        self.queued.push_back(work);
+        self.pump();
+        id
+    }
+
+    /// Поиск одинаковых файлов (`FM-61`): кандидаты уже выбраны панелью, чтение — в потоке.
+    pub fn enqueue_dupes(
+        &mut self,
+        paths: Vec<PathBuf>,
+        confirm: tn_fs::dupes::Confirm,
+        cache: tn_fs::dupes::HashCache,
+    ) -> u64 {
+        self.next_id += 1;
+        let work = Work {
+            id: self.next_id,
+            kind: "dupes",
+            moving: false,
+            sources: paths.clone(),
+            destination: PathBuf::new(),
+            policy: ConflictPolicy::Ask,
+            seen: None,
+            ignore_space: true,
+            trash: false,
+            exact: None,
+            confirmed: None,
+            measure: None,
+            digest: None,
+            search: None,
+            quick: None,
+            report: None,
+            thumbs: None,
+            dupes: Some(DupeWork {
+                paths,
+                confirm,
+                cache,
+            }),
+            verify: tn_fs::ops::VerifyMode::Off,
             progress: Arc::new(Progress::new()),
         };
         let id = work.id;
@@ -954,7 +1161,7 @@ impl Jobs {
         search: Option<SearchQuery>,
         quick: Option<PathBuf>,
         thumbs: Option<Vec<(PathBuf, u64, Option<std::time::SystemTime>)>>,
-        exact: Option<Vec<tn_fs::ops::Snapshot>>) -> u64 {
+        exact: Option<Vec<tn_fs::Confirmed>>) -> u64 {
         self.next_id += 1;
         let files_total = sources.len();
         // Байты и файлы считает поток перед стартом; до этого в `current` нули —
@@ -971,12 +1178,15 @@ impl Jobs {
             ignore_space: false,
             trash,
             exact,
+            confirmed: None,
             measure,
             digest,
             search,
             quick,
             report: None,
             thumbs,
+            dupes: None,
+            verify: tn_fs::ops::VerifyMode::Off,
             progress: Arc::new(Progress::new()),
         };
         let id = work.id;
@@ -1253,7 +1463,7 @@ mod tests {
         std::fs::write(&path, b"someone else, longer").expect("чужой файл");
 
         let mut queue = Jobs::production().expect("очередь");
-        queue.enqueue_delete(vec![(path.clone(), shot)], false);
+        queue.enqueue_delete(vec![tn_fs::Confirmed { path: path.clone(), shot, tree: None }], false);
         wait_idle(&mut queue, Duration::from_secs(5));
 
         let finished = queue.last_finished().expect("итог");
@@ -1261,6 +1471,43 @@ mod tests {
         assert_eq!(error.code(), "element-changed", "{error:?}");
         assert!(path.exists(), "чужой файл цел");
         assert_eq!(std::fs::read(&path).expect("байты"), b"someone else, longer");
+    }
+
+    #[test]
+    fn a_queued_move_refuses_a_source_that_changed_while_it_waited() {
+        // Аудит к `FM-89`: очередь носила пути источников, а не элементы. Пока задача ждала,
+        // по тому же пути оказался другой файл — и перенос унёс бы его. Здесь настоящий движок:
+        // источник сверяется со снимком, снятым в момент выбора.
+        let dir = work_dir("move-confirmed");
+        let left = dir.join("left");
+        let right = dir.join("right");
+        std::fs::create_dir_all(&left).expect("источник");
+        std::fs::create_dir_all(&right).expect("назначение");
+        let path = left.join("a.txt");
+        std::fs::write(&path, b"the one I chose").expect("файл");
+        let confirmed = tn_fs::confirm(&path).expect("снимок выбора");
+        std::fs::remove_file(&path).expect("подмена");
+        std::fs::write(&path, b"someone else wrote this").expect("чужой файл");
+
+        let mut queue = Jobs::production().expect("очередь");
+        queue.enqueue_transfer_confirmed(
+            "move",
+            true,
+            vec![confirmed],
+            right.clone(),
+            ConflictPolicy::Ask,
+            false,
+        );
+        wait_idle(&mut queue, Duration::from_secs(5));
+
+        let finished = queue.last_finished().expect("итог");
+        let error = finished.result.as_ref().expect_err("отказ, а не перенос чужого файла");
+        assert_eq!(error.code(), "element-changed", "{error:?}");
+        assert_eq!(
+            std::fs::read(&path).expect("чужой файл цел"),
+            b"someone else wrote this"
+        );
+        assert!(!right.join("a.txt").exists(), "в назначении ничего не появилось");
     }
 
     #[test]

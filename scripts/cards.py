@@ -26,7 +26,7 @@ TASKS = ROOT / "tasks"
 ARCHIVE = ROOT / "archive"
 ASSETS = Path(__file__).resolve().parent / "cards"
 
-META_FIELDS = ["Вид", "Тема", "Приоритет", "Ждёт", "Вместе с"]
+META_FIELDS = ["Вид", "Тема", "Приоритет", "Ждёт", "Вместе с", "Проверка"]
 KINDS = ["правка", "фича", "идея", "долг"]
 PRIORITIES = ["P0", "P1", "P2", "P3"]
 
@@ -81,6 +81,9 @@ def parse_card(path: Path) -> dict:
         "priority": meta.get("Приоритет", ""),
         "deps": deps,
         "with": meta.get("Вместе с", "—"),
+        # Где закрывается карточка: `тест` — обычным `cargo test` (по умолчанию), `окно` — только
+        # человеком на живой машине. Это свойство приёмки, а не классификация ради классификации.
+        "check": meta.get("Проверка", "—"),
         "status": status,
         "body": body,
     }
@@ -128,6 +131,18 @@ def save_card(cid: str, meta: dict[str, str], body: str) -> dict:
     path = find_card(cid)
     if path is None:
         return {"error": f"карточка {cid} не найдена"}
+    # Чего клиент не прислал, того не стираем: старая панель без нового поля иначе молча
+    # обнулила бы метку (`**Проверка:** окно` → `—`), а карточка выпала бы из вида.
+    known = parse_card(path)
+    for name, value in (
+        ("Вид", known["kind"]),
+        ("Тема", known["theme"]),
+        ("Приоритет", known["priority"]),
+        ("Ждёт", ", ".join(known["deps"]) or "—"),
+        ("Вместе с", known["with"]),
+        ("Проверка", known["check"]),
+    ):
+        meta.setdefault(name, value)
     text = path.read_text(encoding="utf-8")
     lines = text.split("\n")
     title = lines[0]
@@ -221,6 +236,86 @@ def roadmap_block(cards: list[dict]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
+# ---------------------------------------------------------------- вид «что проверяется в окне»
+
+GUI_BEGIN = "<!-- gui:begin — собирается: python3 scripts/cards.py --roadmap; руками не править -->"
+GUI_END = "<!-- gui:end -->"
+
+# Строки `VIEWER_roadmap.md`/`EDITOR_roadmap.md` помечаются этим хвостом: у пунктов F3-XX/F4-XX нет
+# файла-карточки, их источник истины — сама строка дорожной карты. Копий не заводим.
+GUI_MARK = "· проверка в окне"
+
+
+def window_cards(cards: list[dict]) -> list[dict]:
+    """Карточки, которые нельзя закрыть без живого окна (`**Проверка:** окно`)."""
+    group = [card for card in cards if card["check"].strip().lower() == "окно"]
+    group.sort(
+        key=lambda card: (
+            PRIORITIES.index(card["priority"]) if card["priority"] in PRIORITIES else 9,
+            card["id"] or "",
+        )
+    )
+    return group
+
+
+def window_roadmap_lines(prefix: str) -> list[str]:
+    """Помеченные строки `F3-XX`/`F4-XX` как есть, без метки: строка остаётся одна."""
+    path = ROOT / "roadmap" / f"{prefix}_roadmap.md"
+    if not path.exists():
+        return []
+    found: list[str] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.startswith("- [") or GUI_MARK not in line:
+            continue
+        found.append(line.split(GUI_MARK)[0].rstrip(" ·"))
+    return found
+
+
+def gui_block(cards: list[dict]) -> str:
+    lines: list[str] = []
+
+    group = window_cards(cards)
+    if group:
+        lines.append("### Файловый менеджер (FM)\n")
+        for card in group:
+            mark = "~" if card["status"] == "~" else " "
+            title = card["title"].strip()
+            if len(title) > 120:
+                title = title[:117].rstrip() + "…"
+            note = f" · ждёт {', '.join(card['deps'])}" if card["deps"] else ""
+            lines.append(f"- [{mark}] **{card['id']}** {title} — `tasks/{card['file']}`{note}")
+        lines.append("")
+
+    for prefix, label in (("VIEWER", "Просмотр `F3`"), ("EDITOR", "Правка `F4`")):
+        found = window_roadmap_lines(prefix)
+        if not found:
+            continue
+        lines.append(f"### {label}\n")
+        lines.extend(found)
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def write_gui_roadmap() -> str:
+    path = ROOT / "roadmap" / "GUI_roadmap.md"
+    if not path.exists():
+        return "нет roadmap/GUI_roadmap.md — виду некуда писаться"
+    text = path.read_text(encoding="utf-8")
+    begin = text.find(GUI_BEGIN)
+    end = text.find(GUI_END)
+    if begin < 0 or end < 0:
+        return "в GUI_roadmap.md нет меток gui:begin/end — вид собирать некуда"
+    head = text[: begin + len(GUI_BEGIN)]
+    tail = text[end:]
+    block = gui_block(all_cards())
+    write_atomic(path, f"{head}\n\n{block}\n{tail}")
+    count = len(window_cards(all_cards())) + sum(
+        len(window_roadmap_lines(prefix)) for prefix in ("VIEWER", "EDITOR")
+    )
+    return f"GUI_roadmap обновлён: {count} пунктов"
+
+
 def write_roadmap() -> str:
     path = ROOT / "roadmap" / "FM_roadmap.md"
     text = path.read_text(encoding="utf-8")
@@ -232,7 +327,7 @@ def write_roadmap() -> str:
     tail = text[end:]
     block = roadmap_block(all_cards())
     write_atomic(path, f"{head}\n\n{block}\n{tail}")
-    return f"roadmap обновлён из {len(all_cards())} карточек"
+    return f"roadmap обновлён из {len(all_cards())} карточек; {write_gui_roadmap()}"
 
 # ---------------------------------------------------------------- сервер
 

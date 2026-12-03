@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub mod jobs;
+/// Типы поиска одинаковых файлов — чтобы двери протокола не заводили свою копию.
+pub use tn_fs::dupes;
+mod journal;
 pub mod scans;
 pub mod thumbs;
 
@@ -25,9 +28,14 @@ mod layout;
 mod menus;
 mod nav;
 mod press;
-mod props;
+/// Итог операции словом — общий для `state`, отчёта и протокола.
+pub mod props;
 mod queue;
+mod history;
+mod recovery;
 mod render;
+/// Список попаданий панелью и сохранённые запросы (`FM-69`, `FM-65`).
+mod search;
 mod state;
 mod textscreen;
 mod textwindow;
@@ -43,6 +51,7 @@ mod viewer;
 pub mod windowmenu;
 
 pub use editor::Editor;
+pub use search::{QueryEdit, SearchPanel};
 pub use viewer::{Viewer, ViewerRow};
 use viewer::ViewerData;
 
@@ -94,6 +103,10 @@ fn is_markdown(path: &Path) -> bool {
 const VIEW_LIMIT: u64 = tn_fs::TEXT_LIMIT;
 /// Сколько просмотренных файлов помнит «Переключить файл».
 const VIEW_HISTORY_LIMIT: usize = 30;
+
+/// Ширина окна текста, пока окно не сказало свою: перенос строк считать нечем без неё
+/// (`FM-45`). Число — обычная ширина терминала, а не «на глаз».
+pub(crate) const DEFAULT_TEXT_COLS: usize = 80;
 
 /// Сколько байт редактор берёт в буфер. Больше — не редактор, а просмотр.
 const EDIT_LIMIT: u64 = tn_fs::TEXT_LIMIT;
@@ -362,11 +375,29 @@ struct PendingOp {
     kind: &'static str,
     moving: bool,
     remaining: Vec<PathBuf>,
+    /// Снимки выбора для `remaining`, в том же порядке (`FM-89`). `None` — остаток пришёл без
+    /// снимков (протокол, старый путь), и тогда он сверяется по именам, как раньше.
+    confirmed: Option<Vec<tn_fs::Confirmed>>,
     destination: PathBuf,
     policy: ConflictPolicy,
     /// Что человек видел в диалоге: ответ относится к этому снимку, а не к тому, что по пути сейчас
     /// (`FM-53`, №2).
     seen: Option<tn_fs::ops::Snapshot>,
+}
+
+/// Остаток передачи, который ставится в очередь **только после успеха** первого шага.
+/// Прежде `resolve_conflict` ставил две независимые задачи сразу: отказ первого файла (например,
+/// «назначение изменилось») не мешал остатку продолжить работу, и человек видел «частично» вместо
+/// «не сделано» (аудит к `FM-89`, №3).
+#[derive(Clone, Debug)]
+struct PendingRest {
+    /// Номер задачи, за итогом которой следим.
+    after: u64,
+    kind: &'static str,
+    moving: bool,
+    sources: Vec<PathBuf>,
+    confirmed: Option<Vec<tn_fs::Confirmed>>,
+    destination: PathBuf,
 }
 
 /// Открытое меню: какой раздел и какой пункт подсвечен.
@@ -420,6 +451,8 @@ enum PickAction {
     GoToSide(Side),
     /// Перейти к найденному файлу: каталог файла + курсор на нём (`Alt+F7`).
     SearchHit,
+    /// Строка списка сохранённых запросов (`FM-65`): `Enter` — запустить.
+    SavedQuery,
     /// Открыть на просмотр файл из списка «Переключить файл» (`F2` в окне `F3`).
     ViewFile,
     /// Выбрать кодировку из списка «Другая кодировка» (меню «Кодировка»).
@@ -438,6 +471,9 @@ pub struct SearchState {
     pub job: Option<u64>,
     /// Последний отчёт (переживает закрытие списка).
     pub report: Option<SearchReport>,
+    /// Строка о том, что случилось со списком: закрыт, обновлён, запрос сохранён (`FM-69`).
+    /// Живёт в модели, а не в окне: `state.search.note` и статус читают одно и то же.
+    pub note: Option<String>,
 }
 
 /// Раскладка панелей — состояние, а не настройка окна.
@@ -466,6 +502,16 @@ const COMMAND_HISTORY_LIMIT: usize = 20;
 /// Пресеты быстрого фильтра из меню «Вид».
 const FILTER_PROGRAMS: &str = "*.sh;*.bin;*.exe;*.AppImage;*.run;*.py;*.pl";
 const FILTER_IMAGES: &str = "*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp;*.svg;*.ico";
+
+/// Что должно случиться после ответа «Сохранить» в вопросе о правке: закрыть окно или открыть
+/// отложенный файл. Отдельный тип нужен потому, что «закрыть» и «ничего не отложено» — не одно и то
+/// же: пока ответ «Сохранить» тянет за собой второй вопрос (внешняя правка, смешанные концы строк),
+/// намерение обязано помниться, иначе закрытие и открытие терялись (аудит 03.12).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EditorIntent {
+    Close,
+    Open(std::path::PathBuf),
+}
 
 /// Открытая палитра: запрос набирается сюда, а не в фильтр (`INVARIANTS.md` I20).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -574,6 +620,11 @@ pub struct Shell {
     /// Экран настройки клавиш (`KEYS.md` §8): открыт — значит клавиши идут ему.
     keys: Option<KeySettings>,
     pending_op: Option<PendingOp>,
+    pending_rest: Option<PendingRest>,
+    /// Итоги задач, которым нужен диалог, но диалог уже открыт. Показываются по одному после
+    /// ответа: прежде новый вопрос молча заменял открытый вместе с его `pending_op`, и человек
+    /// терял вопрос, на который собирался ответить (аудит к `FM-89`, №2).
+    held_results: std::collections::VecDeque<crate::jobs::Finished>,
     /// Очередь задач: операции идут в своём потоке (M6, I12).
     jobs: Jobs,
     /// Чтение каталогов идёт вне потока интерфейса (I24), поколения — на панель (I3).
@@ -627,6 +678,9 @@ pub struct Shell {
     /// одно на два: окна разной высоты не должны перебивать друг другу прокрутку.
     /// `None` — окно ещё не сказало, действует текстовый экран (`window_rows - 1`).
     text_rows: [Option<usize>; 2],
+    /// Ширина окна текста в знаках: у просмотра и правки своя, как и высота (`FM-45`).
+    /// `None` — окно ещё не сказало, действует `DEFAULT_TEXT_COLS`.
+    text_cols: [Option<usize>; 2],
     /// Кегль текста в окнах `F3`/`F4`, в процентах, и перенос строк: одно число на оба окна, как
     /// `BAR_HEIGHT`, иначе шапки окон «дышали» бы по-разному. Живёт в модели, а не в окне (I16):
     /// зум, известный только окну, `state` не видит, и агент не может ни прочитать его, ни задать.
@@ -684,8 +738,26 @@ pub struct Shell {
     /// Каталоги, которые не прочитались при обходе ветки (путь от корня и причина).
     /// Пусто — ветка прочитана целиком; счёт уходит в `state` и в строку подсказки.
     branch_failed: [Vec<(PathBuf, String)>; 2],
+    /// Почему список панели неполон: чтение каталога упало **после** первой партии, и человек
+    /// видит префикс каталога. `None` — чтение дошло до конца (`FM-55`, №10). Ошибка до первой
+    /// партии по-прежнему приходит ожидающему как `Err`, а не сюда.
+    scan_failed: [Option<String>; 2],
     /// «Сохранить выделение»: пути, которые вернёт «Восстановить выделение».
     saved_selection: Vec<PathBuf>,
+    /// Журнал операций на диске: отчёт после падения (`FM-62`). Не обещание отмены.
+    journal: journal::Journal,
+    /// Номер последней записи журнала: свой счётчик, чтобы не путаться с номерами задач.
+    journal_seq: u64,
+    /// Связь «задача очереди → запись журнала»: итог закрывает намерение.
+    journal_of_job: HashMap<u64, u64>,
+    /// Остатки, показанные в вопросе об удалении: ответ «да» удаляет ровно их.
+    recovery_pending_parts: Vec<PathBuf>,
+    /// Проверка копии после записи (`FM-60`): опция, а не гарантия. `Off` — как было.
+    verify: tn_fs::ops::VerifyMode,
+    /// Последний отчёт об одинаковых файлах (`FM-61`): группы, пропуски и цена чтения.
+    dupes: Option<tn_fs::dupes::DupeReport>,
+    /// Кэш свёрток в памяти сессии: `(путь, размер, слепок) → SHA-256`. На диск не пишется.
+    dupe_cache: tn_fs::dupes::HashCache,
     /// Последний отчёт о суммах: его видно и в `state`, и в окне.
     last_checksums: Option<jobs::DigestReport>,
     /// Раскладка панелей: друг под друга, скрыть неактивную, одинаковые размеры.
@@ -701,6 +773,19 @@ pub struct Shell {
     pending_pick: Option<PickAction>,
     /// Поиск файлов: запрос, номер задачи и последний отчёт.
     search: SearchState,
+    /// Панель, показывающая попадания поиска (`FM-69`): на какой стороне и чем собрана.
+    /// `None` — панель снова каталог. Список и каталог — разные вещи, и различие живёт здесь.
+    search_panel: [Option<SearchPanel>; 2],
+    /// Сохранённые запросы (`FM-65`): вход поиска на диске, не результат.
+    saved_queries: Vec<tn_fs::search::SavedQuery>,
+    /// Файл запросов: путь известен всегда, файл может не существовать.
+    queries_path: PathBuf,
+    /// Почему файл запросов не прочитан: битый файл не роняет старт.
+    queries_note: Option<String>,
+    /// Что начнётся, когда человек назовёт запрос (сохранить новое имя или переименовать).
+    query_edit: Option<QueryEdit>,
+    /// Запрос, ждущий ответа «заменить запись с тем же именем?».
+    pending_query_save: Option<tn_fs::search::SavedQuery>,
     /// «Использовать список исключений файловых имён».
     exclude_list: bool,
     /// Ветка только по выделенным каталогам (`Ctrl+Shift+B`).
@@ -718,10 +803,10 @@ pub struct Shell {
     last_editor_watch: Instant,
     /// Файл, который ждёт ответа на вопрос «сохранить изменения?»: `F4` по
     /// грязному буферу спрашивает, а не заменяет правку молча (находка A).
-    pending_open: Option<std::path::PathBuf>,
+    editor_intent: Option<EditorIntent>,
     /// Вопрос об удалении несёт **элементы**, а не имена: снимки сняты в момент, когда человек
     /// смотрел на панель, и ответ относится к ним (`FS-SAFETY.md` §3, `FM-85`).
-    pending_delete: Option<Vec<(std::path::PathBuf, tn_fs::ops::Snapshot)>>,
+    pending_delete: Option<Vec<tn_fs::Confirmed>>,
     /// Те же часы для просмотра: своя частота, свой файл.
     last_viewer_watch: Instant,
 }
@@ -967,6 +1052,9 @@ fn dialog_kind_id(kind: DialogKind) -> &'static str {
         DialogKind::Name(NameAction::CreateDir) => "create-dir",
         DialogKind::Name(NameAction::CreateFile) => "create-file",
         DialogKind::Name(NameAction::Rename) => "rename",
+        // Имя запроса — не имя файла: у `state.dialog.kind` своё слово (`FM-65`).
+        DialogKind::Name(NameAction::QuerySave) => "query-save",
+        DialogKind::Name(NameAction::QueryRename) => "query-rename",
         DialogKind::Mask(MaskAction::Mark) => "mark-mask",
         DialogKind::Mask(MaskAction::Unmark) => "unmark-mask",
         DialogKind::Confirm(ConfirmAction::TrashDelete) => "confirm-delete",
@@ -974,8 +1062,10 @@ fn dialog_kind_id(kind: DialogKind) -> &'static str {
         DialogKind::Confirm(ConfirmAction::EditorSave) => "confirm-editor-save",
         DialogKind::Confirm(ConfirmAction::EditorOverwrite) => "confirm-editor-overwrite",
         DialogKind::Confirm(ConfirmAction::EditorReload) => "confirm-editor-reload",
+        DialogKind::Confirm(ConfirmAction::QueryReplace) => "confirm-query-replace",
         DialogKind::Confirm(ConfirmAction::LowSpace) => "confirm-low-space",
         DialogKind::Confirm(ConfirmAction::EditorMixedEol) => "confirm-editor-mixed-eol",
+        DialogKind::Confirm(ConfirmAction::RecoveryClean) => "confirm-recovery-clean",
         DialogKind::Conflict => "conflict",
         DialogKind::Filter => "filter",
         DialogKind::Properties => "properties",

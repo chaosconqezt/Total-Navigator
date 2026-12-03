@@ -5,6 +5,8 @@
 //! считается (Windows). Имя проверяет `crate::names::check_name` (I18).
 
 use std::collections::{HashMap, HashSet};
+
+use crate::ops::NameRules;
 use std::path::PathBuf;
 
 use crate::names::check_name;
@@ -57,8 +59,23 @@ pub struct RenameRule {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RenameSource {
     pub path: PathBuf,
+    /// Имя для показа. Не адрес: у имени могут быть байты вне UTF-8, и здесь они уже заменены.
     pub name: String,
+    /// Имя как есть. `None` — источник знает имя только строкой (тесты, синтетические планы).
+    pub raw: Option<std::ffi::OsString>,
     pub directory: bool,
+}
+
+impl RenameSource {
+    /// Источник из записи каталога: строка для показа и байты для правила.
+    pub fn new(path: PathBuf, name: std::ffi::OsString, directory: bool) -> Self {
+        RenameSource {
+            name: name.to_string_lossy().into_owned(),
+            raw: Some(name),
+            path,
+            directory,
+        }
+    }
 }
 
 /// Судьба одной строки плана.
@@ -80,13 +97,24 @@ pub enum RenameStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RenamePlanItem {
     pub source: RenameSource,
+    /// Новое имя для показа.
     pub to: String,
+    /// Новое имя как есть — то, что попадёт на диск. `None`, когда имя источника было строкой.
+    pub to_raw: Option<std::ffi::OsString>,
     pub status: RenameStatus,
 }
 
 impl RenamePlanItem {
     pub fn is_change(&self) -> bool {
         self.status == RenameStatus::Change
+    }
+
+    /// Имя, которое получит запись: байты, если правило применялось к ним, иначе строка показа.
+    pub fn target_name(&self) -> std::ffi::OsString {
+        match &self.to_raw {
+            Some(name) => name.clone(),
+            None => std::ffi::OsString::from(&self.to),
+        }
     }
 }
 
@@ -131,7 +159,7 @@ impl RenamePlan {
                     .parent()
                     .map(PathBuf::from)
                     .unwrap_or_default();
-                (item.source.path.clone(), parent.join(&item.to))
+                (item.source.path.clone(), parent.join(item.target_name()))
             })
             .collect()
     }
@@ -142,12 +170,34 @@ impl RenamePlan {
 /// считается имя другого элемента, даже если тот тоже переименовывается: так план не зависит от
 /// порядка выполнения и не требует временных имён.
 pub fn plan(sources: &[RenameSource], existing: &HashSet<String>, rule: &RenameRule) -> RenamePlan {
+    plan_for(sources, existing, NameRules::Current, rule)
+}
+
+/// То же, но правила имени заданы явно: регистр берётся у **места назначения** (`FS-SAFETY.md` §5),
+/// а не у платформы, на которой случайно запущен процесс (`FM-55`, №9). Отсюда у `plan` появился
+/// параметр: на Linux `A.txt → a.txt` — законное переименование, а `README.txt` и `Readme.txt` —
+/// разные имена; на Windows наоборот.
+pub fn plan_for(
+    sources: &[RenameSource],
+    existing: &HashSet<String>,
+    rules: NameRules,
+    rule: &RenameRule,
+) -> RenamePlan {
+    // Соседи сравниваются в том же регистре, что и цель: иначе на Windows `README.txt` против
+    // соседа `Readme.txt` выглядел бы свободным именем (`FM-55`, №9).
+    let existing: HashSet<String> = existing.iter().map(|name| fold(name, rules)).collect();
+
     let mut items: Vec<RenamePlanItem> = sources
         .iter()
         .enumerate()
         .map(|(index, source)| {
+            // Имя, которое не читается как UTF-8, обрабатывается байтами: правило применяется к
+            // `OsStr`, и ни один байт имени не заменяется на `U+FFFD` (`FM-75`).
+            if let Some(raw) = source.raw.as_ref().filter(|raw| raw.to_str().is_none()) {
+                return byte_item(source, raw, rule, index);
+            }
             let to = renamed(source, rule, index);
-            let status = if is_unchanged(&source.name, &to) {
+            let status = if is_unchanged(&source.name, &to, rules) {
                 RenameStatus::Unchanged
             } else if check_name(&to).is_err() {
                 RenameStatus::Invalid
@@ -157,6 +207,7 @@ pub fn plan(sources: &[RenameSource], existing: &HashSet<String>, rule: &RenameR
             RenamePlanItem {
                 source: source.clone(),
                 to,
+                to_raw: None,
                 status,
             }
         })
@@ -164,17 +215,17 @@ pub fn plan(sources: &[RenameSource], existing: &HashSet<String>, rule: &RenameR
 
     let mut counts: HashMap<String, usize> = HashMap::new();
     for item in items.iter().filter(|item| item.is_change()) {
-        *counts.entry(item.to.to_lowercase()).or_default() += 1;
+        *counts.entry(fold(&item.to, rules)).or_default() += 1;
     }
 
     for item in &mut items {
         if !item.is_change() {
             continue;
         }
-        let lower = item.to.to_lowercase();
-        item.status = if counts.get(&lower).copied().unwrap_or_default() > 1 {
+        let key = fold(&item.to, rules);
+        item.status = if counts.get(&key).copied().unwrap_or_default() > 1 {
             RenameStatus::Duplicate
-        } else if existing.contains(&lower) {
+        } else if existing.contains(&key) {
             RenameStatus::Taken
         } else {
             RenameStatus::Change
@@ -184,9 +235,135 @@ pub fn plan(sources: &[RenameSource], existing: &HashSet<String>, rule: &RenameR
     RenamePlan { items }
 }
 
-/// Имя не меняется, если совпадает целиком или отличается только регистром.
-fn is_unchanged(from: &str, to: &str) -> bool {
-    from == to || from.to_lowercase() == to.to_lowercase()
+/// Строка плана для имени, которое не читается как UTF-8.
+///
+/// Байтовое правило понимает ровно то, что не требует чтения имени как текста: префикс, суффикс,
+/// счётчик и замену ASCII-подстроки без учёта регистра. Всё остальное (поиск не-ASCII подстроки в
+/// нечитаемом имени) — `Invalid`: отказ лучше, чем «исправил имя по-своему».
+fn byte_item(
+    source: &RenameSource,
+    raw: &std::ffi::OsStr,
+    rule: &RenameRule,
+    index: usize,
+) -> RenamePlanItem {
+    let bytes = crate::names::name_key(raw);
+    let shown_before = raw.to_string_lossy().into_owned();
+    match renamed_bytes(&bytes, source.directory, rule, index) {
+        Ok(to) => {
+            let shown = to.to_string_lossy().into_owned();
+            let unchanged = crate::names::name_key(&to) == bytes;
+            let status = if unchanged {
+                RenameStatus::Unchanged
+            } else if crate::names::check_name_bytes(&crate::names::name_key(&to)).is_err() {
+                RenameStatus::Invalid
+            } else {
+                RenameStatus::Change
+            };
+            RenamePlanItem {
+                source: source.clone(),
+                to: shown,
+                to_raw: Some(to),
+                status,
+            }
+        }
+        Err(()) => RenamePlanItem {
+            source: source.clone(),
+            to: shown_before,
+            to_raw: None,
+            status: RenameStatus::Invalid,
+        },
+    }
+}
+
+/// Правило по байтам имени. `Err(())` — правило не выразить без чтения имени как текста.
+fn renamed_bytes(
+    bytes: &[u8],
+    directory: bool,
+    rule: &RenameRule,
+    index: usize,
+) -> Result<std::ffi::OsString, ()> {
+    if !rule.find.is_ascii() || !rule.replace.is_ascii() {
+        return Err(());
+    }
+    let (stem, extension) = split_bytes(bytes, directory);
+    let stem = if rule.find.is_empty() {
+        stem.to_vec()
+    } else {
+        replace_ascii_ignore_case(&stem, rule.find.as_bytes(), rule.replace.as_bytes())
+    };
+    let mut name = Vec::with_capacity(
+        rule.prefix.len() + stem.len() + rule.suffix.len() + extension.len() + 8,
+    );
+    name.extend_from_slice(rule.prefix.as_bytes());
+    name.extend_from_slice(&stem);
+    name.extend_from_slice(rule.suffix.as_bytes());
+    if let Some(counter) = rule.counter {
+        let value = counter.start.saturating_add(index as u64);
+        name.extend_from_slice(
+            format!("{:0width$}", value, width = counter.digits.max(1)).as_bytes(),
+        );
+    }
+    name.extend_from_slice(&extension);
+    Ok(crate::names::name_from_key(&name))
+}
+
+/// Граница основы и расширения по байтам: последняя точка, не первая и не последняя в имени.
+fn split_bytes(bytes: &[u8], directory: bool) -> (&[u8], &[u8]) {
+    if directory {
+        return (bytes, b"");
+    }
+    match bytes.iter().rposition(|byte| *byte == b'.') {
+        Some(dot) if dot > 0 && dot + 1 < bytes.len() => (&bytes[..dot], &bytes[dot..]),
+        _ => (bytes, b""),
+    }
+}
+
+/// Замена ASCII-подстроки без учёта регистра по байтам. У имени вне UTF-8 регистр знаков вне
+/// ASCII не определён, а ASCII-часть — определён; поэтому правило и ограничено ASCII.
+fn replace_ascii_ignore_case(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
+    if needle.is_empty() {
+        return haystack.to_vec();
+    }
+    let mut result = Vec::with_capacity(haystack.len());
+    let mut index = 0;
+    while index < haystack.len() {
+        let fits = index + needle.len() <= haystack.len()
+            && haystack[index..index + needle.len()]
+                .iter()
+                .zip(needle)
+                .all(|(a, b)| a.eq_ignore_ascii_case(b));
+        if fits {
+            result.extend_from_slice(replacement);
+            index += needle.len();
+        } else {
+            result.push(haystack[index]);
+            index += 1;
+        }
+    }
+    result
+}
+
+/// Имя не меняется, если совпадает целиком — или, у тома без учёта регистра, отличается только им.
+fn is_unchanged(from: &str, to: &str, rules: NameRules) -> bool {
+    from == to || fold(from, rules) == fold(to, rules)
+}
+
+/// Регистр, в котором сравниваются имена на этом томе. У `NameRules::Windows` — всегда без учёта
+/// регистра, у `Unix` — всегда с ним, у `Current` — по платформе.
+fn fold(name: &str, rules: NameRules) -> String {
+    if ignores_case(rules) {
+        name.to_lowercase()
+    } else {
+        name.to_string()
+    }
+}
+
+fn ignores_case(rules: NameRules) -> bool {
+    match rules {
+        NameRules::Windows => true,
+        NameRules::Unix => false,
+        NameRules::Current => cfg!(windows),
+    }
 }
 
 /// Применяет правило к одному имени, сохраняя расширение файла.
@@ -259,6 +436,7 @@ mod tests {
         RenameSource {
             path: PathBuf::from("C:/files").join(name),
             name: name.to_string(),
+            raw: None,
             directory: false,
         }
     }
@@ -337,14 +515,21 @@ mod tests {
         assert!(!plan.is_blocked());
     }
 
+    /// Контракт **Windows**: регистр не считается изменением имени (`FM-55`, №9). На Linux то же
+    /// правило даёт `Change` — это проверяет `a_case_change_is_a_rename_on_unix_and_a_no_op_on_windows`.
     #[test]
-    fn case_only_change_is_not_a_change() {
+    fn case_only_change_is_not_a_change_where_case_is_ignored() {
         let rule = RenameRule {
             find: "a".to_string(),
             replace: "A".to_string(),
             ..RenameRule::default()
         };
-        let plan = plan(&[source("a.txt")], &existing(&["a.txt"]), &rule);
+        let plan = plan_for(
+            &[source("a.txt")],
+            &existing(&["a.txt"]),
+            NameRules::Windows,
+            &rule,
+        );
 
         assert_eq!(plan.items[0].status, RenameStatus::Unchanged);
     }
@@ -381,15 +566,17 @@ mod tests {
         assert_eq!(plan.blocked(), 1);
     }
 
+    /// Контракт **Windows**: два будущих имени, различающихся регистром, — один и тот же файл.
     #[test]
-    fn duplicate_targets_are_blocked() {
+    fn duplicate_targets_are_blocked_where_case_is_ignored() {
         let rule = RenameRule {
             prefix: "x_".to_string(),
             ..RenameRule::default()
         };
-        let plan = plan(
+        let plan = plan_for(
             &[source("a.txt"), source("A.TXT")],
             &existing(&["a.txt", "A.TXT"]),
+            NameRules::Windows,
             &rule,
         );
 
@@ -445,5 +632,150 @@ mod tests {
         let pairs = plan.pairs();
         assert_eq!(pairs.len(), 1);
         assert_eq!(pairs[0].1, PathBuf::from("C:/files/n_a.txt"));
+    }
+
+    /// `FM-75`: правило применяется к байтам, а не к строке с заменителем.
+    #[cfg(unix)]
+    #[test]
+    fn a_rule_on_bytes_keeps_the_byte_of_the_name() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let raw = std::ffi::OsString::from_vec(b"caf\xE9.txt".to_vec());
+        let source = RenameSource::new(PathBuf::from("C:/files").join(&raw), raw.clone(), false);
+        let rule = RenameRule {
+            prefix: "new-".to_string(),
+            ..RenameRule::default()
+        };
+        let built = plan(&[source], &HashSet::new(), &rule);
+        let item = &built.items[0];
+        assert_eq!(item.status, RenameStatus::Change);
+        assert_eq!(
+            item.target_name().as_bytes(),
+            b"new-caf\xE9.txt",
+            "исходный байт имени остаётся на месте"
+        );
+        let (_, to) = built.pairs().remove(0);
+        assert_eq!(
+            to.file_name().expect("имя").as_bytes(),
+            b"new-caf\xE9.txt",
+            "на диск идёт байтовое имя"
+        );
+    }
+
+    /// Байтовое правило понимает замену ASCII без учёта регистра — и отказывает там, где нужен
+    /// текст: поиск не-ASCII подстроки в нечитаемом имени не выразить, и лучше `Invalid`, чем догадка.
+    #[cfg(unix)]
+    #[test]
+    fn a_text_only_rule_on_a_byte_name_is_blocked_instead_of_guessed() {
+        use std::os::unix::ffi::OsStringExt;
+        let raw = std::ffi::OsString::from_vec(b"CAF\xE9.txt".to_vec());
+        let source = RenameSource::new(PathBuf::from("C:/files").join(&raw), raw, false);
+
+        let ascii = RenameRule {
+            find: "caf".to_string(),
+            replace: "tea".to_string(),
+            ..RenameRule::default()
+        };
+        let by_bytes = plan(&[source.clone()], &HashSet::new(), &ascii);
+        assert_eq!(by_bytes.items[0].status, RenameStatus::Change);
+        assert_eq!(
+            by_bytes.items[0].target_name().to_str(),
+            None,
+            "цель по-прежнему не текст"
+        );
+        assert!(by_bytes.items[0]
+            .target_name()
+            .to_string_lossy()
+            .starts_with("tea"));
+
+        let text_only = RenameRule {
+            find: "кафе".to_string(),
+            replace: "чай".to_string(),
+            ..RenameRule::default()
+        };
+        let by_text = plan(&[source], &HashSet::new(), &text_only);
+        assert_eq!(
+            by_text.items[0].status,
+            RenameStatus::Invalid,
+            "правило, которому нужен текст, не применяется к байтам"
+        );
+        assert!(by_text.is_blocked(), "план не выполняется");
+        assert!(by_text.pairs().is_empty());
+    }
+
+    /// `FM-55`, №9: регистр — правило места назначения. На Linux `a.txt → A.txt` — законное
+    /// переименование; на Windows это то же имя, и строка «не меняется».
+    #[test]
+    fn a_case_change_is_a_rename_on_unix_and_a_no_op_on_windows() {
+        let source = source("a.txt");
+        let rule = RenameRule {
+            find: "a".to_string(),
+            replace: "A".to_string(),
+            ..RenameRule::default()
+        };
+        let unix = plan_for(&[source.clone()], &HashSet::new(), NameRules::Unix, &rule);
+        assert_eq!(unix.items[0].status, RenameStatus::Change);
+        assert_eq!(unix.items[0].to, "A.txt");
+
+        let windows = plan_for(&[source], &HashSet::new(), NameRules::Windows, &rule);
+        assert_eq!(
+            windows.items[0].status,
+            RenameStatus::Unchanged,
+            "на Windows регистр — не изменение имени"
+        );
+    }
+
+    /// `FM-55`, №9: занятость имени тоже решается правилами тома.
+    #[test]
+    fn a_taken_name_is_judged_by_the_case_rules_of_the_volume() {
+        let source = source("notes.txt");
+        let mut existing = HashSet::new();
+        existing.insert("Readme.txt".to_string());
+        let rule = RenameRule {
+            find: "notes".to_string(),
+            replace: "README".to_string(),
+            ..RenameRule::default()
+        };
+
+        let unix = plan_for(&[source.clone()], &existing, NameRules::Unix, &rule);
+        assert_eq!(
+            unix.items[0].status,
+            RenameStatus::Change,
+            "на Linux README.txt и Readme.txt — разные имена: {:?}",
+            unix.items[0]
+        );
+
+        let windows = plan_for(&[source], &existing, NameRules::Windows, &rule);
+        assert_eq!(
+            windows.items[0].status,
+            RenameStatus::Taken,
+            "на Windows это одно имя"
+        );
+    }
+
+    /// `FM-55`, №9: «дубликаты» — тоже по правилам тома. Два имени, различающиеся регистром, на
+    /// Linux живут рядом и не мешают друг другу.
+    #[test]
+    fn case_only_twins_are_duplicates_only_where_case_is_ignored() {
+        let sources = vec![source("XA.txt"), source("Xa.txt")];
+        let rule = RenameRule {
+            prefix: "keep-".to_string(),
+            ..RenameRule::default()
+        };
+        let unix = plan_for(&sources, &HashSet::new(), NameRules::Unix, &rule);
+        assert!(
+            unix.items.iter().all(|item| item.status == RenameStatus::Change),
+            "на Linux оба имени законны: {:?}",
+            unix.items
+        );
+
+        let windows = plan_for(&sources, &HashSet::new(), NameRules::Windows, &rule);
+        assert!(
+            windows
+                .items
+                .iter()
+                .all(|item| item.status == RenameStatus::Duplicate),
+            "на Windows это один и тот же будущий файл: {:?}",
+            windows.items
+        );
     }
 }

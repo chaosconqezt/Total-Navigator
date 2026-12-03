@@ -37,6 +37,22 @@ pub enum FsError {
     /// очереди или шёл диалог. Удалять «то, что сейчас по пути» нельзя (`FS-SAFETY.md` §3,
     /// `FM-80`) — для окончательного удаления это потеря чужих данных.
     ElementChanged { path: PathBuf },
+    /// У ссылки нет своих прав: права принадлежат записи, а `chmod` идёт **по ссылке** и меняет
+    /// чужой файл — тот, который человек не выбирал. Отказ, а не догадка (`FM-54`, №3).
+    SymlinkAttributes { path: PathBuf },
+    /// Копия записалась не так, как прочиталась: проверка после записи (`FM-60`) нашла расхождение.
+    /// Публикации **не было** — часть остаётся под `.tn-part-*` и названа в `parts_left`; «скопировано»
+    /// без сверки не говорится. Это не ошибка диска в смысле «диск сказал нет»: диск сказал «да», а
+    /// байты не те.
+    VerifyFailed {
+        source: PathBuf,
+        target: PathBuf,
+        what: crate::ops::VerifyWhat,
+    },
+    /// Корзина недоступна (нет каталога, нет прав, система не дала платформенную часть).
+    /// Отдельный отказ, а не пустой список: «вернуть нельзя» и «там ничего нет» — разные факты,
+    /// и человеку нужно знать, какой именно (`FM-77`, `FS-SAFETY.md` §7).
+    TrashUnavailable { message: String },
     Io { path: Option<PathBuf>, message: String },
 }
 
@@ -82,6 +98,9 @@ impl FsError {
             FsError::Canceled => "canceled",
             FsError::ChangedOnDisk { .. } => "changed-on-disk",
             FsError::ElementChanged { .. } => "element-changed",
+            FsError::SymlinkAttributes { .. } => "symlink-attributes",
+            FsError::VerifyFailed { .. } => "verify-failed",
+            FsError::TrashUnavailable { .. } => "trash-unavailable",
             FsError::Io { .. } => "io",
         }
     }
@@ -97,11 +116,15 @@ impl FsError {
             | FsError::SpecialFile { path }
             | FsError::MissingPart { path, .. }
             | FsError::ChangedOnDisk { path }
-            | FsError::ElementChanged { path } => Some(path),
+            | FsError::ElementChanged { path }
+            | FsError::SymlinkAttributes { path } => Some(path),
+            // Отказ проверки относится к тому, что не опубликовано: назначение и есть его путь.
+            FsError::VerifyFailed { target, .. } => Some(target),
             FsError::Io { path, .. } => path.as_deref(),
             FsError::BadName { .. }
             | FsError::Unsupported { .. }
             | FsError::BadAttributes { .. }
+            | FsError::TrashUnavailable { .. }
             | FsError::Canceled => None,
         }
     }
@@ -135,12 +158,30 @@ impl fmt::Display for FsError {
             FsError::BadAttributes { text } => {
                 write!(f, "атрибуты «{text}» не разобрались")
             }
+            FsError::TrashUnavailable { message } => {
+                write!(f, "корзина недоступна: {message}")
+            }
             FsError::Canceled => write!(f, "отменено"),
             FsError::ChangedOnDisk { .. } => write!(f, "файл изменён снаружи"),
             FsError::ElementChanged { path } => write!(
                 f,
                 "элемент изменился с момента выбора, не удалён: {}",
                 path.display()
+            ),
+            FsError::SymlinkAttributes { path } => write!(
+                f,
+                "у ссылки нет своих прав: менять права её цели — не то, что выбрано ({})",
+                path.display()
+            ),
+            FsError::VerifyFailed {
+                source: _,
+                target,
+                what,
+            } => write!(
+                f,
+                "копия не совпала с прочитанным ({}) — не опубликована: {}",
+                what.text(),
+                target.display()
             ),
             FsError::Io { path, message } => match path {
                 Some(path) => write!(f, "{}: {message}", path.display()),

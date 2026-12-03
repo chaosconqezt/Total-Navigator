@@ -9,6 +9,8 @@
 
 Статусы: `[ ]` не начато · `[~]` в работе · `[x]` готово · `[!]` вопрос/блокер.
 
+Что осталось проверить руками в окне — `GUI_roadmap.md`.
+
 ## Этапы
 
 | ID | Этап | Статус | Заметки |
@@ -29,36 +31,20 @@
 
 ### операции
 
-- [ ] **FM-54** «ссылка — запись, а не её цель» — `tasks/fm-054-ssylka-zapis-a-ne-cel.md`
-- [ ] **FM-84** один итог на все операции с файлами — `tasks/fm-084-edinyy-itog-operacii.md`
-- [~] **FM-55** быстрые правки файловых операций — отчёт, остатки, имена, списки — `tasks/fm-055-bystrye-pravki-fs.md`
-- [ ] **FM-72** сборка частей — хвост за 999-й, исчезнувшая часть, канал вместо файла — `tasks/fm-072-sborka-chastey-hvost-i-kanal.md`
-- [ ] **FM-60** проверка копии после записи — «скопировано» значит «проверено» — `tasks/fm-060-proverka-kopii-posle-zapisi.md`
-- [ ] **FM-62** восстановление после аварийного завершения — отчёт и явные действия — `tasks/fm-062-vosstanovlenie-posle-avarii.md` · ждёт FM-56
 - [ ] **FM-64** план операции — что произойдёт, до первого байта — `tasks/fm-064-plan-operacii-bez-zapisi.md` · ждёт FM-43
 - [ ] **FM-68** менеджер очереди операций — экран, повтор, перестановка — `tasks/fm-068-menedzher-ocheredi.md` · ждёт FM-43
-- [ ] **FM-77** вернуть файл из корзины — отдельная команда — `tasks/fm-077-vernut-iz-korziny.md`
-- [ ] **FM-79** резерв имени не гарантирует «без перезаписи» — окно между `create_new` и `rename` — `tasks/fm-079-rezerv-imeni-ne-garantiya.md`
-- [ ] **FM-81** хранилище восстановления — безопасное удаление и возврат с просмотром — `tasks/fm-081-hranilishche-vosstanovleniya.md` · ждёт FM-62
-- [ ] **FM-82** история операций — только для просмотра — `tasks/fm-082-istoriya-operaciy-tolko-prosmotr.md` · ждёт FM-62
-- [ ] **FM-83** отмена с планом — по одному сценарию, а не стек — `tasks/fm-083-otmena-s-planom-po-scenariyu.md` · ждёт FM-81, FM-82
-- [ ] **FM-87** очередь чтения отдельно от операций, обход размера с отменой — `tasks/fm-087-ochered-chteniya-otdelno.md` · ждёт FM-86
+- [ ] **FM-81** хранилище восстановления — безопасное удаление и возврат с просмотром — `tasks/fm-081-hranilishche-vosstanovleniya.md`
+- [ ] **FM-83** отмена с планом — по одному сценарию, а не стек — `tasks/fm-083-otmena-s-planom-po-scenariyu.md` · ждёт FM-81
+- [ ] **FM-87** очередь чтения отдельно от операций, обход размера с отменой — `tasks/fm-087-ochered-chteniya-otdelno.md`
 
 ### надёжность
 
-- [ ] **FM-86** матрица отказов — норма, отмена, ошибка посередине, внешнее изменение — `tasks/fm-086-matrica-otkazov.md` · ждёт FM-84
-- [ ] **FM-56** отказы и восстановление — что доказано, а что на слово — `tasks/fm-056-otkazy-i-vosstanovlenie.md`
 - [ ] **FM-59** окно — паритет с протоколом, фокус и масштаб — `tasks/fm-059-okno-paritet-i-dostupnost.md`
-- [ ] **FM-58** замеры вместо памяти — бюджеты, которые краснеют — `tasks/fm-058-zamery-proizvoditelnosti.md`
 
 ### поиск
 
-- [ ] **FM-61** поиск одинаковых файлов по содержимому — отчёт, а не удаление — `tasks/fm-061-poisk-odinakovyh-failov.md`
-- [ ] **FM-65** сохранённые поисковые запросы — имя вместо повторного набора — `tasks/fm-065-sohranennye-zaprosy.md`
 - [ ] **FM-67** регулярные выражения в поиске и замене — с числом до замены — `tasks/fm-067-regex-v-poiske-i-zamene.md`
-- [ ] **FM-69** результаты `Alt+F7` как временная панель — `tasks/fm-069-rezultaty-poiska-kak-panel.md`
 - [ ] **FM-70** замена текста сразу в нескольких файлах — `tasks/fm-070-zamena-v-neskolkih-failah.md` · ждёт FM-64, FM-67
-- [ ] **FM-75** сравнение каталогов — имена как байты, а не строки — `tasks/fm-075-sravnenie-imena-kak-bayty.md`
 - [ ] **FM-71** снимок каталога и сравнение со временем — `tasks/fm-071-snimok-kataloga-so-vremenem.md`
 
 ### панели
@@ -70,8 +56,7 @@
 
 - [ ] **F3-05** PagedFile: дописывание продолжает индекс, подмена файла даёт changed-on-disk — `tasks/f3-005-pagedfile-dopisyvanie-prodolzhaet-indeks.md`
 - [~] **FM-42** тулбар — иконки 32 px, подсказки из модели и полоса окна правки — `tasks/fm-042-tulbar-ikonki-32-tultipy-shortkaty.md`
-- [ ] **FM-45** перенос и горизонтальный сдвиг — состояние строк, а не окна — `tasks/fm-045-okno-teksta-perenos-i-sdvig-v-modeli.md`
-- [ ] **FM-78** `I14б` обещает атомарную запись, а файл с жёсткими ссылками пишется на месте — `tasks/fm-078-zapis-ne-atomarna-pri-zhestkih-ssylkah.md`
+- [ ] **FM-88** окно — ввод символов, фокус, слои и вёрстка (аудит GUI 03.12) — `tasks/fm-088-vvod-fokus-sloi-i-verstka-gui.md`
 - [ ] **FM-49** окна `F3`/`F4` — мышь в полосе прокрутки, маркеры и вид текста — `tasks/fm-049-f3-f4-mysh-polosa-i-vid.md`
 - [ ] **FM-50** окна `F3`/`F4` — фон («бумага») и режим чтения — `tasks/fm-050-f3-f4-fon-i-rezhim-chteniya.md`
 

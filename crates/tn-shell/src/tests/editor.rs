@@ -364,3 +364,170 @@ fn a_plain_move_drops_the_selection_while_the_mouse_drag_keeps_it() {
     );
 }
 
+
+#[test]
+fn switching_to_a_codepage_that_cannot_read_the_bytes_is_refused() {
+    // Аудит к `FM-73`: в открытом окне смена кодировки шла через мягкий разбор, и первый же `F2`
+    // положил бы на диск `U+FFFD` вместо байта 0xE9.
+    let (mut shell, path) = shell_with_editor("encoding-strict", b"caf\xE9 au lait\n");
+    // Файл открылся как 1252 — иначе текст не прочитать.
+    assert!(matches!(shell.editor_set_encoding("windows-1252"), Outcome::Done));
+    let before = shell
+        .editor()
+        .map(|editor| editor.buffer().text())
+        .unwrap_or_default();
+    assert!(before.contains('é'), "{before}");
+
+    let outcome = shell.editor_set_encoding("utf-8");
+    let Outcome::Error(text) = outcome else {
+        panic!("ожидали отказ, получили {outcome:?}");
+    };
+    assert!(text.contains("не читаются как"), "{text}");
+    // Буфер не подменён огрызками: текст тот же, байты 0xE9 остались в файле.
+    let after = shell
+        .editor()
+        .map(|editor| editor.buffer().text())
+        .unwrap_or_default();
+    assert_eq!(after, before, "текст не испорчен");
+    assert_eq!(
+        std::fs::read(&path).expect("файл"),
+        b"caf\xE9 au lait\n",
+        "байты на диске не тронуты"
+    );
+}
+
+#[test]
+fn save_as_never_replaces_a_file_that_appeared_while_the_dialog_was_open() {
+    // Аудит к `FM-73`: проверка «имени нет» и запись — не одно и то же. Здесь проверяется
+    // договор с человеком (файл появился — отказ, файл цел); само окно между проверкой и
+    // публикацией закрыто в `tn_fs::write_text_file_new` и доказано в `tn-fs/tests/audit_regressions.rs`.
+    let (mut shell, dir_path) = shell_with_editor("save-as-race", b"text\n");
+    let dir = dir_path.parent().expect("каталог").to_path_buf();
+    let target = dir.join("copy.txt");
+    // Файл появился уже после того, как человек набрал имя.
+    std::fs::write(&target, b"someone else").expect("чужой файл");
+    let outcome = shell.editor_save_as(&target);
+    let Outcome::Error(text) = outcome else {
+        panic!("ожидали отказ, получили {outcome:?}");
+    };
+    assert!(text.starts_with("already-exists"), "{text}");
+    assert_eq!(std::fs::read(&target).expect("файл"), b"someone else");
+}
+
+#[test]
+fn a_truncated_buffer_refuses_to_become_a_new_file() {
+    // Приёмка `FM-90`, пункт 1, вторая половина: «копия такого буфера запрещена». Усечённый
+    // буфер — это начало файла; «Сохранить как…» выдало бы половину за целое, и никто бы этого
+    // не заметил: у копии правильное имя, правильные концы строк и правдоподобный размер.
+    let dir = work_dir("truncated-save-as");
+    let path = dir.join("big.txt");
+    let line = "0123456789abcdef\n";
+    let mut text = String::new();
+    while text.len() as u64 <= crate::EDIT_LIMIT + 4096 {
+        text.push_str(line);
+    }
+    std::fs::write(&path, text.as_bytes()).expect("большой файл");
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    assert!(matches!(shell.open_edit_path(&path), Outcome::Done));
+
+    let target = dir.join("copy.txt");
+    match shell.editor_save_as(&target) {
+        Outcome::Error(code) => {
+            assert!(code.starts_with("truncated-file:"), "{code}");
+        }
+        other => panic!("копия усечённого буфера обязана быть отклонена: {other:?}"),
+    }
+    assert!(!target.exists(), "файла не появилось: половина не выдана за целое");
+    // Дверь называет причину одним кодом, и в `state` она видна: агент не гадает.
+    assert!(shell.state_json().contains("\"truncated\":true"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cancelling_the_second_question_keeps_the_window_and_the_file() {
+    // Приёмка `FM-90`, пункт 4: «Отмена» на втором вопросе оставляет и окно, и файл как были.
+    // Заодно проверяется, что намерение снято: иначе следующее `F2` неожиданно закрыло бы окно,
+    // которого человек уже не просил закрывать.
+    let (mut shell, path) = shell_with_editor("cancel-second-question", b"one\n");
+    shell.editor_type("X");
+    // Чужая правка: запись обязана спросить (`I14б`).
+    std::fs::write(&path, b"two two two\n").expect("правка снаружи");
+    assert!(
+        matches!(shell.editor_close(), Outcome::Question(_)),
+        "вопрос о сохранении"
+    );
+    let second = shell.dialog_choose(Choice::Save);
+    assert!(matches!(second, Outcome::Question(_)), "{second:?}");
+    assert_eq!(shell.dialog_choose(Choice::Cancel), Outcome::Done);
+
+    assert!(shell.editor().is_some(), "окно осталось открытым");
+    assert_eq!(
+        shell.editor().map(|editor| editor.path().to_path_buf()),
+        Some(path.clone()),
+        "окно смотрит на прежний файл"
+    );
+    assert_eq!(
+        std::fs::read(&path).expect("файл"),
+        b"two two two\n",
+        "чужую правку не затёрли: отмена ничего не пишет"
+    );
+    assert!(
+        shell.editor_intent.is_none(),
+        "отмена снимает намерение: следующее сохранение не закроет окно само"
+    );
+    let _ = std::fs::remove_dir_all(path.parent().expect("каталог"));
+}
+
+#[test]
+fn save_as_keeps_the_mixed_line_endings_it_copied() {
+    // Аудит к `FM-73`: копия смешанного файла получала один стиль концов строк — байты копии
+    // отличались от байтов файла, из которого её сделали, и никто об этом не сказал.
+    let (mut shell, path) = shell_with_editor("save-as-mixed", b"a\r\nb\nc\r");
+    let dir = path.parent().expect("каталог").to_path_buf();
+    let target = dir.join("copy.txt");
+    assert!(matches!(shell.editor_save_as(&target), Outcome::Done));
+    assert_eq!(
+        std::fs::read(&target).expect("копия"),
+        b"a\r\nb\nc\r",
+        "копия сохраняет ту же карту концов строк"
+    );
+}
+
+#[test]
+fn closing_an_editor_goes_through_the_second_question() {
+    // Аудит к `FM-90`: ответ «Сохранить» при закрытии мог потянуть второй вопрос (файл правили
+    // снаружи). После ответа на него запись шла, а закрытие терялось — окно оставалось открытым.
+    let (mut shell, path) = shell_with_editor("close-second-question", b"one\n");
+    shell.editor_type("X");
+    // Чужая правка: другая длина — запись обязана спросить, а не затереть (`I14б`).
+    std::fs::write(&path, b"two two two\n").expect("правка снаружи");
+    assert!(matches!(shell.editor_close(), Outcome::Question(_)), "вопрос о сохранении");
+    let outcome = shell.dialog_choose(Choice::Save);
+    assert!(
+        matches!(outcome, Outcome::Question(_)),
+        "второй вопрос о чужой правке: {outcome:?}"
+    );
+    assert!(matches!(shell.dialog_choose(Choice::Overwrite), Outcome::Done));
+    assert!(
+        shell.editor().is_none(),
+        "после ответа на второй вопрос окно закрывается, а не остаётся"
+    );
+}
+
+#[test]
+fn opening_another_file_goes_through_the_second_question() {
+    // Тот же путь для открытия: сохранили — и отложенный файл действительно открылся.
+    let (mut shell, path) = shell_with_editor("open-second-question", b"one\n");
+    let other = path.parent().expect("каталог").join("second.txt");
+    std::fs::write(&other, b"second\n").expect("второй файл");
+    shell.editor_type("X");
+    std::fs::write(&path, b"two two two\n").expect("правка снаружи");
+    assert!(matches!(shell.open_edit_path(&other), Outcome::Question(_)));
+    assert!(matches!(shell.dialog_choose(Choice::Save), Outcome::Question(_)));
+    assert!(matches!(shell.dialog_choose(Choice::Overwrite), Outcome::Done));
+    assert_eq!(
+        shell.editor().map(|editor| editor.path().to_path_buf()),
+        Some(other),
+        "отложенный файл открыт после ответа"
+    );
+}

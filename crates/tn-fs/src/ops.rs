@@ -59,7 +59,7 @@ pub trait Control: Send + Sync {
 
 /// Идентичность элемента по `FS-SAFETY.md` §3: на Unix — устройство и inode,
 /// иначе — время рождения, а если его нет, то размер и время изменения.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FileId {
     Inode { device: u64, inode: u64 },
     /// Windows: канонический путь. Время создания и размер у двух каталогов,
@@ -67,7 +67,6 @@ pub enum FileId {
     /// поэтому смена `README` → `readme` остаётся той же записью.
     Path(PathBuf),
     Fallback { created: Option<std::time::SystemTime>, size: u64, modified: Option<std::time::SystemTime> },
-    Symlink { target: PathBuf },
 }
 
 /// Снимок источника: что именно мы берём в операцию.
@@ -79,16 +78,19 @@ pub struct Snapshot {
     pub size: u64,
     pub id: FileId,
     pub modified: Option<std::time::SystemTime>,
+    /// Время рождения записи, если ФС его отдаёт. На Windows идентичность — путь, и без этого
+    /// поля файл, подставленный по тому же пути с теми же размером и временем изменения, проходил
+    /// сверку (`FM-57`, аудит 03.12). На Unix это вторая линия: `dev`+`ino` и так различают записи.
+    pub created: Option<std::time::SystemTime>,
 }
 
+/// Идентичность записи. У ссылки это **сама ссылка** (её `dev`/`ino` из `symlink_metadata`), а не
+/// то, куда она ведёт: две разные ссылки на один файл — две записи, и путать их значит копировать
+/// «одну» из них и затирать другую (`FM-54`, №1). Цель читается там, где нужна, — `read_link`.
 #[cfg(unix)]
 fn file_id(metadata: &std::fs::Metadata, path: &Path) -> FileId {
     use std::os::unix::fs::MetadataExt;
-    if metadata.file_type().is_symlink() {
-        return FileId::Symlink {
-            target: std::fs::read_link(path).unwrap_or_default(),
-        };
-    }
+    let _ = path;
     FileId::Inode {
         device: metadata.dev(),
         inode: metadata.ino(),
@@ -98,9 +100,9 @@ fn file_id(metadata: &std::fs::Metadata, path: &Path) -> FileId {
 #[cfg(windows)]
 fn file_id(metadata: &std::fs::Metadata, path: &Path) -> FileId {
     if metadata.file_type().is_symlink() {
-        return FileId::Symlink {
-            target: std::fs::read_link(path).unwrap_or_default(),
-        };
+        // Как и на Unix: личность — запись, а не цель. `canonicalize` развернул бы ссылку, и две
+        // разные ссылки на один файл стали бы «одним элементом» (`FM-54`, №1).
+        return FileId::Path(absolute(path));
     }
     // Время создания и размер у двух каталогов, созданных подряд, совпадают,
     // поэтому на Windows личность — канонический путь, а не метаданные.
@@ -112,13 +114,19 @@ fn file_id(metadata: &std::fs::Metadata, path: &Path) -> FileId {
 
 #[cfg(not(any(unix, windows)))]
 fn file_id(metadata: &std::fs::Metadata, path: &Path) -> FileId {
-    if metadata.file_type().is_symlink() {
-        return FileId::Symlink {
-            target: std::fs::read_link(path).unwrap_or_default(),
-        };
-    }
     let _ = path;
     fallback_id(metadata)
+}
+
+/// Путь без разворота ссылки: `canonicalize` пошёл бы по ссылке и вернул цель.
+#[cfg(windows)]
+fn absolute(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    std::env::current_dir()
+        .map(|dir| dir.join(path))
+        .unwrap_or_else(|_| path.to_path_buf())
 }
 
 #[cfg(not(unix))]
@@ -140,6 +148,7 @@ pub fn snapshot(path: &Path) -> Result<Snapshot, FsError> {
         size: metadata.len(),
         id: file_id(&metadata, path),
         modified: metadata.modified().ok(),
+        created: metadata.created().ok(),
     })
 }
 
@@ -155,7 +164,10 @@ impl Snapshot {
     /// Сверка двух снимков: идентичность (inode/путь), размер и время. Имя в счёт не идёт —
     /// оно у снимка ровно одно и то же, а подменить файл под ним может кто угодно.
     pub fn same_element(&self, now: &Snapshot) -> bool {
-        self.id == now.id && self.size == now.size && self.modified == now.modified
+        // Время рождения сравнивается, только когда его знают оба снимка: на части ФС его нет
+        // вовсе, и требовать его значило бы отказывать в работе на пустом месте (`FM-57`).
+        let same_birth = self.created.zip(now.created).is_none_or(|(was, is)| was == is);
+        self.id == now.id && self.size == now.size && self.modified == now.modified && same_birth
     }
 }
 
@@ -185,6 +197,119 @@ pub struct PendingConflict {
     pub seen: Option<Snapshot>,
 }
 
+/// Что человек подтвердил к удалению: запись и, если это каталог, **всё его дерево**.
+///
+/// Сверки одного корня мало: создание файла во вложенном каталоге не меняет ни размер, ни время
+/// корня, а `remove_dir_all` унёс бы и его — файл, которого человек не видел (аудит к `FM-80`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Confirmed {
+    pub path: PathBuf,
+    pub shot: Snapshot,
+    /// Дерево на момент подтверждения; `None` — элемент не каталог (или это ссылка).
+    pub tree: Option<Vec<Snapshot>>,
+}
+
+/// Подтвердить элемент к удалению: снимок записи и, для каталога, обход всего дерева.
+pub fn confirm(path: &Path) -> Result<Confirmed, FsError> {
+    let shot = snapshot(path)?;
+    let tree = if shot.is_dir && !shot.is_symlink {
+        Some(tree_snapshot(path)?)
+    } else {
+        None
+    };
+    Ok(Confirmed {
+        path: path.to_path_buf(),
+        shot,
+        tree,
+    })
+}
+
+/// Насколько строго проверять копию после записи (`FM-60`).
+///
+/// `Off` — поведение прежних версий: «запись не вернула ошибку» значит «скопировано». Опция
+/// существует потому, что молчаливая порча (диск, обрыв питания, ФС) даёт «успех» и испорченный
+/// файл; но включать её всегда нельзя — это второе чтение каждого файла на каждой копии.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VerifyMode {
+    /// Не проверять: так было до захода и так остаётся по умолчанию.
+    #[default]
+    Off,
+    /// Размер: дёшево и ловит большинство случаев.
+    Size,
+    /// Размер и CRC-32 — для обычных копий.
+    SizeCrc32,
+    /// Размер и SHA-256 — для важных файлов.
+    SizeSha256,
+}
+
+impl VerifyMode {
+    /// Разбор подписи протокола и меню: одна грамматика на все двери.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "off" | "" => Some(VerifyMode::Off),
+            "size" => Some(VerifyMode::Size),
+            "crc32" | "size-crc32" => Some(VerifyMode::SizeCrc32),
+            "sha256" | "sha-256" | "size-sha256" => Some(VerifyMode::SizeSha256),
+            _ => None,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            VerifyMode::Off => "off",
+            VerifyMode::Size => "size",
+            VerifyMode::SizeCrc32 => "size-crc32",
+            VerifyMode::SizeSha256 => "size-sha256",
+        }
+    }
+
+    /// Включена ли проверка: `false` — ни одного лишнего чтения и ни одного лишнего байта в отчёте.
+    pub fn on(self) -> bool {
+        self != VerifyMode::Off
+    }
+}
+
+/// Что именно не сошлось при проверке копии: одно поле вместо свободного текста — по нему можно
+/// ответить машиной, а не пересказом.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VerifyWhat {
+    Size { written: u64, stored: u64 },
+    Crc32 { written: String, stored: String },
+    Sha256 { written: String, stored: String },
+}
+
+impl VerifyWhat {
+    pub fn id(&self) -> &'static str {
+        match self {
+            VerifyWhat::Size { .. } => "size",
+            VerifyWhat::Crc32 { .. } => "crc32",
+            VerifyWhat::Sha256 { .. } => "sha256",
+        }
+    }
+
+    /// Текст для человека: что прочитали и что нашли на диске.
+    pub fn text(&self) -> String {
+        match self {
+            VerifyWhat::Size { written, stored } => {
+                format!("размер: прочитано {written}, на диске {stored}")
+            }
+            VerifyWhat::Crc32 { written, stored } => {
+                format!("CRC-32: прочитано {written}, на диске {stored}")
+            }
+            VerifyWhat::Sha256 { written, stored } => {
+                format!("SHA-256: прочитано {written}, на диске {stored}")
+            }
+        }
+    }
+}
+
+/// Расхождение проверки: путь и что не сошлось.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifyFailure {
+    pub path: PathBuf,
+    pub what: VerifyWhat,
+}
+
 /// Итог операции: что сделано, что пропущено, что осталось на диске.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OpReport {
@@ -210,11 +335,92 @@ pub struct OpReport {
     /// Что залито в **уже существующий** каталог («объединить»): отмена за это не
     /// берётся, потому что внутри лежит и чужое, и наше.
     pub merged: Vec<PathBuf>,
+    /// Оговорки к сделанному: «полнота не подтверждена», «ссылки разъединены». Не ошибки — но и не
+    /// повод говорить «готово» без них (`FM-72`, №5). Текст один, собирается в `summary`.
+    pub notes: Vec<String>,
+    /// Проверки копии, которые не сошлись (`FM-60`). Публикации при этом не было, а остаток назван
+    /// в `parts_left`: «не проверено» и «не совпало» — разные ответы, и оба видны.
+    pub verify_failed: Vec<VerifyFailure>,
+}
+
+/// Чем кончилась операция — одним словом и **в одном месте** (`FM-84`). Раньше «завершено / прервано /
+/// частично» каждый потребитель выводил сам из `canceled` + `error` + `items()`, и правила расходились
+/// молча: панель говорила «отменено», отчёт — «ничего не сделано».
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpState {
+    /// Сделано всё, что задумано: ни ошибки, ни остатка на диске, ни отмены.
+    Done,
+    /// Прервано человеком до конца; остатка на диске нет.
+    Canceled,
+    /// Ошибка на первом же шаге: не сделано ничего, и это надо сказать прямо, а не «завершено».
+    Failed,
+    /// Часть сделана, часть нет — из-за ошибки или отмены; что осталось, названо в `OpReport`.
+    Partial,
 }
 
 impl OpReport {
     pub fn items(&self) -> usize {
         self.files + self.dirs
+    }
+
+    /// Итог операции: панель, окно отчёта, протокол и строка статуса берут его **здесь**, а не считают
+    /// сами (`FM-84`). `Partial` — когда что-то уже сделано или уже лежит на диске (`parts_left`):
+    /// ошибка на первом шаге — `Failed`, а не «завершено» и не «частично».
+    pub fn state(&self) -> OpState {
+        let leftovers = !self.parts_left.is_empty();
+        if self.error.is_some() {
+            return if self.items() > 0 || leftovers {
+                OpState::Partial
+            } else {
+                OpState::Failed
+            };
+        }
+        // Остаток без ошибки и без отмены — тоже неполный итог: файл на диске есть, обещать «всё» нельзя.
+        if leftovers {
+            return OpState::Partial;
+        }
+        if self.canceled {
+            return OpState::Canceled;
+        }
+        OpState::Done
+    }
+
+    /// Одна сборка текста итога (`FM-84`, №4): `<код>: <текст>; сделано: N, осталось: <путь>`.
+    /// `None` — операция закончилась так, как задумано, и говорить нечего.
+    ///
+    /// Сделано называется **до** причины отказа: человек читает строку слева направо, и «сколько
+    /// успело» — первое, что он ищет.
+    pub fn summary(&self) -> Option<String> {
+        let done = match self.items() {
+            0 => None,
+            count => Some(count),
+        };
+        let done_tail = match done {
+            Some(count) => format!(", сделано: {count}"),
+            None => String::new(),
+        };
+        let left = self
+            .parts_left
+            .first()
+            .map(|part| format!(", осталось: {}", part.display()))
+            .unwrap_or_default();
+        if let Some(error) = &self.error {
+            return Some(format!("{}{done_tail}{left}", error.wire()));
+        }
+        if let Some(pending) = &self.pending {
+            return Some(format!("needs-decision: {}", pending.destination.display()));
+        }
+        if self.canceled {
+            return Some(format!("canceled{done_tail}{left}"));
+        }
+        if !self.parts_left.is_empty() {
+            return Some(format!("parts-left{left}"));
+        }
+        // Всё сделано, но сказать есть что: оговорка — не ошибка, и она называется.
+        if !self.notes.is_empty() {
+            return Some(self.notes.join("; "));
+        }
+        None
     }
 
     /// Назвать путь один раз: отчёт идёт по дереву и по верхнему уровню одновременно, и без
@@ -237,6 +443,8 @@ impl OpReport {
         self.moved.extend(other.moved);
         self.removed.extend(other.removed);
         self.merged.extend(other.merged);
+        self.notes.extend(other.notes);
+        self.verify_failed.extend(other.verify_failed);
         if other.pending.is_some() {
             self.pending = other.pending;
         }
@@ -271,7 +479,27 @@ pub fn copy(
     policy: ConflictPolicy,
     control: &dyn Control,
 ) -> Result<OpReport, FsError> {
-    run_copy(sources, destination, policy, control, false, None)
+    run_copy(
+        sources,
+        destination,
+        policy,
+        control,
+        false,
+        None,
+        VerifyMode::Off,
+    )
+}
+
+/// Копия с проверкой после записи (`FM-60`): `verify` — `Off` (как `copy`), размер, CRC-32 или
+/// SHA-256. Проверка идёт между записью и публикацией: не сошлось — имя назначения не занято.
+pub fn copy_with(
+    sources: &[PathBuf],
+    destination: &Path,
+    policy: ConflictPolicy,
+    control: &dyn Control,
+    verify: VerifyMode,
+) -> Result<OpReport, FsError> {
+    run_copy(sources, destination, policy, control, false, None, verify)
 }
 
 /// Копия с ожиданием: `seen` — снимок назначения из диалога конфликта. При `Overwrite` элемент,
@@ -284,7 +512,27 @@ pub fn copy_seen(
     control: &dyn Control,
     seen: Option<&Snapshot>,
 ) -> Result<OpReport, FsError> {
-    run_copy(sources, destination, policy, control, false, seen)
+    run_copy(
+        sources,
+        destination,
+        policy,
+        control,
+        false,
+        seen,
+        VerifyMode::Off,
+    )
+}
+
+/// То же с проверкой после записи (`FM-60`).
+pub fn copy_seen_with(
+    sources: &[PathBuf],
+    destination: &Path,
+    policy: ConflictPolicy,
+    control: &dyn Control,
+    seen: Option<&Snapshot>,
+    verify: VerifyMode,
+) -> Result<OpReport, FsError> {
+    run_copy(sources, destination, policy, control, false, seen, verify)
 }
 
 /// Перенос: `rename`, а на другом томе — копия, проверка, снятие источника.
@@ -294,7 +542,145 @@ pub fn move_entries(
     policy: ConflictPolicy,
     control: &dyn Control,
 ) -> Result<OpReport, FsError> {
-    run_copy(sources, destination, policy, control, true, None)
+    run_copy(
+        sources,
+        destination,
+        policy,
+        control,
+        true,
+        None,
+        VerifyMode::Off,
+    )
+}
+
+/// Перенос с проверкой после записи: между томами копия — единственный шаг перед снятием
+/// источника, поэтому цена ошибки здесь выше всего (`FM-60`, вилка D).
+pub fn move_with(
+    sources: &[PathBuf],
+    destination: &Path,
+    policy: ConflictPolicy,
+    control: &dyn Control,
+    verify: VerifyMode,
+) -> Result<OpReport, FsError> {
+    run_copy(sources, destination, policy, control, true, None, verify)
+}
+
+/// Перенос подтверждённых элементов: снимки сняты там, где человек выбирал (`tn_fs::confirm`),
+/// а не в момент выполнения. Расхождение — отказ `element-changed`, ничего не перенесено
+/// (аудит к `FM-80`/`FM-89`: очередь хранила пути, а не элементы).
+pub fn move_confirmed(
+    confirmed: &[Confirmed],
+    destination: &Path,
+    policy: ConflictPolicy,
+    control: &dyn Control,
+) -> Result<OpReport, FsError> {
+    run_copy_confirmed(
+        confirmed,
+        destination,
+        policy,
+        control,
+        true,
+        None,
+        VerifyMode::Off,
+    )
+}
+
+/// Перенос подтверждённых элементов с проверкой после записи (`FM-60`).
+pub fn move_confirmed_with(
+    confirmed: &[Confirmed],
+    destination: &Path,
+    policy: ConflictPolicy,
+    control: &dyn Control,
+    verify: VerifyMode,
+) -> Result<OpReport, FsError> {
+    run_copy_confirmed(
+        confirmed,
+        destination,
+        policy,
+        control,
+        true,
+        None,
+        verify,
+    )
+}
+
+/// Копия подтверждённых элементов: тот же договор, что у `move_confirmed`.
+pub fn copy_confirmed(
+    confirmed: &[Confirmed],
+    destination: &Path,
+    policy: ConflictPolicy,
+    control: &dyn Control,
+    seen: Option<&Snapshot>,
+) -> Result<OpReport, FsError> {
+    run_copy_confirmed(
+        confirmed,
+        destination,
+        policy,
+        control,
+        false,
+        seen,
+        VerifyMode::Off,
+    )
+}
+
+/// Копия подтверждённых элементов с проверкой после записи (`FM-60`).
+pub fn copy_confirmed_with(
+    confirmed: &[Confirmed],
+    destination: &Path,
+    policy: ConflictPolicy,
+    control: &dyn Control,
+    seen: Option<&Snapshot>,
+    verify: VerifyMode,
+) -> Result<OpReport, FsError> {
+    run_copy_confirmed(confirmed, destination, policy, control, false, seen, verify)
+}
+
+fn run_copy_confirmed(
+    confirmed: &[Confirmed],
+    destination: &Path,
+    policy: ConflictPolicy,
+    control: &dyn Control,
+    moving: bool,
+    seen: Option<&Snapshot>,
+    verify: VerifyMode,
+) -> Result<OpReport, FsError> {
+    let meta = std::fs::metadata(destination).map_err(|error| FsError::from_io(&error, destination))?;
+    if !meta.is_dir() {
+        return Err(FsError::NotADirectory {
+            path: destination.to_path_buf(),
+        });
+    }
+    let mut report = OpReport::default();
+    for given in confirmed {
+        if control.is_cancelled() {
+            report.canceled = true;
+            return Ok(report);
+        }
+        let part = match one_entry_hooked(
+            &given.path,
+            destination,
+            policy,
+            control,
+            moving,
+            seen,
+            &mut report,
+            Some(given),
+            &|| {},
+            verify,
+        ) {
+            Ok(part) => part,
+            Err(error) if report.items() > 0 || !report.parts_left.is_empty() => {
+                report.error = Some(error);
+                return Ok(report);
+            }
+            Err(error) => return Err(error),
+        };
+        report.merge(part);
+        if report.pending.is_some() || report.error.is_some() {
+            return Ok(report);
+        }
+    }
+    Ok(report)
 }
 
 /// Перенос с ожиданием: то же, что `copy_seen`, для `move_entries`.
@@ -305,7 +691,27 @@ pub fn move_seen(
     control: &dyn Control,
     seen: Option<&Snapshot>,
 ) -> Result<OpReport, FsError> {
-    run_copy(sources, destination, policy, control, true, seen)
+    run_copy(
+        sources,
+        destination,
+        policy,
+        control,
+        true,
+        seen,
+        VerifyMode::Off,
+    )
+}
+
+/// То же с проверкой после записи (`FM-60`).
+pub fn move_seen_with(
+    sources: &[PathBuf],
+    destination: &Path,
+    policy: ConflictPolicy,
+    control: &dyn Control,
+    seen: Option<&Snapshot>,
+    verify: VerifyMode,
+) -> Result<OpReport, FsError> {
+    run_copy(sources, destination, policy, control, true, seen, verify)
 }
 
 fn run_copy(
@@ -315,6 +721,7 @@ fn run_copy(
     control: &dyn Control,
     moving: bool,
     seen: Option<&Snapshot>,
+    verify: VerifyMode,
 ) -> Result<OpReport, FsError> {
     // Назначение остаётся тем, что назвал человек: отчёт и диалог конфликта
     // показывают его путь. Канонический путь (на Windows с `\\?\`) нужен только
@@ -335,7 +742,16 @@ fn run_copy(
             report.canceled = true;
             return Ok(report);
         }
-        let part = match one_entry(source, destination, policy, control, moving, seen, &mut report) {
+        let part = match one_entry(
+            source,
+            destination,
+            policy,
+            control,
+            moving,
+            seen,
+            &mut report,
+            verify,
+        ) {
             Ok(part) => part,
             // Сделанное и оставленное называются вместе с ошибкой: голый `Err` терял бы и
             // отчёт, и журнал отмены (`FS-SAFETY.md` §1.5).
@@ -368,6 +784,7 @@ pub fn refuse_busy(paths: &[PathBuf]) -> Result<(), FsError> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn one_entry(
     source: &Path,
     destination_dir: &Path,
@@ -376,9 +793,56 @@ fn one_entry(
     moving: bool,
     seen: Option<&Snapshot>,
     report: &mut OpReport,
+    verify: VerifyMode,
+) -> Result<OpReport, FsError> {
+    one_entry_hooked(
+        source,
+        destination_dir,
+        policy,
+        control,
+        moving,
+        seen,
+        report,
+        None,
+        &|| {},
+        verify,
+    )
+}
+
+/// То же с окном между сверкой назначения и созданием корня: `during` вызывается ровно там, где
+/// по имени может появиться чужой каталог. Нужен тесту — иначе этот промежуток не воспроизвести.
+#[allow(clippy::too_many_arguments)]
+fn one_entry_hooked(
+    source: &Path,
+    destination_dir: &Path,
+    policy: ConflictPolicy,
+    control: &dyn Control,
+    moving: bool,
+    seen: Option<&Snapshot>,
+    report: &mut OpReport,
+    confirmed: Option<&Confirmed>,
+    during: &dyn Fn(),
+    verify: VerifyMode,
 ) -> Result<OpReport, FsError> {
     // 1. Снимок источника.
     let shot = snapshot(source)?;
+    // Источник сверяется с тем, что человек выбирал, а не с тем, что лежит по пути сейчас:
+    // между выбором и выполнением задача ждёт в очереди и висит на конфликте, и по тому же пути
+    // может оказаться уже другой файл — перенос унёс бы его (аудит к `FM-80`/`FM-89`).
+    if let Some(confirmed) = confirmed {
+        if confirmed.path != *source || !confirmed.shot.same_element(&shot) {
+            return Err(FsError::ElementChanged {
+                path: source.to_path_buf(),
+            });
+        }
+        if let Some(before) = &confirmed.tree
+            && tree_snapshot(source)? != *before
+        {
+            return Err(FsError::ElementChanged {
+                path: source.to_path_buf(),
+            });
+        }
+    }
     let name = source
         .file_name()
         .ok_or_else(|| FsError::Io {
@@ -516,26 +980,75 @@ fn one_entry(
     // сразу — прерванное копирование оставляет в назначении дерево, о котором отчёт обязан знать.
     // Перенос между томами идёт копией: новое дерево в назначении — тоже наше, и его надо
     // назвать, иначе прерванный перенос оставляет в назначении ничей кусок (`FM-74`, №2).
-    let mut created_root = false;
-    let mut foreign_root = false;
-    if !existed && shot.is_dir {
-        match claim_root(&target)? {
-            RootClaim::Ours => {
-                created_root = true;
-                out.created.push(target.clone());
-            }
-            // Каталог появился, пока мы сверяли: внутрь мы пишем, но он не наш.
-            RootClaim::Foreign => foreign_root = true,
-        }
-    }
-    // Дерево источника до копии: правка ребёнка время каталога не меняет, поэтому корневой сверки
-    // мало — сверяем всё дерево (`FM-53`, №1).
+    // Дерево источника — **до** создания корня в назначении: если снимок не прочитался, ошибка
+    // не должна оставить в назначении пустой каталог, о котором отчёт не знает (аудит к `FM-74`).
     let source_tree = if moving && shot.is_dir && !shot.is_symlink {
         Some(tree_snapshot(source)?)
     } else {
         None
     };
-    let copied = match copy_tree(source, &target, control, &mut out, allow_overwrite) {
+    let mut created_root = false;
+    let mut foreign_root = false;
+    if !existed && shot.is_dir {
+        during();
+        match claim_root(&target)? {
+            RootClaim::Ours => {
+                created_root = true;
+                out.created.push(target.clone());
+            }
+            RootClaim::Foreign => {
+                foreign_root = true;
+                // Каталог появился, пока мы сверяли. Прежде внутрь писали без вопроса — то есть
+                // клали наше дерево в чужое, о котором человек не знал, а через ссылку могли попасть
+                // и вовсе в другое место (аудит к `FM-74`, №3).
+                //
+                // Ссылка — отказ всегда: путь копирования прошёл бы через неё.
+                if std::fs::symlink_metadata(&target)
+                    .is_ok_and(|meta| meta.file_type().is_symlink())
+                {
+                    return Err(FsError::Io {
+                        path: Some(target.clone()),
+                        message: "по имени назначения появилась символическая ссылка: копирование \
+                                  через неё не выполняется"
+                            .to_string(),
+                    });
+                }
+                match policy {
+                    // «Спросить» — спрашиваем: ответ относится к тому каталогу, которого человек
+                    // не видел, и решать ему.
+                    ConflictPolicy::Ask => {
+                        out.pending = Some(PendingConflict {
+                            source: source.to_path_buf(),
+                            destination: target.clone(),
+                            both_dirs: true,
+                            seen: snapshot(&target).ok(),
+                        });
+                        return Ok(out);
+                    }
+                    ConflictPolicy::Skip => {
+                        out.skipped.push(source.to_path_buf());
+                        return Ok(out);
+                    }
+                    // «Заменить», «объединить», «оставить оба» — сознательное решение человека:
+                    // пишем внутрь, и отчёт называет каталог объединённым.
+                    ConflictPolicy::Overwrite | ConflictPolicy::Merge | ConflictPolicy::KeepBoth => {}
+                }
+            }
+        }
+    }
+    let facts = RootFacts {
+        seen: seen.filter(|_| policy == ConflictPolicy::Overwrite),
+        ours_root: created_root,
+    };
+    let copied = match copy_tree(
+        source,
+        &target,
+        control,
+        &mut out,
+        allow_overwrite,
+        Some(&facts),
+        verify,
+    ) {
         Ok(copied) => copied,
         Err(error) => {
             // Ошибка посреди копии — не «ничего не было»: в `out` уже есть счёт и, главное,
@@ -593,6 +1106,23 @@ fn one_entry(
             stop(&mut out, target.clone(), "копия не совпала по размеру; источник сохранён");
             return Ok(out);
         }
+        // Сверка **по содержимому**: метаданные правку с восстановленным временем изменения не видят,
+        // а источник мы собираемся снять — тогда правка пропала бы совсем (копия хранит прочитанное,
+        // а не последнее). Читаем обе стороны: это дороже, но это последняя проверка перед удалением
+        // (`FS-SAFETY.md` §2, уточнено аудитом к `FM-53`). У каталога сверка по содержимому не идёт:
+        // дерево сверяется по снимкам, и эта граница названа в §2 честно.
+        if !shot.is_dir && !shot.is_symlink {
+            let from_source = crate::file_content_hash(source)?;
+            let from_copy = crate::file_content_hash(&target)?;
+            if from_source != from_copy {
+                stop(
+                    &mut out,
+                    source.to_path_buf(),
+                    "содержимое источника изменилось после копии (по байтам); не удалён",
+                );
+                return Ok(out);
+            }
+        }
         if shot.is_dir {
             std::fs::remove_dir_all(source).map_err(|error| FsError::from_io(&error, source))?;
         } else {
@@ -603,7 +1133,11 @@ fn one_entry(
         if overwriting && shot.is_dir {
             out.merged.push(target);
         } else {
-            if overwriting { out.overwritten.push(target.clone()); }
+            // `copy_file` уже назвал замену до публикации (`FM-74`, №3) — второй раз не называем,
+            // иначе отчёт говорит «перезаписано» дважды про один элемент (`FM-86`).
+            if overwriting {
+                OpReport::name_once(&mut out.overwritten, &target);
+            }
             out.moved.push((source.to_path_buf(), target));
         }
     } else if overwriting {
@@ -612,7 +1146,7 @@ fn one_entry(
             // это, не тронув чужого, нельзя, и мы это честно помечаем.
             out.merged.push(target);
         } else {
-            out.overwritten.push(target);
+            OpReport::name_once(&mut out.overwritten, &target);
         }
     } else if existed || foreign_root {
         // Папка была (или появилась, пока мы сверяли): внутри есть и чужое — это «объединено».
@@ -791,6 +1325,10 @@ fn copy_tree(
     control: &dyn Control,
     report: &mut OpReport,
     allow_overwrite: bool,
+    // Подтверждённый человеком элемент и «корень создали мы»: то и другое относится только к
+    // верхнему уровню, детям они не передаются.
+    root: Option<&RootFacts>,
+    verify: VerifyMode,
 ) -> Result<bool, FsError> {
     if control.is_cancelled() {
         return Ok(false);
@@ -801,19 +1339,27 @@ fn copy_tree(
         // Внутрь ссылки не идём: копируем саму ссылку (`FS-SAFETY.md` §7). Прежде здесь стоял
         // `unreachable!`, а паника — потерянная операция (I26): инвариант может нарушить чужой диск
         // (ссылка, исчезнувшая между `snapshot` и разбором), и честный ответ лучше падения.
-        let FileId::Symlink { target: link } = shot.id else {
-            return Err(FsError::Io {
-                path: Some(source.to_path_buf()),
-                message: "ссылка без цели: не удалось прочитать, куда она ведёт".to_string(),
-            });
+        //
+        // Сбой чтения цели — явная ошибка, а не пустая цель: `unwrap_or_default()` делал из сбоя
+        // ссылку «в никуда» и публиковал её (`FM-54`, №2).
+        let link = std::fs::read_link(source).map_err(|error| FsError::from_io(&error, source))?;
+        let parent = target.parent().unwrap_or(Path::new("."));
+        std::fs::create_dir_all(parent).map_err(|error| FsError::from_io(&error, parent))?;
+        // Ссылка публикуется **как файл**: сначала она целиком появляется под временным именем, и
+        // только потом занимает имя назначения. Прежний порядок снимал назначение до создания
+        // ссылки, и отказ `symlink` (Windows — всегда, Unix — `EPERM`/`ENOSPC`) оставлял человека
+        // без того файла, который он не удалял (`FM-54`, №2).
+        let part = part_path(parent);
+        symlink(&link, &part)?;
+        let published = if allow_overwrite && std::fs::symlink_metadata(target).is_ok() {
+            publish(&part, target)
+        } else {
+            publish_without_overwrite(&part, target)
         };
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| FsError::from_io(&error, parent))?;
+        if let Err(error) = published {
+            let _ = std::fs::remove_file(&part);
+            return Err(error);
         }
-        if allow_overwrite && std::fs::symlink_metadata(target).is_ok() {
-            std::fs::remove_file(target).map_err(|e| FsError::from_io(&e, target))?;
-        }
-        symlink(&link, target)?;
         report.files += 1;
         control.add_file();
         return Ok(true);
@@ -824,8 +1370,12 @@ fn copy_tree(
             Ok(()) => true,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 // Каталог был не нашим: внутрь пишем поверх чужого, и это надо назвать сразу,
-                // а не после успеха всего дерева (`FM-74`, №3).
-                OpReport::name_once(&mut report.merged, target);
+                // а не после успеха всего дерева (`FM-74`, №3). Корень, который **мы** только что
+                // создали, — не «объединение с чужим»: он уже назван в `created`, и второй раз его
+                // в отчёт не кладём (уточнено аудитом к `FM-74`, №4).
+                if !root.is_some_and(|facts| facts.ours_root) {
+                    OpReport::name_once(&mut report.merged, target);
+                }
                 false
             }
             Err(e) => return Err(FsError::from_io(&e, target)),
@@ -834,7 +1384,15 @@ fn copy_tree(
         let reader = std::fs::read_dir(source).map_err(|error| FsError::from_io(&error, source))?;
         for child in reader {
             let child = child.map_err(|error| FsError::from_io(&error, source))?;
-            if !copy_tree(&child.path(), &target.join(child.file_name()), control, report, allow_overwrite)? {
+            if !copy_tree(
+                &child.path(),
+                &target.join(child.file_name()),
+                control,
+                report,
+                allow_overwrite,
+                None,
+                verify,
+            )? {
                 return Ok(false);
             }
         }
@@ -851,13 +1409,27 @@ fn copy_tree(
         return Ok(true);
     }
 
-    if !copy_file(source, target, control, report, allow_overwrite)? {
+    if !copy_file(
+        source,
+        target,
+        control,
+        report,
+        allow_overwrite,
+        root.and_then(|facts| facts.seen),
+        verify,
+    )? {
         return Ok(false);
     }
     report.files += 1;
     report.bytes += shot.size;
     control.add_file();
     Ok(true)
+}
+
+/// Что известно про верхний уровень копии: подтверждённый человеком элемент и чей это корень.
+struct RootFacts<'a> {
+    seen: Option<&'a Snapshot>,
+    ours_root: bool,
 }
 
 /// Копия файла: `.tn-part-*` → `sync_all` → публикация через rename. Отмена посреди записи
@@ -868,6 +1440,8 @@ fn copy_file(
     control: &dyn Control,
     report: &mut OpReport,
     allow_overwrite: bool,
+    seen: Option<&Snapshot>,
+    verify: VerifyMode,
 ) -> Result<bool, FsError> {
     let parent = target.parent().ok_or_else(|| FsError::Io {
         path: Some(target.to_path_buf()),
@@ -875,23 +1449,56 @@ fn copy_file(
     })?;
     std::fs::create_dir_all(parent).map_err(|error| FsError::from_io(&error, parent))?;
 
-    // Заменяем чужое — и называем это **до** публикации: если следующий файл упадёт, отчёт
-    // об ошибке обязан помнить, что прежнее содержимое уже потеряно (`FM-74`, №3).
     let replacing = allow_overwrite && std::fs::symlink_metadata(target).is_ok();
-    if replacing {
-        OpReport::name_once(&mut report.overwritten, target);
+    // Снимок источника до чтения: проверка копии доказывает «на диск легло то, что прочитали», но
+    // не «источник был одним и тем же файлом». Если он менялся под нами — это оговорка в отчёте,
+    // а не отказ: держать файл открытым — обычное дело (`FM-60`, сверка 03.12).
+    let before = if verify.on() {
+        Some(snapshot(source)?)
+    } else {
+        None
+    };
+    let (part, complete) = write_part(source, part_path(parent), control, report, verify)?;
+    if let Some(before) = before
+        && let Ok(after) = snapshot(source)
+        && (!after.same_element(&before)
+            || after.size != before.size
+            || after.modified != before.modified)
+    {
+        report.notes.push(format!(
+            "копия могла быть снята с изменяемого файла: {}",
+            source.display()
+        ));
     }
-    let (part, complete) = write_part(source, part_path(parent), control, report)?;
     if !complete {
         // Недописанное имя оставляем на месте: решение об удалении — за пользователем.
         report.parts_left.push(part);
         return Ok(false);
+    }
+    // Сверка «тот ли элемент, который человек подтвердил» — **здесь**, а не только до копирования:
+    // назначение могли заменить, пока шла запись временного имени, и `publish` унёс бы в резерв уже
+    // другой файл. Окно сужается до одного вызова, но не исчезает: атомарного «замени, если тот же»
+    // в `std` нет (`FM-53`, №2; `FS-SAFETY.md` §4).
+    if let Some(seen) = seen
+        && seen.path == target
+        && !seen.still_same()
+    {
+        let _ = std::fs::remove_file(&part);
+        return Err(FsError::ElementChanged {
+            path: target.to_path_buf(),
+        });
     }
     // 5. Публикация.
     if allow_overwrite {
         publish(&part, target)?;
     } else {
         publish_without_overwrite(&part, target)?;
+    }
+    // «Перезаписано» называется **после** того, как это случилось: до публикации отчёт говорил о
+    // замене, которой ещё не было, — при отмене или ошибке записи старый файл оставался целым, а
+    // итог уже объявлял его потерянным (`FM-74`, №3; уточнено аудитом).
+    if replacing {
+        OpReport::name_once(&mut report.overwritten, target);
     }
     // Данные уже сброшены (`write_part`), но `rename` durable без сброса **каталога**
     // не становится: после сбоя питания копия могла бы не оказаться в списке (аудит 011, 3.6).
@@ -904,7 +1511,16 @@ fn copy_file(
 /// сброс каталога), только без отчёта и без отмены.
 pub fn copy_file_as(source: &Path, target: &Path) -> Result<(), FsError> {
     let mut report = OpReport::default();
-    copy_file(source, target, &CancelToken::new(), &mut report, false).map(|_| ())
+    copy_file(
+        source,
+        target,
+        &CancelToken::new(),
+        &mut report,
+        false,
+        None,
+        VerifyMode::Off,
+    )
+    .map(|_| ())
 }
 
 /// Сброс каталога после `rename`/`create` внутри него. Ошибки не важны: не каждая
@@ -939,6 +1555,20 @@ pub(crate) fn publish_without_overwrite(part: &Path, target: &Path) -> Result<()
 
 /// Резерв имени + `rename` поверх своего резерва: путь для файловых систем без жёстких ссылок.
 fn publish_via_reservation(part: &Path, target: &Path) -> Result<(), FsError> {
+    publish_via_reservation_with(part, target, |_| {})
+}
+
+/// То же с окном между резервом и `rename`, открытым для теста: `between` вызывается ровно там, где
+/// по имени может оказаться чужой элемент (`FM-79`).
+///
+/// Сверка перед `rename` сужает окно до одного вызова, но **не закрывает** его: атомарного «переименуй,
+/// если свободно» в `std` нет (`renameat2` — это новая зависимость, и её заводит слово человека).
+/// Договор говорит это прямо: `FS-SAFETY.md` §4.
+fn publish_via_reservation_with<F: FnOnce(&Path)>(
+    part: &Path,
+    target: &Path,
+    between: F,
+) -> Result<(), FsError> {
     let reservation = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -948,6 +1578,20 @@ fn publish_via_reservation(part: &Path, target: &Path) -> Result<(), FsError> {
         return Err(FsError::from_io(&error, target));
     }
     drop(reservation);
+    // Резерв снят **сразу** после создания: если по имени окажется другое, это уже не наш файл.
+    let reserved = match snapshot(target) {
+        Ok(shot) => shot,
+        Err(error) => {
+            let _ = std::fs::remove_file(part);
+            return Err(error);
+        }
+    };
+    between(target);
+    if !reserved.still_same() {
+        // По имени уже не наш резерв: `rename` заменил бы чужой файл. Отказ, `.tn-part-*` остаётся.
+        let _ = std::fs::remove_file(part);
+        return Err(FsError::ElementChanged { path: target.to_path_buf() });
+    }
     match std::fs::rename(part, target) {
         Ok(()) => Ok(()),
         Err(error) => {
@@ -967,6 +1611,7 @@ fn write_part(
     part: PathBuf,
     control: &dyn Control,
     report: &mut OpReport,
+    verify: VerifyMode,
 ) -> Result<(PathBuf, bool), FsError> {
     // FIFO под именем источника заблокировал бы `open` навсегда — отказ до него.
     regular_file(source)?;
@@ -987,6 +1632,12 @@ fn write_part(
     }
 
     let mut buffer = vec![0u8; 256 * 1024];
+    // Свёртки считаются по ходу записи: байты уже в руках, второго чтения источника нет.
+    let mut crc = crc32fast::Hasher::new();
+    // Черта нужна для `new`: у `sha2::Sha256` это метод типажа `Digest`.
+    use sha2::Digest as _;
+    let mut sha = sha2::Sha256::new();
+    let mut written_bytes = 0u64;
     loop {
         if control.is_cancelled() {
             drop(output);
@@ -1002,6 +1653,11 @@ fn write_part(
         if let Err(error) = output.write_all(&buffer[..read]) {
             leftover!(FsError::from_io(&error, &part));
         }
+        if verify.on() {
+            crc.update(&buffer[..read]);
+            sha.update(&buffer[..read]);
+            written_bytes += read as u64;
+        }
         // Счётчик двигается после записи блока: прогресс не обгоняет диск.
         control.add_bytes(read as u64);
     }
@@ -1010,6 +1666,49 @@ fn write_part(
         leftover!(FsError::from_io(&error, &part));
     }
     drop(output);
+    // Проверка после записи (`FM-60`): читаем **назначение** заново и сверяем с тем, что прочитали
+    // из источника. Дешёвая часть — размер — сверяется всегда, когда проверка включена.
+    if verify.on() {
+        let expected_crc = format!("{:08X}", crc.finalize());
+        let expected_sha = sha
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02X}"))
+            .collect::<String>();
+        let stored = crate::digest::checksums_with(&part, control)?;
+        let mismatch = if stored.size != written_bytes {
+            Some(VerifyWhat::Size {
+                written: written_bytes,
+                stored: stored.size,
+            })
+        } else if verify == VerifyMode::SizeCrc32 && stored.crc32 != expected_crc {
+            Some(VerifyWhat::Crc32 {
+                written: expected_crc,
+                stored: stored.crc32,
+            })
+        } else if verify == VerifyMode::SizeSha256 && stored.sha256 != expected_sha {
+            Some(VerifyWhat::Sha256 {
+                written: expected_sha,
+                stored: stored.sha256,
+            })
+        } else {
+            None
+        };
+        if let Some(what) = mismatch {
+            // Публикации не было: имя назначения свободно, а недописанная часть остаётся видимой и
+            // названной — «не совпало» не значит «ничего не осталось» (`FS-SAFETY.md` §1.5).
+            report.parts_left.push(part.clone());
+            report.verify_failed.push(VerifyFailure {
+                path: part.clone(),
+                what: what.clone(),
+            });
+            return Err(FsError::VerifyFailed {
+                source: source.to_path_buf(),
+                target: part,
+                what,
+            });
+        }
+    }
     // Права источника переносятся до публикации и не молча: копия с чужими
     // правами — это не та копия, которую просили.
     if let Ok(metadata) = std::fs::metadata(source)
@@ -1049,6 +1748,11 @@ fn create_part(part: &Path) -> Result<(PathBuf, std::fs::File), FsError> {
 /// Подмена назначения готовым временным именем: сначала резерв, потом rename,
 /// чтобы сбой посередине не оставил пользователя без старой версии.
 fn publish(part: &Path, target: &Path) -> Result<(), FsError> {
+    publish_with(part, target, |_| {})
+}
+
+/// То же с окном для теста после снятия старой версии в `.tn-backup-*` (`FM-79`, №4).
+fn publish_with<F: FnOnce(&Path)>(part: &Path, target: &Path, between: F) -> Result<(), FsError> {
     if std::fs::symlink_metadata(target).is_err() {
         return std::fs::rename(part, target).map_err(|error| FsError::from_io(&error, target));
     }
@@ -1067,15 +1771,28 @@ fn publish(part: &Path, target: &Path) -> Result<(), FsError> {
                 .to_string(),
         });
     }
+    between(target);
     match std::fs::rename(part, target) {
         Ok(()) => {
             let _ = std::fs::remove_file(&backup);
             Ok(())
         }
         Err(error) => {
-            let _ = std::fs::rename(&backup, target);
             let _ = std::fs::remove_file(part);
-            Err(FsError::from_io(&error, target))
+            // Возврат резерва проверяется: не вышло — старая версия осталась под `.tn-backup-*`, и
+            // молчать об этом нельзя. Путь резерва — в тексте ошибки, единственном месте итога
+            // (`FM-84`): иначе «старое цело» превратилось бы в «старое спрятано и не названо»
+            // (`FM-79`, №4).
+            match std::fs::rename(&backup, target) {
+                Ok(()) => Err(FsError::from_io(&error, target)),
+                Err(_) => Err(FsError::Io {
+                    path: Some(backup.clone()),
+                    message: format!(
+                        "замена не удалась ({error}); вернуть старую версию на место тоже не вышло —                          она лежит под резервным именем {}",
+                        backup.display()
+                    ),
+                }),
+            }
         }
     }
 }
@@ -1192,39 +1909,27 @@ pub fn unique_path(dir: &Path, name: &std::ffi::OsStr) -> Result<PathBuf, FsErro
     })
 }
 
-/// Байты имени. На Unix это сами байты пути; на Windows имя — WTF-16, которого `std` наружу
-/// не показывает, и там остаётся потерянная копия (как было).
-#[cfg(unix)]
+/// Одна реализация на весь крéйт: байты имени живут в `names`, чтобы сравнение каталогов,
+/// переименование и разбиение имён не заводили каждый свою копию правила (`FM-75`).
 fn name_bytes(name: &std::ffi::OsStr) -> Vec<u8> {
-    use std::os::unix::ffi::OsStrExt;
-    name.as_bytes().to_vec()
+    crate::names::name_key(name)
 }
 
-#[cfg(unix)]
 fn name_from_bytes(bytes: &[u8]) -> std::ffi::OsString {
-    use std::os::unix::ffi::OsStringExt;
-    std::ffi::OsString::from_vec(bytes.to_vec())
-}
-
-#[cfg(not(unix))]
-fn name_bytes(name: &std::ffi::OsStr) -> Vec<u8> {
-    name.to_string_lossy().into_owned().into_bytes()
-}
-
-#[cfg(not(unix))]
-fn name_from_bytes(bytes: &[u8]) -> std::ffi::OsString {
-    std::ffi::OsString::from(String::from_utf8_lossy(bytes).into_owned())
+    crate::names::name_from_key(bytes)
 }
 
 /// Убрать с конца один знак: байты-продолжения UTF-8 уходят вместе с ведущим, чтобы укороченное
 /// имя не заканчивалось половиной знака. `false` — уже пусто.
 fn pop_char(bytes: &mut Vec<u8>) -> bool {
-    if bytes.pop().is_none() {
-        return false;
-    }
+    // Знак отрезается целиком: сначала байты-продолжения, затем ведущий. Прежде первым снимался
+    // последний байт, и у знака из двух байтов оставался ведущий — на диск уходило имя с половиной
+    // знака: ФС его примет (`FM-55`, №12), а редактор и протокол прочтут как замену. У имени вне
+    // UTF-8 правило то же: байты не «исправляются», но и не рвутся посередине знака.
     while bytes.last().is_some_and(|byte| (0x80..0xC0).contains(byte)) {
         bytes.pop();
     }
+    bytes.pop();
     !bytes.is_empty()
 }
 
@@ -1286,19 +1991,20 @@ pub fn remove(
 /// Окно между сверкой и самим `remove_*`/`trash::delete` остаётся: атомарной сверки с удалением
 /// в `std` нет, и обещать её нельзя.
 pub fn remove_exact(
-    targets: &[(PathBuf, Snapshot)],
+    targets: &[Confirmed],
     mode: DeleteMode,
     control: &dyn Control,
 ) -> Result<OpReport, FsError> {
-    let paths: Vec<PathBuf> = targets.iter().map(|(path, _)| path.clone()).collect();
+    let paths: Vec<PathBuf> = targets.iter().map(|given| given.path.clone()).collect();
     refuse_busy(&paths)?;
     let mut report = OpReport::default();
-    for (path, expected) in targets {
+    for given in targets {
+        let path = &given.path;
         if control.is_cancelled() {
             report.canceled = true;
             return Ok(report);
         }
-        match remove_one_checked(path, Some(expected), mode) {
+        match remove_one_checked(path, Some(given), mode) {
             Ok(shot) => {
                 if shot.is_dir {
                     report.dirs += 1;
@@ -1324,19 +2030,31 @@ fn remove_one(path: &Path, mode: DeleteMode) -> Result<Snapshot, FsError> {
     remove_one_checked(path, None, mode)
 }
 
+/// `remove` на одном пути без обязательства: снимок снимается здесь же.
+
 /// То же, но с обязательством: элемент по пути должен быть тем самым, что выбрал человек.
 fn remove_one_checked(
     path: &Path,
-    expected: Option<&Snapshot>,
+    expected: Option<&Confirmed>,
     mode: DeleteMode,
 ) -> Result<Snapshot, FsError> {
     let shot = snapshot(path)?;
-    if let Some(expected) = expected
-        && !expected.same_element(&shot)
-    {
-        return Err(FsError::ElementChanged {
-            path: path.to_path_buf(),
-        });
+    if let Some(expected) = expected {
+        if !expected.shot.same_element(&shot) {
+            return Err(FsError::ElementChanged {
+                path: path.to_path_buf(),
+            });
+        }
+        // Каталог удаляется целиком: появившийся внутри файл — тоже. Корневой снимок этого не
+        // видит, поэтому сверяется всё дерево, что человек подтверждал (аудит к `FM-80`).
+        if let Some(before) = &expected.tree {
+            let now = tree_snapshot(path)?;
+            if &now != before {
+                return Err(FsError::ElementChanged {
+                    path: path.to_path_buf(),
+                });
+            }
+        }
     }
     match mode {
         DeleteMode::Trash => trash::delete(path).map_err(|error| FsError::Io {
@@ -1411,8 +2129,19 @@ pub fn create_file_with(dir: &Path, name: &str, rules: NameRules) -> Result<Path
 /// Отдельный случай — смена только регистра (`README` → `readme`): на регистронезависимой ФС это
 /// одна и та же запись, поэтому rename идёт через промежуточное имя, иначе «уже существует».
 pub fn rename_in_place(path: &Path, new_name: &str) -> Result<PathBuf, FsError> {
-    names::check_name(new_name).map_err(|problem| FsError::BadName {
-        name: new_name.to_string(),
+    rename_in_place_os(path, std::ffi::OsStr::new(new_name))
+}
+
+/// То же переименование, но имя приходит как `OsStr`: на Unix у имени могут быть байты вне
+/// UTF-8, и приводить их к строке значило бы заменить их на `U+FFFD` (`FM-75`). Читаемое имя
+/// проверяется строковыми правилами, нечитаемое — байтовыми (`names::check_name_bytes`).
+pub fn rename_in_place_os(path: &Path, new_name: &std::ffi::OsStr) -> Result<PathBuf, FsError> {
+    let checked = match new_name.to_str() {
+        Some(text) => names::check_name(text),
+        None => names::check_name_bytes(&name_bytes(new_name)),
+    };
+    checked.map_err(|problem| FsError::BadName {
+        name: new_name.to_string_lossy().into_owned(),
         problem,
     })?;
     let dir = path.parent().ok_or_else(|| FsError::Io {
@@ -1628,7 +2357,7 @@ mod tests {
         // Разрешаем два блока, отменяем перед третьим — детерминированно.
         let probe = Probe::stopping_after(2);
         let (part, finished) =
-            write_part(&source, part, &probe, &mut OpReport::default()).expect("запись без ошибок");
+            write_part(&source, part, &probe, &mut OpReport::default(), VerifyMode::Off).expect("запись без ошибок");
 
         assert!(!finished, "отмена видна по результату");
         assert!(part.exists(), "недописанное имя остаётся на месте");
@@ -1653,7 +2382,7 @@ mod tests {
 
         let probe = Probe::default();
         let (part, finished) =
-            write_part(&source, part, &probe, &mut OpReport::default()).expect("запись без ошибок");
+            write_part(&source, part, &probe, &mut OpReport::default(), VerifyMode::Off).expect("запись без ошибок");
         assert!(finished);
         assert_eq!(probe.bytes(), 300 * 1024, "счётчик дошёл до конца файла");
         assert_eq!(
@@ -1673,7 +2402,7 @@ mod tests {
         // иначе прогресс в интерфейсе врал бы про уже сделанное.
         let probe = Probe::stopping_after(2);
         let (part, finished) =
-            write_part(&source, part, &probe, &mut OpReport::default()).expect("запись без ошибок");
+            write_part(&source, part, &probe, &mut OpReport::default(), VerifyMode::Off).expect("запись без ошибок");
         assert!(!finished);
         let on_disk = std::fs::metadata(&part).expect("метаданные").len();
         assert_eq!(on_disk, 2 * 256 * 1024);
@@ -1683,7 +2412,7 @@ mod tests {
         let whole = dir.join(".tn-part-9-2");
         let probe = Probe::default();
         assert!(
-            write_part(&source, whole, &probe, &mut OpReport::default())
+            write_part(&source, whole, &probe, &mut OpReport::default(), VerifyMode::Off)
                 .expect("запись без ошибок")
                 .1
         );
@@ -1734,7 +2463,16 @@ mod tests {
         let mut report = OpReport::default();
         // Уровень файла: вызываем напрямую, потому что `copy()` отсекает отмену
         // ещё до создания временного имени и остатка не будет.
-        let finished = copy_file(&source, &target, &cancel, &mut report, false).expect("без ошибок");
+        let finished = copy_file(
+            &source,
+            &target,
+            &cancel,
+            &mut report,
+            false,
+            None,
+            VerifyMode::Off,
+        )
+        .expect("без ошибок");
 
         assert!(!finished, "отмена видна по результату");
         assert_eq!(report.parts_left.len(), 1, "остаток назван, а не забыт");
@@ -1802,6 +2540,105 @@ mod tests {
         assert!(!part.exists(), "временное имя снято");
     }
 
+    /// Аудит к `FM-74`, №3: каталог появился **между** сверкой назначения и созданием корня.
+    /// Раньше в него писали молча; теперь при «спросить» — вопрос, и внутрь не легло ничего.
+    #[test]
+    fn a_root_that_appeared_while_we_looked_asks_instead_of_taking_the_foreign_tree() {
+        let dir = temp_dir("foreign-root");
+        let source = dir.join("left/fresh");
+        let destination = dir.join("right");
+        std::fs::create_dir_all(&source).expect("источник");
+        std::fs::create_dir_all(&destination).expect("назначение");
+        std::fs::write(source.join("a.txt"), b"ours").expect("файл");
+
+        let foreign_root = destination.join("fresh");
+        let during = || {
+            std::fs::create_dir_all(&foreign_root).expect("чужой каталог");
+            std::fs::write(foreign_root.join("theirs.txt"), b"not ours").expect("чужой файл");
+        };
+        let mut report = OpReport::default();
+        let out = one_entry_hooked(
+            &source,
+            &destination,
+            ConflictPolicy::Ask,
+            &CancelToken::new(),
+            false,
+            None,
+            &mut report,
+            None,
+            &during,
+            VerifyMode::Off,
+        )
+        .expect("ответ, а не падение");
+
+        assert!(out.pending.is_some(), "спросили, а не вошли: {out:?}");
+        assert!(
+            !foreign_root.join("a.txt").exists(),
+            "в чужой каталог ничего не легло"
+        );
+        assert_eq!(
+            std::fs::read(foreign_root.join("theirs.txt")).expect("чужой файл"),
+            b"not ours"
+        );
+    }
+
+    /// `FM-79`: между резервом имени и `rename` по имени может оказаться чужой файл. Резерв снимается
+    /// сразу, а перед `rename` сверяется: подменили — отказ `element-changed`, чужой файл цел.
+    /// Тест краснеет, если сверку убрать.
+    #[test]
+    fn a_file_planted_between_the_reservation_and_the_rename_is_never_replaced() {
+        let dir = temp_dir("reserve-window");
+        let part = dir.join(".tn-part-1-0");
+        let target = dir.join("copy.bin");
+        std::fs::write(&part, b"ours").expect("временное имя");
+
+        let outcome = publish_via_reservation_with(&part, &target, |reserved| {
+            std::fs::remove_file(reserved).expect("снять резерв");
+            std::fs::write(reserved, b"someone else, longer").expect("чужой файл");
+        });
+
+        assert!(
+            matches!(outcome, Err(FsError::ElementChanged { .. })),
+            "ожидали element-changed, получили {outcome:?}"
+        );
+        assert_eq!(
+            std::fs::read(&target).expect("файл цел"),
+            b"someone else, longer",
+            "чужой файл не заменён"
+        );
+        assert!(!part.exists(), "временное имя снято, а не оставлено без объяснения");
+    }
+
+    /// `FM-79`, №4: если замена не удалась **и** вернуть старую версию не вышло, путь резерва
+    /// называется в ошибке — «старое цело» не превращается в «старое спрятано».
+    #[test]
+    fn a_backup_that_cannot_be_put_back_is_named_in_the_error() {
+        let dir = temp_dir("backup-return");
+        let part = dir.join(".tn-part-1-0");
+        let target = dir.join("copy.bin");
+        std::fs::write(&part, b"new").expect("временное имя");
+        std::fs::write(&target, b"old").expect("старая версия");
+
+        // Оба `rename` не выйдут: под финальным именем окажется каталог, и старую версию туда не
+        // положить тоже.
+        let outcome = publish_with(&part, &target, |target| {
+            std::fs::create_dir(target).expect("каталог под именем");
+        });
+
+        let Err(error) = outcome else {
+            panic!("ожидали отказ, получили {outcome:?}");
+        };
+        let text = error.wire();
+        assert!(text.contains(".tn-backup-"), "резерв назван по имени: {text}");
+        assert!(
+            std::fs::read_dir(&dir)
+                .expect("каталог")
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().starts_with(".tn-backup-")),
+            "старая версия правда на диске"
+        );
+    }
+
     /// Перезапись с резервом: старая версия на время живёт под `.tn-backup-*`, а не под
     /// `.tn-part-*` — иначе «Убрать остатки» видел бы в ней недописанную копию (аудит 011, 3.5).
     #[test]
@@ -1866,6 +2703,32 @@ mod tests {
         assert!(!unique.exists(), "имя свободно");
     }
 
+    /// `FM-55`, №12: укорачивание имени не рвёт знак посередине. Имя из 255 байт с многобайтовым
+    /// знаком на конце не влезает вместе с « (2)», и стебель укорачивается — но остаётся UTF-8.
+    #[test]
+    fn shortening_a_long_name_cuts_whole_characters_not_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = temp_dir("unique-utf8");
+        // 83 трёхбайтовых знака = 249 байт, плюс «.txt» — 253: имя создаётся, но с « (2)» стало бы
+        // 257 при пределе 255, поэтому стебель укорачивается по знаку и последним остаётся «中».
+        let stem = "中".repeat(83);
+        let name = format!("{stem}.txt");
+        std::fs::write(dir.join(&name), b"x").expect("длинный файл");
+
+        let unique = unique_path(&dir, std::ffi::OsStr::new(&name)).expect("свободное имя");
+        let bytes = unique.file_name().expect("имя").as_bytes();
+        assert!(bytes.len() <= 255, "имя влезает в предел ФС: {} байт", bytes.len());
+        assert!(
+            std::str::from_utf8(bytes).is_ok(),
+            "имя осталось UTF-8, а не половиной знака: {bytes:?}"
+        );
+        assert!(
+            bytes.ends_with(b" (2).txt") || bytes.ends_with(b" (3).txt"),
+            "суффикс на месте: {bytes:?}"
+        );
+        assert!(!unique.exists(), "имя свободно");
+    }
+
     /// Сверка копии каталога — по виду цели: прежде каталог считался «совпавшим» с чем угодно,
     /// и источник снимался без настоящей копии (аудит 011, A10).
     #[test]
@@ -1920,4 +2783,41 @@ fn tree_snapshot(root: &Path) -> Result<Vec<Snapshot>, FsError> {
         for child in children { result.extend(tree_snapshot(&child)?); }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::{FileId, Snapshot};
+    use std::path::PathBuf;
+    use std::time::{Duration, SystemTime};
+
+    fn shot(created: Option<SystemTime>) -> Snapshot {
+        let stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        Snapshot {
+            path: PathBuf::from("/same/name.txt"),
+            is_dir: false,
+            is_symlink: false,
+            size: 13,
+            id: FileId::Path(PathBuf::from("/same/name.txt")),
+            modified: Some(stamp),
+            created,
+        }
+    }
+
+    /// `FM-57`: на Windows идентичность — путь, поэтому подмена с теми же размером и временем
+    /// изменения проходила сверку. Время рождения её различает, когда ФС его отдаёт.
+    #[test]
+    fn a_new_birth_time_is_a_different_element() {
+        let old = shot(Some(SystemTime::UNIX_EPOCH));
+        let new = shot(Some(SystemTime::UNIX_EPOCH + Duration::from_secs(5)));
+        assert!(!old.same_element(&new), "другое время рождения — другой элемент");
+    }
+
+    /// Тот же файл, снятый дважды, — тот же элемент, и отсутствие времени рождения не мешает.
+    #[test]
+    fn the_same_file_is_the_same_element_with_or_without_a_birth_time() {
+        let stamp = Some(SystemTime::UNIX_EPOCH);
+        assert!(shot(stamp).same_element(&shot(stamp)));
+        assert!(shot(None).same_element(&shot(None)));
+    }
 }

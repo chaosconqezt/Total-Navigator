@@ -259,7 +259,10 @@ function renderCard() {
   meta.append(
     selectField("Вид", "kind", state.kinds, card.kind, (value) => (card.kind = value)),
     selectField("Тема", "theme", state.themes, card.theme, (value) => (card.theme = value)),
-    selectField("Приоритет", "priority", state.priorities, card.priority, (value) => (card.priority = value))
+    selectField("Приоритет", "priority", state.priorities, card.priority, (value) => (card.priority = value)),
+    // Где карточка закрывается: `тест` — прогоном, `окно` — только человеком на живой машине.
+    // Список закрытый: он же в `docs/tasks/_TEMPLATE.md` и в стороже `docs.rs`.
+    selectField("Проверка", "check", ["—", "тест", "окно"], card.check || "—", (value) => (card.check = value))
   );
 
   const deps = el("label", {}, document.createTextNode("Ждёт (ID через запятую)"));
@@ -306,6 +309,7 @@ function renderCard() {
         Приоритет: card.priority,
         "Ждёт": depsInput.value.trim() || "—",
         "Вместе с": withInput.value.trim() || "—",
+        Проверка: card.check || "—",
         body,
       };
       if (state.readonly) return alert("Только чтение: страница открыта как файл. Запустите сервер: python3 scripts/cards.py");
@@ -332,7 +336,7 @@ function renderCard() {
   const copyButton = el("button", {
     text: "Копировать для агента",
     onclick: async () => {
-      const text = `# Карточка ${card.id}: ${card.title}\n\n**Вид:** ${card.kind}   **Тема:** ${card.theme}   **Приоритет:** ${card.priority}   **Ждёт:** ${card.deps.join(", ") || "—"}\n${card.body}`;
+      const text = `# Карточка ${card.id}: ${card.title}\n\n**Вид:** ${card.kind}   **Тема:** ${card.theme}   **Приоритет:** ${card.priority}   **Ждёт:** ${card.deps.join(", ") || "—"}   **Вместе с:** ${card.with || "—"}   **Проверка:** ${card.check || "—"}\n${card.body}`;
       try {
         await navigator.clipboard.writeText(text);
         note.textContent = "скопировано — вставьте агенту";

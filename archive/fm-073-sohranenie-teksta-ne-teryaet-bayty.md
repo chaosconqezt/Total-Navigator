@@ -50,3 +50,16 @@
 
 - `docs/FS-SAFETY.md` §1.1 — «сохранение не заменяет того, чего не читало».
 - `docs/HEADLESS.md` — `LineEnding::Cr` (или предупреждение), код отказа для неверного UTF-8.
+
+## Пересмотр закрытия (заход 88, аудит 03.12)
+
+Номер прежний. Добавлено два пункта:
+
+4. **«Сохранить как…» не заменяет появившегося файла.** Прежде проверка «имени нет» и запись были
+   разными шагами: файл, появившийся между ними, становился назначением. Запись идёт через
+   `tn_fs::write_text_file_new` (временное имя → публикация **без замены**), решает публикация:
+   `already-exists`, чужой файл цел — `saving_a_new_file_never_replaces_one_that_appeared_meanwhile`,
+   `save_as_never_replaces_a_file_that_appeared_while_the_dialog_was_open`.
+5. **Смена кодировки в открытом окне — строгая.** `editor_set_encoding` разбирает байты через
+   `decode_file_bytes_strict`: не читаются как выбранная кодировка — отказ, буфер прежний, на диск
+   ничего не легло — `switching_to_a_codepage_that_cannot_read_the_bytes_is_refused`.

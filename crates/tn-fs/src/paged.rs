@@ -1,15 +1,13 @@
 //! Постраничное чтение больших текстовых файлов.
-//! Файл не поднимается в память целиком: в фоне строится индекс смещений каждой N-й строки,
-//! поэтому любой странице достаточно дочитать не больше `INDEX_STRIDE` строк от ближайшей
-//! контрольной точки. Пока индекс не готов, `known_line_count()` — `None`, а `partial_line_count()`
-//! — уже проиндексированный префикс.
+//!
+//! Файл не поднимается в память целиком: страница читается от начала файла до нужной строки и
+//! дальше не идёт. **Индекса строк здесь больше нет** (`FM-55`, №11): он был публичным обещанием
+//! без единого вызывающего и без отмены внутри длинной строки. Вернётся вместе с тем, кому он нужен,
+//! и сразу с отменой; до тех пор `PagedFile` обещает только то, что делает.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
-
-use crate::ops::CancelToken;
 
 use crate::error::FsError;
 use crate::textfile::{TextEncoding, decode_file_bytes};
@@ -17,72 +15,19 @@ use crate::textfile::{TextEncoding, decode_file_bytes};
 /// Сколько строк в одной странице превью.
 pub const PREVIEW_PAGE_LINES: usize = 256;
 
-/// Через сколько строк ставится контрольная точка индекса.
-pub const INDEX_STRIDE: usize = 512;
-
 /// Верхний предел одной строки, которую показываем. Более длинная строка
 /// обрезается многоточием, но остаётся одной логической строкой.
 pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 
-/// Буфер последовательного чтения при построении индекса.
+/// Буфер последовательного чтения страницы.
 const READ_BUFFER_BYTES: usize = 256 * 1024;
 
-/// Публикуем частичный индекс не чаще, чем раз в столько строк.
-const PUBLISH_LINES: usize = 4096;
-
-/// Прогресс построения индекса.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct IndexProgress {
-    pub lines: usize,
-    pub complete: bool,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Checkpoint {
-    line: usize,
-    offset: u64,
-}
-
-/// Индекс начала строк. Хранится в `RwLock`: воркер дописывает, читатели
-/// забирают контрольные точки и читают файл независимо.
-#[derive(Clone, Debug, Default)]
-struct LineIndex {
-    checkpoints: Vec<Checkpoint>,
-    lines: usize,
-    complete: bool,
-}
-
-impl LineIndex {
-    fn new(size: u64) -> Self {
-        if size == 0 {
-            return Self {
-                checkpoints: Vec::new(),
-                lines: 0,
-                complete: false,
-            };
-        }
-        Self {
-            checkpoints: vec![Checkpoint { line: 0, offset: 0 }],
-            lines: 1,
-            complete: false,
-        }
-    }
-
-    fn checkpoint_for(&self, line: usize) -> Checkpoint {
-        let position = self
-            .checkpoints
-            .partition_point(|checkpoint| checkpoint.line <= line);
-        self.checkpoints[position.saturating_sub(1)]
-    }
-}
-
-/// Открытый большой файл с общим индексом строк.
+/// Открытый большой файл: путь, размер и кодировка. Строки читаются с начала файла.
 #[derive(Clone, Debug)]
 pub struct PagedFile {
     path: PathBuf,
     size: u64,
     encoding: TextEncoding,
-    index: Arc<RwLock<LineIndex>>,
 }
 
 impl PagedFile {
@@ -91,7 +36,6 @@ impl PagedFile {
             path: path.into(),
             size,
             encoding,
-            index: Arc::new(RwLock::new(LineIndex::new(size))),
         }
     }
 
@@ -107,109 +51,6 @@ impl PagedFile {
         self.encoding
     }
 
-    /// Точное число строк известно только после завершения индексации.
-    pub fn known_line_count(&self) -> Option<usize> {
-        let index = read_index(&self.index);
-        index.complete.then_some(index.lines)
-    }
-
-    /// Сколько строк уже проиндексировано.
-    pub fn partial_line_count(&self) -> usize {
-        read_index(&self.index).lines
-    }
-
-    pub fn is_indexed(&self) -> bool {
-        read_index(&self.index).complete
-    }
-
-    /// Строит индекс в фоне. Повторный вызов после завершения — no-op.
-    pub fn build_index(
-        &self,
-        cancel: &CancelToken,
-        mut report: impl FnMut(IndexProgress),
-    ) -> Result<(), FsError> {
-        if self.is_indexed() {
-            return Ok(());
-        }
-        if self.size == 0 {
-            let mut index = write_index(&self.index);
-            index.complete = true;
-            index.lines = 0;
-            index.checkpoints.clear();
-            drop(index);
-            report(IndexProgress {
-                lines: 0,
-                complete: true,
-            });
-            return Ok(());
-        }
-
-        let file = File::open(&self.path).map_err(|error| FsError::from_io(&error, &self.path))?;
-        let mut reader = BufReader::with_capacity(READ_BUFFER_BYTES, file);
-        let mut line_buffer = Vec::new();
-        let mut local = LineIndex::new(self.size);
-        let mut offset = 0u64;
-        let mut line = 0usize;
-        let mut since_publish = 0usize;
-
-        loop {
-            if cancel.is_cancelled() {
-                self.publish(&local);
-                return Err(FsError::Canceled);
-            }
-
-            let Some(read) = read_line(&mut reader, self.encoding, &mut line_buffer, 0)
-                .map_err(|error| FsError::from_io(&error, &self.path))?
-            else {
-                break;
-            };
-
-            let end = offset + read.consumed as u64;
-            offset = end;
-            line += 1;
-            if read.newline && end < self.size {
-                local.lines = line + 1;
-                if line.is_multiple_of(INDEX_STRIDE) {
-                    local.checkpoints.push(Checkpoint { line, offset: end });
-                }
-            } else if read.newline {
-                // Последняя строка завершилась переводом строки: новой строки
-                // после неё нет, `str::lines()` тоже не даёт пустого хвоста.
-                local.lines = line;
-            } else {
-                local.lines = line;
-            }
-
-            since_publish += 1;
-            if since_publish >= PUBLISH_LINES {
-                since_publish = 0;
-                self.publish(&local);
-                report(IndexProgress {
-                    lines: local.lines,
-                    complete: false,
-                });
-            }
-        }
-
-        local.complete = true;
-        if local.lines == 0 && self.size > 0 {
-            local.lines = 1;
-        }
-        self.publish(&local);
-        report(IndexProgress {
-            lines: local.lines,
-            complete: true,
-        });
-        Ok(())
-    }
-
-    fn publish(&self, local: &LineIndex) {
-        let mut index = write_index(&self.index);
-        index.checkpoints.clone_from(&local.checkpoints);
-        index.lines = local.lines;
-        index.complete = local.complete;
-    }
-
     /// Читает строки `start..start + count`. Возвращает меньше строк, если
     /// дальше конец файла или индекс ещё не дошёл до запрошенного места.
     pub fn read_lines(&self, start: usize, count: usize) -> Result<Vec<String>, FsError> {
@@ -217,29 +58,13 @@ impl PagedFile {
             return Ok(Vec::new());
         }
 
-        let (checkpoint, known) = {
-            let index = read_index(&self.index);
-            if start >= index.lines {
-                return Ok(Vec::new());
-            }
-            (index.checkpoint_for(start), index.lines)
-        };
-
-        let skip = start - checkpoint.line;
-        if skip > INDEX_STRIDE.saturating_mul(2) {
-            // Индекс обещает не больше `INDEX_STRIDE` строк до контрольной
-            // точки; расхождение означает повреждённый или устаревший индекс.
-            return Ok(Vec::new());
-        }
-
         let file = File::open(&self.path).map_err(|error| FsError::from_io(&error, &self.path))?;
         let mut reader = BufReader::with_capacity(READ_BUFFER_BYTES, file);
-        reader
-            .seek(SeekFrom::Start(checkpoint.offset))
-            .map_err(|error| FsError::from_io(&error, &self.path))?;
 
+        // Пропуск строк идёт от начала файла: индекса контрольных точек нет, и это названо в
+        // описании модуля. Для страницы это ровно `start` прочитанных строк, не больше.
         let mut line_buffer = Vec::new();
-        for _ in 0..skip {
+        for _ in 0..start {
             if read_line(&mut reader, self.encoding, &mut line_buffer, 0)
                 .map_err(|error| FsError::from_io(&error, &self.path))?
                 .is_none()
@@ -248,7 +73,7 @@ impl PagedFile {
             }
         }
 
-        let mut lines = Vec::with_capacity(count.min(known.saturating_sub(start)));
+        let mut lines = Vec::with_capacity(count);
         for _ in 0..count {
             let Some(read) =
                 read_line(&mut reader, self.encoding, &mut line_buffer, MAX_LINE_BYTES)
@@ -412,10 +237,3 @@ fn strip_newline(bytes: &[u8], encoding: TextEncoding) -> &[u8] {
     }
 }
 
-fn read_index(index: &RwLock<LineIndex>) -> RwLockReadGuard<'_, LineIndex> {
-    index.read().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn write_index(index: &RwLock<LineIndex>) -> RwLockWriteGuard<'_, LineIndex> {
-    index.write().unwrap_or_else(PoisonError::into_inner)
-}

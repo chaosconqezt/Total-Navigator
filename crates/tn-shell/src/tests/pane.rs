@@ -180,3 +180,58 @@ fn a_file_that_appeared_from_outside_needs_no_refresh_in_the_window() {
     // Второй взгляд без изменений ничего не перечитывает.
     assert!(!shell.watch_now(), "без изменений — без чтения");
 }
+
+#[test]
+fn a_catalog_that_stops_reading_half_way_says_the_list_is_incomplete() {
+    // `FM-55`, №10. Прежде чтение, упавшее после первой партии, оставляло в панели префикс
+    // каталога, а причина уходила только в `stats.errors`: ожидающий получал `Ok` и видел
+    // «список», которого на диске нет.
+    let dir = work_dir("scan-partial");
+    let entry = |name: &str| {
+        tn_core::entry::FileEntry::new(
+            dir.join(name),
+            tn_core::entry::EntryKind::File,
+            1,
+            None,
+            None,
+        )
+    };
+    let files: Vec<tn_core::entry::FileEntry> = vec![entry("a.txt")];
+    let mut shell = Shell::with_scans(
+        &dir,
+        &dir,
+        ScanPool::new(Box::new(move |path: &Path, emit: &mut dyn FnMut(Vec<tn_core::entry::FileEntry>, bool) -> bool| {
+            // Одна партия — и отказ: ровно тот случай, когда список выглядит законченным.
+            emit(files.clone(), false);
+            Err(tn_fs::FsError::Io {
+                path: Some(path.to_path_buf()),
+                message: "каталог оборвался".to_string(),
+            })
+        })),
+    )
+    .expect("оболочка");
+    shell.settle_scans();
+
+    assert!(
+        shell
+            .pane(Side::Left)
+            .rows()
+            .iter()
+            .any(|row| row.display() == "a.txt"),
+        "партия дошла до панели: {:?}",
+        shell.pane(Side::Left).rows().iter().map(|row| row.display().to_string()).collect::<Vec<_>>()
+    );
+    let hint = shell.hint_line();
+    assert!(
+        hint.contains("список неполон"),
+        "подсказка говорит, что список оборван: {hint}"
+    );
+    let state: serde_json::Value =
+        serde_json::from_str(&shell.state_json()).expect("state — JSON");
+    let partial = &state["left"]["scan_partial"];
+    assert!(
+        partial.as_str().is_some_and(|text| text.contains("каталог оборвался")),
+        "в state — причина, а не пусто: {partial}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

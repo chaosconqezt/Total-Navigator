@@ -691,3 +691,403 @@ fn an_interrupted_copy_of_a_directory_names_what_it_created() {
     assert_eq!(report.created, vec![target.clone()], "созданное названо");
     assert!(target.exists(), "кусок дерева на диске");
 }
+
+#[test]
+fn a_failed_first_step_does_not_send_the_rest_of_the_operation() {
+    // Аудит к `FM-89`, №3: ответ на конфликт ставил **две** независимые задачи — первый элемент и
+    // весь остаток. Отказ первого («назначение изменилось после подтверждения») не мешал остатку
+    // разложить файлы, и человек видел «частично» там, где не сделано ничего.
+    let dir = work_dir("rest-after-failure");
+    let left = dir.join("left");
+    let right = dir.join("right");
+    std::fs::create_dir_all(&left).expect("источник");
+    std::fs::create_dir_all(&right).expect("назначение");
+    std::fs::write(left.join("a.txt"), b"first").expect("первый");
+    std::fs::write(left.join("b.txt"), b"second").expect("второй");
+    // Конфликт по первому имени: в назначении уже лежит другое.
+    std::fs::write(right.join("a.txt"), b"there was something here").expect("конфликт");
+
+    let mut shell = Shell::with_scans(&left, &right, ScanPool::default()).expect("оболочка");
+    shell.settle_scans();
+    assert_eq!(shell.dispatch(Command::MarkFiles), Outcome::Done);
+    let outcome = shell.move_selection(tn_fs::ops::ConflictPolicy::Ask);
+    assert!(matches!(outcome, Outcome::Queued(_)), "{outcome:?}");
+    // Ждём вопроса о конфликте, не отвечая.
+    let question = shell.wait_jobs(std::time::Duration::from_secs(30));
+    assert!(matches!(question, Outcome::Question(_)), "{question:?}");
+    // Ответ получен, но работа ещё стоит: подменяем **источник** первого шага — сверка выбора
+    // обязана отказать (`FM-89`), а остаток после отказа ехать не должен.
+    shell.pause_jobs();
+    assert!(matches!(shell.dialog_choose(Choice::Overwrite), Outcome::Queued(_) | Outcome::Done));
+    std::fs::write(left.join("a.txt"), b"someone else wrote this").expect("подмена источника");
+    shell.resume_jobs();
+    let _ = shell.wait_jobs(std::time::Duration::from_secs(30));
+
+    assert_eq!(
+        std::fs::read(right.join("a.txt")).expect("чужой файл в назначении цел"),
+        b"there was something here",
+        "отказ первого шага не тронул назначение"
+    );
+    assert!(
+        !right.join("b.txt").exists(),
+        "остаток не поехал после отказа первого шага"
+    );
+    assert!(left.join("b.txt").exists(), "второй файл остался на месте");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_rest_of_a_move_carries_the_snapshots_of_the_selection() {
+    // Аудит к `FM-89`, №1: остаток после конфликта нёс только пути. Если второй файл подменили,
+    // пока человек отвечал на вопрос, перенос уносил бы уже другой файл.
+    let dir = work_dir("rest-snapshots");
+    let left = dir.join("left");
+    let right = dir.join("right");
+    std::fs::create_dir_all(&left).expect("источник");
+    std::fs::create_dir_all(&right).expect("назначение");
+    std::fs::write(left.join("a.txt"), b"first").expect("первый");
+    std::fs::write(left.join("b.txt"), b"second").expect("второй");
+    std::fs::write(right.join("a.txt"), b"there was something here").expect("конфликт");
+
+    let mut shell = Shell::with_scans(&left, &right, ScanPool::default()).expect("оболочка");
+    shell.settle_scans();
+    assert_eq!(shell.dispatch(Command::MarkFiles), Outcome::Done);
+    assert!(matches!(shell.move_selection(tn_fs::ops::ConflictPolicy::Ask), Outcome::Queued(_)));
+    assert!(matches!(
+        shell.wait_jobs(std::time::Duration::from_secs(30)),
+        Outcome::Question(_)
+    ));
+    shell.pause_jobs();
+    assert!(matches!(shell.dialog_choose(Choice::Overwrite), Outcome::Queued(_) | Outcome::Done));
+    // Второй файл подменили, пока человек отвечал.
+    std::fs::write(left.join("b.txt"), b"someone else entirely").expect("подмена второго");
+    shell.resume_jobs();
+    let _ = shell.wait_jobs(std::time::Duration::from_secs(30));
+
+    assert!(
+        !right.join("b.txt").exists(),
+        "подменённый второй файл не перенесён"
+    );
+    assert_eq!(
+        std::fs::read(left.join("b.txt")).expect("подменённый цел"),
+        b"someone else entirely"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_second_question_waits_its_turn_instead_of_evicting_the_first() {
+    // Аудит к `FM-89`, №2: `pending_op` — один слот, а `dialog_open` заменял открытый вопрос.
+    // Две задачи доходили до конфликтов, и второй вопрос съедал первый вместе с его ответом.
+    let dir = work_dir("two-questions");
+    let left = dir.join("left");
+    let right = dir.join("right");
+    std::fs::create_dir_all(left.join("one")).expect("первый источник");
+    std::fs::create_dir_all(left.join("two")).expect("второй источник");
+    std::fs::create_dir_all(&right).expect("назначение");
+    std::fs::write(left.join("one/a.txt"), b"first").expect("файл");
+    std::fs::write(left.join("two/b.txt"), b"second").expect("файл");
+    // Оба имени заняты в назначении: два конфликта, две задачи.
+    std::fs::write(right.join("a.txt"), b"occupied a").expect("конфликт");
+    std::fs::write(right.join("b.txt"), b"occupied b").expect("конфликт");
+
+    let mut shell = Shell::with_scans(&left, &right, ScanPool::default()).expect("оболочка");
+    shell.settle_scans();
+    shell.pause_jobs();
+    assert!(matches!(
+        shell.transfer(
+            "move",
+            &[left.join("one/a.txt")],
+            &right,
+            tn_fs::ops::ConflictPolicy::Ask,
+            true
+        ),
+        Outcome::Queued(_)
+    ));
+    assert!(matches!(
+        shell.transfer(
+            "move",
+            &[left.join("two/b.txt")],
+            &right,
+            tn_fs::ops::ConflictPolicy::Ask,
+            true
+        ),
+        Outcome::Queued(_)
+    ));
+    shell.resume_jobs();
+
+    // Первый вопрос о `a.txt`.
+    let first = shell.wait_jobs(std::time::Duration::from_secs(30));
+    assert!(
+        matches!(first, Outcome::Question(_)),
+        "ожидали вопрос, получили {first:?}"
+    );
+    // Вопрос называет назначение: «Заменить «…/a.txt»?».
+    assert!(
+        shell.dialog().is_some_and(|dialog| {
+            dialog.prompt.contains("a.txt")
+                || dialog.context.as_deref().is_some_and(|path| path.contains("a.txt"))
+        }),
+        "первый вопрос про a.txt: {:?}",
+        shell.dialog().map(|dialog| (dialog.prompt.clone(), dialog.context.clone()))
+    );
+    // Вторая задача успевает закончиться и хочет свой вопрос: `wait_jobs` выходит на открытом
+    // диалоге, поэтому доводим очередь до конца сами — итог обязан **встать в очередь**, а не
+    // заменить открытый вопрос.
+    let start = std::time::Instant::now();
+    while shell.held_results.is_empty() && start.elapsed() < std::time::Duration::from_secs(30) {
+        let _ = shell.drain_jobs();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(
+        !shell.held_results.is_empty(),
+        "второй итог ждёт очереди, а не пропал"
+    );
+    assert!(
+        shell.dialog().is_some_and(|dialog| {
+            dialog.prompt.contains("a.txt")
+                || dialog.context.as_deref().is_some_and(|path| path.contains("a.txt"))
+        }),
+        "первый вопрос не подменён вторым: {:?}",
+        shell.dialog().map(|dialog| (dialog.prompt.clone(), dialog.context.clone()))
+    );
+
+    // Ответ на первый показывает второй — а не теряет его.
+    let second = shell.dialog_choose(Choice::Skip);
+    assert!(
+        matches!(second, Outcome::Question(_)),
+        "ожидали второй вопрос, получили {second:?}"
+    );
+    assert!(
+        shell.dialog().is_some_and(|dialog| {
+            dialog.prompt.contains("b.txt")
+                || dialog.context.as_deref().is_some_and(|path| path.contains("b.txt"))
+        }),
+        "второй вопрос про свой файл: {:?}",
+        shell.dialog().map(|dialog| (dialog.prompt.clone(), dialog.context.clone()))
+    );
+    assert!(left.join("one/a.txt").exists(), "первый файл остался (пропущен)");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn mass_rename_applies_the_rule_to_the_bytes_of_a_name_that_is_not_utf8() {
+    // `FM-75`: правило «добавить префикс» раньше пересобирало имя из строки, где не-UTF-8 байт уже
+    // заменён на `U+FFFD`: содержимое оставалось, имя — нет. Теперь правило применяется к байтам.
+    use std::os::unix::ffi::OsStrExt;
+    let dir = work_dir("mass-rename-bytes-rule");
+    let bad = dir.join(std::ffi::OsStr::from_bytes(b"caf\xE9.txt"));
+    std::fs::write(&bad, b"content").expect("файл с не-UTF-8 именем");
+
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    assert_eq!(shell.dispatch(Command::MarkFiles), Outcome::Done);
+    let opened = shell.open_mass_rename();
+    assert!(matches!(opened, Outcome::Question(_)), "{opened:?}");
+    let fields = ["new-".to_string(), String::new(), String::new(), String::new(), String::new()];
+    let applied = shell.apply_mass_rename(&fields);
+    assert!(matches!(applied, Outcome::Done), "{applied:?}");
+
+    let names: Vec<Vec<u8>> = std::fs::read_dir(&dir)
+        .expect("каталог")
+        .flatten()
+        .map(|entry| entry.file_name().as_bytes().to_vec())
+        .collect();
+    assert!(
+        names.contains(&b"new-caf\xE9.txt".to_vec()),
+        "байт имени сохранён, добавлен только префикс: {names:?}"
+    );
+    assert!(
+        !names.contains(&b"caf\xE9.txt".to_vec()),
+        "прежнего имени нет: {names:?}"
+    );
+    assert!(
+        !names.iter().any(|name| name.windows(3).any(|w| w == b"\xEF\xBF\xBD")),
+        "ни одного заменителя U+FFFD в именах: {names:?}"
+    );
+    assert_eq!(
+        std::fs::read(dir.join(std::ffi::OsStr::from_bytes(b"new-caf\xE9.txt"))).expect("файл"),
+        b"content"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn continuing_after_the_low_space_question_checks_the_selected_element() {
+    // Последний предел из `FS-SAFETY` §3: продолжение после вопроса о месте шло по путям. Пока
+    // человек отвечал, по пути источника мог оказаться другой файл — и копия делалась бы не с того.
+    let dir = work_dir("low-space-confirmed");
+    let left = dir.join("left");
+    let right = dir.join("right");
+    std::fs::create_dir_all(&left).expect("левый");
+    std::fs::create_dir_all(&right).expect("правый");
+    std::fs::write(left.join("big.bin"), vec![7u8; 4096]).expect("источник");
+
+    let mut shell = Shell::with_scans(&left, &right, ScanPool::default()).expect("оболочка");
+    shell.settle_scans();
+    shell.set_free_space_probe(std::sync::Arc::new(|_| Some(512)));
+    assert_eq!(shell.dispatch(Command::MarkFiles), Outcome::Done);
+    assert!(matches!(shell.dispatch(Command::Copy), Outcome::Queued(_)));
+    assert_eq!(
+        shell.wait_jobs(std::time::Duration::from_secs(30)),
+        Outcome::Question("Мало места на диске".to_string())
+    );
+
+    // Ответ «Да» ещё не начал работу: подменяем источник **другой записью** — новый файл занимает
+    // то же имя. Так подмена видна по одной личности (`dev`+`ino`) и не зависит от разрешения
+    // часов файловой системы: перезапись того же файла тем же размером на грубых часах выглядела бы
+    // «тем же элементом», и тест краснел бы через раз — а правило говорит про **элемент**, не про
+    // байты (аудит `FM-89`, №1).
+    shell.pause_jobs();
+    assert!(matches!(shell.dialog_choose(Choice::Yes), Outcome::Queued(_)));
+    let fresh = left.join("big.bin.new");
+    std::fs::write(&fresh, vec![9u8; 4096]).expect("новая запись");
+    std::fs::rename(&fresh, left.join("big.bin")).expect("подмена источника");
+    shell.resume_jobs();
+    let _ = shell.wait_jobs(std::time::Duration::from_secs(30));
+
+    assert!(
+        !right.join("big.bin").exists(),
+        "подменённый источник не скопирован"
+    );
+    assert_eq!(
+        std::fs::read(left.join("big.bin")).expect("подменённый цел"),
+        vec![9u8; 4096]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn mass_rename_judges_case_by_the_volume_not_by_the_process() {
+    // `FM-55`, №9. На Linux `README.txt` и `Readme.txt` — разные имена, и панель прежде сама
+    // опускала соседей в нижний регистр, объявляя имя занятым. Правила теперь берутся у тома.
+    let dir = work_dir("mass-rename-case");
+    std::fs::write(dir.join("Readme.txt"), b"neighbour").expect("сосед");
+    std::fs::write(dir.join("notes.txt"), b"mine").expect("свой");
+
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    // Отмечаем именно `notes.txt`: курсор ставим по пути, а не «первую строку».
+    let target = std::fs::canonicalize(dir.join("notes.txt")).expect("путь");
+    shell.pane_mut(Side::Left).set_cursor_to_path(&target);
+    assert_eq!(shell.dispatch(Command::MarkFiles), Outcome::Done);
+    assert!(matches!(shell.open_mass_rename(), Outcome::Question(_)));
+    let fields = [
+        String::new(),
+        String::new(),
+        "notes".to_string(),
+        "README".to_string(),
+        String::new(),
+    ];
+    let applied = shell.apply_mass_rename(&fields);
+    assert!(matches!(applied, Outcome::Done), "{applied:?}");
+
+    assert!(dir.join("README.txt").exists(), "новое имя заняло своё место");
+    assert!(dir.join("Readme.txt").exists(), "сосед с другим регистром цел");
+    assert!(!dir.join("notes.txt").exists(), "прежнее имя сменилось");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_checksum_list_with_a_bad_line_does_not_report_a_complete_check() {
+    // `FM-55`, №13: прежде мусорная строка `.sfv` выбрасывалась молча, и отчёт «итого: 1 файл,
+    // расхождений 0» читался как полная проверка списка.
+    let dir = work_dir("sfv-skip");
+    std::fs::write(dir.join("file.bin"), b"123456789").expect("файл");
+    let list = dir.join("list.sfv");
+    std::fs::write(
+        &list,
+        "CBF43926 file.bin\nэто не строка списка, тут нет суммы\n",
+    )
+    .expect("список");
+
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    // Курсор — на файл списка: команда берёт `.sfv` под курсором.
+    shell.pane_mut(Side::Left).set_cursor_to_path(&std::fs::canonicalize(&list).expect("путь"));
+    let outcome = shell.checksums_verify();
+    assert!(matches!(outcome, Outcome::Queued(_)), "{outcome:?}");
+    shell.wait_jobs(std::time::Duration::from_secs(30));
+    let body = shell
+        .dialog()
+        .map(|dialog| dialog.prompt.clone())
+        .expect("отчёт открыт диалогом");
+    assert!(
+        body.contains("строки не разобраны: 1"),
+        "отчёт называет неразобранную строку: {body}"
+    );
+    assert!(
+        body.contains("проверка неполная"),
+        "и не выдаёт себя за полную: {body}"
+    );
+    assert!(
+        body.contains("строка 2"),
+        "с номером строки, чтобы её нашли: {body}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- Проверка копии после записи (`FM-60`) ------------------------------------------------
+
+#[test]
+fn the_verify_option_is_a_setting_of_the_transfer_not_a_fact_about_it() {
+    // Опция живёт в оболочке и едет в задачу при постановке: уже идущая копия не меняет правила
+    // на ходу, а `state.transfer.verify` говорит, с чем уйдут следующие.
+    let left = work_dir("verify-option-left");
+    let right = work_dir("verify-option-right");
+    std::fs::write(left.join("a.txt"), b"aaa").expect("файл");
+    let mut shell = Shell::with_scans(&left, &right, ScanPool::default()).expect("оболочка");
+    shell.settle_scans();
+    assert_eq!(shell.verify_mode(), tn_fs::ops::VerifyMode::Off);
+    assert!(shell.state_json().contains("\"transfer\":{\"verify\":\"off\"}"));
+
+    assert_eq!(shell.set_verify("crc32"), Outcome::Done);
+    assert_eq!(shell.verify_mode(), tn_fs::ops::VerifyMode::SizeCrc32);
+    assert!(shell.state_json().contains("\"transfer\":{\"verify\":\"size-crc32\"}"));
+    assert_eq!(shell.jobs.verify(), shell.verify_mode(), "очередь знает то же");
+
+    // Неизвестное имя — отказ, а не «понял как смог»: настройка, которую нельзя проверить,
+    // молча оставила бы человека без проверки.
+    assert_eq!(
+        shell.set_verify("md5"),
+        Outcome::Error("unknown-verify: md5".to_string())
+    );
+    assert_eq!(shell.verify_mode(), tn_fs::ops::VerifyMode::SizeCrc32);
+
+    assert_eq!(shell.set_verify("off"), Outcome::Done);
+    let _ = std::fs::remove_dir_all(&left);
+    let _ = std::fs::remove_dir_all(&right);
+}
+
+#[test]
+fn a_copy_with_verification_succeeds_and_says_nothing_about_failures() {
+    // Удачная копия под проверкой — обычная копия: `verify_failed` пуст, отчёт не превращается в
+    // отчёт о проверке. Обратное (порча) проверено в `tn-fs`: там порчу можно изобразить.
+    let left = work_dir("verify-copy-left");
+    let right = work_dir("verify-copy-right");
+    std::fs::write(left.join("a.txt"), b"aaa").expect("файл");
+    let mut shell = Shell::with_scans(&left, &right, ScanPool::default()).expect("оболочка");
+    shell.settle_scans();
+    assert_eq!(shell.set_verify("sha256"), Outcome::Done);
+    assert!(matches!(shell.dispatch(Command::MarkFiles), Outcome::Done));
+    assert!(matches!(shell.dispatch(Command::Copy), Outcome::Queued(_)));
+    assert_eq!(
+        shell.wait_jobs(std::time::Duration::from_secs(30)),
+        Outcome::Done
+    );
+    assert_eq!(
+        std::fs::read(right.join("a.txt")).expect("копия"),
+        b"aaa"
+    );
+    let last = shell.last_op().expect("итог операции");
+    assert!(last.report.verify_failed.is_empty(), "{:?}", last.report);
+    assert_eq!(last.report.files, 1);
+    assert!(
+        shell.state_json().contains("\"verify_failed\":[]"),
+        "отчёт о проверке виден и пуст"
+    );
+    let _ = std::fs::remove_dir_all(&left);
+    let _ = std::fs::remove_dir_all(&right);
+}

@@ -136,9 +136,21 @@ pub fn owner(path: &Path) -> Option<u32> {
     }
 }
 
+/// Ссылка ли это — по самой записи, не заглядывая в цель.
+pub fn is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
+}
+
 /// Права файла. На Windows понятия прав нет — `None`, и это честно.
+///
+/// У ссылки прав нет: `symlink_metadata` вернул бы `0777` — выдуманный режим, из которого «только
+/// чтение» даёт `0555` для **цели** и добавляет ей право на исполнение. Поэтому у ссылки — `None`,
+/// а менять её права отказывается `set_permissions` (`FM-54`, №3).
 pub fn permissions(path: &Path) -> Option<Perms> {
     let metadata = std::fs::symlink_metadata(path).ok()?;
+    if metadata.file_type().is_symlink() {
+        return None;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -154,7 +166,16 @@ pub fn permissions(path: &Path) -> Option<Perms> {
 }
 
 /// Сменить права. На Windows — только бит «только чтение».
+///
+/// Для ссылки — отказ `symlink-attributes`: `std::fs::set_permissions` идёт **по ссылке** и меняет
+/// режим чужого файла. Правило §7 «ссылка это запись, её цель — чужая запись» действует и здесь:
+/// без слова человека цель не трогается (`FM-54`, №3).
 pub fn set_permissions(path: &Path, perms: Perms) -> Result<(), FsError> {
+    if let Ok(metadata) = std::fs::symlink_metadata(path)
+        && metadata.file_type().is_symlink()
+    {
+        return Err(FsError::SymlinkAttributes { path: path.to_path_buf() });
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;

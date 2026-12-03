@@ -208,22 +208,44 @@ impl Shell {
     }
 
     /// Чем кончается вопрос «сохранить изменения?»: закрыть окно правки или
-    /// открыть файл, который ждал ответа (`pending_open`).
+    /// открыть файл, который ждал ответа (`EditorIntent::Open`), или закрыть окно
+    /// (`EditorIntent::Close`). Намерение помнится до конца цепочки вопросов (аудит 03.12).
     pub(crate) fn finish_editor_question(&mut self) -> Outcome {
-        match self.pending_open.take() {
-            Some(path) => self.open_edit_path_now(&path),
-            None => self.close_editor_now(),
+        match self.editor_intent.take() {
+            Some(EditorIntent::Open(path)) => self.open_edit_path_now(&path),
+            Some(EditorIntent::Close) | None => self.close_editor_now(),
         }
+    }
+
+    /// Продолжить то, ради чего сохранение и начиналось: закрыть окно или открыть отложенный файл.
+    /// Зовётся после ответа на второй вопрос; без намерения ничего не делает — так `F2` из середины
+    /// правки не закрывает окно (аудит 03.12).
+    pub(crate) fn resume_editor_intent(&mut self) -> Outcome {
+        if self.editor_intent.is_none() {
+            return Outcome::Done;
+        }
+        self.finish_editor_question()
     }
 
     /// `Escape`: закрыть диалог. Ожидающая операция при этом не выполняется. У быстрого фильтра `Esc` —
     /// «снять фильтр»: фильтр, который нельзя убрать той же клавишей, что и поставил, бесполезен (`KEYS.md` §6).
     pub fn dialog_cancel(&mut self) -> Outcome {
+        // Отказ закрывает вопрос — и отложенный тоже показываем: он ждал не ответа, а места.
+        let outcome = self.dialog_cancel_now();
+        if self.dialog.is_none()
+            && let Some(next) = self.resume_held_results()
+        {
+            return next;
+        }
+        outcome
+    }
+
+    fn dialog_cancel_now(&mut self) -> Outcome {
         let was_filter = self.dialog.as_ref().is_some_and(Dialog::is_filter);
         self.dialog = None;
         self.pending_op = None;
-        // Вопрос о правке закрыт без ответа — отложенный файл тоже.
-        self.pending_open = None;
+        // Вопрос о правке закрыт без ответа — намерение тоже.
+        self.editor_intent = None;
         // И вопрос об удалении: снимки относятся к ответу, которого не будет.
         self.pending_delete = None;
         // Форма массового переименования закрыта — её снимок тоже.
@@ -243,6 +265,19 @@ impl Shell {
 
     /// Выбор кнопки: одна и та же дверь для мыши, `Enter`, стрелок и протокола.
     pub fn dialog_choose(&mut self, choice: Choice) -> Outcome {
+        let outcome = self.dialog_choose_now(choice);
+        // Ответ закрыл вопрос — показываем следующий отложенный, если он ждал своей очереди
+        // (`FM-89`, №2): иначе второй вопрос так и остался бы без ответа, а его задача — без
+        // продолжения.
+        if self.dialog.is_none()
+            && let Some(next) = self.resume_held_results()
+        {
+            return next;
+        }
+        outcome
+    }
+
+    fn dialog_choose_now(&mut self, choice: Choice) -> Outcome {
         let Some(dialog) = self.dialog.clone() else {
             return Outcome::Error("dialog-closed".to_string());
         };
@@ -252,7 +287,10 @@ impl Shell {
         self.dialog = None;
         if matches!(choice, Choice::Cancel | Choice::No) {
             self.pending_op = None;
-            self.pending_open = None;
+            self.editor_intent = None;
+            // «Нет» — такой же отказ, как `Esc`: подтверждение относится к ответу, которого не будет,
+            // и оставленный снимок однажды удалил бы старый выбор (`FM-85`, уточнено аудитом).
+            self.pending_delete = None;
             // Форма массового переименования отменена: её снимок больше не нужен.
             self.mass_rename = None;
             if dialog.is_filter() {
@@ -276,6 +314,12 @@ impl Shell {
             DialogKind::Name(NameAction::CreateDir) => self.create_dir_here(&dialog.text),
             DialogKind::Name(NameAction::CreateFile) => self.create_file_here(&dialog.text),
             DialogKind::Name(NameAction::Rename) => self.rename_cursor(&dialog.text),
+            // Имя сохранённого запроса (`FM-65`): файлов не касается, только вход поиска.
+            DialogKind::Name(NameAction::QuerySave) => self.apply_query_save_now(&dialog.text),
+            DialogKind::Name(NameAction::QueryRename) => match self.query_edit.take() {
+                Some(crate::QueryEdit::Rename(index)) => self.apply_query_rename(index, &dialog.text),
+                _ => Outcome::Error("no-query-edit".to_string()),
+            },
             // «Сохранить как…» у правки: пустой путь и существующий файл оставляют поле.
             DialogKind::SaveEditorAs => self.editor_save_as(Path::new(dialog.text.trim())),
             DialogKind::Mask(MaskAction::Mark) => self.mark_mask(&dialog.text),
@@ -295,11 +339,40 @@ impl Shell {
                         None => self.delete_selection(mode),
                     }
                 }
+                // Уборка временных файлов прерванной операции (`FM-62`): список был в вопросе,
+                // удаление — окончательное и только по «да».
+                // Дубль имени запроса (`FM-65`, вилка C): «да» заменяет запись, «нет» оставляет как было.
+                ConfirmAction::QueryReplace => match choice {
+                    Choice::Yes => match self.pending_query_save.take() {
+                        Some(saved) => self.store_query_now(saved),
+                        None => Outcome::Done,
+                    },
+                    _ => {
+                        self.pending_query_save = None;
+                        Outcome::Done
+                    }
+                },
+                ConfirmAction::RecoveryClean => match choice {
+                    Choice::Yes => self.recovery_clean_now(),
+                    _ => Outcome::Done,
+                },
                 // Смешанные концы строк: «Привести к LF» меняет буфер, затем запись;
                 // «Оставить как было» пишет файл как есть; «Отмена» не пишет ничего.
                 ConfirmAction::EditorMixedEol => match choice {
-                    Choice::ConvertLf => self.editor_save_as_lf(),
-                    Choice::KeepAsIs => self.editor_save_as_was(),
+                    Choice::ConvertLf => {
+                        let saved = self.editor_save_as_lf();
+                        if let Outcome::Error(code) = saved {
+                            return Outcome::Error(code);
+                        }
+                        self.resume_editor_intent()
+                    }
+                    Choice::KeepAsIs => {
+                        let saved = self.editor_save_as_was();
+                        if let Outcome::Error(code) = saved {
+                            return Outcome::Error(code);
+                        }
+                        self.resume_editor_intent()
+                    }
                     _ => Outcome::Done,
                 },
                 // «Сохранить изменения?» при закрытии правки. «Не сохранять» —
@@ -323,14 +396,25 @@ impl Shell {
                     }
                     Choice::Discard => self.finish_editor_question(),
                     _ => {
-                        self.pending_open = None;
+                        self.editor_intent = None;
                         Outcome::Done
                     }
                 },
                 // «Заменить?» — запись поверх чужой правки: это и есть осознанное
-                // `F2` после вопроса, тот же путь, что `editor overwrite`.
+                // `F2` после вопроса, тот же путь, что `editor overwrite`. Если сохранение
+                // началось из закрытия или открытия другого файла, после записи возвращаемся
+                // туда же: иначе окно оставалось, а отложенный файл не открывался (аудит 03.12).
                 ConfirmAction::EditorOverwrite => match choice {
-                    Choice::Overwrite => self.editor_overwrite(),
+                    Choice::Overwrite => {
+                        let written = self.editor_overwrite();
+                        if let Outcome::Error(code) = written {
+                            return Outcome::Error(code);
+                        }
+                        if self.dialog().is_some() {
+                            return Outcome::Question(self.dialog().map(|d| d.title.clone()).unwrap_or_default());
+                        }
+                        self.resume_editor_intent()
+                    }
                     _ => Outcome::Done,
                 },
                 // «Перечитать» — это `F5` с силой: буфер заменяется тем, что на диске.

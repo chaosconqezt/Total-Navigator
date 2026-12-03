@@ -59,6 +59,11 @@ impl Shell {
         }
         // Ветка знает, что часть дерева закрыта, и говорит это здесь же: молча
         // выпавший каталог читался бы как «файлов нет», хотя они есть.
+        // Список панели мог оборваться на середине: чтение упало после первой партии, и без
+        // этой строки префикс каталога читался бы как весь каталог (`FM-55`, №10).
+        if let Some(why) = &self.scan_failed[self.active.index()] {
+            parts.push(format!("список неполон: {why}"));
+        }
         let failed = &self.branch_failed[self.active.index()];
         if let Some((where_, why)) = failed.first() {
             parts.push(format!(

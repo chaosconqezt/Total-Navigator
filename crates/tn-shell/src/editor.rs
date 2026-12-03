@@ -168,23 +168,75 @@ impl Editor {
     /// `Log(Error)`, остальные — `Plain`. Журнальный классификатор (`highlight::classify`) здесь
     /// не зовут: в файле кода или конфига строка `ERROR: …` — это текст программы, а не ошибка
     /// журнала (`F4-15`). В просмотре `classify` по-прежнему главный — там файл и правда лог.
-    pub fn rows(&self, visible: usize) -> Vec<ViewerRow> {
+    /// Строки окна правки — **как их видно** (`FM-45`): при переносе строка ложится по ширине
+    /// окна, при выключенном переносе сдвиг срезает её начало. Каретка стоит в координатах файла,
+    /// поэтому окно рисует её по `col - hscroll` — модель об этом говорит `effective_hscroll`.
+    pub fn rows(&self, visible: usize, wrap: bool, cols: usize) -> Vec<ViewerRow> {
         let visible = visible.max(1);
         let top = self.window.scroll().min(self.max_scroll(visible));
         let end = (top + visible).min(self.buffer.line_count());
         let error = self.error_line();
+        let hscroll = self.effective_hscroll();
         (top..end)
-            .map(|index| ViewerRow {
-                number: format!("{:>6}", index + 1),
-                text: self.buffer.line(index).unwrap_or("").to_string(),
-                class: if error == Some(index + 1) {
+            .flat_map(|index| {
+                let text = self.buffer.line(index).unwrap_or("").to_string();
+                let class = if error == Some(index + 1) {
                     tn_core::highlight::LineClass::Log(tn_core::highlight::LogLevel::Error)
                 } else {
                     tn_core::highlight::LineClass::Plain
-                },
-                runs: Vec::new(),
+                };
+                // Продолжение перенесённой строки номера не получает: это та же строка файла.
+                if wrap {
+                    tn_core::textwin::fold(&text, cols)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(part, text)| ViewerRow {
+                            number: if part == 0 {
+                                format!("{:>6}", index + 1)
+                            } else {
+                                String::new()
+                            },
+                            text,
+                            class,
+                            runs: Vec::new(),
+                        })
+                        .collect::<Vec<_>>()
+                } else {
+                    vec![ViewerRow {
+                        number: format!("{:>6}", index + 1),
+                        text: tn_core::textwin::shift(&text, hscroll),
+                        class,
+                        runs: Vec::new(),
+                    }]
+                }
             })
+            .take(visible)
             .collect()
+    }
+
+    /// Сдвиг, который правка показывает: каретка не имеет права уехать за край. Пока она левее
+    /// сдвига, окно стоит на ней — иначе человек правил бы текст, которого не видит.
+    pub fn effective_hscroll(&self) -> usize {
+        self.window.hscroll().min(self.cursor().1)
+    }
+
+    /// Самый широкий край: дальше сдвигать нечего.
+    pub fn widest_line(&self) -> usize {
+        (0..self.buffer.line_count())
+            .filter_map(|index| self.buffer.line(index))
+            .map(|line| line.chars().count())
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// `Alt+←`/`Alt+→`: сдвиг окна правки по горизонтали.
+    pub fn shift_horizontal(&mut self, delta: isize, limit: usize) -> bool {
+        self.window.shift_horizontal(delta, limit)
+    }
+
+    /// Общее окно правки — для дверей, которые задают ширину и сдвиг со стороны модели.
+    pub(crate) fn text_window_mut(&mut self) -> &mut TextWindow {
+        &mut self.window
     }
 
     /// Верх окна, который редактор показывает: он же нужен вьюхе для каретки.
@@ -387,7 +439,7 @@ impl Shell {
             .as_ref()
             .is_some_and(|editor| editor.is_dirty() && editor.path() != path);
         if dirty_other {
-            self.pending_open = Some(path.to_path_buf());
+            self.editor_intent = Some(EditorIntent::Open(path.to_path_buf()));
             let question = tn_core::dialog::Dialog::editor_open_other(&self.editor_file_name());
             return self.dialog_open(question);
         }
@@ -397,7 +449,7 @@ impl Shell {
     /// Открыть, уже получив ответ: сюда приходят `F4` по чистому буферу и
     /// `finish_editor_question` после «сохранить»/«не сохранять».
     pub(super) fn open_edit_path_now(&mut self, path: &Path) -> Outcome {
-        self.pending_open = None;
+        self.editor_intent = None;
         // Открыли правку — следующая клавиша без приставки ей (`state.text.focus`).
         self.set_text_focus(Some(tn_core::winmenu::WindowKind::Editor));
         self.text_rows[tn_core::winmenu::WindowKind::Editor.index()] = None;
@@ -472,7 +524,11 @@ impl Shell {
         match self.editor.as_ref() {
             Some(editor) => {
                 let mut rows =
-                    editor.rows(self.text_rows_count(tn_core::winmenu::WindowKind::Editor));
+                    editor.rows(
+                        self.text_rows_count(tn_core::winmenu::WindowKind::Editor),
+                        self.text_wrap,
+                        self.text_cols_count(tn_core::winmenu::WindowKind::Editor),
+                    );
                 // Невидимые символы — из модели, а не из окна: те же строки рисуют TUI и GPUI.
                 if self.text_specials {
                     for row in &mut rows {
@@ -814,13 +870,20 @@ impl Shell {
         let text = editor.buffer.text();
         let encoding = editor.window.encoding();
         let line_ending = editor.window.line_ending();
-        let written = match tn_fs::write_text_file_checked(
-            target,
-            &text,
-            encoding,
-            line_ending,
-            None,
-        ) {
+        // Копия смешанного файла остаётся смешанной: обычная `F2` для такого файла спрашивает,
+        // а «Сохранить как…» приводила копию к одному стилю молча — то есть байты копии
+        // отличались от байтов исходника (аудит к `FM-73`).
+        let keeping = editor.window.mixed();
+        let eols = editor.window.eols().to_vec();
+        // «Сохранить как…» создаёт файл, а не заменяет: занятое имя решает публикация, а не
+        // `exists()` выше — между ними файл может появиться, и `expected = None` стёр бы его
+        // (аудит к `FM-73`).
+        let attempt = if keeping {
+            tn_fs::write_text_file_new_keeping_eols(target, &text, encoding, &eols, line_ending)
+        } else {
+            tn_fs::write_text_file_new(target, &text, encoding, line_ending)
+        };
+        let written = match attempt {
             Ok(written) => written,
             Err(error) => {
                 self.stats.errors += 1;
@@ -829,7 +892,9 @@ impl Shell {
         };
         // Окно теперь смотрит на новый файл: путь, метки, свёртка и «изменён ли».
         editor.window.set_path(target.to_path_buf());
-        editor.window.set_mixed(false);
+        // Признак смешанности берётся у записанного файла, а не снимается: копия может быть
+        // смешанной так же, как исходник.
+        editor.window.set_line_info(written.mixed, written.eols.clone());
         editor.stamp = written.stamp;
         editor.content_hash = tn_fs::content_hash(&written.bytes);
         editor.bytes.clear();
@@ -942,12 +1007,14 @@ impl Shell {
         let Some(editor) = self.editor.as_ref() else {
             return Outcome::Error("no-editor".to_string());
         };
-        // Закрытие — это закрытие, а не «открыть отложенный файл».
-        self.pending_open = None;
+        // Закрытие — это закрытие, а не «открыть отложенный файл». Намерение помнится: ответ
+        // «Сохранить» может потянуть второй вопрос, и вернуться к закрытию будет из чего.
+        self.editor_intent = Some(EditorIntent::Close);
         if editor.is_dirty() {
             let question = Dialog::editor_save(&self.editor_file_name());
             return self.dialog_open(question);
         }
+        self.editor_intent = None;
         self.close_editor_now()
     }
 
@@ -1164,7 +1231,15 @@ impl Shell {
         };
         // Авто — это «спросить определитель», а не «оставить прежнюю страницу».
         let target = choice.unwrap_or_else(|| tn_fs::detect_encoding(&bytes));
-        let text = tn_fs::decode_file_bytes(&bytes, target);
+        // Строго: мягкий разбор превратил бы невалидные байты в `U+FFFD`, и первая же запись
+        // положила бы на диск другие байты (аудит к `FM-73`).
+        let text = match tn_fs::decode_file_bytes_strict(&bytes, target) {
+            Ok(text) => text,
+            Err(error) => {
+                self.stats.errors += 1;
+                return Outcome::Error(error.wire());
+            }
+        };
         let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Editor);
         if let Some(editor) = self.editor.as_mut() {
             let cursor = editor.buffer.cursor();

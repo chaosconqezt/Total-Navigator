@@ -7,6 +7,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::error::FsError;
+use crate::ops::{Control, OpReport};
 
 /// Расширение части: три цифры, с единицы.
 const PART_DIGITS: usize = 3;
@@ -26,18 +27,39 @@ pub fn part_path(path: &Path, index: usize) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// Разбить файл на части по `part_size` байт. Возвращает список частей.
+/// Разбить файл на части по `part_size` байт. Возвращает список частей — для звонящих, которым итог
+/// не нужен; кому нужен (панель, протокол) — `split_file_with`, он отвечает `OpReport` (`FM-84`).
 pub fn split_file(path: &Path, part_size: u64) -> Result<Vec<PathBuf>, FsError> {
-    split_file_with(path, part_size, &crate::ops::CancelToken::new())
+    let report = split_file_with(path, part_size, &crate::ops::CancelToken::new());
+    match report.error {
+        Some(error) => Err(error),
+        None if report.canceled => Err(FsError::Canceled),
+        None => Ok(report.created),
+    }
 }
 
-/// То же с отменой: спрашивается перед каждой частью. Отмена посреди разбиения оставляет
-/// уже готовые части на диску — они видны в панели как обычные файлы `.001`, `.002`, …
-pub fn split_file_with(
+/// То же с отменой и с итогом: спрашивается перед каждой частью.
+///
+/// Отмена посреди разбиения оставляет уже готовые части на диске — они называются в `created`, а
+/// недописанная часть — в `parts_left` (`FS-SAFETY.md` §1.5). Раньше ответ был списком путей, и
+/// сказать «половина сделана» было нечем (`FM-84`).
+pub fn split_file_with(path: &Path, part_size: u64, control: &dyn Control) -> OpReport {
+    let mut report = OpReport::default();
+    match split_into(path, part_size, control, &mut report) {
+        Ok(()) => {}
+        Err(FsError::Canceled) => report.canceled = true,
+        Err(error) => report.error = Some(error),
+    }
+    report
+}
+
+/// Сама работа: каждая готовая часть называется в `report.created`, недописанная — в `parts_left`.
+fn split_into(
     path: &Path,
     part_size: u64,
-    control: &dyn crate::ops::Control,
-) -> Result<Vec<PathBuf>, FsError> {
+    control: &dyn Control,
+    report: &mut OpReport,
+) -> Result<(), FsError> {
     if part_size == 0 {
         return Err(FsError::Io { path: None, message: "нулевой размер части".to_string() });
     }
@@ -53,7 +75,6 @@ pub fn split_file_with(
             Err(e) => return Err(FsError::from_io(&e, &part)),
         }
     }
-    let mut parts = Vec::new();
     let mut buffer = vec![0u8; 64 * 1024];
     let mut index = 1;
     loop {
@@ -66,6 +87,9 @@ pub fn split_file_with(
         let part = part_path(path, index);
         let mut target = std::fs::OpenOptions::new().write(true).create_new(true)
             .open(&part).map_err(|error| FsError::from_io(&error, &part))?;
+        // Пока часть не дописана, она — остаток на диске; если запись сорвётся, отчёт назовёт её,
+        // а не промолчит (`FM-84`, №3).
+        report.parts_left.push(part.clone());
         target.write_all(&buffer[..first_read]).map_err(|error| FsError::from_io(&error, &part))?;
         let mut written = first_read as u64;
         while written < part_size {
@@ -86,13 +110,17 @@ pub fn split_file_with(
             let _ = std::fs::remove_file(&part);
             break;
         }
-        parts.push(part);
+        // Часть дописана: из остатка — в сделанное.
+        report.parts_left.pop();
+        report.files += 1;
+        report.bytes += written;
+        report.created.push(part);
         index += 1;
         if written < part_size {
             break;
         }
     }
-    Ok(parts)
+    Ok(())
 }
 
 /// Номер части из имени: `file.bin.003` → 3.
@@ -102,7 +130,10 @@ pub fn split_file_with(
 /// частью не делает (`.001` — скрытый файл), это поведение `Path::extension`.
 pub fn part_index(path: &Path) -> Option<usize> {
     let suffix = path.extension()?.to_str()?;
-    if suffix.len() != PART_DIGITS || !suffix.bytes().all(|byte| byte.is_ascii_digit()) {
+    // Не «ровно три цифры», а **не меньше**: `part_path` печатает `.1000` для тысячной части
+    // (ширина — минимум), и разбор, знавший только `NNN`, не видел хвост за `.999`. Пробы и
+    // проверка дыр пользуются этим же разбором — одним на всё дерево (`FM-72`, №1).
+    if suffix.len() < PART_DIGITS || !suffix.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
     suffix.parse().ok()
@@ -115,20 +146,44 @@ pub fn base_of_part(path: &Path) -> Option<PathBuf> {
     Some(path.with_file_name(stem))
 }
 
-/// Собрать файл из частей, начиная с `first` (обычно `.001`).
+/// Собрать файл из частей, начиная с `first` (обычно `.001`) — прежняя сигнатура для звонящих,
+/// которым итог не нужен.
 ///
 /// Дыра в нумерации — отказ до записи: половинчатый файл хуже, чем ничего.
 pub fn join_parts(first: &Path) -> Result<PathBuf, FsError> {
-    join_parts_with(first, &crate::ops::CancelToken::new())
+    let report = join_parts_with(first, &crate::ops::CancelToken::new());
+    match report.error {
+        Some(error) => Err(error),
+        None if report.canceled => Err(FsError::Canceled),
+        None => match report.created.first() {
+            Some(base) => Ok(base.clone()),
+            None => Err(FsError::Canceled),
+        },
+    }
 }
 
-/// То же с отменой: спрашивается перед каждой частью. Отмена посреди склейки оставляет
-/// недособранный файл под финальным именем — он виден в панели, как и при любом отказе.
-pub fn join_parts_with(first: &Path, control: &dyn crate::ops::Control) -> Result<PathBuf, FsError> {
+/// То же с отменой и с итогом (`FM-84`): склеенный файл называется в `created`, недособранный —
+/// в `parts_left`. Отмена посреди склейки оставляет файл под финальным именем, и он виден в панели:
+/// промолчать об этом значило бы оставить человека с половиной файла, о которой он не знает.
+pub fn join_parts_with(first: &Path, control: &dyn Control) -> OpReport {
+    let mut report = OpReport::default();
+    match join_into(first, control, &mut report) {
+        Ok(()) => {}
+        Err(FsError::Canceled) => report.canceled = true,
+        Err(error) => report.error = Some(error),
+    }
+    report
+}
+
+/// Сама работа: собранный файл — в `created`, недособранный — в `parts_left`.
+fn join_into(first: &Path, control: &dyn Control, report: &mut OpReport) -> Result<(), FsError> {
     let base = base_of_part(first)
         .ok_or_else(|| FsError::Io { path: None, message: "это не часть файла".to_string() })?;
     let start = part_index(first).unwrap_or(1);
-    // Check the selected part before creating the result; never replace an existing file.
+    // Проверка записи **до** открытия: канал без писателя заблокировал бы поток навсегда, а
+    // устройство читалось бы мимо всякой отмены. Смотрим саму запись (`symlink_metadata`), не цель
+    // ссылки: внутрь ссылки не идём (`FS-SAFETY.md` §7, `FM-72`, №3).
+    check_part(first)?;
     std::fs::File::open(first).map_err(|error| FsError::from_io(&error, first))?;
     // Ряд проверяется **до** создания результата: дыра в нумерации — отказ, а не файл с
     // дыркой посередине. Проверка идёт по каталогу, а не по ходу склейки: иначе отказ
@@ -138,7 +193,10 @@ pub fn join_parts_with(first: &Path, control: &dyn crate::ops::Control) -> Resul
     }
     let mut target = std::fs::OpenOptions::new().write(true).create_new(true)
         .open(&base).map_err(|error| FsError::from_io(&error, &base))?;
+    // Под финальным именем пока недособранное: если работа встанет, отчёт обязан это назвать.
+    report.parts_left.push(base.clone());
     let mut index = start;
+    let mut written = 0u64;
     loop {
         if control.is_cancelled() {
             return Err(FsError::Canceled);
@@ -146,7 +204,7 @@ pub fn join_parts_with(first: &Path, control: &dyn crate::ops::Control) -> Resul
         let part = part_path(&base, index);
         // Специальный файл под именем части — отказ до `open` (FIFO блокирует поток навсегда);
         // «нет такой части» — не ошибка, а конец ряда, его разбирает `open` ниже.
-        if let Ok(kind) = std::fs::metadata(&part)
+        if let Ok(kind) = std::fs::symlink_metadata(&part)
             && !kind.is_file()
             && !kind.is_dir()
         {
@@ -158,17 +216,68 @@ pub fn join_parts_with(first: &Path, control: &dyn crate::ops::Control) -> Resul
                 if index == part_index(first).unwrap_or(1) || error.kind() != std::io::ErrorKind::NotFound {
                     return Err(FsError::from_io(&error, &part));
                 }
+                // Часть исчезла **после** проверки ряда. «Нет файла» — это конец ряда только
+                // тогда, когда за ним ничего нет: иначе ряд порван, и половина файла под финальным
+                // именем выглядела бы собранной (`FM-72`, №2).
+                if has_part_after(&base, index)? {
+                    return Err(FsError::MissingPart { path: part, index });
+                }
                 break;
             }
         };
-        std::io::copy(&mut source, &mut target)
+        written += std::io::copy(&mut source, &mut target)
             .map_err(|error| FsError::from_io(&error, &part))?;
         index += 1;
     }
     if index == part_index(first).unwrap_or(1) {
         return Err(FsError::Io { path: None, message: "частей не нашлось".to_string() });
     }
-    Ok(base)
+    // Файл собран целиком: он больше не остаток.
+    report.parts_left.pop();
+    report.files += 1;
+    report.bytes += written;
+    report.created.push(base.clone());
+    // Полнота ряда: пропуск в середине виден по каталогу, а **последней** части — нет: коду неоткуда
+    // узнать, что ряд должен был быть длиннее. Обещать «собрано всё» нечем, поэтому отчёт говорит,
+    // сколько частей вошло, и что полнота не подтверждена (`FM-72`, №5).
+    report.notes.push(format!(
+        "частей: {}; полнота ряда не подтверждена — длина файла неизвестна",
+        index - start
+    ));
+    Ok(())
+}
+
+/// Запись под именем части — обычный файл? Ссылка тоже отказ: читать её цель без слова человека
+/// не будем (`FS-SAFETY.md` §7).
+fn check_part(path: &Path) -> Result<(), FsError> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|error| FsError::from_io(&error, path))?;
+    if metadata.file_type().is_symlink() {
+        return Err(FsError::Io {
+            path: Some(path.to_path_buf()),
+            message: "часть — символическая ссылка: читать её цель не будем".to_string(),
+        });
+    }
+    if !metadata.is_file() {
+        return Err(FsError::SpecialFile { path: path.to_path_buf() });
+    }
+    Ok(())
+}
+
+/// Есть ли в ряду часть с номером больше `index`: этим отличается «конец ряда» от «дыра».
+fn has_part_after(base: &Path, index: usize) -> Result<bool, FsError> {
+    let dir = base.parent().unwrap_or(Path::new(".")).to_path_buf();
+    let read = std::fs::read_dir(&dir).map_err(|error| FsError::from_io(&error, &dir))?;
+    for item in read {
+        let item = item.map_err(|error| FsError::from_io(&error, &dir))?;
+        let path = item.path();
+        if base_of_part(&path).as_deref() != Some(base) {
+            continue;
+        }
+        if part_index(&path).is_some_and(|found| found > index) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Номер первой дыры в ряду частей: `Some(n)`, если часть с номером выше есть, а `n` нет.

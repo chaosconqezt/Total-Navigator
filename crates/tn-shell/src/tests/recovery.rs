@@ -1,0 +1,210 @@
+//! Восстановление после аварийного завершения (`FM-62`): журнал, отчёт, явные действия.
+//!
+//! Проверки держатся за одно правило: журнал — **отчёт**, а не обещание отмены. Поэтому здесь
+//! нет теста «операция вернулась»; есть тесты «видно, что началось», «вернуть нельзя — так и
+//! сказано» и «временные файлы убираются только по явному ответу».
+
+use super::*;
+
+/// Журнал в каталоге теста: прогон не имеет права писать в настоящий конфиг человека.
+fn journal_at(shell: &mut Shell, dir: &Path) -> PathBuf {
+    let path = dir.join("operations.jsonl");
+    shell.journal = journal::Journal::at(path.clone());
+    path
+}
+
+/// Строки журнала: по одной записи JSONL.
+fn lines(path: &Path) -> Vec<serde_json::Value> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    text.lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+#[test]
+fn a_delete_writes_its_intent_and_its_result() {
+    let dir = work_dir("recovery-delete");
+    std::fs::write(dir.join("gone.txt"), b"x").expect("файл");
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    let path = journal_at(&mut shell, &dir);
+    shell.settle_scans();
+    shell
+        .pane_mut(Side::Left)
+        .set_cursor_to_path(&dir.join("gone.txt"));
+
+    let target = tn_fs::Confirmed {
+        path: dir.join("gone.txt"),
+        shot: tn_fs::ops::snapshot(&dir.join("gone.txt")).expect("снимок"),
+        tree: None,
+    };
+    let outcome = shell.delete_exact(vec![target], DeleteMode::Permanent);
+    assert_eq!(outcome, Outcome::Done, "{outcome:?}");
+    assert!(!dir.join("gone.txt").exists(), "файл удалён");
+
+    let entries = lines(&path);
+    // Две записи и только они: намерение до работы, итог после. Ничего лишнего, что пришлось бы
+    // разбирать при старте.
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    assert_eq!(entries[0]["kind"], "intent");
+    assert_eq!(entries[0]["op"], "delete");
+    assert_eq!(entries[0]["trash"], false);
+    assert_eq!(entries[1]["kind"], "result");
+    assert_eq!(entries[1]["id"], entries[0]["id"]);
+    assert_eq!(entries[1]["state"], "done");
+    assert!(
+        shell.recovery_items().is_empty(),
+        "закрытая операция после перезапуска не всплывает"
+    );
+}
+
+#[test]
+fn an_interrupted_operation_is_reported_with_paths_and_time() {
+    let dir = work_dir("recovery-interrupted");
+    let source = dir.join("half.bin");
+    std::fs::write(&source, b"x").expect("файл");
+    let path = dir.join("operations.jsonl");
+    // Намерение без итога — так выглядит журнал после падения машины.
+    let journal = journal::Journal::at(path.clone());
+    let entry = journal::Intent {
+        id: 7,
+        op: "copy".to_string(),
+        sources: vec![source.clone()],
+        destination: Some(dir.clone()),
+        trash: false,
+        at: journal::now(),
+        pid: 4242,
+    };
+    assert!(journal.intent(&entry), "запись сделана");
+
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    shell.journal = journal::Journal::at(path.clone());
+    let items = shell.recovery_items();
+    assert_eq!(items.len(), 1, "одно незавершённое намерение");
+    assert_eq!(items[0].0.intent.op, "copy");
+    // Источник на месте — это видно в отчёте числом, а не догадкой.
+    assert_eq!(items[0].1.sources_total, 1);
+    assert_eq!(items[0].1.sources_left, 1);
+    assert!(items[0].1.destination_exists);
+
+    let text = shell.recovery_text();
+    assert!(text.contains("copy"), "{text}");
+    assert!(text.contains("журнал: "), "{text}");
+    assert!(text.contains("отчёт, а не обещание отмены"), "{text}");
+}
+
+#[test]
+fn state_shows_the_report_until_it_is_resolved() {
+    let dir = work_dir("recovery-state");
+    let path = dir.join("operations.jsonl");
+    let journal = journal::Journal::at(path.clone());
+    journal.intent(&journal::Intent {
+        id: 1,
+        op: "move".to_string(),
+        sources: vec![dir.join("missing.txt")],
+        destination: Some(dir.clone()),
+        trash: false,
+        at: journal::now(),
+        pid: 1,
+    });
+
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    shell.journal = journal::Journal::at(path.clone());
+    let state = shell.state_json();
+    assert!(state.contains("\"recovery\":{\"count\":1"), "{state}");
+    assert!(state.contains("\"sources_left\":0"), "{state}");
+
+    // Пустой журнал — пустой блок: вилка C, `null` вместо `{"count":0}`.
+    let empty = work_dir("recovery-state-empty");
+    let mut clean = Shell::with_scans(&empty, &empty, ScanPool::default()).expect("оболочка");
+    clean.journal = journal::Journal::at(empty.join("operations.jsonl"));
+    let state = clean.state_json();
+    assert!(state.contains("\"recovery\":null"), "{state}");
+}
+
+#[test]
+fn restore_refuses_instead_of_pretending() {
+    let dir = work_dir("recovery-restore");
+    let path = dir.join("operations.jsonl");
+    journal::Journal::at(path.clone()).intent(&journal::Intent {
+        id: 3,
+        op: "copy".to_string(),
+        sources: vec![dir.join("a.bin")],
+        destination: Some(dir.clone()),
+        trash: false,
+        at: journal::now(),
+        pid: 1,
+    });
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    shell.journal = journal::Journal::at(path);
+
+    match shell.recovery_restore() {
+        Outcome::Error(message) => {
+            assert!(message.starts_with("restore-impossible:"), "{message}");
+            assert!(message.contains("copy"), "названо, о чём речь: {message}");
+        }
+        other => panic!("восстановление обязано отказать, а не обещать: {other:?}"),
+    }
+    // Отказ ничего не закрыл: намерение по-прежнему в отчёте.
+    assert_eq!(shell.recovery_items().len(), 1);
+}
+
+#[test]
+fn cleaning_parts_asks_first_and_removes_only_after_yes() {
+    let dir = work_dir("recovery-clean");
+    let part = dir.join(".tn-part-77");
+    std::fs::write(&part, b"half").expect("остаток");
+    let path = dir.join("operations.jsonl");
+    journal::Journal::at(path.clone()).intent(&journal::Intent {
+        id: 9,
+        op: "copy".to_string(),
+        sources: vec![dir.join("half.bin")],
+        destination: Some(dir.clone()),
+        trash: false,
+        at: journal::now(),
+        pid: 1,
+    });
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    shell.journal = journal::Journal::at(path.clone());
+
+    let asked = shell.recovery_clean();
+    assert!(matches!(asked, Outcome::Question(_)), "{asked:?}");
+    // Вид вопроса виден в `state` — по нему агент понимает, о чём спрашивают.
+    assert!(shell.state_json().contains("\"confirm-recovery-clean\""));
+    assert!(part.exists(), "до ответа ничего не удалено");
+
+    let done = shell.dialog_choose(Choice::Yes);
+    assert_eq!(done, Outcome::Done, "{done:?}");
+    assert!(!part.exists(), "временный файл убран по «да»");
+    // Намерение закрыто: разбирать больше нечего.
+    assert!(shell.recovery_items().is_empty());
+    let entries = lines(&path);
+    let last = entries.last().expect("запись есть");
+    assert_eq!(last["state"], "cleaned");
+}
+
+#[test]
+fn a_queued_copy_is_closed_when_its_job_finishes() {
+    let left = work_dir("recovery-copy-left");
+    let right = work_dir("recovery-copy-right");
+    std::fs::write(left.join("a.txt"), b"aaa").expect("файл");
+    let mut shell = Shell::with_scans(&left, &right, ScanPool::default()).expect("оболочка");
+    let path = journal_at(&mut shell, &left);
+    shell.settle_scans();
+    shell.dispatch(Command::MarkFiles);
+    assert!(matches!(shell.dispatch(Command::Copy), Outcome::Queued(_)));
+    let done = shell.wait_jobs(std::time::Duration::from_secs(30));
+    assert_eq!(done, Outcome::Done, "{done:?}");
+
+    let entries = lines(&path);
+    assert_eq!(entries.first().map(|e| e["op"].clone()), Some(serde_json::json!("copy")));
+    assert_eq!(
+        entries.first().map(|e| e["destination"].clone()),
+        Some(serde_json::json!(right.display().to_string()))
+    );
+    assert_eq!(
+        entries.last().map(|e| e["kind"].clone()),
+        Some(serde_json::json!("result")),
+        "итог задачи закрыл намерение: {entries:?}"
+    );
+    assert!(shell.recovery_items().is_empty());
+}

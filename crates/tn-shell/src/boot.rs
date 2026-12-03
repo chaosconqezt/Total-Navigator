@@ -23,10 +23,27 @@ impl Shell {
     /// Та же оболочка, но с подставленным чтением каталогов: тест так проверяет
     /// поколения, не полагаясь на скорость диска.
     pub(crate) fn with_scans(left: &Path, right: &Path, scans: ScanPool) -> Result<Self, FsError> {
+        // Журнал операций — в каталоге настроек (вилка A). В юнит-тестах он молчит: прогон
+        // не имеет права писать в настоящий конфиг человека, а свой путь тест ставит сам.
+        let journal = if cfg!(test) {
+            journal::Journal::muted()
+        } else {
+            let journal = journal::Journal::open();
+            journal.trim();
+            journal
+        };
         let mut shell = Self {
             branch: [false; 2],
             branch_failed: [Vec::new(), Vec::new()],
+            scan_failed: [None, None],
             saved_selection: Vec::new(),
+            journal,
+            journal_seq: 0,
+            journal_of_job: HashMap::new(),
+            recovery_pending_parts: Vec::new(),
+            verify: tn_fs::ops::VerifyMode::Off,
+            dupes: None,
+            dupe_cache: tn_fs::dupes::HashCache::new(),
             last_checksums: None,
             layout: LayoutState::default(),
             sync_dirs: false,
@@ -35,6 +52,12 @@ impl Shell {
             favorites: Vec::new(),
             pending_pick: None,
             search: SearchState::default(),
+            search_panel: [None, None],
+            saved_queries: Vec::new(),
+            queries_path: tn_fs::search::queries_path(),
+            queries_note: None,
+            query_edit: None,
+            pending_query_save: None,
             exclude_list: false,
             branch_selected: false,
             command_line: String::new(),
@@ -65,6 +88,8 @@ impl Shell {
             dialog: None,
             keys: None,
             pending_op: None,
+            pending_rest: None,
+            held_results: std::collections::VecDeque::new(),
             jobs: Jobs::production()?,
             scans,
             scan_epoch: [0, 0],
@@ -82,6 +107,7 @@ impl Shell {
             mass_rename: None,
             window_rows: RENDER_WINDOW,
             text_rows: [None, None],
+            text_cols: [None, None],
             text_zoom: TEXT_ZOOM_DEFAULT,
             text_wrap: false,
             text_specials: false,
@@ -101,13 +127,16 @@ impl Shell {
             watch_in_flight: false,
             last_watch: Instant::now(),
             last_editor_watch: Instant::now(),
-            pending_open: None,
+            editor_intent: None,
             pending_delete: None,
             last_viewer_watch: Instant::now(),
         };
         shell.load(Side::Left, left, false)?;
         shell.load(Side::Right, right, false)?;
         shell.load_keys();
+        // Сохранённые запросы читаются на старте: битый файл не роняет запуск, а называется
+        // причиной в `state.search.note` (`FM-65`).
+        shell.load_saved_queries();
         Ok(shell)
     }
 
@@ -119,6 +148,9 @@ impl Shell {
     /// поток интерфейса (I24); этот вызов только ждёт ответ: команде `cd` нужен итог — ошибка «нет
     /// такого каталога» обязана прозвучать здесь, а не когда-нибудь потом.
     pub(crate) fn load(&mut self, side: Side, path: &Path, record: bool) -> Result<(), FsError> {
+        // Показ каталога — это ответ на вопрос «что в этой папке»: список поиска на панели
+        // закрывается, иначе панель показывала бы попадания под видом нового каталога (`FM-69`).
+        let _ = self.search_panel_off(side, "панель вернулась к каталогу");
         let epoch = self.request_scan(side, path, record, true);
         let start = Instant::now();
         loop {
@@ -151,8 +183,15 @@ impl Shell {
         record: bool,
         waiter: bool,
     ) -> u64 {
+        // Панель показывает список поиска (`FM-69`): чтение каталога её не заменяет. Запрос не
+        // отправляем вовсе — иначе ответ пришёл бы и затёр строки списка.
+        if self.search_panel[side.index()].is_some() {
+            return self.scan_epoch[side.index()];
+        }
         let epoch = self.scan_epoch[side.index()] + 1;
         self.scan_epoch[side.index()] = epoch;
+        // Новое чтение начинается с чистого листа: «список неполон» относилось к прошлому обходу.
+        self.scan_failed[side.index()] = None;
         self.pending_scans.push(PendingScan {
             side,
             path: path.to_path_buf(),
@@ -218,6 +257,16 @@ impl Shell {
         let moving = self.pending_scans[index].moving;
         let applied = self.pending_scans[index].applied;
         let current = self.scan_epoch[side.index()];
+        // Ответ на чтение, заказанное до списка поиска (`FM-69`): панель показывает попадания,
+        // и каталог поверх них был бы подменой. Запись снимается, ожидающий получает «готово».
+        if self.search_panel[side.index()].is_some() {
+            self.stats.stale += 1;
+            if waiter && !applied {
+                self.finished_scans.push((epoch, Ok(())));
+            }
+            self.pending_scans.remove(index);
+            return;
+        }
         // Переход применяет новый путь сам, поэтому «тот же каталог» требуется
         // только от перечитывания: там панель уже стоит на месте.
         let same_place = self.pane(side).location() == answer.path;
@@ -282,15 +331,24 @@ impl Shell {
                 if batch.last {
                     if fresh {
                         self.stats.scans += 1;
+                        // Чтение дошло до конца — прежняя жалоба больше не про этот список.
+                        self.scan_failed[side.index()] = None;
                     }
                     self.pending_scans.remove(index);
                 }
             }
             Err(error) => {
                 if waiter && !applied {
+                    // Ни одной партии ещё не было: ожидающий получает отказ, и молчать не о чем.
                     self.finished_scans.push((epoch, Err(error)));
                 } else {
                     self.stats.errors += 1;
+                    // Партии уже показаны, и ожидающий получил `Ok` — значит префикс каталога
+                    // выглядит законченным списком. Причина теперь едет вместе со списком
+                    // (`FM-55`, №10: `Ok` сразу, но с честным «неполон»).
+                    if applied {
+                        self.scan_failed[side.index()] = Some(error.to_string());
+                    }
                 }
                 self.pending_scans.remove(index);
             }

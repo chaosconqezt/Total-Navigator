@@ -1,7 +1,7 @@
 //! Операции, очередь, поиск — семья дверей протокола (`docs/HEADLESS.md` §3).
 //!
 //! `copy`, `move`, `delete`, `mkdir`, `touch`, `rename`, `paste`, `clipboard`,
-//! `parts`, `clean-parts`, `search`, `terminal`, `job`, `pause`, `resume`, `wait`.
+//! `parts`, `clean-parts`, `recovery`, `search`, `terminal`, `job`, `pause`, `resume`, `wait`.
 //! Поведение здесь не живёт — только разбор строки и вызов двери модели.
 
 use super::*;
@@ -78,7 +78,9 @@ pub(super) fn handle(
             report(&mut out, shell.paste(policy));
         }
         // Поиск файлов `Alt+F7`: форма, запуск по маске, отмена и закрытие.
-        // `state` показывает `search{hits,scanned,truncated,cancelled,running}`.
+        // `state` показывает `search{hits,scanned,truncated,cancelled,running,saved,note}`.
+        // Сюда же две двери карточек: попадания панелью (`FM-69`) и сохранённые условия
+        // (`FM-65`) — у них один вход `SearchQuery`, значит и одна семья дверей.
         "search" => {
             let (sub, arg) = match rest.split_once(' ') {
                 Some((sub, arg)) => (sub, arg.trim()),
@@ -91,6 +93,37 @@ pub(super) fn handle(
                 "close" => shell.search_close(),
                 "content" => shell.search_start("", arg, true),
                 "shallow" => shell.search_start(arg, "", false),
+                // `search panel` — попадания панелью; `search panel off` — снять список.
+                "panel" => match arg {
+                    "" | "on" => shell.search_to_panel(),
+                    "off" => shell.search_panel_off_now(),
+                    other => {
+                        // Точку печатает цикл: один ответ — одна строка `.`.
+                        let _ = writeln!(out, "error: search-panel-unknown: {other}");
+                        let _ = out.flush();
+                        return Some(Control::Continue);
+                    }
+                },
+                // `search save <имя>` — сохранить условия текущего поиска; дубль имени спросит.
+                "save" => shell.search_save_query_named(arg),
+                // `search saved` — список: строки и выбор уходят в `state.dialog`.
+                "saved" => shell.search_queries(),
+                // `search run <имя>` — тот же путь, что `Alt+F7`.
+                "run" => shell.saved_query_run_name(arg),
+                // `search drop <имя>` — удалить запрос (не файлы).
+                "drop" => shell.saved_query_delete_name(arg),
+                // `search rename <старое> -> <новое>`.
+                "rename" => match arg.split_once("->") {
+                    Some((old, new)) => shell.saved_query_rename_name(old.trim(), new.trim()),
+                    None => {
+                        let _ = writeln!(
+                            out,
+                            "error: rename-needs-arrow: search rename <старое> -> <новое>"
+                        );
+                        let _ = out.flush();
+                        return Some(Control::Continue);
+                    }
+                },
                 // `search <маска>`: обход от текущего каталога активной панели.
                 _ => shell.search_start(rest, "", true),
             };
@@ -99,6 +132,15 @@ pub(super) fn handle(
         "mkdir" => report(&mut out, shell.create_dir_here(rest)),
         "touch" => report(&mut out, shell.create_file_here(rest)),
         "rename" => report(&mut out, shell.rename_cursor(rest)),
+        // Опция «проверить копию после записи» (`FM-60`): `off` (по умолчанию), `size`, `crc32`,
+        // `sha256`. Она в `state.transfer.verify` и относится к задачам, поставленным после неё.
+        "verify" => {
+            if rest.is_empty() {
+                let _ = writeln!(out, "verify: {}", shell.verify_mode().id());
+            } else {
+                report(&mut out, shell.set_verify(rest));
+            }
+        }
         "parts" => {
             let mut any = false;
             for (side, label) in [(tn_shell::Side::Left, "left"), (tn_shell::Side::Right, "right")] {
@@ -112,6 +154,116 @@ pub(super) fn handle(
             }
         }
         "clean-parts" => report(&mut out, shell.clean_parts()),
+        // Корзина (`FM-77`): список и возврат. Возврат — обычное действие, а не отмена:
+        // записи корзины возвращаются на свои места, чужое не перезаписывается.
+        "trash-list" => match shell.trash_items() {
+            Ok(items) if items.is_empty() => {
+                let _ = writeln!(out, "trash: none");
+            }
+            Ok(items) => {
+                for item in items {
+                    // Пустое поле вместо нуля: «размер неизвестен» — не «ноль байт».
+                    let size = item
+                        .size
+                        .map(|size| size.to_string())
+                        .or_else(|| item.entries.map(|entries| format!("{entries} записей")))
+                        .unwrap_or_default();
+                    let _ = writeln!(
+                        out,
+                        "trash\t{}\t{}\t{size}",
+                        item.original.display(),
+                        item.deleted_at
+                    );
+                }
+            }
+            Err(error) => {
+                let _ = writeln!(out, "error: {}", error.wire());
+            }
+        },
+        "trash-restore" => {
+            let targets: Vec<std::path::PathBuf> = rest
+                .split_whitespace()
+                .map(std::path::PathBuf::from)
+                .collect();
+            if targets.is_empty() {
+                let _ = writeln!(out, "error: nothing-selected");
+            } else {
+                match shell.trash_restore(&targets) {
+                    Ok(report) => {
+                        for path in &report.restored {
+                            let _ = writeln!(out, "restored\t{}", path.display());
+                        }
+                        for failed in &report.failed {
+                            let _ = writeln!(
+                                out,
+                                "failed\t{}\t{}\t{}",
+                                failed.path.display(),
+                                failed.problem.id(),
+                                failed.problem.text()
+                            );
+                        }
+                        for path in &report.left {
+                            let _ = writeln!(out, "left\t{}", path.display());
+                        }
+                        let _ = writeln!(out, "state: {}", tn_shell::props::state_word(report.state()));
+                    }
+                    Err(error) => {
+                        let _ = writeln!(out, "error: {}", error.wire());
+                    }
+                }
+            }
+        },
+        // Одинаковые файлы (`FM-61`): поиск — задача в очереди, отчёт — в `state.dupes`.
+        "dupes" => match rest.split_whitespace().next().unwrap_or("") {
+            "" | "start" => report(
+                &mut out,
+                shell.find_duplicates(tn_shell::dupes::Confirm::Hash),
+            ),
+            "bytes" => report(&mut out, shell.find_duplicates(tn_shell::dupes::Confirm::Bytes)),
+            // Текст отчёта строками: его читают глазами, как `recovery` и `history-list`.
+            "show" => match shell.duplicate_report() {
+                Some(report) => {
+                    for line in report.lines() {
+                        let _ = writeln!(out, "{line}");
+                    }
+                }
+                None => {
+                    let _ = writeln!(out, "dupes: none");
+                }
+            },
+            other => {
+                let _ = writeln!(out, "error: unknown-dupes: {other}");
+            }
+        },
+        // Удаление из отчёта — только в корзину и только по названным путям: «удалить все дубли»
+        // одной командой здесь нет намеренно (`FM-61`).
+        "dupes-remove" => {
+            let targets: Vec<std::path::PathBuf> = rest
+                .split_whitespace()
+                .map(std::path::PathBuf::from)
+                .collect();
+            report(&mut out, shell.remove_duplicates(&targets));
+        }
+        // История операций (`FM-82`): чтение журнала, ни одной команды, меняющей диск.
+        "history-list" => {
+            for line in shell.history_text().lines() {
+                let _ = writeln!(out, "{line}");
+            }
+        }
+        // Восстановление после аварии (`FM-62`): отчёт и явные действия. Отчёт печатается
+        // строками, как `parts`: он читается глазами, а не разбирается как итог операции.
+        "recovery" => match rest {
+            "" | "check" => {
+                for line in shell.recovery_text().lines() {
+                    let _ = writeln!(out, "{line}");
+                }
+            }
+            "clean" => report(&mut out, shell.recovery_clean()),
+            "restore" => report(&mut out, shell.recovery_restore()),
+            other => {
+                let _ = writeln!(out, "error: unknown-recovery: {other}");
+            }
+        },
         "wait" => {
             // Ждём очередь задач: последняя завершённая работа и есть ответ.
             report(&mut out, shell.wait_jobs(std::time::Duration::from_secs(30)));

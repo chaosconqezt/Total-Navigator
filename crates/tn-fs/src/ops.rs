@@ -3698,6 +3698,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Контрпример к идее «открыли запись и unlinkat по родителю удалит именно её».
+    /// Внутри изолированного каталога подменяем имя после открытия; дескриптор по-прежнему
+    /// указывает на старый файл, но unlinkat удаляет новую запись под тем же именем.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn directory_fd_and_open_file_do_not_make_unlinkat_identity_checked() {
+        use rustix::fs::{self, AtFlags, Mode, OFlags};
+        use std::io::Read;
+        let dir = temp_dir("unlinkat-identity-counterexample");
+        let chosen = dir.join("chosen");
+        let original = dir.join("original");
+        std::fs::write(&chosen, b"original").unwrap();
+        let mut opened = std::fs::File::open(&chosen).unwrap();
+        let parent = fs::open(&dir, OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).unwrap();
+        std::fs::rename(&chosen, &original).unwrap();
+        std::fs::write(&chosen, b"foreign").unwrap();
+        fs::unlinkat(&parent, "chosen", AtFlags::empty()).unwrap();
+        let mut bytes = Vec::new();
+        opened.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"original", "открытый файл остался прежним");
+        assert_eq!(std::fs::read(&original).unwrap(), b"original");
+        assert!(!chosen.exists(), "unlinkat снял новую запись, не открытый файл");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn directory_becoming_nonempty_after_snapshot_is_not_removed() {
         let dir = temp_dir("directory-late-child");

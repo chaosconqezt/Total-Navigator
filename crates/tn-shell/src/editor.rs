@@ -2531,11 +2531,17 @@ mod tests {
         ));
         // Работающий пункт идёт той же дверью, что клавиша: «Сохранить» пишет файл.
         shell.editor_type("X");
-        assert_eq!(
-            shell.window_menu_choose(WindowKind::Editor, "file", 0),
-            Outcome::Done
-        );
+        let outcome = shell.window_menu_choose(WindowKind::Editor, "file", 0);
+        // Замена сохраняет прежнюю версию под резервным именем: успешная запись обязана
+        // показать предупреждение, а не молча оставлять данные рядом с файлом.
+        acknowledge_editor_backup(&mut shell, outcome);
         assert_eq!(std::fs::read_to_string(&path).expect("файл"), "Xone\n");
+        let backups: Vec<_> = std::fs::read_dir(path.parent().expect("каталог"))
+            .expect("каталог").map(|entry| entry.unwrap().path())
+            .filter(|entry| entry.file_name().unwrap().to_string_lossy().starts_with(".tn-backup-"))
+            .collect();
+        assert_eq!(backups.len(), 1, "после записи назван один резерв");
+        assert_eq!(std::fs::read(&backups[0]).unwrap(), b"one\n");
         // Пункт-состояние только показывает: нажимать в нём нечего.
         let view = shell
             .window_menus(WindowKind::Editor)
@@ -2564,18 +2570,21 @@ mod tests {
         shell.settle_scans();
         // Номер строки — с единицы, как видит человек: строка 1 — «..», файл во второй.
         assert_eq!(shell.set_cursor_row(2), Outcome::Done);
-        for command in [Command::Delete, Command::DeletePermanent] {
-            let outcome = shell.dispatch(command);
-            assert!(matches!(outcome, Outcome::Question(_)), "{outcome:?}");
-            let dialog = shell.dialog().cloned().expect("вопрос открыт");
-            assert!(
-                dialog.choices.contains(&Choice::Cancel),
-                "у вопроса удаления нет «Отмены»: {:?}",
-                dialog.choices
-            );
-            assert_eq!(shell.dialog_choose(Choice::Cancel), Outcome::Done);
-            assert!(dir.join("gone.txt").is_file(), "отмена ничего не удалила");
-        }
+        // F8 сейчас отказывает до вопроса и не переключается на окончательное удаление.
+        let outcome = shell.dispatch(Command::Delete);
+        assert!(matches!(outcome, Outcome::Error(ref error) if error.starts_with("unsupported:") && error.contains("корзину временно отключено")), "{outcome:?}");
+        assert!(shell.dialog().is_none());
+        assert_eq!(std::fs::read(dir.join("gone.txt")).unwrap(), b"x");
+        // Модель вопроса корзины сохраняет кнопку для будущего безопасного включения.
+        let trash_dialog = Dialog::confirm(ConfirmAction::TrashDelete, &["gone.txt".to_string()]);
+        assert!(trash_dialog.choices.contains(&Choice::Cancel));
+
+        let outcome = shell.dispatch(Command::DeletePermanent);
+        assert!(matches!(outcome, Outcome::Question(_)), "{outcome:?}");
+        let dialog = shell.dialog().cloned().expect("вопрос открыт");
+        assert!(dialog.choices.contains(&Choice::Cancel), "у вопроса удаления нет «Отмены»: {:?}", dialog.choices);
+        assert_eq!(shell.dialog_choose(Choice::Cancel), Outcome::Done);
+        assert_eq!(std::fs::read(dir.join("gone.txt")).unwrap(), b"x", "отмена ничего не удалила");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

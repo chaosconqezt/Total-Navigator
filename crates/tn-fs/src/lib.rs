@@ -11,6 +11,9 @@ pub mod busy;
 pub mod drives;
 pub mod digest;
 pub mod dupes;
+// Проверка ещё не подключена к удалению: до готовности очереди оно остаётся закрытым.
+#[allow(dead_code)]
+mod dupes_verify;
 pub mod error;
 pub mod image;
 pub mod link;

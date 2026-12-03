@@ -149,15 +149,21 @@ fn fallback_id(metadata: &std::fs::Metadata) -> FileId {
 pub fn snapshot(path: &Path) -> Result<Snapshot, FsError> {
     let metadata =
         std::fs::symlink_metadata(path).map_err(|error| FsError::from_io(&error, path))?;
-    Ok(Snapshot {
+    Ok(snapshot_from_metadata(path, &metadata))
+}
+
+/// Снимок уже открытого дескриптора: позволяет сверить объект, который реально читаем,
+/// с выбранной записью, не полагаясь только на повторную проверку пути.
+pub(crate) fn snapshot_from_metadata(path: &Path, metadata: &std::fs::Metadata) -> Snapshot {
+    Snapshot {
         path: path.to_path_buf(),
         is_dir: metadata.is_dir(),
         is_symlink: metadata.file_type().is_symlink(),
         size: metadata.len(),
-        id: file_id(&metadata, path),
+        id: file_id(metadata, path),
         modified: metadata.modified().ok(),
         created: metadata.created().ok(),
-    })
+    }
 }
 
 impl Snapshot {

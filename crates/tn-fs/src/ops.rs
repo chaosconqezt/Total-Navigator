@@ -1683,11 +1683,9 @@ fn copy_file(
     match published {
         Ok(notes) => report.notes.extend(notes),
         Err(error) => {
-            // Некоторые отказы публикации оставляют готовую часть на месте. Это не «ничего не было»:
-            // называем остаток вместе с ошибкой, чтобы его не потеряли из виду.
-            if std::fs::symlink_metadata(&part).is_ok() {
-                OpReport::name_once(&mut report.parts_left, &part);
-            }
+            // Кандидат на остаток называется даже при ошибке метаданных: имя могло исчезнуть
+            // или быть подменено, и одно это имя не доказывает принадлежность операции.
+            OpReport::name_once(&mut report.parts_left, &part);
             return Err(error);
         }
     }
@@ -1922,82 +1920,75 @@ fn create_part(part: &Path) -> Result<(PathBuf, std::fs::File), FsError> {
     })
 }
 
-/// Подмена назначения готовым временным именем: сначала резерв, потом публикация,
-/// чтобы сбой посередине не оставил пользователя без старой версии.
+/// Замена: старое имя переносится в резерв атомарно без замены, затем готовая часть занимает
+/// свободное имя тем же способом. Без такого механизма отказываем до снятия назначения.
 fn publish(part: &Path, target: &Path) -> Result<Vec<String>, FsError> {
     publish_with(part, target, |_| {})
 }
 
-/// То же с окном для теста после снятия старой версии в `.tn-backup-*` (`FM-79`, №4).
+/// Окно после резервирования — для тестов конкурирующего изменения назначения.
 fn publish_with<F: FnOnce(&Path)>(part: &Path, target: &Path, between: F) -> Result<Vec<String>, FsError> {
+    publish_with_hooks(part, target, |_| {}, between)
+}
+
+fn publish_with_hooks<B, F>(part: &Path, target: &Path, before_backup: B, between: F) -> Result<Vec<String>, FsError>
+where
+    B: FnOnce(&Path),
+    F: FnOnce(&Path),
+{
+    publish_with_rename(part, target, before_backup, between, atomic_rename_no_replace)
+}
+
+fn publish_with_rename<B, F, R>(part: &Path, target: &Path, before_backup: B, between: F, mut rename: R) -> Result<Vec<String>, FsError>
+where
+    B: FnOnce(&Path),
+    F: FnOnce(&Path),
+    R: FnMut(&Path, &Path) -> Option<std::io::Result<()>>,
+{
     match std::fs::symlink_metadata(target) {
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            // Место освободилось после вопроса: не перезаписываем того, кто займёт его снова.
             return publish_without_overwrite(part, target).map(|()| Vec::new());
         }
         Err(error) => return Err(FsError::from_io(&error, target)),
     }
     let parent = target.parent().unwrap_or(Path::new("."));
-    // Не снимаем старую версию, если сам механизм безопасной публикации здесь недоступен.
-    // Имя пробы занимается исключительно, повторная проверка не даёт гарантии от будущих ошибок.
-    let probe = part_path(parent);
-    std::fs::hard_link(part, &probe).map_err(|error| FsError::Io {
-        path: Some(target.to_path_buf()),
-        message: format!("безопасная замена недоступна ({error}); назначение не снималось"),
-    })?;
-    std::fs::remove_file(&probe).map_err(|error| FsError::Io {
-        path: Some(probe.clone()),
-        message: format!("не удалось убрать пробное имя {} ({error}); назначение не снималось", probe.display()),
-    })?;
     let backup = backup_path(parent);
-    std::fs::rename(target, &backup).map_err(|error| FsError::from_io(&error, target))?;
+    before_backup(&backup);
+    match rename(target, &backup) {
+        Some(Ok(())) => {}
+        Some(Err(error)) => return Err(FsError::Io {
+            path: Some(target.to_path_buf()),
+            message: format!("не удалось занять резервное имя без замены ({error}); назначение не снималось: {}", backup.display()),
+        }),
+        None => return Err(FsError::Io {
+            path: Some(target.to_path_buf()),
+            message: "замена недоступна без атомарного переноса в резерв; назначение не снималось".to_string(),
+        }),
+    }
     between(target);
-    // Каталог не станет резервом файла. Не угадываем тип, если метаданные не прочитались.
+    // Резерв мог быть подменён после переноса. Не удаляем и не восстанавливаем его по имени:
+    // проверка и следующая операция всё равно не атомарны. Все пути называем как кандидаты.
     let backup_meta = std::fs::symlink_metadata(&backup).map_err(|error| FsError::Io {
         path: Some(backup.clone()),
-        message: format!("не удалось прочитать резерв ({error}); проверьте {}", backup.display()),
+        message: format!("не удалось прочитать резерв ({error}); проверьте резервное имя {} и назначение {} (имена могли быть подменены)", backup.display(), target.display()),
     })?;
     if backup_meta.is_dir() {
-        // У std нет атомарного возврата каталога без замены чужого имени.
         return Err(FsError::Io {
             path: Some(backup.clone()),
-            message: format!("по пути оказался каталог; проверьте его под резервным именем {}", backup.display()),
+            message: format!("по пути оказался каталог; проверьте резервное имя {} и назначение {} (имена могли быть подменены)", backup.display(), target.display()),
         });
     }
-    // Жёсткая ссылка занимает только свободное имя; rename здесь затёр бы вновь появившийся файл.
-    // На файловой системе без жёстких ссылок безопаснее отказаться от замены.
-    match std::fs::hard_link(part, target) {
-        Ok(()) => {
-            let mut notes = Vec::new();
-            if let Err(error) = std::fs::remove_file(part) {
-                notes.push(format!("копия опубликована, но временное имя {} не убрано: {error}", part.display()));
-            }
-            if let Err(error) = std::fs::remove_file(&backup) {
-                notes.push(format!("копия опубликована, но резерв {} не убран: {error}", backup.display()));
-            }
-            Ok(notes)
-        }
-        Err(error) => {
-            // Возвращаем старую запись только через эксклюзивное имя. Обычный rename мог бы
-            // заменить файл, который появился после отказа публикации.
-            match std::fs::hard_link(&backup, target) {
-                Ok(()) => match std::fs::remove_file(&backup) {
-                    Ok(()) => Err(FsError::from_io(&error, target)),
-                    Err(cleanup_error) => Err(FsError::Io {
-                        path: Some(backup.clone()),
-                        message: format!("замена не удалась ({error}); старая версия возвращена, но резерв {} не убран: {cleanup_error}", backup.display()),
-                    }),
-                },
-                Err(restore_error) => Err(FsError::Io {
-                    path: Some(backup.clone()),
-                    message: format!(
-                        "замена не удалась ({error}); вернуть старую версию без замены не вышло ({restore_error}) — она лежит под резервным именем {}",
-                        backup.display()
-                    ),
-                }),
-            }
-        }
+    let failed = |reason: String| FsError::Io {
+        path: Some(backup.clone()),
+        message: format!("замена не удалась ({reason}); проверьте резервное имя {} и назначение {} (имена могли быть подменены)", backup.display(), target.display()),
+    };
+    match rename(part, target) {
+        Some(Ok(())) => Ok(vec![format!(
+            "копия опубликована; проверьте сохранённое резервное имя {} (оно могло быть подменено)", backup.display()
+        )]),
+        Some(Err(error)) => Err(failed(error.to_string())),
+        None => Err(failed("атомарная публикация недоступна".to_string())),
     }
 }
 
@@ -3167,10 +3158,150 @@ mod tests {
         let target = dir.join("target");
         make_link("nonexistent-destination", &part).expect("часть-ссылка");
         std::fs::write(&target, b"old").expect("старое назначение");
-        assert!(publish(&part, &target).expect("публикация").is_empty());
+        let notes = publish(&part, &target).expect("публикация");
+        assert!(notes.iter().any(|note| note.contains(".tn-backup-")));
         assert_eq!(std::fs::read_link(&target).expect("ссылка"), PathBuf::from("nonexistent-destination"));
         assert!(std::fs::symlink_metadata(&part).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overwrite_without_atomic_backup_refuses_before_touching_target() {
+        let dir = temp_dir("backup-unsupported");
+        let part = dir.join("part");
+        let target = dir.join("target");
+        std::fs::write(&part, b"new").unwrap();
+        std::fs::write(&target, b"old").unwrap();
+        let error = publish_with_rename(&part, &target, |_| {}, |_| panic!("назначение не снималось"), |_, _| None).unwrap_err();
+        assert!(error.wire().contains("назначение не снималось"));
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+        assert_eq!(std::fs::read(&part).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn failed_publication_never_restores_a_substituted_backup_by_path() {
+        let dir = temp_dir("backup-return-swapped");
+        let part = dir.join("part");
+        let target = dir.join("target");
+        let saved = dir.join("saved-old");
+        std::fs::write(&part, b"new").unwrap();
+        std::fs::write(&target, b"old").unwrap();
+        let mut planted = None;
+        let mut calls = 0;
+        let error = publish_with_rename(&part, &target, |_| {}, |_| {
+            let backup = std::fs::read_dir(&dir).unwrap().flatten().map(|entry| entry.path())
+                .find(|path| path.file_name().unwrap().to_string_lossy().starts_with(".tn-backup-")).unwrap();
+            std::fs::rename(&backup, &saved).unwrap();
+            std::fs::write(&backup, b"foreign").unwrap();
+            planted = Some(backup);
+        }, |from, to| {
+            calls += 1;
+            if calls == 1 { atomic_rename_no_replace(from, to) }
+            else { Some(Err(std::io::Error::other("сбой публикации"))) }
+        }).unwrap_err();
+        let backup = planted.unwrap();
+        assert_eq!(calls, 2, "автовозврата по потенциально подменённому имени нет");
+        assert!(error.wire().contains(&backup.display().to_string()));
+        assert!(!target.exists());
+        assert_eq!(std::fs::read(&backup).unwrap(), b"foreign");
+        assert_eq!(std::fs::read(&saved).unwrap(), b"old");
+        assert_eq!(std::fs::read(&part).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn missing_backup_after_reservation_names_backup_and_destination() {
+        let dir = temp_dir("missing-backup");
+        let part = dir.join("part");
+        let target = dir.join("target");
+        let saved = dir.join("saved-old");
+        std::fs::write(&part, b"new").unwrap();
+        std::fs::write(&target, b"old").unwrap();
+        let mut backup = None;
+        let error = publish_with_hooks(&part, &target, |_| {}, |_| {
+            let name = std::fs::read_dir(&dir).unwrap().flatten().map(|entry| entry.path())
+                .find(|path| path.file_name().unwrap().to_string_lossy().starts_with(".tn-backup-")).unwrap();
+            std::fs::rename(&name, &saved).unwrap();
+            backup = Some(name);
+        }).unwrap_err();
+        assert!(error.wire().contains(&backup.unwrap().display().to_string()));
+        assert!(error.wire().contains(&target.display().to_string()));
+        assert!(!target.exists());
+        assert_eq!(std::fs::read(saved).unwrap(), b"old");
+        assert_eq!(std::fs::read(part).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn occupied_backup_name_is_not_replaced_or_target_moved() {
+        let dir = temp_dir("backup-slot-race");
+        let part = dir.join("part");
+        let target = dir.join("target");
+        std::fs::write(&part, b"new").unwrap();
+        std::fs::write(&target, b"old").unwrap();
+        let mut planted = None;
+        let error = publish_with_hooks(&part, &target, |backup| {
+            std::fs::write(backup, b"foreign").unwrap();
+            planted = Some(backup.to_path_buf());
+        }, |_| panic!("резерв не должен быть занят"));
+        assert!(error.is_err());
+        assert_eq!(std::fs::read(planted.unwrap()).unwrap(), b"foreign");
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+        assert_eq!(std::fs::read(&part).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn overwrite_success_keeps_and_names_a_substituted_backup() {
+        let dir = temp_dir("backup-swapped");
+        let part = dir.join("part");
+        let target = dir.join("target");
+        let saved = dir.join("saved-old");
+        std::fs::write(&part, b"new").unwrap();
+        std::fs::write(&target, b"old").unwrap();
+        let mut planted = None;
+        let notes = publish_with_hooks(&part, &target, |_| {}, |_| {
+            let backup = std::fs::read_dir(&dir).unwrap().flatten().map(|entry| entry.path())
+                .find(|path| path.file_name().unwrap().to_string_lossy().starts_with(".tn-backup-")).unwrap();
+            std::fs::rename(&backup, &saved).unwrap();
+            std::fs::write(&backup, b"foreign").unwrap();
+            planted = Some(backup);
+        }).unwrap();
+        let backup = planted.unwrap();
+        assert!(notes.iter().any(|note| note.contains(&backup.display().to_string())));
+        assert_eq!(std::fs::read(&backup).unwrap(), b"foreign");
+        assert_eq!(std::fs::read(&saved).unwrap(), b"old");
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn overwrite_report_names_retained_backup_and_the_previous_bytes() {
+        let dir = temp_dir("overwrite-report-backup");
+        let source_dir = dir.join("source");
+        let target_dir = dir.join("target");
+        std::fs::create_dir(&source_dir).unwrap();
+        std::fs::create_dir(&target_dir).unwrap();
+        let source = source_dir.join("file");
+        let target = target_dir.join("file");
+        std::fs::write(&source, b"new").unwrap();
+        std::fs::write(&target, b"old").unwrap();
+        let report = copy(&[source], &target_dir, ConflictPolicy::Overwrite, &CancelToken::new()).unwrap();
+        assert!(report.error.is_none(), "замена: {report:?}");
+        assert!(report.overwritten.contains(&target));
+        let backup = std::fs::read_dir(&target_dir).unwrap().flatten().map(|entry| entry.path())
+            .find(|path| path.file_name().unwrap().to_string_lossy().starts_with(".tn-backup-")).unwrap();
+        assert!(report.summary().unwrap().contains(&backup.display().to_string()));
+        assert_eq!(std::fs::read(backup).unwrap(), b"old");
+        assert_eq!(std::fs::read(target).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -3329,8 +3460,8 @@ mod tests {
         );
     }
 
-    /// Перезапись с резервом: старая версия на время живёт под `.tn-backup-*`, а не под
-    /// `.tn-part-*` — иначе «Убрать остатки» видел бы в ней недописанную копию (аудит 011, 3.5).
+    /// Перезапись сохраняет резерв под `.tn-backup-*`, а не под `.tn-part-*`: «Убрать остатки»
+    /// не должен видеть в старой версии недописанную копию (аудит 011, 3.5).
     #[test]
     fn overwrite_backup_is_never_listed_as_a_leftover_part() {
         let dir = temp_dir("backup-name");
@@ -3342,7 +3473,7 @@ mod tests {
         publish(&part, &target).expect("перезаписано");
 
         assert_eq!(std::fs::read(&target).expect("байты"), b"new");
-        assert!(leftover_parts(&dir).is_empty(), "ни остатков, ни резервов после успеха");
+        assert!(leftover_parts(&dir).is_empty(), "резерв не считается недописанной частью");
         let backup = backup_path(&dir);
         let named = backup.file_name().and_then(|name| name.to_str()).unwrap_or_default();
         assert!(named.starts_with(".tn-backup-"), "{named}");

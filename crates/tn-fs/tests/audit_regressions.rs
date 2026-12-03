@@ -358,6 +358,11 @@ fn overwrite_with_a_matching_snapshot_still_works() {
     .expect("замена по совпавшему снимку");
     assert!(done.error.is_none());
     assert_eq!(fs::read(f.path("right/file")).unwrap(), b"source");
+    let backup = fs::read_dir(f.path("right")).unwrap().flatten().map(|entry| entry.path())
+        .find(|path| path.file_name().unwrap().to_string_lossy().starts_with(".tn-backup-"))
+        .expect("старое оставлено под резервным именем");
+    assert_eq!(fs::read(&backup).unwrap(), b"first");
+    assert!(done.summary().unwrap().contains(&backup.display().to_string()), "резерв назван в отчёте");
 }
 
 

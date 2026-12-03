@@ -2906,7 +2906,7 @@ mod tests {
         assert_eq!(save_warning_dialog(&warnings, false).unwrap().kind, DialogKind::Report);
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn hard_linked_editor_save_waits_for_the_backup_warning_before_closing() {
         let dir = work_dir("editor-linked-save-warning");
@@ -2926,6 +2926,25 @@ mod tests {
         assert!(std::fs::read_to_string(&second).unwrap().contains("edited "));
         assert_eq!(shell.dialog_accept(), Outcome::Done);
         assert!(shell.editor().is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    #[test]
+    fn hard_linked_editor_save_refusal_keeps_the_buffer_and_both_names() {
+        let dir = work_dir("editor-linked-unsupported");
+        let file = dir.join("note.txt");
+        let second = dir.join("second.txt");
+        std::fs::write(&file, b"one\n").unwrap();
+        std::fs::hard_link(&file, &second).unwrap();
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).unwrap();
+        shell.settle_scans();
+        assert_eq!(shell.open_edit_path(&file), Outcome::Done);
+        assert_eq!(shell.editor_type("edited "), Outcome::Done);
+        assert!(matches!(shell.editor_save(), Outcome::Error(message) if message.starts_with("unsupported")));
+        assert!(shell.editor().unwrap().is_dirty());
+        assert_eq!(std::fs::read(&file).unwrap(), b"one\n");
+        assert_eq!(std::fs::read(&second).unwrap(), b"one\n");
         let _ = std::fs::remove_dir_all(dir);
     }
 

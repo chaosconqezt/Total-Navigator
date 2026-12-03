@@ -791,13 +791,13 @@ fn a_join_that_meets_a_directory_where_a_part_should_be_names_the_half_file() {
     assert_eq!(report.state(), tn_fs::OpState::Partial);
 }
 
-/// Второй том для проверок `EXDEV` (рядом с `other_volume`, но без `Fixture` в `/dev/shm`):
-/// `/home/user` и `/tmp` — разные ФС. `None` — тома одного
-/// устройства, и ячейка матрицы остаётся «не проверено» с этой причиной.
+/// Второй том для `EXDEV`: на Linux используем `/dev/shm`, если он доступен и отличается
+/// от временного каталога. Имя занимаем эксклюзивно, не удаляя чужие тестовые каталоги.
 fn home_volume(name: &str) -> Option<PathBuf> {
-    let dir = PathBuf::from("/home/user").join(format!(".tn-exdev-{name}"));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).ok()?;
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let base = if cfg!(target_os = "linux") { "/dev/shm" } else { "/home/user" };
+    let dir = PathBuf::from(base).join(format!(".tn-exdev-{name}-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    fs::create_dir(&dir).ok()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -812,7 +812,7 @@ fn home_volume(name: &str) -> Option<PathBuf> {
 }
 
 #[test]
-fn a_canceled_move_across_volumes_names_what_already_moved() {
+fn a_move_across_volumes_stops_after_the_first_unfinished_copy() {
     let Some(right) = home_volume("cancel") else {
         eprintln!("второго тома нет: ячейка остаётся непроверенной");
         return;
@@ -821,21 +821,19 @@ fn a_canceled_move_across_volumes_names_what_already_moved() {
     let paths: Vec<PathBuf> = (1..=3)
         .map(|index| f.write(&format!("left/across-{index}.txt"), b"x"))
         .collect();
-    // Отмена **по границе файла**: у копии между томами проверка идёт и внутри файла, и счётчик
-    // проверок отменил бы первый же блок.
     let control = CancelAfter { files: AtomicUsize::new(0), limit: 1 };
     let report = ops::move_entries(&paths, &right, ConflictPolicy::Ask, &control).expect("отчёт");
-    assert!(report.canceled, "отмена названа");
-    assert_eq!(report.moved.len(), 1, "первое перенесено и названо");
-    assert!(!paths[0].exists(), "источник первого снят после сверки копии");
-    assert!(paths[1].exists() && paths[2].exists(), "остальные не тронуты");
-    assert_eq!(report.state(), tn_fs::OpState::Canceled);
+    assert_eq!(report.state(), tn_fs::OpState::Partial, "{report:?}");
+    assert!(report.summary().unwrap().contains("источник не удалён"));
+    assert!(report.moved.is_empty(), "ни один исходник не снят");
+    assert!(report.created.contains(&right.join("across-1.txt")));
+    assert!(paths.iter().all(|path| path.exists()), "все источники на месте");
+    assert!(!right.join("across-2.txt").exists(), "следующий шаг не начинался");
     let _ = fs::remove_dir_all(&right);
 }
 
 #[test]
-fn a_move_across_volumes_that_stops_on_a_pipe_names_what_moved() {
-    // Ошибка посередине на другом томе: FIFO не копируется (`regular_file`), а первый уже уехал.
+fn a_move_across_volumes_preserves_a_later_pipe_and_the_first_source() {
     let Some(right) = home_volume("pipe") else {
         eprintln!("второго тома нет: ячейка остаётся непроверенной");
         return;
@@ -850,12 +848,13 @@ fn a_move_across_volumes_that_stops_on_a_pipe_names_what_moved() {
     }
     let report = ops::move_entries(&[first.clone(), pipe.clone()], &right, ConflictPolicy::Ask, &idle())
         .expect("отчёт, а не голый отказ");
-    assert!(report.error.is_some(), "отказ назван");
-    assert_eq!(report.moved.len(), 1, "перенесённое названо");
-    assert!(!first.exists(), "источник снят только после сверки копии");
-    assert!(right.join("first.txt").exists(), "копия на другом томе на месте");
-    assert!(pipe.exists(), "второй источник не тронут");
     assert_eq!(report.state(), tn_fs::OpState::Partial);
+    assert!(report.summary().unwrap().contains("источник не удалён"));
+    assert!(report.moved.is_empty());
+    assert!(report.created.contains(&right.join("first.txt")));
+    assert_eq!(fs::read(&first).unwrap(), b"one");
+    assert_eq!(fs::read(right.join("first.txt")).unwrap(), b"one");
+    assert!(pipe.exists(), "второй источник не тронут");
     let _ = fs::remove_dir_all(&right);
 }
 

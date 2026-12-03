@@ -3,8 +3,8 @@
 //! Порядок шагов и гарантии — `docs/FS-SAFETY.md`. Что легко потерять при правке:
 //! копия публикуется только целиком (`.tn-part-*` → `sync_all` → `rename`); занятое
 //! назначение не затирается молча (сначала резерв, потом подмена); перенос — `rename`,
-//! при недоступном атомарном переносе — копия, источник снимается после сверки (не атомарно
-//! с ней); элементы сверяются по идентичности (`dev+ino`, иначе время рождения и
+//! при недоступном атомарном переносе — копия с частичным итогом, источник остаётся;
+//! элементы сверяются по идентичности (`dev+ino`, иначе время рождения и
 //! размер), а не только по имени; отмена останавливает остаток, но не откатывает сделанное.
 
 use std::io::{Read, Write};
@@ -57,8 +57,8 @@ pub trait Control: Send + Sync {
     fn add_file(&self) {}
 }
 
-/// Для межтомного переноса файла «файл завершён» наступает после сверки и снятия
-/// источника, а не после одной публикации копии. Прогресс байтов и отмена не задерживаются.
+/// Для копирующего переноса обычного файла публикация копии не означает завершения переноса.
+/// Прогресс байтов и отмена не задерживаются; событие завершённого файла не отправляется.
 struct MoveFileControl<'a>(&'a dyn Control);
 impl Control for MoveFileControl<'_> {
     fn is_cancelled(&self) -> bool { self.0.is_cancelled() }
@@ -394,13 +394,20 @@ impl OpReport {
         self.files + self.dirs
     }
 
+    // Имена могут появиться до счётчиков: например, корень создан, а чтение источника уже не удалось.
+    fn has_effects(&self) -> bool {
+        self.items() > 0 || !self.parts_left.is_empty() || !self.created.is_empty()
+            || !self.moved.is_empty() || !self.removed.is_empty()
+            || !self.overwritten.is_empty() || !self.merged.is_empty()
+    }
+
     /// Итог операции: панель, окно отчёта, протокол и строка статуса берут его **здесь**, а не считают
-    /// сами (`FM-84`). `Partial` — когда что-то уже сделано или уже лежит на диске (`parts_left`):
-    /// ошибка на первом шаге — `Failed`, а не «завершено» и не «частично».
+    /// сами (`FM-84`). `Partial` — при ошибке после сделанного или названного результата,
+    /// включая созданное до счётчиков имя и `parts_left`; ошибка без следов — `Failed`.
     pub fn state(&self) -> OpState {
         let leftovers = !self.parts_left.is_empty();
         if self.error.is_some() {
-            return if self.items() > 0 || leftovers {
+            return if self.has_effects() {
                 OpState::Partial
             } else {
                 OpState::Failed
@@ -443,7 +450,10 @@ impl OpReport {
             format!("; {}", self.notes.join("; "))
         };
         if let Some(error) = &self.error {
-            return Some(format!("{}{done_tail}{left}{notes_tail}", error.wire()));
+            let created = if self.items() == 0 {
+                self.created.first().map(|path| format!(", создано: {}", path.display())).unwrap_or_default()
+            } else { String::new() };
+            return Some(format!("{}{done_tail}{created}{left}{notes_tail}", error.wire()));
         }
         if let Some(pending) = &self.pending {
             return Some(format!("needs-decision: {}{notes_tail}", pending.destination.display()));
@@ -514,7 +524,7 @@ pub fn regular_file(path: &Path) -> Result<std::fs::Metadata, FsError> {
 /// На Linux чтение закрепляется за проверенным обычным файлом, не открывая подменённые
 /// FIFO или устройства. procfs тоже проверяется и удерживается за дескриптор.
 #[cfg(target_os = "linux")]
-fn open_regular_for_copy(path: &Path) -> Result<std::fs::File, FsError> {
+pub(crate) fn open_regular_for_copy(path: &Path) -> Result<std::fs::File, FsError> {
     open_regular_for_copy_with(path, || {})
 }
 
@@ -523,8 +533,11 @@ fn open_regular_for_copy_with(path: &Path, before_open: impl FnOnce()) -> Result
     // Поддерживаем источники-ссылки, используемые просмотрщиком: фиксируем разрешённый путь.
     let resolved = std::fs::canonicalize(path).map_err(|error| FsError::from_io(&error, path))?;
     let metadata = std::fs::symlink_metadata(&resolved).map_err(|error| FsError::from_io(&error, path))?;
+    if metadata.is_dir() {
+        return Err(FsError::IsADirectory { path: path.to_path_buf() });
+    }
     if !metadata.file_type().is_file() {
-        return Err(FsError::ElementChanged { path: path.to_path_buf() });
+        return Err(FsError::SpecialFile { path: path.to_path_buf() });
     }
     let expected = snapshot_from_metadata(&resolved, &metadata);
     open_regular_snapshot_with(&expected, path, before_open)
@@ -532,6 +545,21 @@ fn open_regular_for_copy_with(path: &Path, before_open: impl FnOnce()) -> Result
 
 #[cfg(target_os = "linux")]
 fn open_regular_snapshot_with(expected: &Snapshot, display: &Path, before_open: impl FnOnce()) -> Result<std::fs::File, FsError> {
+    open_regular_snapshot_access(expected, display, before_open, false)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn open_regular_snapshot_read(expected: &Snapshot) -> Result<std::fs::File, FsError> {
+    open_regular_snapshot_access(expected, &expected.path, || {}, false)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn open_regular_snapshot_write(expected: &Snapshot) -> Result<std::fs::File, FsError> {
+    open_regular_snapshot_access(expected, &expected.path, || {}, true)
+}
+
+#[cfg(target_os = "linux")]
+fn open_regular_snapshot_access(expected: &Snapshot, display: &Path, before_open: impl FnOnce(), write: bool) -> Result<std::fs::File, FsError> {
     use std::os::fd::AsRawFd;
     use rustix::fs::{self, Mode, OFlags};
     let path = display;
@@ -552,15 +580,16 @@ fn open_regular_snapshot_with(expected: &Snapshot, display: &Path, before_open: 
     if fs::fstatfs(&dir).map_err(err)?.f_type as u64 != PROC_SUPER_MAGIC {
         return Err(FsError::Unsupported { what: "нет проверенного procfs для безопасного чтения источника" });
     }
+    let access = if write { OFlags::WRONLY } else { OFlags::RDONLY };
     let fd = fs::openat(&dir, handle.as_raw_fd().to_string().as_str(),
-        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC, Mode::empty()).map_err(err)?;
+        access | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC, Mode::empty()).map_err(err)?;
     let file = std::fs::File::from(fd);
     check(&file)?;
     Ok(file)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn open_regular_for_copy(path: &Path) -> Result<std::fs::File, FsError> {
+pub(crate) fn open_regular_for_copy(path: &Path) -> Result<std::fs::File, FsError> {
     // На этих ОС между проверкой типа и открытием остаётся гонка.
     regular_file(path)?;
     std::fs::File::open(path).map_err(|error| FsError::from_io(&error, path))
@@ -629,7 +658,7 @@ pub fn copy_seen_with(
     run_copy(sources, destination, policy, control, false, seen, verify)
 }
 
-/// Перенос: `rename`, а на другом томе — копия, проверка, снятие источника.
+/// Перенос: `rename`, а при копировании — частичный результат с сохранением источника.
 pub fn move_entries(
     sources: &[PathBuf],
     destination: &Path,
@@ -647,8 +676,7 @@ pub fn move_entries(
     )
 }
 
-/// Перенос с проверкой после записи: между томами копия — единственный шаг перед снятием
-/// источника, поэтому цена ошибки здесь выше всего (`FM-60`, вилка D).
+/// Перенос с проверкой после записи: если понадобилась копия, источник остаётся, а отчёт частичный.
 pub fn move_with(
     sources: &[PathBuf],
     destination: &Path,
@@ -776,7 +804,7 @@ fn run_copy_confirmed(
             verify,
         ) {
             Ok(part) => part,
-            Err(error) if report.items() > 0 || !report.parts_left.is_empty() => {
+            Err(error) if report.has_effects() => {
                 report.error = Some(error);
                 return Ok(report);
             }
@@ -862,7 +890,7 @@ fn run_copy(
             Ok(part) => part,
             // Сделанное и оставленное называются вместе с ошибкой: голый `Err` терял бы и
             // отчёт, и журнал отмены (`FS-SAFETY.md` §1.5).
-            Err(error) if report.items() > 0 || !report.parts_left.is_empty() => {
+            Err(error) if report.has_effects() => {
                 report.error = Some(error);
                 return Ok(report);
             }
@@ -1221,7 +1249,7 @@ fn one_entry_hooked(
         return Ok(out);
     }
     if moving {
-        // 6. Проверка источника перед снятием: тот ли элемент, что читали.
+        // 6. Проверка источника и копии: тот ли элемент, что читали.
         // Отказы сверки уходят в отчёт, а не мимо него: уже сделанная копия должна попасть
         // в журнал отмены (`FS-SAFETY.md` §1.5).
         // Отказ сверки не прячет готовую копию: она на диске, и отчёт обязан её назвать
@@ -1261,7 +1289,7 @@ fn one_entry_hooked(
                 return Ok(out);
             }
         }
-        // Перед удалением сравниваем все записи копии, а не только существование корня каталога:
+        // Сравниваем все записи копии, а не только существование корня каталога:
         // иначе пропавший или изменённый ребёнок означал бы потерю единственной версии файла.
         if let Err(error) = verify_move_copy(source, &target, &shot, source_tree.as_deref(), control) {
             let canceled = matches!(&error, FsError::Canceled);
@@ -1272,8 +1300,8 @@ fn one_entry_hooked(
             }
             return Ok(out);
         }
-        // Пока читались копии, дерево тоже могло измениться. Это не атомарно с удалением,
-        // но не удаляем изменения, которые уже успели увидеть до этого шага.
+        // Пока читались копии, дерево тоже могло измениться. Проверка не атомарна с путями;
+        // независимо от её результата источник не снимается автоматически.
         if let Some(before) = &source_tree {
             match tree_snapshot(source) {
                 Ok(now) if &now == before => {}
@@ -1290,31 +1318,16 @@ fn one_entry_hooked(
             stop(&mut out, FsError::ElementChanged { path: source.to_path_buf() });
             return Ok(out);
         }
-        let removed = if shot.is_dir {
-            remove_directory(source)
-        } else {
-            std::fs::remove_file(source).map_err(|error| FsError::from_io(&error, source))
-        };
-        if let Err(error) = removed {
-            stop(&mut out, error);
-            return Ok(out);
-        }
-        if delay_completion {
-            control.add_file();
-        }
+        // Проверка и unlink/rmdir не могут быть атомарными: за это время источник или копию
+        // могут заменить. Нельзя завершать перенос за счёт удаления единственной версии.
+        // Копия уже опубликована; честный частичный итог оставляет оба имени для человека.
+        stop(&mut out, FsError::Io {
+            path: Some(source.to_path_buf()),
+            message: format!("копия создана: {}; источник не удалён: безопасное завершение копирующего переноса недоступно; проверьте обе версии", target.display()),
+        });
+        return Ok(out);
     }
-    if moving {
-        if overwriting && shot.is_dir {
-            out.merged.push(target);
-        } else {
-            // `copy_file` уже назвал замену до публикации (`FM-74`, №3) — второй раз не называем,
-            // иначе отчёт говорит «перезаписано» дважды про один элемент (`FM-86`).
-            if overwriting {
-                OpReport::name_once(&mut out.overwritten, &target);
-            }
-            out.moved.push((source.to_path_buf(), target));
-        }
-    } else if overwriting {
+    if overwriting {
         if shot.is_dir {
             // Каталог уже был: внутри теперь и старые файлы, и наши — отменить
             // это, не тронув чужого, нельзя, и мы это честно помечаем.
@@ -1411,7 +1424,7 @@ fn same_entry(shot: &Snapshot, candidate: &Path) -> bool {
     }
 }
 
-/// Повторно сверить каждую запись копии перед снятием источника. Лишние файлы в объединённом
+/// Повторно сверить каждую запись копии; источник после этого автоматически не снимается. Лишние файлы в объединённом
 /// каталоге допустимы; ссылки сравниваются как ссылки, без чтения их целей.
 fn verify_move_copy(
     source: &Path,
@@ -2634,6 +2647,41 @@ mod tests {
         dir
     }
 
+    #[test]
+    fn a_created_root_is_not_lost_if_the_source_disappears_before_counting() {
+        struct RemoveSourceAfterRoot { source: PathBuf, target: PathBuf, done: AtomicBool }
+        impl Control for RemoveSourceAfterRoot {
+            fn is_cancelled(&self) -> bool {
+                if self.target.exists() && !self.done.swap(true, Ordering::SeqCst) {
+                    std::fs::remove_dir(&self.source).unwrap();
+                }
+                false
+            }
+        }
+        for confirmed in [false, true] {
+            let dir = temp_dir("created-root-before-count");
+            let source = dir.join("source");
+            let dest = dir.join("destination");
+            std::fs::create_dir(&source).unwrap();
+            std::fs::create_dir(&dest).unwrap();
+            let target = dest.join("source");
+            let control = RemoveSourceAfterRoot { source: source.clone(), target: target.clone(), done: AtomicBool::new(false) };
+            let report = if confirmed {
+                let chosen = confirm(&source).unwrap();
+                copy_confirmed(&[chosen], &dest, ConflictPolicy::Ask, &control, None)
+            } else {
+                copy(&[source], &dest, ConflictPolicy::Ask, &control)
+            }.expect("созданный каталог и ошибка должны вернуться отчётом");
+            assert_eq!(report.items(), 0);
+            assert_eq!(report.state(), OpState::Partial);
+            assert!(report.error.is_some());
+            assert_eq!(report.created, vec![target.clone()]);
+            assert!(target.is_dir());
+            assert!(report.summary().unwrap().contains(&target.display().to_string()));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn copy_source_substitution_does_not_open_a_symlink_fifo_or_other_file() {
@@ -3301,7 +3349,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn cross_device_directory_move_uses_copy_and_verification() {
+    fn cross_device_directory_move_keeps_source_and_reports_the_copy() {
         use std::os::unix::fs::MetadataExt;
         let dir = temp_dir("move-dir-exdev");
         let shm = Path::new("/dev/shm");
@@ -3317,10 +3365,36 @@ mod tests {
         std::fs::create_dir(&source).unwrap();
         std::fs::write(source.join("data"), b"payload").unwrap();
         let report = move_entries(std::slice::from_ref(&source), &target_root, ConflictPolicy::Ask, &CancelToken::new()).expect("перенос");
-        assert!(report.error.is_none(), "{report:?}");
+        assert_eq!(report.state(), OpState::Partial, "{report:?}");
+        assert!(report.summary().unwrap().contains("источник не удалён"));
+        assert!(report.created.contains(&target_root.join("tree")));
+        assert!(report.moved.is_empty());
         assert_eq!(std::fs::read(target_root.join("tree/data")).unwrap(), b"payload");
-        assert!(!source.exists());
+        assert_eq!(std::fs::read(source.join("data")).unwrap(), b"payload");
         let _ = std::fs::remove_dir_all(target_root);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn overwrite_move_keeps_the_source_and_reports_the_replaced_destination() {
+        let dir = temp_dir("move-overwrite-partial");
+        let left = dir.join("left");
+        let right = dir.join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        let source = left.join("file");
+        let target = right.join("file");
+        std::fs::write(&source, b"new").unwrap();
+        std::fs::write(&target, b"old").unwrap();
+        let report = move_entries(&[source.clone()], &right, ConflictPolicy::Overwrite, &CancelToken::new()).unwrap();
+        assert_eq!(report.state(), OpState::Partial, "{report:?}");
+        assert!(report.summary().unwrap().contains("источник не удалён"));
+        assert!(report.overwritten.contains(&target));
+        assert!(report.moved.is_empty());
+        assert_eq!(std::fs::read(&source).unwrap(), b"new");
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert!(report.notes.iter().any(|note| note.contains(".tn-backup-")));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -4279,7 +4353,7 @@ mod tests {
 
 
 /// Снимок дерева: что именно лежит по пути — с идентичностью, размером и временем каждого элемента.
-/// Нужен сверке источника перед его снятием при переносе (`FM-53`, №1).
+/// Нужен сверке источника при копирующем переносе (`FM-53`, №1).
 fn tree_snapshot(root: &Path) -> Result<Vec<Snapshot>, FsError> {
     let shot = snapshot(root)?;
     let is_dir = shot.is_dir && !shot.is_symlink;

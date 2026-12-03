@@ -137,17 +137,18 @@ fn move_on_one_volume_is_rename_not_copy() {
 /// Нужны два тома: на Windows в CI один, поэтому проверка только на Unix.
 #[cfg(unix)]
 #[test]
-fn move_across_devices_copies_verifies_and_removes_the_source() {
+fn move_across_devices_keeps_the_source_and_reports_a_partial_copy() {
     let temp = TempDir::new("exdev-src");
     let source_dir = temp.join("src");
     fs::create_dir_all(&source_dir).unwrap();
     let source = source_dir.join("note.txt");
     fs::write(&source, "across volumes").unwrap();
 
-    // Каталог на другом устройстве, если оно есть: /home/user и /tmp — разные ФС.
-    let other = PathBuf::from("/home/user/.tn-exdev-test");
-    let _ = fs::remove_dir_all(&other);
-    if fs::create_dir_all(&other).is_err() {
+    // На Linux /dev/shm обычно на другом устройстве. Имя занимаем эксклюзивно.
+    let base = if cfg!(target_os = "linux") { "/dev/shm" } else { "/home/user" };
+    let other = PathBuf::from(base).join(format!(".tn-exdev-test-{}", std::process::id()));
+    if fs::create_dir(&other).is_err() {
+        eprintln!("SKIP: второй том или уникальное тестовое имя недоступно");
         return;
     }
     if device(&other) == device(&source_dir) {
@@ -159,7 +160,11 @@ fn move_across_devices_copies_verifies_and_removes_the_source() {
         .unwrap();
     let target = other.join("note.txt");
     assert_eq!(report.files, 1);
-    assert!(!source.exists(), "источник снят только после копии");
+    assert_eq!(report.state(), ops::OpState::Partial);
+    assert!(report.summary().unwrap().contains("источник не удалён"));
+    assert!(report.created.contains(&target));
+    assert!(report.moved.is_empty());
+    assert_eq!(fs::read_to_string(&source).unwrap(), "across volumes");
     assert_eq!(fs::read_to_string(&target).unwrap(), "across volumes");
     let _ = fs::remove_dir_all(&other);
 }

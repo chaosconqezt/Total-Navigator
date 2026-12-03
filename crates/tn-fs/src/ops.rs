@@ -1562,7 +1562,7 @@ enum RenameAttempt {
 /// Атомарное занятие свободного имени, если платформа и ФС поддерживают его.
 /// `None` означает отсутствие операции, а не разрешение на обычный `rename`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn atomic_rename_no_replace(source: &Path, target: &Path) -> Option<std::io::Result<()>> {
+pub(crate) fn atomic_rename_no_replace(source: &Path, target: &Path) -> Option<std::io::Result<()>> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
     use rustix::io::Errno;
     match renameat_with(CWD, source, CWD, target, RenameFlags::NOREPLACE) {
@@ -1573,7 +1573,7 @@ fn atomic_rename_no_replace(source: &Path, target: &Path) -> Option<std::io::Res
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn atomic_rename_no_replace(_source: &Path, _target: &Path) -> Option<std::io::Result<()>> {
+pub(crate) fn atomic_rename_no_replace(_source: &Path, _target: &Path) -> Option<std::io::Result<()>> {
     None
 }
 
@@ -2175,7 +2175,7 @@ fn part_path(parent: &Path) -> PathBuf {
 /// их по команде человека; старая версия файла — это **чужие данные**, и уборщик не должен
 /// видеть их в своём списке (аудит 011, 3.5). Упади процесс между двумя `rename`, старая
 /// версия останется под этим именем — узнаваемым и не попадающим ни в один авто-список.
-fn backup_path(parent: &Path) -> PathBuf {
+pub(crate) fn backup_path(parent: &Path) -> PathBuf {
     temporary_path(parent, "backup")
 }
 

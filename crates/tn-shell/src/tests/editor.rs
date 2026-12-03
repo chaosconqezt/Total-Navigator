@@ -62,6 +62,7 @@ fn switching_encoding_needs_a_clean_buffer_and_redecodes_the_same_bytes() {
     );
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_save_refuses_a_file_changed_on_disk_and_overwrite_wins_when_asked() {
     let (mut shell, path) = shell_with_editor("conflict", b"mine\n");
@@ -79,7 +80,8 @@ fn a_save_refuses_a_file_changed_on_disk_and_overwrite_wins_when_asked() {
     );
     // Сознательная перезапись — «Заменить» в этом вопросе (и та же дверь
     // `editor overwrite`, которой пользуется протокол).
-    assert_eq!(shell.dialog_choose(Choice::Overwrite), Outcome::Done);
+    let outcome = shell.dialog_choose(Choice::Overwrite);
+    acknowledge_editor_backup(&mut shell, outcome);
     assert_eq!(std::fs::read(&path).expect("файл"), b"!mine\n");
     assert!(
         !shell
@@ -120,6 +122,7 @@ fn ignore_external_change_hides_the_banner_once_and_keeps_the_buffer() {
     assert_eq!(shell.dialog_choose(Choice::Cancel), Outcome::Done);
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn line_endings_switch_marks_dirty_and_survives_a_save() {
     let (mut shell, path) = shell_with_editor("eol", b"one\ntwo\n");
@@ -139,7 +142,8 @@ fn line_endings_switch_marks_dirty_and_survives_a_save() {
             .unwrap_or(false),
         "смена концов строк — изменение файла"
     );
-    assert!(matches!(shell.editor_save(), Outcome::Done));
+    let outcome = shell.editor_save();
+    acknowledge_editor_backup(&mut shell, outcome);
     let written = std::fs::read(&path).expect("файл");
     assert_eq!(written, b"one\r\ntwo\r\n");
     // Неизвестное имя — отказ, а не «ближайшее похожее».
@@ -150,7 +154,8 @@ fn line_endings_switch_marks_dirty_and_survives_a_save() {
     // `CR` — известный конец строки с захода 77 (`FM-73`): файл с одиночным `CR` пишется теми же
     // байтами, и выбрать этот стиль руками тоже можно.
     assert_eq!(shell.editor_set_line_ending("CR"), Outcome::Done);
-    assert!(matches!(shell.editor_save(), Outcome::Done));
+    let outcome = shell.editor_save();
+    acknowledge_editor_backup(&mut shell, outcome);
     assert_eq!(std::fs::read(&path).expect("файл"), b"one\rtwo\r");
 }
 
@@ -215,6 +220,7 @@ fn a_small_file_opens_without_warnings() {
 
 /// `CRLF` и `LF` в одном файле: подпись «CRLF+LF», `F2` спрашивает, «Отмена» не пишет
 /// ничего, «Оставить как было» пишет файл как есть (`F4-17`).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn mixed_line_endings_are_named_and_asked_about_on_save() {
     let contents = b"one\r\ntwo\nthree\r\n";
@@ -242,10 +248,8 @@ fn mixed_line_endings_are_named_and_asked_about_on_save() {
     // «Оставить как было» — запись теми же концами строк, что были в файле, по строкам:
     // смесь остаётся смесью, файл не переписан одним стилем молча.
     assert!(matches!(shell.editor_save(), Outcome::Question(_)));
-    assert!(matches!(
-        shell.dialog_choose(tn_core::dialog::Choice::KeepAsIs),
-        Outcome::Done
-    ));
+    let outcome = shell.dialog_choose(tn_core::dialog::Choice::KeepAsIs);
+    acknowledge_editor_backup(&mut shell, outcome);
     assert_eq!(
         std::fs::read(&path).expect("файл"),
         b"Xone\r\ntwo\nthree\r\n",
@@ -259,17 +263,16 @@ fn mixed_line_endings_are_named_and_asked_about_on_save() {
     assert!(matches!(shell.editor_save(), Outcome::Question(_)));
 
     // «Привести к LF» — файл становится однородным, и вопрос больше не задаётся.
-    assert!(matches!(
-        shell.dialog_choose(tn_core::dialog::Choice::ConvertLf),
-        Outcome::Done
-    ));
+    let outcome = shell.dialog_choose(tn_core::dialog::Choice::ConvertLf);
+    acknowledge_editor_backup(&mut shell, outcome);
     assert_eq!(
         std::fs::read(&path).expect("файл"),
         b"Xone\ntwo\nthree\n",
         "все концы строк приведены к LF"
     );
     assert!(!shell.editor().map(|editor| editor.mixed()).unwrap_or(true));
-    assert!(matches!(shell.editor_save(), Outcome::Done), "повторный `F2` без вопроса");
+    let outcome = shell.editor_save();
+    acknowledge_editor_backup(&mut shell, outcome);
 }
 
 /// «Сохранить как…» пишет буфер в новый путь, существующий не затирает и переезжает
@@ -493,6 +496,7 @@ fn save_as_keeps_the_mixed_line_endings_it_copied() {
     );
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn closing_an_editor_goes_through_the_second_question() {
     // Аудит к `FM-90`: ответ «Сохранить» при закрытии мог потянуть второй вопрос (файл правили
@@ -507,13 +511,15 @@ fn closing_an_editor_goes_through_the_second_question() {
         matches!(outcome, Outcome::Question(_)),
         "второй вопрос о чужой правке: {outcome:?}"
     );
-    assert!(matches!(shell.dialog_choose(Choice::Overwrite), Outcome::Done));
+    let outcome = shell.dialog_choose(Choice::Overwrite);
+    acknowledge_editor_backup(&mut shell, outcome);
     assert!(
         shell.editor().is_none(),
         "после ответа на второй вопрос окно закрывается, а не остаётся"
     );
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn opening_another_file_goes_through_the_second_question() {
     // Тот же путь для открытия: сохранили — и отложенный файл действительно открылся.
@@ -524,7 +530,8 @@ fn opening_another_file_goes_through_the_second_question() {
     std::fs::write(&path, b"two two two\n").expect("правка снаружи");
     assert!(matches!(shell.open_edit_path(&other), Outcome::Question(_)));
     assert!(matches!(shell.dialog_choose(Choice::Save), Outcome::Question(_)));
-    assert!(matches!(shell.dialog_choose(Choice::Overwrite), Outcome::Done));
+    let outcome = shell.dialog_choose(Choice::Overwrite);
+    acknowledge_editor_backup(&mut shell, outcome);
     assert_eq!(
         shell.editor().map(|editor| editor.path().to_path_buf()),
         Some(other),

@@ -319,8 +319,8 @@ fn read_text_impl(
     })
 }
 
-/// Записывает текст в существующий файл атомарно (`.tn-part-*` → `rename`),
-/// сохраняя кодировку и концы строк файла.
+/// Записывает текст с сохранением кодировки и концов строк. Обычная замена оставляет
+/// прежнюю версию в резерве и публикует новую без замены; между действиями имя отсутствует.
 pub fn write_text_file(
     path: impl AsRef<Path>,
     text: &str,
@@ -332,8 +332,8 @@ pub fn write_text_file(
 
 /// То же, но с обязательством: файл на диске должен быть тем самым, что читали.
 /// `expected` — свёртка содержимого на момент чтения; сверка идёт **не до** копирования буфера, а перед
-/// самой публикацией `.tn-part-*`: между проверкой и записью файл успевают поправить ещё раз, и подмена
-/// снаружи уезжала бы под нашу правку молча (I14б). `None` — писать как есть (человек нажал «Перезаписать»).
+/// резервированием и повторно по резервному имени. Сверка и перенос не атомарны; при расхождении
+/// после резервирования нужна ручная проверка названных путей. `None` — подтверждённая перезапись.
 pub fn write_text_file_checked(
     path: impl AsRef<Path>,
     text: &str,
@@ -697,9 +697,10 @@ fn encode_raw(text: &str, encoding: TextEncoding) -> Option<Vec<u8>> {
 /// Чем кончилась запись файла правки: чем именно опубликованы байты.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Published {
-    /// Временное имя → `rename`: читатель видит либо старый файл целиком, либо новый. Цена — новый
-    /// inode: жёсткие ссылки, xattr, владелец (и ADS на Windows) остаются на старом.
+    /// Новый файл опубликован из временного имени без замены.
     Renamed,
+    /// Прежнее назначение оставлено в резерве; его имя могло быть подменено.
+    Replaced(PathBuf),
     /// Запись через тот же inode: жёсткие ссылки, xattr и владелец на месте. Не атомарна: сбой посреди
     /// записи оставляет файл недописанным, поэтому выбирается только там, где замена имени хуже.
     InPlace(PathBuf),
@@ -711,16 +712,16 @@ impl Published {
     fn warnings(self) -> Vec<String> {
         match self {
             Self::Linked(path) => vec![crate::ops::retained_temporary_note(&path)],
+            Self::Replaced(path) => vec![format!("файл записан; проверьте резервное имя {} (оно могло быть подменено и содержать прежние данные)", path.display())],
             Self::InPlace(path) => vec![format!("файл записан; проверьте резервное имя {} (оно могло быть подменено и содержать прежние данные)", path.display())],
             Self::Renamed => Vec::new(),
         }
     }
 }
 
-/// Атомарная запись: `.tn-part-*` в том же каталоге, затем `rename` (так же публикуются копии в `ops`):
-/// пока файл не переименован, читатель видит либо старое содержимое целиком, либо новое. `expected` —
-/// сверка содержимого цели, стоит **перед** `rename`: раньше проверять бессмысленно, между проверкой и
-/// публикацией проходит всё время записи буфера.
+/// Запись через временную часть и два переноса без замены: прежнее назначение остаётся в резерве.
+/// Проверка перед резервированием и повторная проверка резерва уменьшают риск затирания, но не
+/// связывают пути с атомарной проверкой идентичности. Между переносами назначение отсутствует.
 ///
 /// Два отступления от замены имени — оба ради того, чтобы правка не теряла то, что принадлежит файлу:
 /// * на Unix у файла с жёсткими ссылками (`nlink > 1`) замена имени оставила бы остальные имена со
@@ -742,6 +743,26 @@ fn write_bytes_atomically_checked_with(
     contents: &[u8],
     expected: Option<u64>,
     after_fill: impl FnOnce(&Path),
+) -> Result<Published, FsError> {
+    write_bytes_atomically_checked_hooks(path, contents, expected, after_fill, |_, _| {}, |_, _| {})
+}
+
+fn write_bytes_atomically_checked_hooks(
+    path: &Path, contents: &[u8], expected: Option<u64>,
+    after_fill: impl FnOnce(&Path),
+    before_backup: impl FnOnce(&Path, &Path),
+    after_backup: impl FnOnce(&Path, &Path),
+) -> Result<Published, FsError> {
+    write_bytes_atomically_checked_using(path, contents, expected, after_fill, before_backup,
+        after_backup, crate::ops::atomic_rename_no_replace)
+}
+
+fn write_bytes_atomically_checked_using(
+    path: &Path, contents: &[u8], expected: Option<u64>,
+    after_fill: impl FnOnce(&Path),
+    before_backup: impl FnOnce(&Path, &Path),
+    after_backup: impl FnOnce(&Path, &Path),
+    mut rename: impl FnMut(&Path, &Path) -> Option<std::io::Result<()>>,
 ) -> Result<Published, FsError> {
     let given_parent = path.parent().ok_or_else(|| FsError::Io {
         path: Some(path.to_path_buf()),
@@ -789,12 +810,49 @@ fn write_bytes_atomically_checked_with(
                 });
             }
         }
-        std::fs::rename(&temporary, path).map_err(|error| FsError::from_io(&error, path))
+        Ok(())
     })();
     if let Err(error) = result {
         return Err(FsError::WithTemporary { cause: Box::new(error), temporary });
     }
-    Ok(Published::Renamed)
+    let backup = crate::ops::backup_path(parent);
+    before_backup(path, &backup);
+    let failed = |reason: String| FsError::Io {
+        path: Some(path.to_path_buf()),
+        message: format!("сохранение не завершено ({reason}); проверьте назначение {} и резервное имя {} (имена могли быть подменены; автоматического восстановления нет)", path.display(), backup.display()),
+    };
+    let reserve = rename(path, &backup);
+    match reserve {
+        Some(Ok(())) => {},
+        Some(Err(error)) => return Err(FsError::WithTemporary {
+            cause: Box::new(FsError::Io { path: Some(path.to_path_buf()), message: format!("не удалось перенести назначение в резерв без замены ({error}); проверьте назначение {} и резервное имя {}", path.display(), backup.display()) }),
+            temporary,
+        }),
+        None => return Err(FsError::WithTemporary {
+            cause: Box::new(FsError::Io { path: Some(path.to_path_buf()), message: "безопасное сохранение существующего файла недоступно: нет атомарного переноса без замены; назначение не снималось".to_string() }),
+            temporary,
+        }),
+    }
+    after_backup(path, &backup);
+    // Даже force не разрешает заменить подставленный каталог, ссылку или специальный файл.
+    // Сверка резерва не атомарна с публикацией и не доказывает, что имя не подменили позже.
+    let checked = (|| -> Result<(), String> {
+        let meta = std::fs::symlink_metadata(&backup).map_err(|e| e.to_string())?;
+        if !meta.file_type().is_file() { return Err("резерв не является обычным файлом".to_string()); }
+        if let Some(expected) = expected {
+            let current = file_content_hash(&backup).map_err(|e| e.to_string())?;
+            if current != expected { return Err("содержимое назначения изменилось до резервирования".to_string()); }
+        }
+        Ok(())
+    })();
+    if let Err(reason) = checked {
+        return Err(FsError::WithTemporary { cause: Box::new(failed(reason)), temporary });
+    }
+    match rename(&temporary, path) {
+        Some(Ok(())) => Ok(Published::Replaced(backup)),
+        Some(Err(error)) => Err(FsError::WithTemporary { cause: Box::new(failed(error.to_string())), temporary }),
+        None => Err(FsError::WithTemporary { cause: Box::new(failed("атомарная публикация недоступна".to_string())), temporary }),
+    }
 }
 
 /// Публикация **нового** файла: `.tn-part-*` → сброс → `rename` без замены. Имя, занятое кем-то за
@@ -1152,6 +1210,7 @@ mod tests {
         path
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn cyrillic_windows_1251_is_recognized_and_written_back_the_same() {
         // Первая версия умела это и не портила файл: кодировку определяем,
@@ -1167,6 +1226,7 @@ mod tests {
         assert_eq!(bytes, original.0);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn crlf_survives_a_round_trip() {
         let path = temp_file("crlf.txt", b"one\r\ntwo\r\n");
@@ -1177,6 +1237,7 @@ mod tests {
         assert_eq!(std::fs::read(&path).expect("байты"), b"one\r\ntwo\r\n");
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_utf8_bom_is_kept_apart_from_the_text() {
         let path = temp_file("bom.txt", b"\xEF\xBB\xBFhello");
@@ -1189,6 +1250,7 @@ mod tests {
 
     /// Смешанные концы строк видны и в тексте, и в файле: по этой метке правка спросит
     /// перед записью, а подпись скажет «CRLF+LF», а не выберет одну половину (`F4-17`).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn mixed_line_endings_are_seen_in_the_text_and_in_the_file() {
         assert!(!mixed_newlines("one\ntwo\n"), "только LF — не смесь");
@@ -1256,6 +1318,7 @@ mod tests {
         assert_eq!(file.size, data.len() as u64, "размер настоящий");
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn writing_leaves_no_temporary_file_behind() {
         let path = temp_file("atomic.txt", b"old");
@@ -1545,6 +1608,133 @@ mod tests {
         assert_eq!(std::fs::read(&recreated).unwrap(), b"recovered");
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn editor_replacement_preserves_old_bytes_and_reports_backup() {
+        let path = temp_file("safe-replace.txt", b"original");
+        let expected = file_content_hash(&path).unwrap();
+        let published = super::write_bytes_atomically_checked(&path, b"edit", Some(expected)).unwrap();
+        let super::Published::Replaced(backup) = &published else { panic!("нужен резерв") };
+        assert_eq!(std::fs::read(&path).unwrap(), b"edit");
+        assert_eq!(std::fs::read(backup).unwrap(), b"original");
+        assert!(published.clone().warnings()[0].contains(&backup.display().to_string()));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn editor_race_before_reserving_keeps_changed_destination_in_named_backup() {
+        let path = temp_file("race-before-backup.txt", b"original");
+        let expected = file_content_hash(&path).unwrap();
+        let error = super::write_bytes_atomically_checked_hooks(&path, b"edit", Some(expected), |_| {},
+            |target, _| std::fs::write(target, b"foreign").unwrap(), |_, _| {}).unwrap_err();
+        assert_eq!(error.code(), "io", "не открываем обычный диалог перезаписи без сообщения о резерве");
+        let wire = error.wire();
+        let backup = path.parent().unwrap().read_dir().unwrap().map(|e| e.unwrap().path())
+            .find(|p| p.file_name().unwrap().to_string_lossy().starts_with(".tn-backup-")).unwrap();
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(&backup).unwrap(), b"foreign");
+        assert_eq!(std::fs::read(error.temporary_path().unwrap()).unwrap(), b"edit");
+        assert!(wire.contains(&backup.display().to_string()) && wire.contains(&path.display().to_string()));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn editor_race_after_reserving_never_replaces_a_new_destination() {
+        let path = temp_file("race-after-backup.txt", b"original");
+        let expected = file_content_hash(&path).unwrap();
+        let mut reserved = None;
+        let error = super::write_bytes_atomically_checked_hooks(&path, b"edit", Some(expected), |_| {}, |_, _| {},
+            |target, backup| { reserved = Some(backup.to_path_buf()); std::fs::write(target, b"foreign").unwrap(); }).unwrap_err();
+        let backup = reserved.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"foreign");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"original");
+        assert_eq!(std::fs::read(error.temporary_path().unwrap()).unwrap(), b"edit");
+        assert!(error.wire().contains(&backup.display().to_string()));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn editor_refuses_substituted_backup_without_automatic_restore() {
+        let path = temp_file("race-backup.txt", b"original");
+        let expected = file_content_hash(&path).unwrap();
+        let mut reserved = None;
+        let mut saved = None;
+        let error = super::write_bytes_atomically_checked_hooks(&path, b"edit", Some(expected), |_| {}, |_, _| {},
+            |_, backup| {
+                let old = backup.with_extension("saved");
+                std::fs::rename(backup, &old).unwrap();
+                std::fs::write(backup, b"foreign").unwrap();
+                reserved = Some(backup.to_path_buf()); saved = Some(old);
+            }).unwrap_err();
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(reserved.as_ref().unwrap()).unwrap(), b"foreign");
+        assert_eq!(std::fs::read(saved.unwrap()).unwrap(), b"original");
+        assert!(error.wire().contains(&reserved.unwrap().display().to_string()));
+        assert_eq!(std::fs::read(error.temporary_path().unwrap()).unwrap(), b"edit");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn unavailable_second_rename_leaves_backup_and_temporary_for_manual_recovery() {
+        let path = temp_file("second-rename-unavailable.txt", b"original");
+        let expected = file_content_hash(&path).unwrap();
+        let mut calls = 0;
+        let mut reserved = None;
+        let error = super::write_bytes_atomically_checked_using(&path, b"edit", Some(expected),
+            |_| {}, |_, _| {}, |_, backup| reserved = Some(backup.to_path_buf()),
+            |source, target| {
+                calls += 1;
+                if calls == 1 { crate::ops::atomic_rename_no_replace(source, target) } else { None }
+            }).unwrap_err();
+        let backup = reserved.unwrap();
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(&backup).unwrap(), b"original");
+        assert_eq!(std::fs::read(error.temporary_path().unwrap()).unwrap(), b"edit");
+        assert!(error.wire().contains(&path.display().to_string()));
+        assert!(error.wire().contains(&backup.display().to_string()));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn forced_editor_save_refuses_a_symlink_substituted_for_backup() {
+        use std::os::unix::fs::symlink;
+        let path = temp_file("forced-backup-link.txt", b"original");
+        let foreign = path.parent().unwrap().join("foreign");
+        let saved = path.parent().unwrap().join("saved");
+        std::fs::write(&foreign, b"foreign").unwrap();
+        let mut reserved = None;
+        let error = super::write_bytes_atomically_checked_hooks(&path, b"edit", None, |_| {}, |_, _| {},
+            |_, backup| { std::fs::rename(backup, &saved).unwrap(); symlink(&foreign, backup).unwrap(); reserved = Some(backup.to_path_buf()); }).unwrap_err();
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(&saved).unwrap(), b"original");
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign");
+        assert_eq!(std::fs::read_link(reserved.as_ref().unwrap()).unwrap(), foreign);
+        assert!(error.wire().contains(&reserved.unwrap().display().to_string()));
+        assert_eq!(std::fs::read(error.temporary_path().unwrap()).unwrap(), b"edit");
+    }
+
+    #[test]
+    fn unavailable_noreplace_refuses_editor_save_before_removing_destination() {
+        let path = temp_file("simulate-no-noreplace.txt", b"original");
+        let expected = file_content_hash(&path).unwrap();
+        let error = super::write_bytes_atomically_checked_using(&path, b"edit", Some(expected),
+            |_| {}, |_, _| {}, |_, _| panic!("цель не снималась"), |_, _| None).unwrap_err();
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        assert_eq!(std::fs::read(error.temporary_path().unwrap()).unwrap(), b"edit");
+        assert!(error.wire().contains("не снималось"));
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn ordinary_editor_replacement_refuses_without_atomic_noreplace() {
+        let path = temp_file("unsupported-save.txt", b"original");
+        let expected = file_content_hash(&path).unwrap();
+        let error = super::write_bytes_atomically_checked(&path, b"edit", Some(expected)).unwrap_err();
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        assert_eq!(std::fs::read(error.temporary_path().unwrap()).unwrap(), b"edit");
+        assert!(error.wire().contains("не снималось"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn changed_editor_destination_does_not_remove_a_replaced_temporary_name() {
@@ -1638,6 +1828,7 @@ mod tests {
     /// `FM-73` №3: файл с одиночным `CR`. Раньше чтение сводило его к `LF`, и сохранение без
     /// единой правки меняло байты. Теперь `CR` — такой же конец строки в модели, и круговой рейс
     /// «прочитать → записать без правок» побайтовый.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_cr_only_file_survives_a_round_trip_byte_for_byte() {
         let path = temp_file("cr.txt", b"one\rtwo\rthree\r");

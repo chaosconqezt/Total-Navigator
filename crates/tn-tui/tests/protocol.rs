@@ -415,6 +415,7 @@ fn the_viewer_menu_opens_walks_with_arrows_and_runs_from_the_protocol() {
     assert!(answers[12].contains("\"section\":2,\"shown\":false"), "{}", answers[12]);
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn f4_opens_the_editor_and_f2_writes_the_file_back() {
     // Приёмка `F4`: набрали, записали, закрыли. Кодировка и концы строк — из
@@ -430,6 +431,7 @@ fn f4_opens_the_editor_and_f2_writes_the_file_back() {
             "edit",
             "key x",
             "edit save",
+            "answer ok",
             "edit",
             "key escape",
             "state",
@@ -450,14 +452,15 @@ fn f4_opens_the_editor_and_f2_writes_the_file_back() {
         answers[3]
     );
     assert_eq!(answers[4], "ok", "буква ушла в буфер: {}", answers[4]);
-    assert_eq!(answers[5], "ok", "F2 записал файл: {}", answers[5]);
+    assert_eq!(answers[5], "question: Сохранено с предупреждением", "{}", answers[5]);
+    assert_eq!(answers[6], "ok");
     assert!(
-        !answers[6].contains("изменён"),
+        !answers[7].contains("изменён"),
         "после записи файл чист: {}",
-        answers[6]
+        answers[7]
     );
-    assert_eq!(answers[7], "ok", "Esc закрывает сохранённый редактор");
-    assert!(answers[8].contains("\"editor\":null"), "{}", answers[8]);
+    assert_eq!(answers[8], "ok", "Esc закрывает сохранённый редактор");
+    assert!(answers[9].contains("\"editor\":null"), "{}", answers[9]);
     assert_eq!(
         std::fs::read(&file).unwrap(),
         b"xone\r\ntwo\r\n",
@@ -2072,6 +2075,7 @@ fn the_editor_reports_its_automatic_check_in_the_state() {
     assert!(answers[1].contains("\"check\":null"), "{}", answers[1]);
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn the_editor_palette_is_listed_and_recolors_every_occurrence() {
     // HEX-палитра — данные: агент видит цвета файла и может заменить цвет целиком,
@@ -2095,7 +2099,7 @@ fn the_editor_palette_is_listed_and_recolors_every_occurrence() {
     assert_eq!(answers[1], "#FF0000 ×2", "палитра до замены");
     assert_eq!(answers[2], "ok", "замена принята");
     assert_eq!(answers[3], "#00FF00 ×2", "палитра после замены");
-    assert_eq!(answers[4], "ok", "запись прошла");
+    assert_eq!(answers[4], "question: Сохранено с предупреждением", "запись прошла");
     assert!(
         answers[5].contains("{\"hex\":\"#00FF00\",\"count\":2}"),
         "{}",
@@ -2280,6 +2284,7 @@ fn mixed_line_endings_are_asked_about_and_cancelled_by_the_protocol() {
 
 /// Ответы на вопрос о концах строк: «как было» сохраняет смесь, «к LF» приводит файл
 /// к одному стилю; «Сохранить как…» пишет новый файл и не затирает существующий.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn mixed_line_endings_are_saved_as_was_or_converted_and_save_as_works() {
     // «Оставить как было» — каждая строка с прежним концом: файл остался смешанным.
@@ -2301,7 +2306,7 @@ fn mixed_line_endings_are_saved_as_was_or_converted_and_save_as_works() {
     assert_eq!(answers[0], "ok", "{}", answers[0]);
     assert_eq!(answers[1], "ok", "{}", answers[1]);
     assert_eq!(answers[2], "question: Концы строк разные", "{}", answers[2]);
-    assert_eq!(answers[3], "ok", "{}", answers[3]);
+    assert_eq!(answers[3], "question: Сохранено с предупреждением", "{}", answers[3]);
     assert!(
         answers[4].contains("\"mixed\":true") && answers[4].contains("\"dirty\":false"),
         "{}",
@@ -2330,7 +2335,7 @@ fn mixed_line_endings_are_saved_as_was_or_converted_and_save_as_works() {
         &dir,
     );
     assert_eq!(answers[2], "question: Концы строк разные", "{}", answers[2]);
-    assert_eq!(answers[3], "ok", "{}", answers[3]);
+    assert_eq!(answers[3], "question: Сохранено с предупреждением", "{}", answers[3]);
     assert!(
         answers[4].contains("\"mixed\":false") && answers[4].contains("\"line_ending\":\"LF\""),
         "{}",

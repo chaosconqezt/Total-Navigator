@@ -363,8 +363,14 @@ macOS и отдельные файловые системы в этом сцен
   путь показан в тексте. Вопрос о замене внешней правки по умолчанию выбирает отмену;
   отказ также снимает отложенное закрытие или открытие другого файла. Запись могла быть подменена — это не доказательство принадлежности.
   Остаток может содержать несохранённый текст и иметь права исходного файла, поэтому требует
-  осторожного ручного обращения. Успешный `rename` и проверка файла перед ним по-прежнему не
-  атомарны с внешними изменениями; запись с несколькими жёсткими ссылками использует свой резерв.
+  осторожного ручного обращения. Обычное сохранение переносит назначение в резерв и публикует часть
+  атомарными операциями без замены. Резерв остаётся и назван в предупреждении после каждого
+  успешного сохранения. При отказе после переноса ошибка называет назначение, резерв и часть;
+  автоматического восстановления нет, назначение может отсутствовать. Сверка содержимого идёт до
+  и после резервирования, но она не атомарна: имена части, резерва и родителей могут быть подменены,
+  возможны изменения после проверки и ABA. На Windows (путь ещё не реализован) и на ФС без
+  атомарного no-replace обычная замена существующего файла отказывает, сохраняя часть.
+  Запись с несколькими жёсткими ссылками использует отдельный резерв и запись на месте.
 - **«Сохранить как…» не заменяет появившегося файла** (`FM-73`, №4, аудит 03.12). Проверка «имени нет»
   и запись — не одно и то же: между ними файл мог появиться. Запись идёт через
   `tn_fs::write_text_file_new` — временное имя плюс публикация **без замены**, поэтому решает
@@ -567,7 +573,7 @@ macOS и отдельные файловые системы в этом сцен
 | «Сохранить как…» не заменяет появившегося файла | `write_text_file_new` → `publish_without_overwrite` | `saving_a_new_file_never_replaces_one_that_appeared_meanwhile`, `save_as_never_replaces_a_file_that_appeared_while_the_dialog_was_open` | проверено | ограничения `hard_link` — как в §4 |
 | удаляется выбранный элемент, а не «то, что по пути» | `remove_exact` + `Confirmed` (запись + всё дерево) | `removal_refuses_a_different_element_under_the_same_path`, `a_mass_removal_stops_at_the_first_changed_element_and_names_what_went`, `a_file_inside_a_directory_that_appeared_after_the_question_saves_the_whole_directory`, `a_directory_that_did_not_change_is_still_deleted` | проверено | **нет**: сверка идёт по `FileId`, Windows-ветка (`path`) тестом не покрыта |
 | отчёт не теряет уже сделанного | `OpReport`, `name_once` | `a_remove_that_fails_on_a_later_path_names_what_was_already_deleted`, `a_replaced_file_inside_a_tree_is_named_before_the_next_file` | проверено | та же логика, платформа не влияет — но отдельного прогона нет |
-| сохранение текста | `.tn-part-*` → `rename`; при `nlink > 1` — резерв, затем запись на месте (§1, гарантия 4) | `writing_leaves_no_temporary_file_behind`, `a_hard_linked_file_is_written_in_place_so_every_name_sees_the_edit`, `a_failed_in_place_write_names_a_separate_backup_of_the_original` | новый резерв не проверен прогоном | на Windows `nlink` не читается |
+| сохранение текста | резерв и публикация без замены; при `nlink > 1` — резерв, затем запись на месте (§1, гарантия 4) | `writing_leaves_no_temporary_file_behind`, `a_hard_linked_file_is_written_in_place_so_every_name_sees_the_edit`, `a_failed_in_place_write_names_a_separate_backup_of_the_original` | проверен изолированный Linux-стенд; интеграция не проверена | на Windows обычная замена отказывает; `nlink` не читается |
 | чужой открытый файл не трогаем | `tn_fs::busy` | `busy::tests::*` | **нет**: понятия нет, тесты под `cfg(windows)` | **нет**: нужен CI под Windows (M6) |
 | ссылка копируется как ссылка | `symlink`-ветка `copy_tree` | `symlink_is_copied_as_a_link_not_as_content` | проверено | **нет**: на Windows ссылки требуют прав |
 | имена — по правилам места назначения | `NameRules` | `names_are_checked_by_destination_rules_before_creation` | проверено (правила Windows — как данные) | проверено той же таблицей правил |

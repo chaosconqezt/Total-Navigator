@@ -1352,7 +1352,7 @@ mod tests {
             "занятое имя — отказ: {result:?}"
         );
         assert_eq!(std::fs::read(&target).expect("байты"), b"someone else\n");
-        assert!(!part.exists(), "временное имя убрано");
+        assert_eq!(std::fs::read(&part).expect("часть сохранена"), b"our text");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

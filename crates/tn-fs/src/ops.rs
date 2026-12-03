@@ -1541,9 +1541,9 @@ fn copy_tree(
         match published {
             Ok(notes) => report.notes.extend(notes),
             Err(error) => {
-                if std::fs::remove_file(&part).is_err() && std::fs::symlink_metadata(&part).is_ok() {
-                    OpReport::name_once(&mut report.parts_left, &part);
-                }
+                // По пути временной ссылки уже может быть чужая запись: не удаляем её
+                // только потому, что когда-то создали имя. Проверить остаток должен человек.
+                OpReport::name_once(&mut report.parts_left, &part);
                 return Err(error);
             }
         }
@@ -1667,7 +1667,9 @@ fn copy_file(
         && seen.path == target
         && !seen.still_same()
     {
-        let _ = std::fs::remove_file(&part);
+        // Временное имя могло быть подменено. Не снимаем запись по одному имени;
+        // путь называем независимо от того, удаётся ли сейчас прочитать метаданные.
+        OpReport::name_once(&mut report.parts_left, &part);
         return Err(FsError::ElementChanged {
             path: target.to_path_buf(),
         });
@@ -1750,8 +1752,9 @@ where
 {
     match link(part, target) {
         Ok(()) => std::fs::remove_file(part).map_err(|e| FsError::from_io(&e, part)),
+        // Конфликт ничего не говорит о том, что теперь лежит по временному имени.
+        // Убирать его по пути нельзя: за время копирования запись могли подменить.
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            let _ = std::fs::remove_file(part);
             Err(FsError::from_io(&error, target))
         }
         Err(error) => Err(FsError::Io {
@@ -1822,6 +1825,13 @@ fn write_part(
         // Счётчик двигается после записи блока: прогресс не обгоняет диск.
         control.add_bytes(read as u64);
     }
+    // Права меняем на открытом дескрипторе созданного файла, а не на имени части:
+    // путь могли заменить ссылкой на чужой файл во время копирования.
+    if let Ok(metadata) = std::fs::metadata(source)
+        && let Err(error) = output.set_permissions(metadata.permissions())
+    {
+        leftover!(FsError::from_io(&error, &part));
+    }
     // 4. Сброс: без него публикация могла бы показать пустой файл после сбоя питания.
     if let Err(error) = output.sync_all() {
         leftover!(FsError::from_io(&error, &part));
@@ -1876,13 +1886,6 @@ fn write_part(
                 what,
             });
         }
-    }
-    // Права источника переносятся до публикации и не молча: копия с чужими
-    // правами — это не та копия, которую просили.
-    if let Ok(metadata) = std::fs::metadata(source)
-        && let Err(error) = std::fs::set_permissions(&part, metadata.permissions())
-    {
-        leftover!(FsError::from_io(&error, &part));
     }
     Ok((part, true))
 }
@@ -2757,6 +2760,89 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// После конфликта временное имя нельзя удалять: его успели заменить чужим файлом.
+    #[test]
+    fn hard_link_conflict_never_removes_a_replaced_part() {
+        let dir = temp_dir("link-conflict-replaced-part");
+        let part = dir.join(".tn-part");
+        let saved = dir.join("saved");
+        let target = dir.join("target");
+        std::fs::write(&part, b"ours").unwrap();
+        std::fs::write(&target, b"target").unwrap();
+        let result = publish_without_overwrite_with(&part, &target, |part, _| {
+            std::fs::rename(part, &saved).unwrap();
+            std::fs::write(part, b"foreign").unwrap();
+            Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
+        });
+        assert!(matches!(result, Err(FsError::AlreadyExists { .. })));
+        assert_eq!(std::fs::read(&part).unwrap(), b"foreign");
+        assert_eq!(std::fs::read(&saved).unwrap(), b"ours");
+        assert_eq!(std::fs::read(&target).unwrap(), b"target");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replaced_part_link_is_not_unlinked_or_chmodded_when_destination_changes() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        struct ReplacePart { right: PathBuf, foreign: PathBuf, target: PathBuf, done: AtomicBool }
+        impl Control for ReplacePart {
+            fn is_cancelled(&self) -> bool { false }
+            fn add_bytes(&self, _: u64) {
+                if !self.done.swap(true, Ordering::SeqCst) {
+                    let part = std::fs::read_dir(&self.right).unwrap().flatten().map(|entry| entry.path())
+                        .find(|path| path.file_name().unwrap().to_string_lossy().starts_with(".tn-part-"))
+                        .expect("созданная часть");
+                    std::fs::rename(&part, self.right.join("saved-copy")).unwrap();
+                    symlink(&self.foreign, &part).unwrap();
+                    std::fs::write(&self.target, b"destination has changed").unwrap();
+                }
+            }
+        }
+        let dir = temp_dir("part-replacement");
+        let left = dir.join("left");
+        let right = dir.join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        let source = left.join("file");
+        let target = right.join("file");
+        let foreign = dir.join("foreign");
+        std::fs::write(&source, b"payload").unwrap();
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::write(&foreign, b"private").unwrap();
+        std::fs::set_permissions(&foreign, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&target, b"old").unwrap();
+        let seen = snapshot(&target).unwrap();
+        let control = ReplacePart { right: right.clone(), foreign: foreign.clone(), target: target.clone(), done: AtomicBool::new(false) };
+        let result = copy_seen(&[source.clone()], &right, ConflictPolicy::Overwrite, &control, Some(&seen)).unwrap();
+        assert!(matches!(result.error, Some(FsError::ElementChanged { .. })), "{result:?}");
+        assert_eq!(result.parts_left.len(), 1);
+        assert_eq!(std::fs::read_link(&result.parts_left[0]).unwrap(), foreign);
+        assert_eq!(std::fs::metadata(&foreign).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"private");
+        assert_eq!(std::fs::read(right.join("saved-copy")).unwrap(), b"payload");
+        assert_eq!(std::fs::read(target).unwrap(), b"destination has changed");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_symlink_publication_preserves_and_reports_the_part() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_dir("symlink-publication-conflict");
+        let source = dir.join("source");
+        let target = dir.join("target");
+        symlink("link-content", &source).unwrap();
+        std::fs::write(&target, b"foreign").unwrap();
+        let mut report = OpReport::default();
+        let result = copy_tree(&source, &target, &CancelToken::new(), &mut report, false, None, VerifyMode::Off);
+        assert!(matches!(result, Err(FsError::AlreadyExists { .. })), "{result:?}");
+        assert_eq!(report.parts_left.len(), 1);
+        assert_eq!(std::fs::read_link(&report.parts_left[0]).unwrap(), PathBuf::from("link-content"));
+        assert_eq!(std::fs::read(&target).unwrap(), b"foreign");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// `hard_link` публикует файл без замены уже занятого имени.
     #[test]
     fn hard_link_publish_stays_the_default_where_links_exist() {
@@ -3363,7 +3449,10 @@ mod tests {
         let seen = snapshot(&target).unwrap();
         let control = RemoveDuringCopy { path: target.clone(), done: AtomicBool::new(false) };
         let outcome = copy_seen(&[source.clone()], &right, ConflictPolicy::Overwrite, &control, Some(&seen));
-        assert!(matches!(outcome, Err(FsError::ElementChanged { .. })), "{outcome:?}");
+        let report = outcome.expect("готовая часть остаётся и называется");
+        assert!(matches!(report.error, Some(FsError::ElementChanged { .. })), "{report:?}");
+        assert_eq!(report.parts_left.len(), 1);
+        assert_eq!(std::fs::read(&report.parts_left[0]).unwrap(), b"source");
         assert_eq!(std::fs::read(&source).unwrap(), b"source");
         assert!(!target.exists());
         let _ = std::fs::remove_dir_all(dir);

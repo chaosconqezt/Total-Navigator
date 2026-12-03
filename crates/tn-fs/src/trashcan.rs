@@ -3,7 +3,8 @@
 //! Отправка в корзину была (`DeleteMode::Trash`), возврата не было вовсе: пока файловую отмену
 //! выпиливали (`FM-76`), корзина осталась дверью в одну сторону. Здесь — вторая половина, и только
 //! она: **список** и **возврат**. Ни истории операций, ни «вернуть всё», ни выбора «заменить»:
-//! чужие данные не перезаписываются никогда (`FS-SAFETY.md` §3, §7).
+//! занятый путь — отказ; защита от гонки при восстановлении зависит от платформенной корзины
+//! (`FS-SAFETY.md` §3, §7).
 //!
 //! Порядок один и тот же на все случаи: сначала читаем корзину (недоступна — отказ с причиной, а не
 //! пустой список), потом сверяем каждый путь, и только потом отдаём команду системе. Отмена на любом
@@ -162,19 +163,22 @@ pub fn restore(targets: &[PathBuf], control: &dyn Control) -> Result<RestoreRepo
         let failure = match matches.len() {
             0 => Some(RestoreProblem::Missing),
             _ if matches.len() > 1 => Some(RestoreProblem::Twice),
-            // Сверка до вызова корзины: там та же проверка есть, но её отказ пришёл бы текстом
-            // системы, а человеку нужно слово «занято».
-            _ if target.exists() => Some(RestoreProblem::Occupied),
-            _ => {
-                // Самая свежая запись с этим путём: остальных быть не может (проверено выше).
-                match trash::os_limited::restore_all([matches[0].clone()]) {
-                    Ok(()) => {
-                        report.restored.push(target.clone());
-                        None
+            // exists() следует по ссылке и считает висящую ссылку свободным именем.
+            _ => match occupied(target) {
+                Ok(true) => Some(RestoreProblem::Occupied),
+                Err(error) => Some(RestoreProblem::Refused(format!("не удалось проверить назначение: {error}"))),
+                Ok(false) => {
+                    // Библиотека отвечает за свою проверку коллизии; отдельной атомарной защиты
+                    // между этой сверкой и системным восстановлением здесь нет.
+                    match trash::os_limited::restore_all([matches[0].clone()]) {
+                        Ok(()) => {
+                            report.restored.push(target.clone());
+                            None
+                        }
+                        Err(trash::Error::RestoreCollision { .. }) => Some(RestoreProblem::Occupied),
+                        Err(trash::Error::RestoreTwins { .. }) => Some(RestoreProblem::Twice),
+                        Err(error) => Some(RestoreProblem::Refused(error.to_string())),
                     }
-                    Err(trash::Error::RestoreCollision { .. }) => Some(RestoreProblem::Occupied),
-                    Err(trash::Error::RestoreTwins { .. }) => Some(RestoreProblem::Twice),
-                    Err(error) => Some(RestoreProblem::Refused(error.to_string())),
                 }
             }
         };
@@ -188,6 +192,14 @@ pub fn restore(targets: &[PathBuf], control: &dyn Control) -> Result<RestoreRepo
     Ok(report)
 }
 
+fn occupied(path: &std::path::Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// Сырые записи системы: одно место, где `trash` знает про платформу, и один перевод отказа.
 fn raw_list() -> Result<Vec<trash::TrashItem>, FsError> {
     trash::os_limited::list().map_err(|error| FsError::TrashUnavailable {
@@ -198,6 +210,20 @@ fn raw_list() -> Result<Vec<trash::TrashItem>, FsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_occupies_a_restore_destination() {
+        let dir = std::env::temp_dir().join(format!("tn-trash-dangling-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("каталог");
+        let target = dir.join("target");
+        std::os::unix::fs::symlink(dir.join("missing"), &target).expect("висящая ссылка");
+        assert!(!target.exists(), "обычная exists не видит ссылку");
+        assert!(occupied(&target).expect("проверка"), "имя занято самой ссылкой");
+        assert!(std::fs::symlink_metadata(&target).expect("ссылка на месте").file_type().is_symlink());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Занятое место, две записи и отсутствие — три разных слова, а не одно «ошибка».
     #[test]

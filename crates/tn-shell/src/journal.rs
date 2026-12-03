@@ -109,14 +109,14 @@ impl HistoryEntry {
             Some("cleaned") => "остатки убраны",
             Some("canceled") => "отменено",
             Some("partial") => "частично",
-            Some("pending") => "ждёт решения",
+            Some("pending") => "ожидало решения; продолжение неизвестно",
             Some(_) => "итог записан",
         }
     }
 
-    /// Прервана ли операция: намерение есть, итога нет.
+    /// Без окончательного итога: ожидание решения тоже может прерваться при закрытии процесса.
     pub(crate) fn interrupted(&self) -> bool {
-        self.state.is_none()
+        self.state.is_none() || self.state.as_deref() == Some("pending")
     }
 }
 
@@ -161,6 +161,19 @@ impl Journal {
         &self.path
     }
 
+    pub(crate) fn enabled(&self) -> bool {
+        self.writable
+    }
+
+    /// Отсутствующий файл ещё не означает ошибку; остальные ошибки нельзя выдавать за пустоту.
+    fn read(&self) -> std::io::Result<String> {
+        match std::fs::read_to_string(&self.path) {
+            Ok(text) => Ok(text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Записать намерение. `false` — записать не удалось; операция из-за этого не отменяется:
     /// отсутствие журнала не должно мешать человеку работать.
     pub(crate) fn intent(&self, intent: &Intent) -> bool {
@@ -182,10 +195,8 @@ impl Journal {
     }
 
     /// Записи «начал и не закончил» — то, что разбирается при старте.
-    pub(crate) fn interrupted(&self) -> Vec<Interrupted> {
-        let Ok(text) = std::fs::read_to_string(&self.path) else {
-            return Vec::new();
-        };
+    pub(crate) fn interrupted(&self) -> std::io::Result<Vec<Interrupted>> {
+        let text = self.read()?;
         let mut open: Vec<Intent> = Vec::new();
         for line in text.lines() {
             let Ok(value) = serde_json::from_str::<Value>(line) else {
@@ -224,6 +235,11 @@ impl Journal {
                     });
                 }
                 Some("result") => {
+                    // Ожидание ответа не завершает исходную операцию: после падения исходы
+                    // оставшихся действий неизвестны, даже если часть уже успела выполниться.
+                    if value["state"].as_str() == Some("pending") {
+                        continue;
+                    }
                     if let Some(id) = value["id"].as_u64() {
                         // ID повторяются после перезапуска. Итог закрывает только ранее открытое
                         // намерение; если одновременно открыто несколько с тем же ID, нельзя
@@ -239,15 +255,13 @@ impl Journal {
                 _ => {}
             }
         }
-        open.into_iter().map(|intent| Interrupted { intent }).collect()
+        Ok(open.into_iter().map(|intent| Interrupted { intent }).collect())
     }
 
     /// История операций — **только чтение** (`FM-82`): ни одной записи, ни одного изменения на диске.
     /// Свежее сверху; старые записи и битые строки отбрасываются так же, как при разборе аварии.
-    pub(crate) fn history(&self) -> Vec<HistoryEntry> {
-        let Ok(text) = std::fs::read_to_string(&self.path) else {
-            return Vec::new();
-        };
+    pub(crate) fn history(&self) -> std::io::Result<Vec<HistoryEntry>> {
+        let text = self.read()?;
         let mut entries: Vec<HistoryEntry> = Vec::new();
         for line in text.lines() {
             let Ok(value) = serde_json::from_str::<Value>(line) else {
@@ -284,7 +298,7 @@ impl Journal {
                 Some("result") => {
                     let candidates: Vec<usize> = entries.iter().enumerate()
                         .filter_map(|(index, entry)| {
-                            (entry.id == id && entry.state.is_none()).then_some(index)
+                            (entry.id == id && entry.interrupted()).then_some(index)
                         })
                         .collect();
                     if candidates.len() == 1 {
@@ -297,11 +311,25 @@ impl Journal {
         }
         entries.reverse();
         entries.truncate(HISTORY_SHOWN);
-        entries
+        Ok(entries)
+    }
+
+    /// Неблокирующая межпроцессная блокировка для записи и подрезки. Файл блокировки не
+    /// переименовываем и не удаляем: иначе два процесса могли бы запереть разные inode.
+    fn try_write_lock(&self) -> Option<std::fs::File> {
+        let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false)
+            .open(self.path.with_extension("jsonl.lock")).ok()?;
+        file.try_lock().ok()?;
+        Some(file)
     }
 
     /// Подрезать журнал: по размеру (с начала) и по возрасту. Зовётся при старте.
     pub(crate) fn trim(&self) {
+        // Отсутствующий журнал не создаёт файл блокировки при запуске.
+        if std::fs::metadata(&self.path).is_err() {
+            return;
+        }
+        let Some(_guard) = self.try_write_lock() else { return; };
         let Ok(metadata) = std::fs::metadata(&self.path) else {
             return;
         };
@@ -339,13 +367,24 @@ impl Journal {
 
     /// Дописать строку и сбросить её на диск.
     fn append(&self, value: Value) -> bool {
+        self.append_with_sync(value, |file| file.sync_data())
+    }
+
+    fn append_with_sync<F>(&self, value: Value, sync: F) -> bool
+    where
+        F: FnOnce(&std::fs::File) -> std::io::Result<()>,
+    {
         if !self.writable {
             return false;
         }
         // Каталог журнала создаётся при первой записи: `open` не должен ничего менять на диске.
         if let Some(dir) = self.path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+            if std::fs::create_dir_all(dir).is_err() {
+                return false;
+            }
         }
+        // Не ждём занятый замок в потоке оболочки: запись не подтверждена и будет предупреждение.
+        let Some(_guard) = self.try_write_lock() else { return false; };
         let Ok(mut file) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -358,16 +397,31 @@ impl Journal {
         if file.write_all(line.as_bytes()).is_err() {
             return false;
         }
-        // `sync_data`, а не `sync_all`: содержимое важнее метаданных, а платить дважды незачем.
-        let _ = file.sync_data();
-        true
+        // Сбой сброса не является подтверждённой записью, даже если write_all завершился.
+        sync(&file).is_ok()
     }
 
     /// Переписать журнал целиком (подрезка). Через временное имя: половину файла не оставляем.
     fn replace(&self, body: &str) -> std::io::Result<()> {
-        let spare = self.path.with_extension("jsonl.tmp");
-        std::fs::write(&spare, body)?;
-        std::fs::rename(&spare, &self.path)
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        for _ in 0..64 {
+            let suffix = NEXT.fetch_add(1, Ordering::Relaxed);
+            let spare = self.path.with_extension(format!("jsonl.tmp-{}-{suffix}", std::process::id()));
+            let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(&spare) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            };
+            let result = file.write_all(body.as_bytes()).and_then(|()| file.sync_data());
+            drop(file);
+            let result = result.and_then(|()| std::fs::rename(&spare, &self.path));
+            if result.is_err() {
+                let _ = std::fs::remove_file(&spare);
+            }
+            return result;
+        }
+        Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "не удалось занять временное имя журнала"))
     }
 }
 
@@ -402,6 +456,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_failed_sync_is_not_reported_as_a_durable_write() {
+        let dir = dir("sync-error");
+        let journal = Journal::at(dir.join(JOURNAL_NAME));
+        let written = journal.append_with_sync(json!({"kind": "intent", "id": 1}), |_| {
+            Err(std::io::Error::other("сбой сброса"))
+        });
+        assert!(!written, "записанные, но не сброшенные байты не подтверждены");
+        assert!(std::fs::read_to_string(journal.path()).expect("строка записана").contains("intent"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Намерение без итога — это и есть «прервано»; итог закрывает намерение.
     #[test]
     fn an_intent_without_a_result_is_what_gets_sorted_out() {
@@ -410,7 +476,7 @@ mod tests {
         assert!(journal.intent(&intent(1, vec![dir.join("a")])));
         assert!(journal.intent(&intent(2, vec![dir.join("b")])));
         assert!(journal.result(1, "done"));
-        let open = journal.interrupted();
+        let open = journal.interrupted().expect("чтение журнала");
         assert_eq!(open.len(), 1, "закрытая операция не разбирается: {open:?}");
         assert_eq!(open[0].intent.id, 2);
         assert_eq!(open[0].intent.op, "copy");
@@ -425,12 +491,31 @@ mod tests {
         assert!(journal.intent(&intent(1, vec![dir.join("old")])));
         assert!(journal.result(1, "done"));
         assert!(journal.intent(&intent(1, vec![dir.join("new")])));
-        let open = journal.interrupted();
+        let open = journal.interrupted().expect("чтение журнала");
         assert_eq!(open.len(), 1, "новое намерение осталось без итога: {open:?}");
         assert_eq!(open[0].intent.sources, vec![dir.join("new")]);
-        let history = journal.history();
+        let history = journal.history().expect("чтение журнала");
         assert!(history.iter().any(|entry| entry.sources == vec![dir.join("new")] && entry.state.is_none()));
         assert!(history.iter().any(|entry| entry.sources == vec![dir.join("old")] && entry.state.as_deref() == Some("done")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn waiting_for_a_decision_is_not_a_completed_operation_after_restart() {
+        let dir = dir("pending-result");
+        let journal = Journal::at(dir.join(JOURNAL_NAME));
+        assert!(journal.intent(&intent(1, vec![dir.join("source")])));
+        assert!(journal.result(1, "pending"));
+        assert_eq!(journal.interrupted().expect("чтение журнала").len(), 1, "ожидание не закрывает операцию");
+        let history = journal.history().expect("чтение журнала");
+        assert_eq!(history.len(), 1);
+        assert!(history[0].interrupted());
+        assert_eq!(history[0].state.as_deref(), Some("pending"));
+        assert!(journal.result(1, "done"));
+        assert!(journal.interrupted().expect("чтение журнала").is_empty(), "окончательный итог закрывает намерение");
+        let history = journal.history().expect("чтение журнала");
+        assert_eq!(history[0].state.as_deref(), Some("done"));
+        assert!(!history[0].interrupted());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -441,8 +526,8 @@ mod tests {
         assert!(journal.intent(&intent(1, vec![dir.join("first")])));
         assert!(journal.intent(&intent(1, vec![dir.join("second")])));
         assert!(journal.result(1, "done"));
-        assert_eq!(journal.interrupted().len(), 2, "неизвестно, к какому намерению относится итог");
-        assert!(journal.history().iter().all(|entry| entry.state.is_none()));
+        assert_eq!(journal.interrupted().expect("чтение журнала").len(), 2, "неизвестно, к какому намерению относится итог");
+        assert!(journal.history().expect("чтение журнала").iter().all(|entry| entry.state.is_none()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -460,7 +545,7 @@ mod tests {
         file.write_all(b"{\"kind\":\"result\",\"id\":7,\"sta")
             .expect("обрывок");
         // Обрывок не закрывает намерение: значит, падение случилось до записи итога.
-        let open = journal.interrupted();
+        let open = journal.interrupted().expect("чтение журнала");
         assert_eq!(open.len(), 1, "{open:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -473,7 +558,40 @@ mod tests {
         let mut old = intent(3, vec![dir.join("a")]);
         old.at = now().saturating_sub(JOURNAL_AGE + 60);
         assert!(journal.intent(&old));
-        assert!(journal.interrupted().is_empty(), "старое не разбираем");
+        assert!(journal.interrupted().expect("чтение журнала").is_empty(), "старое не разбираем");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_active_writer_prevents_another_writer_and_trimming_from_replacing_its_journal() {
+        let dir = dir("write-lock");
+        let path = dir.join(JOURNAL_NAME);
+        let first = Journal::at(path.clone());
+        let second = Journal::at(path.clone());
+        let body = format!("{{\"kind\":\"intent\",\"id\":1,\"op\":\"copy\",\"at\":{}}}\n", now());
+        std::fs::write(&path, &body).expect("журнал");
+        let guard = first.try_write_lock().expect("замок");
+        assert!(!second.intent(&intent(2, vec![dir.join("source")])), "занятый замок — отказ записи");
+        second.trim();
+        assert_eq!(std::fs::read_to_string(&path).expect("журнал"), body);
+        drop(guard);
+        assert!(second.intent(&intent(2, vec![dir.join("source")])), "после освобождения запись возможна");
+        assert_eq!(first.interrupted().expect("журнал").len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trimming_does_not_follow_the_old_fixed_temporary_symlink() {
+        let dir = dir("trim-spare-symlink");
+        let path = dir.join(JOURNAL_NAME);
+        let victim = dir.join("victim");
+        std::fs::write(&victim, b"untouched").expect("чужой файл");
+        std::os::unix::fs::symlink(&victim, path.with_extension("jsonl.tmp")).expect("чужая ссылка");
+        let journal = Journal::at(path);
+        assert!(journal.intent(&intent(1, vec![dir.join("source")])));
+        journal.replace("{}").expect("новый временный файл");
+        assert_eq!(std::fs::read(&victim).expect("чужой файл цел"), b"untouched");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -496,7 +614,7 @@ mod tests {
             std::fs::metadata(&path).expect("файл").len() <= JOURNAL_LIMIT,
             "журнал подрезан"
         );
-        let open = journal.interrupted();
+        let open = journal.interrupted().expect("чтение журнала");
         assert_eq!(open.len(), 1, "свежее намерение уцелело: {open:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -10,6 +10,7 @@
 use std::time::Instant;
 
 use gpui_kit::component::button::ButtonVariants as _;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Disableable as _, Icon, IconName, Selectable as _};
 use gpui_kit::prelude::*;
 use gpui_kit::{Hsla, IntoElement, Keystroke, ObjectFit, SharedString, Window, div, img, px};
@@ -414,6 +415,7 @@ fn menu_panel(
     &self,
     palette: Palette,
     viewport_width: f32,
+    viewport_height: f32,
     cx: &mut Context<Self>,
 ) -> Option<gpui_kit::Div> {
     self.shell.menu()?;
@@ -450,7 +452,10 @@ fn menu_panel(
             this.status = status_text(&outcome);
             cx.notify();
         },
-    ))
+    )
+    // Раздел «Файлы» длинный: без прокрутки «Выход» может оказаться за краем окна.
+    .max_h(px((viewport_height - MENU_BAR_HEIGHT).max(0.0)))
+    .overflow_y_scrollbar())
 }
     pub fn new(shell: Shell, cx: &mut Context<Self>) -> Self {
         // `Tab` перехватывается **до привязок**, а не в `on_key_down`.
@@ -1155,7 +1160,13 @@ fn menu_panel(
             modifiers.shift,
         ))
         .or_else(|| {
-            if self.shell.dialog().is_some() && !modifiers.control && !modifiers.alt {
+            if (self.shell.dialog().is_some()
+                || self.shell.palette().is_some()
+                || self.shell.keys_screen().is_some())
+                && !modifiers.control
+                && !modifiers.alt
+                && !modifiers.platform
+            {
                 crate::input::typed_char(&keystroke.key, modifiers.shift)
                     .map(|ch| ch.to_string())
             } else {
@@ -1243,6 +1254,33 @@ fn apply_windows(
 
 impl Render for NavigatorRoot {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.shell.has_quit() {
+            // Команда меню и клавиатуры оставляет запрос в модели. Выполняем его вне render и
+            // вне обновления корня: закрытие приложения может закрыть и дочерние окна.
+            let root = cx.entity();
+            cx.defer(move |cx| {
+                let quit = root.update(cx, |this, cx| {
+                    if !this.shell.take_quit() {
+                        return false;
+                    }
+                    let reason = crate::input::quit_block_reason(
+                        this.shell.dialog().is_some(),
+                        this.shell.editor().is_some_and(|editor| editor.is_dirty()),
+                        this.shell.open_jobs(),
+                    );
+                    if let Some(reason) = reason {
+                        this.status = format!("выход: {reason}");
+                        cx.notify();
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if quit {
+                    cx.quit();
+                }
+            });
+        }
 
         // Фокус просим не «один раз при первом кадре», а всякий раз, когда его
         // нет: окно могло открыться ещё не активным, и тогда первый запрос
@@ -1369,7 +1407,7 @@ impl Render for NavigatorRoot {
                     .whitespace_nowrap()
                     .child(summary_text(&self.shell, Side::Right)),
             );
-        let menu_open = self.menu_panel(palette, viewport, cx);
+        let menu_open = self.menu_panel(palette, viewport, f32::from(window.viewport_size().height), cx);
         let palette_open = palette_layer(&self.shell, palette, cx);
         let keys_open = keys_layer(&self.shell, palette, cx);
         let dialog_open = self.dialog_panel(palette, cx);

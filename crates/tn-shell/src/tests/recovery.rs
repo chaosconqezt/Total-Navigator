@@ -22,6 +22,75 @@ fn lines(path: &Path) -> Vec<serde_json::Value> {
 }
 
 #[test]
+fn an_unreadable_journal_is_not_reported_as_empty() {
+    let dir = work_dir("recovery-unreadable");
+    let path = dir.join("operations.jsonl");
+    // Чтение каталога как файла отказывает и при запуске теста от root.
+    std::fs::create_dir(&path).expect("каталог вместо журнала");
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    shell.journal = journal::Journal::at(path.clone());
+    let text = shell.recovery_text();
+    assert!(text.contains("не удалось прочитать журнал"), "{text}");
+    assert!(!text.contains("незавершённых операций нет"), "{text}");
+    let state = shell.recovery_json();
+    assert!(state["error"].as_str().is_some(), "{state}");
+    assert!(state["count"].is_null(), "{state}");
+    assert!(shell.history_text().contains("не удалось прочитать журнал"));
+    assert!(matches!(shell.recovery_clean(), Outcome::Error(message) if message.contains("не удалось прочитать")));
+    assert!(matches!(shell.recovery_restore(), Outcome::Error(message) if message.contains("не удалось прочитать")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_failed_intent_does_not_close_an_older_operation_with_the_same_id() {
+    let dir = work_dir("recovery-failed-intent");
+    let path = dir.join("operations.jsonl");
+    std::fs::create_dir(&path).expect("непишущийся журнал");
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    shell.journal = journal::Journal::at(path.clone());
+    let id = shell.journal_intent("copy", &[dir.join("new")], None, false);
+    assert!(id.is_none(), "отказ записи не создаёт связь с итогом");
+    assert!(shell.recovery_text().contains("не удалось прочитать журнал"));
+    std::fs::remove_dir(&path).expect("восстановить доступ");
+    let journal = journal::Journal::at(path);
+    assert!(journal.intent(&journal::Intent {
+        id: 1, op: "move".to_string(), sources: vec![dir.join("old")],
+        destination: None, trash: false, at: journal::now(), pid: 123,
+    }));
+    shell.journal_result(id, "done");
+    shell.link_journal(42, id);
+    shell.close_journal_of_job(42, "done");
+    let open = journal.interrupted().expect("журнал читается");
+    assert_eq!(open.len(), 1, "старое намерение не закрыто чужим итогом");
+    assert_eq!(open[0].intent.sources, vec![dir.join("old")]);
+    assert!(shell.recovery_text().contains("сведения об операциях могут быть неполными"));
+    assert!(shell.recovery_json()["warning"].as_str().is_some());
+    assert!(shell.history_text().contains("сведения об операциях могут быть неполными"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_failed_result_write_leaves_a_warning_after_the_journal_becomes_readable_again() {
+    let dir = work_dir("recovery-failed-result");
+    let path = dir.join("operations.jsonl");
+    let saved = dir.join("saved-journal");
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    shell.journal = journal::Journal::at(path.clone());
+    let id = shell.journal_intent("move", &[dir.join("source")], None, false);
+    assert!(id.is_some());
+    std::fs::rename(&path, &saved).expect("временно убрать журнал");
+    std::fs::create_dir(&path).expect("сбой записи");
+    shell.journal_result(id, "done");
+    std::fs::remove_dir(&path).expect("убрать причину сбоя");
+    std::fs::rename(&saved, &path).expect("вернуть журнал");
+    let items = shell.recovery_items().expect("журнал читается");
+    assert_eq!(items.len(), 1, "намерение осталось без подтверждённого итога");
+    assert!(shell.recovery_text().contains("сведения об операциях могут быть неполными"));
+    assert!(shell.recovery_json()["warning"].as_str().is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_delete_writes_its_intent_and_its_result() {
     let dir = work_dir("recovery-delete");
     std::fs::write(dir.join("gone.txt"), b"x").expect("файл");
@@ -52,7 +121,7 @@ fn a_delete_writes_its_intent_and_its_result() {
     assert_eq!(entries[1]["id"], entries[0]["id"]);
     assert_eq!(entries[1]["state"], "done");
     assert!(
-        shell.recovery_items().is_empty(),
+        shell.recovery_items().expect("чтение журнала").is_empty(),
         "закрытая операция после перезапуска не всплывает"
     );
 }
@@ -78,7 +147,7 @@ fn an_interrupted_operation_is_reported_with_paths_and_time() {
 
     let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
     shell.journal = journal::Journal::at(path.clone());
-    let items = shell.recovery_items();
+    let items = shell.recovery_items().expect("чтение журнала");
     assert_eq!(items.len(), 1, "одно незавершённое намерение");
     assert_eq!(items[0].0.intent.op, "copy");
     // Источник на месте — это видно в отчёте числом, а не догадкой.
@@ -145,7 +214,7 @@ fn restore_refuses_instead_of_pretending() {
         other => panic!("восстановление обязано отказать, а не обещать: {other:?}"),
     }
     // Отказ ничего не закрыл: намерение по-прежнему в отчёте.
-    assert_eq!(shell.recovery_items().len(), 1);
+    assert_eq!(shell.recovery_items().expect("чтение журнала").len(), 1);
 }
 
 #[test]
@@ -176,7 +245,7 @@ fn cleaning_parts_asks_first_and_removes_only_after_yes() {
     assert_eq!(done, Outcome::Done, "{done:?}");
     assert!(!part.exists(), "временный файл убран по «да»");
     // Уборка остатка не доказывает, что исходная операция завершилась.
-    assert_eq!(shell.recovery_items().len(), 1);
+    assert_eq!(shell.recovery_items().expect("чтение журнала").len(), 1);
     let entries = lines(&path);
     assert_eq!(entries.len(), 1, "не выдумываем итог прерванной операции");
 }
@@ -205,7 +274,7 @@ fn recovery_cleanup_refuses_a_part_replaced_after_the_question() {
     let answer = shell.dialog_choose(Choice::Yes);
     assert!(matches!(answer, Outcome::Error(ref message) if message.contains("element-changed")), "{answer:?}");
     assert_eq!(std::fs::read(&part).expect("новый файл"), b"new");
-    assert_eq!(shell.recovery_items().len(), 1);
+    assert_eq!(shell.recovery_items().expect("чтение журнала").len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -233,5 +302,5 @@ fn a_queued_copy_is_closed_when_its_job_finishes() {
         Some(serde_json::json!("result")),
         "итог задачи закрыл намерение: {entries:?}"
     );
-    assert!(shell.recovery_items().is_empty());
+    assert!(shell.recovery_items().expect("чтение журнала").is_empty());
 }

@@ -116,6 +116,20 @@ pub fn typed_char(key: &str, shift: bool) -> Option<char> {
     }
 }
 
+/// Почему окно пока не должно завершать приложение по запросу модели.
+/// Выход не отменяет незавершённую работу и не выбрасывает текст без решения человека.
+pub fn quit_block_reason(dialog_open: bool, editor_dirty: bool, open_jobs: usize) -> Option<&'static str> {
+    if dialog_open {
+        Some("сначала ответьте на открытый вопрос")
+    } else if editor_dirty {
+        Some("сначала сохраните или закройте изменённый файл")
+    } else if open_jobs > 0 {
+        Some("сначала дождитесь завершения или отмените задачи")
+    } else {
+        None
+    }
+}
+
 /// Сколько миллисекунд второй клик ещё считается «двойным».
 /// Число — привычка платформ (Windows по умолчанию 500 мс, GTK 400); берём меньшее: случайный двойной
 /// клик по чужой строке заметнее, чем медленное открытие каталога.
@@ -186,10 +200,21 @@ mod tests {
         assert_eq!(typed_char(" ", false), Some(' '));
         assert_eq!(typed_char("space", false), Some(' '));
         assert_eq!(typed_char("-", false), Some('-'));
+        for ch in ['.', ',', ':', ';', '_', '=', '(', ')', '[', ']', '"', '\''] {
+            assert_eq!(typed_char(&ch.to_string(), false), Some(ch));
+        }
         assert_eq!(typed_char("left", false), None, "стрелка не печатается");
         assert_eq!(typed_char("f3", false), None);
         assert_eq!(typed_char("escape", false), None);
         assert_eq!(typed_char("", false), None);
+    }
+
+    #[test]
+    fn exit_waits_for_questions_unsaved_text_and_jobs() {
+        assert!(quit_block_reason(true, false, 0).is_some());
+        assert!(quit_block_reason(false, true, 0).is_some());
+        assert!(quit_block_reason(false, false, 1).is_some());
+        assert_eq!(quit_block_reason(false, false, 0), None);
     }
 
     #[test]

@@ -708,19 +708,18 @@ impl ViewerWindow {
         // Всё — модели, включая кегль и перенос: там же, где протокол, живут
         // стрелки, страницы, поиск, `F8` по ошибкам, `Ctrl+=` и `Alt+Z`. Окно
         // ничего не решает само — иначе клавиша и протокол расходились бы.
-        let Some(text) = text else { return };
-        // Открытая строка поиска забирает клавиши себе: буква печатается, а не
-        // превращается в привязку. `Esc` закрывает полосу, а не просмотр.
+        // Открытая строка поиска забирает клавиши себе. Пунктуация может не иметь имени
+        // привязки, но всё равно является вводом: не отбрасываем её до этой ветки.
         if self.search.is_some() {
-            match text.as_str() {
-                "escape" | "ctrl-f" => {
+            match text.as_deref() {
+                Some("escape" | "ctrl-f") => {
                     self.search = None;
                     cx.notify();
                 }
-                "enter" => self.search_now(cx),
-                "f3" => self.search_step(1, cx),
-                "shift-f3" => self.search_step(-1, cx),
-                "backspace" => {
+                Some("enter") => self.search_now(cx),
+                Some("f3") => self.search_step(1, cx),
+                Some("shift-f3") => self.search_step(-1, cx),
+                Some("backspace") => {
                     if let Some(query) = self.search.as_mut() {
                         query.pop();
                     }
@@ -729,7 +728,7 @@ impl ViewerWindow {
                 _ => {
                     // `Ctrl`/`Alt` — не буква: сочетание уходит дальше по слоям,
                     // а в поле попадает только чистый набор.
-                    if modifiers.control || modifiers.alt {
+                    if modifiers.control || modifiers.alt || modifiers.platform {
                         return;
                     }
                     if let Some(ch) = typed_char(&event.keystroke.key, modifiers.shift) {
@@ -742,6 +741,7 @@ impl ViewerWindow {
             }
             return;
         }
+        let Some(text) = text else { return };
         // `Ctrl+F` — поиск в самом окне, как `viewer.find` первой версии (и то же — `Enter` на
         // «Поиск…» в раскрытом меню окна, чтобы диалог не открывался позади просмотра).
         let menu_runs_search = text == "enter" && {
@@ -1084,7 +1084,7 @@ impl Render for ViewerWindow {
                                 )
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         let closed = this.root.update(cx, |root, cx| {
-                                            root.send_key("escape");
+                                            root.close_viewer();
                                             cx.notify();
                                             root.shell().viewer().is_none()
                                         });
@@ -1848,9 +1848,16 @@ impl Render for EditorWindow {
                                 )
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         let closed = this.root.update(cx, |root, cx| {
-                                            root.send_key("escape");
+                                            // Не вытесняем чужой модальный вопрос вопросом о записи.
+                                            if root.shell().dialog().is_some()
+                                                || root.shell().palette().is_some()
+                                                || root.shell().keys_screen().is_some()
+                                            {
+                                                return false;
+                                            }
+                                            let closed = root.close_editor();
                                             cx.notify();
-                                            root.shell().editor().is_none()
+                                            closed
                                         });
                                         if closed {
                                             window.remove_window();

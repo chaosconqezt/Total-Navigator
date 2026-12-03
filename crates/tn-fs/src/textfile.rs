@@ -716,7 +716,7 @@ fn write_bytes_atomically_checked(
                 });
             }
         }
-        return write_in_place(path, contents);
+        return write_in_place(path, contents, expected);
     }
 
     let (temporary, mut file) = create_temporary(parent, path)?;
@@ -797,20 +797,84 @@ fn hard_linked(_metadata: &std::fs::Metadata) -> bool {
     false
 }
 
-/// Запись на место: тот же inode, права и владелец не трогаются. Усечение — после записи: отказ
-/// на первом же байте (нет места, квота) оставил бы файл пустым, а так — прежним.
-fn write_in_place(path: &Path, contents: &[u8]) -> Result<Published, FsError> {
+/// Запись на месте сохраняет все жёсткие ссылки. Перед ней отдельно сохраняем старые байты:
+/// ошибка или падение в середине записи иначе испортят все имена одного inode.
+fn write_in_place(path: &Path, contents: &[u8], expected: Option<u64>) -> Result<Published, FsError> {
+    write_in_place_with(path, contents, expected, |file, contents| {
+        use std::io::Write;
+        file.write_all(contents)?;
+        file.set_len(contents.len() as u64)?;
+        file.sync_all()
+    })
+}
+
+fn write_in_place_with<F>(path: &Path, contents: &[u8], expected: Option<u64>, write: F) -> Result<Published, FsError>
+where
+    F: FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+{
     use std::io::Write;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .open(path)
-        .map_err(|error| FsError::from_io(&error, path))?;
-    file.write_all(contents)
-        .map_err(|error| FsError::from_io(&error, path))?;
-    file.set_len(contents.len() as u64)
-        .map_err(|error| FsError::from_io(&error, path))?;
-    file.sync_all()
-        .map_err(|error| FsError::from_io(&error, path))?;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let before = crate::ops::snapshot(path)?;
+    let mut input = std::fs::File::open(path).map_err(|error| FsError::from_io(&error, path))?;
+    let mut spare = None;
+    for _ in 0..64 {
+        let name = format!(".tn-backup-{}-edit-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let candidate = parent.join(name);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => { spare = Some((candidate, file)); break; }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(FsError::from_io(&error, &candidate)),
+        }
+    }
+    let Some((backup, mut saved)) = spare else {
+        return Err(FsError::Io { path: Some(path.to_path_buf()), message: "не удалось создать резерв перед записью".to_string() });
+    };
+    let saved_result = std::io::copy(&mut input, &mut saved)
+        .and_then(|_| saved.flush())
+        .and_then(|()| saved.sync_all());
+    drop(saved);
+    drop(input);
+    if let Err(error) = saved_result {
+        // Даже неполный резерв не удаляем вслепую; он назван и исходник ещё не меняли.
+        return Err(FsError::Io { path: Some(backup.clone()), message: format!(
+            "резерв не записан полностью ({error}); исходник не изменён, проверьте {}", backup.display()
+        ) });
+    }
+    #[cfg(unix)]
+    if let Err(error) = std::fs::File::open(parent).and_then(|dir| dir.sync_all()) {
+        return Err(FsError::Io { path: Some(backup.clone()), message: format!(
+            "не удалось сбросить каталог резерва ({error}); исходник не изменён, проверьте {}", backup.display()
+        ) });
+    }
+    // Проверка после создания резерва: при изменении не затираем новую версию, а резерв называем.
+    let same_bytes = crate::ops::equal_file_bytes(path, &backup, &crate::ops::CancelToken::new());
+    let expected_matches = expected.is_none_or(|hash| file_content_hash(path).is_ok_and(|current| current == hash));
+    if !before.still_same() || !matches!(same_bytes, Ok(true)) || !expected_matches {
+        return Err(FsError::Io { path: Some(backup.clone()), message: format!(
+            "источник изменился или не читается; запись отменена, проверьте резерв {}", backup.display()
+        ) });
+    }
+    let result = std::fs::OpenOptions::new().write(true).open(path)
+        .and_then(|mut file| write(&mut file, contents));
+    if let Err(error) = result {
+        return Err(FsError::Io { path: Some(backup.clone()), message: format!(
+            "запись на месте не удалась ({error}); файл и все его жёсткие ссылки могли измениться, старая копия: {}", backup.display()
+        ) });
+    }
+    if let Err(error) = std::fs::remove_file(&backup) {
+        return Err(FsError::Io { path: Some(backup.clone()), message: format!(
+            "файл записан, но резерв {} не убран: {error}", backup.display()
+        ) });
+    }
     Ok(Published::InPlace)
 }
 
@@ -1139,9 +1203,8 @@ mod tests {
         assert_eq!(std::fs::metadata(&first).expect("метаданные").nlink(), 2, "ссылка потеряна");
     }
 
-    /// `FM-78`: путь «на месте» — единственный, где атомарности нет, и это не догадка: при нём не
-    /// создаётся временное имя вовсе, то есть двухфазной публикации нет. Тест краснеет, если файл с
-    /// `nlink > 1` начнут писать через `rename`.
+    /// `FM-78`: путь «на месте» не заменяет inode. Резерв создаётся отдельно и после успеха
+    /// удаляется; сбой посередине всё ещё может оставить исходные имена недописанными.
     #[cfg(unix)]
     #[test]
     fn an_in_place_save_of_a_hard_linked_file_publishes_nothing_so_a_crash_could_leave_half() {
@@ -1162,10 +1225,35 @@ mod tests {
             .collect();
         assert!(
             leftovers.is_empty(),
-            "временного имени не было вовсе — значит и публикации через `rename` тоже: {leftovers:?}"
+            "недописанных временных файлов после успеха нет: {leftovers:?}"
         );
         use std::os::unix::fs::MetadataExt;
         assert_eq!(std::fs::metadata(&second).expect("метаданные").nlink(), 2, "оба имени на месте");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_in_place_write_names_a_separate_backup_of_the_original() {
+        use std::io::Write;
+        let first = temp_file("linked-backup.txt", b"old contents");
+        let dir = first.parent().expect("каталог").to_path_buf();
+        let second = dir.join("another-name");
+        std::fs::hard_link(&first, &second).expect("жёсткая ссылка");
+        let result = write_in_place_with(&first, b"new contents", None, |file, _| {
+            file.write_all(b"broken")?;
+            Err(std::io::Error::other("ошибка после частичной записи"))
+        });
+        let error = result.expect_err("запись не удалась");
+        let backup = match &error {
+            FsError::Io { path: Some(path), .. } => path,
+            _ => panic!("резерв не назван: {error:?}"),
+        };
+        assert!(backup.file_name().unwrap().to_string_lossy().starts_with(".tn-backup-"));
+        assert!(error.wire().contains(&backup.display().to_string()));
+        assert_eq!(std::fs::read(backup).expect("резерв"), b"old contents");
+        assert_eq!(std::fs::read(&first).expect("первое имя"), std::fs::read(&second).expect("второе имя"));
+        assert!(crate::ops::leftover_parts(&dir).is_empty(), "резерв не часть для уборки");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// На месте — не значит «поверх чужой правки»: сверка содержимого работает и там.

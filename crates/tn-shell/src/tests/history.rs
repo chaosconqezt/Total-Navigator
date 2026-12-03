@@ -33,6 +33,22 @@ fn walk(root: &Path) -> Vec<(PathBuf, Option<u64>)> {
 }
 
 #[test]
+fn a_long_unicode_operation_in_the_journal_cannot_crash_history() {
+    let dir = work_dir("history-unicode");
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    journal_at(&mut shell, &dir);
+    // Первый байт 100-го символа — 199-й: позиция 200 внутри буквы.
+    assert!(shell.journal.intent(&journal::Intent {
+        id: 1, op: format!("x{}", "я".repeat(120)), sources: Vec::new(),
+        destination: None, trash: false, at: journal::now(), pid: 1,
+    }));
+    let text = shell.history_text();
+    assert!(text.contains("незавершённое"), "{text}");
+    assert!(text.contains(&"я".repeat(20)), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn what_was_done_is_visible_after_a_restart() {
     // «Перезапуск» — новая оболочка на том же журнале: история живёт в файле, а не в памяти.
     let dir = work_dir("history-restart");

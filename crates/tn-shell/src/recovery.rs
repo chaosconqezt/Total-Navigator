@@ -17,10 +17,10 @@ impl Shell {
         sources: &[PathBuf],
         destination: Option<&Path>,
         trash: bool,
-    ) -> u64 {
+    ) -> Option<u64> {
         self.journal_seq += 1;
         let id = self.journal_seq;
-        self.journal.intent(&journal::Intent {
+        let written = self.journal.intent(&journal::Intent {
             id,
             op: op.to_string(),
             sources: sources.to_vec(),
@@ -29,35 +29,61 @@ impl Shell {
             at: journal::now(),
             pid: std::process::id(),
         });
-        id
+        if written {
+            Some(id)
+        } else {
+            self.warn_journal_write();
+            None
+        }
     }
 
-    /// Закрыть запись журнала итогом: операция закончилась (успехом, отказом или отменой).
-    pub(crate) fn journal_result(&mut self, id: u64, state: &str) {
-        self.journal.result(id, state);
+    fn warn_journal_write(&mut self) {
+        if self.journal.enabled() {
+            self.journal_warning = Some(format!(
+                "запись или сброс журнала {} не удались; сведения об операциях могут быть неполными",
+                self.journal.path().display()
+            ));
+        }
+    }
+
+    /// Закрыть только записанное намерение: чужой старый ID нельзя закрывать после сбоя записи.
+    pub(crate) fn journal_result(&mut self, id: Option<u64>, state: &str) {
+        if let Some(id) = id && !self.journal.result(id, state) {
+            self.warn_journal_write();
+        }
     }
 
     /// Разбор при старте: намерения без итога и то, что видно по путям сейчас.
-    pub(crate) fn recovery_items(&self) -> Vec<(journal::Interrupted, journal::Known)> {
-        self.journal
-            .interrupted()
+    pub(crate) fn recovery_items(&self) -> std::io::Result<Vec<(journal::Interrupted, journal::Known)>> {
+        Ok(self.journal
+            .interrupted()?
             .into_iter()
             .map(|item| {
                 let known = item.known();
                 (item, known)
             })
-            .collect()
+            .collect())
+    }
+
+    pub(crate) fn journal_read_error(&self, error: &std::io::Error) -> String {
+        format!("не удалось прочитать журнал {}: {error}; состояние операций неизвестно", self.journal.path().display())
     }
 
     /// Текст отчёта: что прервалось, когда и что известно. Никаких догадок — «неизвестно» так и
     /// называется.
     pub fn recovery_text(&self) -> String {
-        let items = self.recovery_items();
+        let items = match self.recovery_items() {
+            Ok(items) => items,
+            Err(error) => return self.journal_read_error(&error),
+        };
         if items.is_empty() {
-            return "незавершённых операций нет".to_string();
+            return self.journal_warning.clone().unwrap_or_else(|| "незавершённых операций нет".to_string());
         }
         let mut lines = Vec::new();
         lines.push(format!("журнал: {}", self.journal.path().display()));
+        if let Some(warning) = &self.journal_warning {
+            lines.push(warning.clone());
+        }
         for (index, (item, known)) in items.iter().enumerate() {
             let intent = &item.intent;
             lines.push(format!(
@@ -97,14 +123,20 @@ impl Shell {
     /// «Убрать временные файлы»: сначала вопрос со списком, потом удаление. Молча не удаляется
     /// ничего — это правило `FS-SAFETY.md` §1.5.
     pub fn recovery_clean(&mut self) -> Outcome {
-        let mut parts: Vec<PathBuf> = self
-            .recovery_items()
+        let items = match self.recovery_items() {
+            Ok(items) => items,
+            Err(error) => return Outcome::Error(self.journal_read_error(&error)),
+        };
+        let mut parts: Vec<PathBuf> = items
             .into_iter()
             .flat_map(|(_, known)| known.parts)
             .collect();
         parts.sort();
         parts.dedup();
         if parts.is_empty() {
+            if let Some(warning) = &self.journal_warning {
+                return Outcome::Error(warning.clone());
+            }
             return Outcome::Error("recovery-nothing-to-clean".to_string());
         }
         let mut confirmed = Vec::with_capacity(parts.len());
@@ -140,8 +172,14 @@ impl Shell {
     /// «Восстановить, где безопасно»: после отказа от файловой отмены (заход 77) возвращать нечего —
     /// содержимое файлов журнал не хранит. Честный отказ лучше воскрешения недописанного файла.
     pub fn recovery_restore(&mut self) -> Outcome {
-        let items = self.recovery_items();
+        let items = match self.recovery_items() {
+            Ok(items) => items,
+            Err(error) => return Outcome::Error(self.journal_read_error(&error)),
+        };
         if items.is_empty() {
+            if let Some(warning) = &self.journal_warning {
+                return Outcome::Error(warning.clone());
+            }
             return Outcome::Error("recovery-nothing-to-restore".to_string());
         }
         let what: Vec<String> = items
@@ -157,8 +195,14 @@ impl Shell {
 
     /// Блок `state.recovery`: `null`, когда разбирать нечего (вилка C — не показываем пустой блок).
     pub(crate) fn recovery_json(&self) -> serde_json::Value {
-        let items = self.recovery_items();
-        if items.is_empty() {
+        let items = match self.recovery_items() {
+            Ok(items) => items,
+            Err(error) => return serde_json::json!({
+                "count": null, "ops": [], "error": self.journal_read_error(&error),
+                "warning": self.journal_warning.as_ref(),
+            }),
+        };
+        if items.is_empty() && self.journal_warning.is_none() {
             return serde_json::Value::Null;
         }
         let ops: Vec<serde_json::Value> = items
@@ -177,18 +221,24 @@ impl Shell {
                 })
             })
             .collect();
-        serde_json::json!({ "count": ops.len(), "ops": ops })
+        if let Some(warning) = &self.journal_warning {
+            serde_json::json!({ "count": ops.len(), "ops": ops, "warning": warning })
+        } else {
+            serde_json::json!({ "count": ops.len(), "ops": ops })
+        }
     }
 
     /// Записать итог по номеру задачи: журнал закрывает намерение, когда работа закончилась.
     pub(crate) fn close_journal_of_job(&mut self, job: u64, state: &str) {
         if let Some(id) = self.journal_of_job.remove(&job) {
-            self.journal.result(id, state);
+            self.journal_result(Some(id), state);
         }
     }
 
-    /// Запомнить связь «задача очереди → запись журнала».
-    pub(crate) fn link_journal(&mut self, job: u64, id: u64) {
-        self.journal_of_job.insert(job, id);
+    /// Запомнить связь только при подтверждённой записи намерения.
+    pub(crate) fn link_journal(&mut self, job: u64, id: Option<u64>) {
+        if let Some(id) = id {
+            self.journal_of_job.insert(job, id);
+        }
     }
 }

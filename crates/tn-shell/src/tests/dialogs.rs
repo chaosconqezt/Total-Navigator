@@ -274,6 +274,28 @@ fn the_menu_highlight_follows_the_item_that_enter_runs() {
 }
 
 #[test]
+fn exit_from_files_menu_produces_a_consumable_quit_request() {
+    let dir = work_dir("menu-quit");
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    shell.settle_scans();
+    assert_eq!(shell.menu_open_section("files"), Outcome::Done);
+    let count = shell.menu_view().len();
+    for _ in 0..count {
+        if shell.menu_selected_command().is_some_and(|item| item.command() == Command::Quit) {
+            break;
+        }
+        shell.menu_move(1);
+    }
+    assert!(shell.menu_selected_command().is_some_and(|item| item.command() == Command::Quit));
+    assert_eq!(shell.menu_run(), Outcome::Quit);
+    assert!(shell.has_quit());
+    assert!(shell.take_quit());
+    assert!(!shell.has_quit());
+    assert!(!shell.take_quit(), "запрос нельзя выполнить повторно");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_rename_dialog_replaces_the_name_instead_of_appending_to_it() {
     // Поле переименования открывается с готовым именем и выделением, поэтому
     // набор заменяет имя. Раньше `insert` дописывал, и `renamed` давало

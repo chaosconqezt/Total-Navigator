@@ -60,7 +60,7 @@
 
 - [ ] **F3-05** PagedFile: дописывание продолжает индекс, подмена файла даёт changed-on-disk — `tasks/f3-005-pagedfile-dopisyvanie-prodolzhaet-indeks.md`
 - [~] **FM-42** тулбар — иконки 32 px, подсказки из модели и полоса окна правки — `tasks/fm-042-tulbar-ikonki-32-tultipy-shortkaty.md`
-- [ ] **FM-88** окно — ввод символов, фокус, слои и вёрстка (аудит GUI 03.12) — `tasks/fm-088-vvod-fokus-sloi-i-verstka-gui.md`
+- [~] **FM-88** окно — ввод символов, фокус, слои и вёрстка (аудит GUI 03.12) — `tasks/fm-088-vvod-fokus-sloi-i-verstka-gui.md`
 - [ ] **FM-49** окна `F3`/`F4` — мышь в полосе прокрутки, маркеры и вид текста — `tasks/fm-049-f3-f4-mysh-polosa-i-vid.md`
 - [ ] **FM-50** окна `F3`/`F4` — фон («бумага») и режим чтения — `tasks/fm-050-f3-f4-fon-i-rezhim-chteniya.md`
 
@@ -74,7 +74,7 @@
 - [ ] **FM-17** Экран «старт невозможен» вместо диалога поверх пустого окна — `tasks/fm-017-ekran-start-nevozmozhen-vmesto-dialoga-p.md`
 - [ ] **FM-18** Меню по правой кнопке (ПКМ) — там, где мышь, и для того, на чём она стоит — `tasks/fm-018-menu-po-pravoy-knopke.md`
 - [ ] **FM-43** диалог копирования/перемещения и прогресс — `tasks/fm-043-dialog-kopirovaniya-peremeshcheniya-progress.md`
-- [ ] **FM-52** диалоги, история ввода и нижняя панель — `tasks/fm-052-dialogi-istoriya-i-nizhnyaya-panel.md`
+- [~] **FM-52** диалоги, история ввода и нижняя панель — `tasks/fm-052-dialogi-istoriya-i-nizhnyaya-panel.md`
 
 ### платформа
 

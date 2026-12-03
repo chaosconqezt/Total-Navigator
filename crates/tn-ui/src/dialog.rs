@@ -140,6 +140,8 @@ fn modal_shell(
         .justify_center()
         .p_4()
         .bg(overlay)
+        // Вся модальная подложка, а не только карточка, закрывает панели от указателя.
+        .occlude()
         .child(card)
 }
 
@@ -195,7 +197,7 @@ fn framed_input(
     palette: Palette,
     input_border: gpui_kit::Hsla,
     radius_control: gpui_kit::Pixels,
-    text: String,
+    text: impl IntoElement,
     focused: bool,
 ) -> gpui_kit::Div {
     div()
@@ -318,14 +320,32 @@ pub(crate) fn dialog_layer<V: 'static>(
         }
     } else if dialog.has_input() {
         let at = dialog.caret().min(dialog.text.len());
-        let (head, tail) = dialog.text.split_at(at);
-        body = body.child(framed_input(
-            palette,
-            input_border,
-            radius_control,
-            format!("{head}▏{tail}"),
-            true,
-        ));
+        let selected = dialog.selection().and_then(|(start, end)| {
+            // Границы в модели — байтовые позиции UTF-8; не режем текст, если они неверны.
+            (end == at).then_some((
+                dialog.text.get(..start)?,
+                dialog.text.get(start..end)?,
+                dialog.text.get(end..)?,
+            ))
+        });
+        if let Some((head, selection, tail)) = selected {
+            let text = div()
+                .flex()
+                .flex_row()
+                .child(head.to_string())
+                .child(div().bg(fade(palette.accent, SOFT_ACCENT_FILL)).child(selection.to_string()))
+                .child(format!("▏{tail}"));
+            body = body.child(framed_input(palette, input_border, radius_control, text, true));
+        } else {
+            let (head, tail) = dialog.text.split_at(at);
+            body = body.child(framed_input(
+                palette,
+                input_border,
+                radius_control,
+                format!("{head}▏{tail}"),
+                true,
+            ));
+        }
     }
 
     if matches!(dialog.kind, DialogKind::Pick | DialogKind::Outline)

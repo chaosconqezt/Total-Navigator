@@ -558,7 +558,6 @@ impl Shell {
         report.error = failure;
         let outcome = report_outcome("mass-rename", &report, report.files);
         self.remember_op("mass-rename", report.clone());
-        self.remember_undo("mass-rename", &report, false);
         self.refresh_both();
         outcome
     }

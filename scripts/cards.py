@@ -188,6 +188,52 @@ def create_card(payload: dict) -> dict:
     return {"ok": True, "card": parse_card(path)}
 
 
+
+# ---------------------------------------------------------------- roadmap как вид
+
+BACKLOG_BEGIN = "<!-- backlog:begin — собирается: python3 scripts/cards.py --roadmap; руками не править -->"
+BACKLOG_END = "<!-- backlog:end -->"
+
+
+def roadmap_block(cards: list[dict]) -> str:
+    """Бэклог из карточек, по темам в порядке `tasks/ТЕМЫ.md`.
+
+    Здесь нет отдельного статуса: строка roadmap — это карточка, а `[x]` в ней появиться не может,
+    потому что закрытая карточка уезжает в `archive/` и из выборки исчезает.
+    """
+    order = themes()
+    unknown = sorted({card["theme"] for card in cards if card["theme"] not in order})
+    lines: list[str] = []
+    for theme in order + unknown:
+        group = [card for card in cards if card["theme"] == theme]
+        if not group:
+            continue
+        group.sort(key=lambda card: (PRIORITIES.index(card["priority"]) if card["priority"] in PRIORITIES else 9, card["id"]))
+        lines.append(f"### {theme}\n")
+        for card in group:
+            mark = "~" if card["status"] == "~" else " "
+            title = card["title"].strip()
+            if len(title) > 120:
+                title = title[:117].rstrip() + "…"
+            note = f" · ждёт {', '.join(card['deps'])}" if card["deps"] else ""
+            lines.append(f"- [{mark}] **{card['id']}** {title} — `tasks/{card['file']}`{note}")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def write_roadmap() -> str:
+    path = ROOT / "roadmap" / "FM_roadmap.md"
+    text = path.read_text(encoding="utf-8")
+    begin = text.find(BACKLOG_BEGIN)
+    end = text.find(BACKLOG_END)
+    if begin < 0 or end < 0:
+        return "в roadmap нет меток backlog:begin/end — вид собирать некуда"
+    head = text[: begin + len(BACKLOG_BEGIN)]
+    tail = text[end:]
+    block = roadmap_block(all_cards())
+    write_atomic(path, f"{head}\n\n{block}\n{tail}")
+    return f"roadmap обновлён из {len(all_cards())} карточек"
+
 # ---------------------------------------------------------------- сервер
 
 class Handler(BaseHTTPRequestHandler):
@@ -266,11 +312,17 @@ class Handler(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         if url.path == "/api/card":
             meta = {name: str(payload.get(name) or "—") for name in META_FIELDS}
-            return self._json(save_card(payload.get("id", ""), meta, payload.get("body", "")))
+            answer = save_card(payload.get("id", ""), meta, payload.get("body", ""))
+            refresh_snapshot()
+            return self._json(answer)
         if url.path == "/api/close":
-            return self._json(close_card(payload.get("id", ""), payload.get("result", "")))
+            answer = close_card(payload.get("id", ""), payload.get("result", ""))
+            refresh_snapshot()
+            return self._json(answer)
         if url.path == "/api/new":
-            return self._json(create_card(payload))
+            answer = create_card(payload)
+            refresh_snapshot()
+            return self._json(answer)
         self.send_error(404, "нет такого адреса")
 
 
@@ -296,7 +348,18 @@ def build_page() -> str:
     )
 
 
+def refresh_snapshot() -> None:
+    """Пересобрать `scripts/cards.html` после правки: человек может смотреть и файл, а не только сервер."""
+    try:
+        (ROOT / "scripts" / "cards.html").write_text(build_page(), encoding="utf-8")
+    except OSError:
+        pass
+
+
 def main() -> None:
+    if "--roadmap" in sys.argv:
+        print(write_roadmap())
+        return
     if "--build" in sys.argv:
         target = ROOT / "scripts" / "cards.html"
         target.write_text(build_page(), encoding="utf-8")

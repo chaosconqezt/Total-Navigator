@@ -38,8 +38,8 @@ pub use image::{image_info, info_of, probe_image, ImageInfo};
 pub use link::{create_shortcut, permissions, set_permissions, shortcut_name, Perms};
 pub use names::{check_name, check_windows_name, NameProblem};
 pub use ops::{
-    copy_file_as, measure, regular_file, undo, CancelToken, ConflictPolicy, Control, DeleteMode,
-    NameRules, OpReport, UndoPlan, UndoReport,
+    copy_file_as, measure, regular_file, remove_exact, snapshot, CancelToken, ConflictPolicy,
+    Control, DeleteMode, NameRules, OpReport, Snapshot,
 };
 pub use split::{base_of_part, join_parts, part_index, part_path, split_file, DEFAULT_PART_SIZE};
 pub use scan::{

@@ -125,7 +125,7 @@ async function openCard(id) {
 // Мини-разметка: заголовки, списки, таблицы, код, жирный и `код` внутри строки.
 function inline(text) {
   const holder = el("span");
-  const pattern = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+  const pattern = /(`[^`]+`|\*\*[^*]+\*\*)/g;
   let last = 0;
   for (const match of text.matchAll(pattern)) {
     holder.append(document.createTextNode(text.slice(last, match.index)));
@@ -218,7 +218,17 @@ function renderMarkdown(source) {
     while (i < lines.length && lines[i].trim() !== "" && !/^(#{1,4}\s|[-*]\s|\d+\.\s|>|\||```)/.test(lines[i])) {
       paragraph.push(lines[i++]);
     }
-    root.append(el("p", {}, inline(paragraph.join(" "))));
+    const text = paragraph.join(" ");
+    // Легенда «`**Статус:** [ ]` — в очереди…» повторяется в каждой карточке и в чтении мешает:
+    // статус и так стоит полем выше. Строку `**Статус:** [ ]` показываем без префикса — в ней
+    // часто есть своё: «критично: молчаливая потеря данных».
+    if (/^`\*\*Статус:\*\*/.test(text)) continue;
+    const plain = text.replace(/^\*\*Статус:\*\*\s*\[.\]\s*[—-]?\s*/, "").trim();
+    if (plain !== text) {
+      if (plain) root.append(el("p", { class: "status-note" }, inline(plain)));
+      continue;
+    }
+    root.append(el("p", {}, inline(text)));
   }
 
   return root;
@@ -327,7 +337,7 @@ function renderCard() {
         await navigator.clipboard.writeText(text);
         note.textContent = "скопировано — вставьте агенту";
       } catch {
-        note.textContent = "браузер не дал буфер обмена";
+        showText("Для агента", text);
       }
     },
   });
@@ -351,6 +361,28 @@ function renderCard() {
     }
     note.textContent = "статус в тексте изменён — не забудьте «Сохранить»";
   });
+}
+
+function showText(title, text) {
+  const dialog = el("dialog");
+  const area = el("textarea");
+  area.value = text;
+  dialog.append(
+    el("h3", { text: title }),
+    el("div", { class: "note", text: "Скопируйте текст и вставьте агенту (буфер обмена в этом окне недоступен)." }),
+    area,
+    (() => {
+      const actions = el("div", { class: "actions" });
+      const close = el("button", { class: "primary", text: "Готово", onclick: () => dialog.close() });
+      actions.append(el("button", { text: "Выделить всё", onclick: () => area.select() }), close);
+      return actions;
+    })()
+  );
+  document.body.append(dialog);
+  dialog.showModal();
+  dialog.addEventListener("close", () => dialog.remove());
+  area.focus();
+  area.select();
 }
 
 // ---------------------------------------------------------------- закрытие и новая карточка
@@ -382,9 +414,8 @@ function closeDialog(card, status) {
             try {
               await navigator.clipboard.writeText(result.line);
             } catch {
-              /* буфер не дали — покажем строку */
+              showText("Строка для PLAN.md", result.line);
             }
-            alert(`Убрано в archive/${result.archived}\n\nСтрока для PLAN.md:\n\n${result.line}`);
             dialog.close();
             state.current = null;
             await refresh();

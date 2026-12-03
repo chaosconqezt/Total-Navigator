@@ -237,10 +237,9 @@ mod tests {
     fn the_new_m3_keys_reach_their_commands_in_the_window() {
         // Отмена, вес каталога и выделение диапазона набираются в окне теми же
         // строками, что и в протоколе: одна карта привязок на GUI и TUI (I9).
-        assert_eq!(
-            command_for(Press::new("z", true, false, false)),
-            Some(Command::Undo)
-        );
+        // `Ctrl+Z` файловой команды больше не значит: файловая отмена снесена (`FM-76`),
+        // отмена правки живёт в окне `F4` своей веткой.
+        assert_eq!(command_for(Press::new("z", true, false, false)), None);
         assert_eq!(
             command_for(Press::new(" ", false, false, false)),
             Some(Command::DirSize),

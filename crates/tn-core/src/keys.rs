@@ -592,7 +592,6 @@ pub fn default_bindings() -> Vec<(Chord, Command)> {
     bind("ctrl-c", Command::ClipboardCopy);
     bind("ctrl-x", Command::ClipboardCut);
     bind("ctrl-v", Command::Paste);
-    bind("ctrl-z", Command::Undo);
     bind("shift-f4", Command::CreateFile);
     bind("f2", Command::Rename);
     bind("shift-f6", Command::Rename);

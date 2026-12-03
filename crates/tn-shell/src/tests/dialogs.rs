@@ -96,8 +96,8 @@ fn a_bad_hex_is_refused_and_an_empty_palette_answers_honestly() {
 }
 
 #[test]
-fn mass_rename_applies_the_plan_and_undo_returns_the_names() {
-    // `Ctrl+M` целиком: форма, превью по модели, применение пар, `Ctrl+Z`.
+fn mass_rename_applies_the_plan() {
+    // `Ctrl+M` целиком: форма, превью по модели, применение пар.
     let dir = work_dir("mass-rename");
     for name in ["one.txt", "two.txt"] {
         std::fs::write(dir.join(name), b"x").expect("файл");
@@ -121,25 +121,14 @@ fn mass_rename_applies_the_plan_and_undo_returns_the_names() {
     assert_eq!(shell.dialog_accept(), Outcome::Done);
     assert!(dir.join("pre-two.txt").is_file(), "файл переименован");
     assert!(!dir.join("two.txt").exists(), "старого имени нет");
-
-    // Отмена — обычный `Ctrl+Z`: пара «источник → назначение» уже в журнале.
-    // Отмена идёт очередью, как и любая операция: ждём её, а не гадаем.
-    let undone = shell.press("ctrl-z");
-    assert!(
-        matches!(undone, Outcome::Done | Outcome::Queued(_)),
-        "{undone:?}"
-    );
-    shell.wait_jobs(std::time::Duration::from_secs(5));
-    shell.settle_scans();
-    assert!(dir.join("two.txt").is_file(), "Ctrl+Z вернул имя");
-    assert!(!dir.join("pre-two.txt").exists(), "нового имени нет");
+    assert!(dir.join("pre-two.txt").is_file(), "новое имя на диске");
 }
 
 #[test]
-fn mass_rename_that_fails_midway_keeps_what_it_renamed_for_undo() {
+fn mass_rename_that_fails_midway_keeps_what_it_renamed() {
     // Ошибка на второй паре не отменяет первую: имена, которые успели смениться, названы
-    // в отчёте и уходят в журнал отмены. Раньше `return` стоял выше `remember_*`, и первое
-    // переименование исчезало вместе с ошибкой — ни отчёта, ни `Ctrl+Z`.
+    // в отчёте. Раньше `return` стоял выше учёта, и первое переименование исчезало вместе
+    // с ошибкой — ни отчёта, ни следа.
     let dir = work_dir("mass-rename-fail");
     for name in ["alpha.txt", "beta.txt"] {
         std::fs::write(dir.join(name), b"x").expect("файл");
@@ -158,13 +147,7 @@ fn mass_rename_that_fails_midway_keeps_what_it_renamed_for_undo() {
     };
     assert!(text.contains("not-found"), "{text}");
     assert!(dir.join("n-alpha.txt").is_file(), "первая пара выполнена");
-    assert_eq!(shell.undo_steps(), 1, "сделанное попало в журнал отмены");
-
-    shell.press("ctrl-z");
-    shell.wait_jobs(std::time::Duration::from_secs(5));
-    shell.settle_scans();
-    assert!(dir.join("alpha.txt").is_file(), "Ctrl+Z вернул имя");
-    assert!(!dir.join("n-alpha.txt").exists(), "нового имени нет");
+    assert!(!dir.join("alpha.txt").exists(), "старого имени нет");
 }
 
 #[test]
@@ -573,6 +556,67 @@ fn properties_dialog_supports_row_click_toggle_and_direct_date_typing() {
         .map(str::to_string);
     assert_eq!(saved_date.as_deref(), Some("2026-05-19 08:45"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn delete_question_removes_the_element_it_asked_about() {
+    // `FM-85`: вопрос несёт снимок, а не имя. Пока человек смотрит на вопрос, по тому же пути
+    // мог оказаться другой файл — и удалять его нельзя.
+    let dir = work_dir("delete-element");
+    let chosen = dir.join("chosen.txt");
+    std::fs::write(&chosen, b"ours").expect("файл");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    shell.pane_mut(Side::Left).set_cursor_to_path(&chosen);
+    assert!(matches!(
+        shell.dispatch(Command::DeletePermanent),
+        Outcome::Question(_)
+    ));
+
+    // Подмена между вопросом и ответом: другой файл под тем же именем.
+    std::fs::remove_file(&chosen).expect("убрали свой");
+    std::fs::write(&chosen, b"someone else, longer").expect("чужой");
+
+    let outcome = shell.dialog_accept();
+    let Outcome::Error(text) = outcome else {
+        panic!("ожидали отказ, получили {outcome:?}");
+    };
+    assert!(text.starts_with("element-changed"), "{text}");
+    assert_eq!(
+        std::fs::read(&chosen).expect("файл цел"),
+        b"someone else, longer",
+        "чужой файл не тронут"
+    );
+}
+
+#[test]
+fn a_canceled_delete_question_forgets_the_snapshots() {
+    // Отказ от вопроса выбрасывает снимки: следующий вопрос снимает свои, а не повторяет прежние.
+    let dir = work_dir("delete-cancel");
+    let chosen = dir.join("chosen.txt");
+    std::fs::write(&chosen, b"first").expect("файл");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    shell.pane_mut(Side::Left).set_cursor_to_path(&chosen);
+    assert!(matches!(
+        shell.dispatch(Command::DeletePermanent),
+        Outcome::Question(_)
+    ));
+    // Пока вопрос открыт, файл подменили; человек нажал `Esc`.
+    std::fs::remove_file(&chosen).expect("убрали свой");
+    std::fs::write(&chosen, b"second").expect("новый файл");
+    assert_eq!(shell.dialog_cancel(), Outcome::Done);
+    assert!(chosen.exists(), "отказ ничего не удалил");
+
+    // Новый вопрос — новые снимки: теперь удаляется тот файл, что человек видит.
+    shell.settle_scans();
+    shell.pane_mut(Side::Left).set_cursor_to_path(&chosen);
+    assert!(matches!(
+        shell.dispatch(Command::DeletePermanent),
+        Outcome::Question(_)
+    ));
+    assert!(matches!(shell.dialog_accept(), Outcome::Done));
+    assert!(!chosen.exists(), "видимый файл удалён");
 }
 
 #[test]

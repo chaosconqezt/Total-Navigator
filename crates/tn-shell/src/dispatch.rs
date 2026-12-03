@@ -545,23 +545,8 @@ impl Shell {
                     self.dialog_open(Dialog::name(NameAction::Rename, &initial))
                 }
             }
-            Command::Delete => {
-                let names = selection_names(&self.selection(side));
-                if names.is_empty() {
-                    Outcome::Error("nothing-selected".to_string())
-                } else {
-                    self.dialog_open(Dialog::confirm(ConfirmAction::TrashDelete, &names))
-                }
-            }
-            Command::DeletePermanent => {
-                let names = selection_names(&self.selection(side));
-                if names.is_empty() {
-                    Outcome::Error("nothing-selected".to_string())
-                } else {
-                    self.dialog_open(Dialog::confirm(ConfirmAction::PermanentDelete, &names))
-                }
-            }
-            Command::Undo => self.undo(),
+            Command::Delete => self.ask_delete(ConfirmAction::TrashDelete),
+            Command::DeletePermanent => self.ask_delete(ConfirmAction::PermanentDelete),
             Command::DirSize => self.dir_size(),
             Command::Properties => self.show_properties(),
             Command::MassRename => self.open_mass_rename(),
@@ -682,6 +667,27 @@ impl Shell {
         for side in [Side::Left, Side::Right] {
             self.pane_mut(side).ensure_visible(rows);
         }
+    }
+    /// Вопрос об удалении: снимки снимаются **сейчас**, пока человек смотрит на панель, и едут вместе
+    /// с вопросом — ответ относится к тем же элементам, а не к тому, что окажется по пути (`FM-85`).
+    fn ask_delete(&mut self, action: ConfirmAction) -> Outcome {
+        let paths = self.selection(self.active);
+        if paths.is_empty() {
+            return Outcome::Error("nothing-selected".to_string());
+        }
+        let mut targets = Vec::with_capacity(paths.len());
+        for path in paths {
+            match ops::snapshot(&path) {
+                Ok(shot) => targets.push((path, shot)),
+                Err(error) => return Outcome::Error(error.wire()),
+            }
+        }
+        let names = selection_names(&targets.iter().map(|(path, _)| path.clone()).collect::<Vec<_>>());
+        let outcome = self.dialog_open(Dialog::confirm(action, &names));
+        if self.dialog.is_some() {
+            self.pending_delete = Some(targets);
+        }
+        outcome
     }
 }
 

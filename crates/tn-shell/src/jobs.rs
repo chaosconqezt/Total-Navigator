@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
 use tn_fs::FsError;
-use tn_fs::ops::{self, CancelToken, ConflictPolicy, Control, OpReport, UndoPlan, UndoReport};
+use tn_fs::ops::{self, CancelToken, ConflictPolicy, Control, OpReport};
 use tn_fs::quick::QuickView;
 use tn_fs::search::{SearchQuery, SearchReport};
 use tn_fs::thumb::THUMB_MAX;
@@ -56,12 +56,16 @@ pub struct Work {
     pub sources: Vec<PathBuf>,
     pub destination: PathBuf,
     pub policy: ConflictPolicy,
+    /// Снимок назначения из диалога конфликта: ответ «заменить» относится к тому, что человек
+    /// видел (`FM-53`, №2). У обычной задачи пусто.
+    pub seen: Option<tn_fs::ops::Snapshot>,
     /// Человек уже подтвердил продолжение при нехватке места (или это хвост после конфликта).
     pub ignore_space: bool,
-    /// Удаление было в корзину: от него зависит, можно ли отменить операцию.
+    /// Удаление было в корзину (`F8`) или окончательное (`Shift+Delete`).
     pub trash: bool,
-    /// Задача-отмена: вместо копии или переноса возвращает план назад.
-    pub undo: Option<Box<UndoPlan>>,
+    /// Удаление идёт по снимкам, снятым **в момент выбора**: по пути, который выбрал человек,
+    /// к моменту удаления может оказаться другой элемент (`FS-SAFETY.md` §3, `FM-80`).
+    pub exact: Option<Vec<tn_fs::ops::Snapshot>>,
     /// Счёт размера каталога: обход дерева — тоже файловая работа.
     pub measure: Option<PathBuf>,
     /// Контрольные суммы: файлы, которые надо посчитать. Работа идёт в том же
@@ -178,7 +182,6 @@ pub struct Finished {
     pub low_space: Option<LowSpace>,
     pub result: Result<OpReport, FsError>,
     /// Итог отмены: `None` у обычных операций.
-    pub undo: Option<UndoReport>,
     /// Посчитанный размер каталога: `None`, если это была не задача счёта.
     pub measure: Option<SizeReport>,
     /// Суммы файлов: `None`, если это была не задача контрольных сумм.
@@ -205,7 +208,6 @@ impl Finished {
             trash: work.trash,
             low_space: None,
             result,
-            undo: None,
             measure: None,
             digest: None,
             search: None,
@@ -288,9 +290,9 @@ pub struct Current {
 /// Как движок исполняется. По умолчанию — настоящий `tn-fs`; тест подставляет
 /// свою функцию, чтобы увидеть очередь в середине работы, а не только в конце.
 pub type Runner =
-    Box<dyn Fn(&Work) -> Result<(OpReport, Option<UndoReport>), FsError> + Send + 'static>;
+    Box<dyn Fn(&Work) -> Result<OpReport, FsError> + Send + 'static>;
 
-fn real_runner(work: &Work) -> Result<(OpReport, Option<UndoReport>), FsError> {
+fn real_runner(work: &Work) -> Result<OpReport, FsError> {
     let control: &dyn Control = work.progress.as_ref();
     if let Some(path) = &work.measure {
         let (files, bytes) = ops::measure(std::slice::from_ref(path));
@@ -299,20 +301,27 @@ fn real_runner(work: &Work) -> Result<(OpReport, Option<UndoReport>), FsError> {
             bytes,
             ..OpReport::default()
         };
-        return Ok((report, None));
+        return Ok(report);
     }
-    if let Some(plan) = &work.undo {
-        // Отмена — такая же файловая работа, как копия: тот же поток, та же
-        // отмена, тот же прогресс. Поэтому она и живёт в очереди (I24).
-        let report = ops::undo(plan, control)?;
-        return Ok((OpReport::default(), Some(report)));
+    // Удаление — по снимкам из задачи (`FM-80`): по выбранному пути могло оказаться другое,
+    // и снимать «то, что сейчас по пути» нельзя.
+    if let Some(exact) = work.exact.as_ref() {
+        let targets: Vec<(PathBuf, tn_fs::ops::Snapshot)> =
+            work.sources.iter().cloned().zip(exact.iter().cloned()).collect();
+        let mode = if work.trash {
+            ops::DeleteMode::Trash
+        } else {
+            ops::DeleteMode::Permanent
+        };
+        return ops::remove_exact(&targets, mode, control);
     }
+    let seen = work.seen.as_ref();
     let report = if work.moving {
-        ops::move_entries(&work.sources, &work.destination, work.policy, control)?
+        ops::move_seen(&work.sources, &work.destination, work.policy, control, seen)?
     } else {
-        ops::copy(&work.sources, &work.destination, work.policy, control)?
+        ops::copy_seen(&work.sources, &work.destination, work.policy, control, seen)?
     };
-    Ok((report, None))
+    Ok(report)
 }
 
 /// Что поток говорит очереди: сначала «сколько всего предстоит», потом «чем кончилось».
@@ -390,7 +399,6 @@ fn transfer_needed_bytes(work: &Work, measured_bytes: u64) -> u64 {
     if work.destination.as_os_str().is_empty()
         || work.ignore_space
         || work.measure.is_some()
-        || work.undo.is_some()
         || work.digest.is_some()
     {
         return 0;
@@ -456,7 +464,7 @@ fn run_work(
         return results.send(Event::Done(Box::new(finished))).is_ok();
     }
     // Суммы — отдельная работа: файлы уже известны, и передавать их движку незачем.
-    let (result, undo, digest) = run_engine(&work, runner);
+    let (result, digest) = run_engine(&work, runner);
     let measure = work.measure.clone().map(|path| {
         let (files, bytes) = match &result {
             Ok(report) => (report.files, report.bytes),
@@ -465,7 +473,6 @@ fn run_work(
         SizeReport { path, files, bytes }
     });
     let mut finished = Finished::from_work(&work, result);
-    finished.undo = undo;
     finished.measure = measure;
     finished.digest = digest;
     results.send(Event::Done(Box::new(finished))).is_ok()
@@ -644,14 +651,7 @@ fn run_report_task(report: &ReportWork, control: &dyn Control) -> Result<ReportD
 }
 
 /// Движок: контрольные суммы в своём цикле, остальное — через `runner`.
-fn run_engine(
-    work: &Work,
-    runner: &Runner,
-) -> (
-    Result<OpReport, FsError>,
-    Option<UndoReport>,
-    Option<DigestReport>,
-) {
+fn run_engine(work: &Work, runner: &Runner) -> (Result<OpReport, FsError>, Option<DigestReport>) {
     match work.digest.as_ref() {
         Some(files) => {
             let control: &dyn Control = work.progress.as_ref();
@@ -689,14 +689,14 @@ fn run_engine(
                     ..OpReport::default()
                 })
             };
-            (outcome, None, Some(report))
+            (outcome, Some(report))
         }
         None => {
-            let (result, undo) = match runner(work) {
-                Ok((report, undo)) => (Ok(report), undo),
-                Err(error) => (Err(error), None),
+            let result = match runner(work) {
+                Ok(report) => Ok(report),
+                Err(error) => Err(error),
             };
-            (result, undo, None)
+            (result, None)
         }
     }
 }
@@ -739,9 +739,20 @@ impl Jobs {
         })
     }
 
-    /// Удаление в очередь: режим важен для журнала отмены (корзину вернуть можно,
-    /// окончательное удаление — нет).
-    pub fn enqueue_delete(&mut self, sources: Vec<PathBuf>, trash: bool) -> u64 {
+    /// Удаление в очередь. `targets` — пары «путь + снимок на момент выбора»: задача помнит
+    /// элемент, а не имя (`FS-SAFETY.md` §3, `FM-80`). `trash` — корзина (`F8`) или
+    /// окончательное удаление (`Shift+Delete`).
+    pub fn enqueue_delete(
+        &mut self,
+        targets: Vec<(PathBuf, tn_fs::ops::Snapshot)>,
+        trash: bool,
+    ) -> u64 {
+        let mut sources = Vec::with_capacity(targets.len());
+        let mut exact = Vec::with_capacity(targets.len());
+        for (path, shot) in targets {
+            sources.push(path);
+            exact.push(shot);
+        }
         self.enqueue_work(
             "delete",
             false,
@@ -754,8 +765,7 @@ impl Jobs {
             None,
             None,
             None,
-            None,
-        )
+            Some(exact))
     }
 
     /// Поставить задачу в очередь. Возвращает номер, по которому её видно
@@ -782,6 +792,20 @@ impl Jobs {
         policy: ConflictPolicy,
         ignore_space: bool,
     ) -> u64 {
+        self.enqueue_transfer_seen(kind, moving, sources, destination, policy, ignore_space, None)
+    }
+
+    /// То же, но с ожиданием: снимок того, что человек видел в диалоге конфликта (`FM-53`, №2).
+    pub fn enqueue_transfer_seen(
+        &mut self,
+        kind: &'static str,
+        moving: bool,
+        sources: Vec<PathBuf>,
+        destination: PathBuf,
+        policy: ConflictPolicy,
+        ignore_space: bool,
+        seen: Option<tn_fs::ops::Snapshot>,
+    ) -> u64 {
         self.next_id += 1;
         let work = Work {
             id: self.next_id,
@@ -790,9 +814,10 @@ impl Jobs {
             sources,
             destination,
             policy,
+            seen,
             ignore_space,
             trash: false,
-            undo: None,
+            exact: None,
             measure: None,
             digest: None,
             search: None,
@@ -816,13 +841,11 @@ impl Jobs {
             PathBuf::new(),
             ConflictPolicy::Ask,
             false,
-            None,
             Some(path),
             None,
             None,
             None,
-            None,
-        )
+            None, None)
     }
 
     /// Задача «посчитать суммы»: файлы уже выбраны, работа — чтение в потоке.
@@ -836,9 +859,10 @@ impl Jobs {
             sources,
             destination: PathBuf::new(),
             policy: ConflictPolicy::Ask,
+            seen: None,
             ignore_space: false,
             trash: false,
-            undo: None,
+            exact: None,
             measure: None,
             digest: None,
             search: None,
@@ -862,12 +886,10 @@ impl Jobs {
             ConflictPolicy::Ask,
             false,
             None,
-            None,
             Some(files),
             None,
             None,
-            None,
-        )
+            None, None)
     }
 
     /// Задача «быстрый просмотр»: прочитать первые строки файла в потоке.
@@ -882,10 +904,8 @@ impl Jobs {
             None,
             None,
             None,
-            None,
             Some(path),
-            None,
-        )
+            None, None)
     }
 
     /// Задача «эскизы»: декодировать миниатюры для пачки файлов.
@@ -901,9 +921,7 @@ impl Jobs {
             None,
             None,
             None,
-            None,
-            Some(paths),
-        )
+            Some(paths), None)
     }
 
     /// Задача «поиск файлов»: обход дерева в рабочем потоке, отмена — общий `Progress`.
@@ -917,30 +935,9 @@ impl Jobs {
             false,
             None,
             None,
-            None,
             Some(query),
             None,
-            None,
-        )
-    }
-
-    /// Задача-отмена: тот же поток и та же очередь, только работа обратная —
-    /// вернуть перенесённое и убрать созданное.
-    pub fn enqueue_undo(&mut self, plan: UndoPlan) -> u64 {
-        self.enqueue_work(
-            "undo",
-            false,
-            Vec::new(),
-            PathBuf::new(),
-            ConflictPolicy::Ask,
-            false,
-            Some(plan),
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
+            None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -952,13 +949,12 @@ impl Jobs {
         destination: PathBuf,
         policy: ConflictPolicy,
         trash: bool,
-        undo: Option<UndoPlan>,
         measure: Option<PathBuf>,
         digest: Option<Vec<PathBuf>>,
         search: Option<SearchQuery>,
         quick: Option<PathBuf>,
         thumbs: Option<Vec<(PathBuf, u64, Option<std::time::SystemTime>)>>,
-    ) -> u64 {
+        exact: Option<Vec<tn_fs::ops::Snapshot>>) -> u64 {
         self.next_id += 1;
         let files_total = sources.len();
         // Байты и файлы считает поток перед стартом; до этого в `current` нули —
@@ -971,9 +967,10 @@ impl Jobs {
             sources,
             destination,
             policy,
+            seen: None,
             ignore_space: false,
             trash,
-            undo: undo.map(Box::new),
+            exact,
             measure,
             digest,
             search,
@@ -1191,7 +1188,7 @@ mod tests {
             while !gate_for_runner.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(1));
             }
-            Ok((OpReport::default(), None))
+            Ok(OpReport::default())
         }));
 
         let dir = work_dir("running");
@@ -1245,8 +1242,30 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_delete_refuses_an_element_that_changed_while_it_waited() {
+        // `FM-80`: задача помнит элемент, а не имя. Пока задача ждала, по тому же пути оказался
+        // другой файл — удаление встаёт, чужой файл цел (здесь — окончательное, самое опасное).
+        let dir = work_dir("delete-exact");
+        let path = dir.join("a.txt");
+        std::fs::write(&path, b"old").expect("файл");
+        let shot = tn_fs::ops::snapshot(&path).expect("снимок выбора");
+        std::fs::remove_file(&path).expect("подмена");
+        std::fs::write(&path, b"someone else, longer").expect("чужой файл");
+
+        let mut queue = Jobs::production().expect("очередь");
+        queue.enqueue_delete(vec![(path.clone(), shot)], false);
+        wait_idle(&mut queue, Duration::from_secs(5));
+
+        let finished = queue.last_finished().expect("итог");
+        let error = finished.result.as_ref().expect_err("отказ, а не «удалено»");
+        assert_eq!(error.code(), "element-changed", "{error:?}");
+        assert!(path.exists(), "чужой файл цел");
+        assert_eq!(std::fs::read(&path).expect("байты"), b"someone else, longer");
+    }
+
+    #[test]
     fn pause_keeps_the_job_waiting_and_cancel_takes_it_out_before_it_starts() {
-        let mut queue = Jobs::new(Box::new(|_: &Work| Ok((OpReport::default(), None))));
+        let mut queue = Jobs::new(Box::new(|_: &Work| Ok(OpReport::default())));
         queue.pause();
         assert!(queue.paused());
 
@@ -1289,13 +1308,10 @@ mod tests {
             while !work.progress.is_cancelled() {
                 std::thread::sleep(Duration::from_millis(1));
             }
-            Ok((
-                OpReport {
-                    canceled: true,
-                    ..OpReport::default()
-                },
-                None,
-            ))
+            Ok(OpReport {
+                canceled: true,
+                ..OpReport::default()
+            })
         }));
 
         let id = queue.enqueue(
@@ -1323,7 +1339,7 @@ mod tests {
 
     #[test]
     fn two_jobs_go_one_after_another_and_ids_never_repeat() {
-        let mut queue = Jobs::new(Box::new(|_: &Work| Ok((OpReport::default(), None))));
+        let mut queue = Jobs::new(Box::new(|_: &Work| Ok(OpReport::default())));
         let first = queue.enqueue(
             "copy",
             false,

@@ -18,7 +18,7 @@ cd "$(dirname "$0")/.." || exit 2
 
 PROCESS_LIMIT=150   # строк: процессный документ (AGENTS.md §5.7)
 CARD_LIMIT=150      # строк: карточка в tasks/ (сторож в tn-tui/tests/docs.rs)
-ROW_LIMIT=1200      # символов: строка захода в PLAN.md (там же)
+ROW_LIMIT=1200      # символов: строка захода в docs/JOURNAL.md
 
 # Считаем символы, а не байты: в пустой локали `wc -m` молча считает байты, и кириллица
 # удорожает старт в полтора раза на бумаге. Оценка токенов — chars/3.
@@ -83,8 +83,8 @@ printf '  %-46s %5s %5s  ~%6s ток.\n' "итого обязательное" "
 echo
 
 printf 'Таблица вех и последние заходы:\n'
-row "docs/PLAN.md" "docs/PLAN.md"
-plan_tokens=$(metrics docs/PLAN.md | cut -f3)
+row "docs/JOURNAL.md" "docs/JOURNAL.md"
+plan_tokens=$(metrics docs/JOURNAL.md | cut -f3)
 echo
 
 printf 'Справочники — читаются ОДНИМ разделом, не целиком:\n'
@@ -112,7 +112,7 @@ while IFS= read -r f; do
     bad=$((bad + 1))
   fi
 done < <(ls tasks/*.md 2>/dev/null)
-for f in AGENTS.md docs/START.md docs/INDEX.md docs/PLAN.md docs/SKILLS.md docs/UNDO.md docs/PORT.md docs/PORT-BACKLOG.md docs/REFERENCES.md docs/SANDBOX.md; do
+for f in AGENTS.md docs/START.md docs/INDEX.md docs/PLAN.md docs/SKILLS.md docs/UNDO.md docs/PORT.md docs/REFERENCES.md docs/SANDBOX.md; do
   [ -f "$f" ] || continue
   lines=$(wc -l <"$f" | tr -d ' ')
   if [ "$lines" -gt "$PROCESS_LIMIT" ]; then
@@ -123,10 +123,10 @@ done
 while IFS= read -r line; do
   chars=$(printf '%s' "$line" | LC_ALL=C.UTF-8 wc -m | tr -d ' ')
   if [ "$chars" -gt "$ROW_LIMIT" ]; then
-    echo "  строка захода в docs/PLAN.md: $chars символов (предел $ROW_LIMIT)"
+    echo "  строка захода в docs/JOURNAL.md: $chars символов (предел $ROW_LIMIT)"
     bad=$((bad + 1))
   fi
-done < <(grep -E '^\| \*\*Заход' docs/PLAN.md 2>/dev/null)
+done < <(grep -E '^\| \*\*Заход' docs/JOURNAL.md 2>/dev/null)
 [ "$bad" -eq 0 ] && echo "  нет."
 echo
 echo "Цена старта без справочников и карточек: ~$(( start + plan_tokens )) токенов."

@@ -157,6 +157,19 @@ fn unknown_commands_and_keys_answer_honestly_instead_of_silence() {
 }
 
 #[test]
+fn the_removed_undo_door_is_named_instead_of_silently_doing_nothing() {
+    // Файловая отмена снесена (`FM-76`, `UNDO.md`). Дверь не должна притворяться живой:
+    // ответ — обычный отказ с подсказкой, а `state` не обещает блока `undo`.
+    let dir = fixture();
+    let answers = run(&["undo", "state", "quit"], &dir);
+    assert_eq!(
+        answers[0], "error: unknown-command: undo",
+        "дверь `undo` названа отказом, а не молчанием"
+    );
+    assert!(!answers[1].contains("\"undo\""), "{}", answers[1]);
+}
+
+#[test]
 fn f3_opens_the_file_under_the_cursor_and_escape_closes_it() {
     // Приёмка M8 без отдельного приложения: `F3` показывает файл, стрелки листают
     // его, поиск ставит найденную строку в верх окна, `Esc` возвращает к панели.

@@ -512,18 +512,42 @@ impl Shell {
         self.transfer("move", &sources, &destination, policy, true)
     }
 
+    /// Удаление по выбранному прямо сейчас: снимок берётся **здесь**, в момент выбора, потому что
+    /// пока открыт вопрос «удалить?» или задача ждёт очереди, по тому же пути может оказаться
+    /// другой файл (`FS-SAFETY.md` §3, `FM-80`).
     pub fn delete_selection(&mut self, mode: DeleteMode) -> Outcome {
-        let side = self.active;
-        let sources = self.selection(side);
+        let sources = self.selection(self.active);
         if sources.is_empty() {
             return Outcome::Error("nothing-selected".to_string());
         }
-        self.finish_with_trash(
-            "delete",
-            sources.len(),
-            mode == DeleteMode::Trash,
-            |cancel| ops::remove(&sources, mode, cancel),
-        )
+        let mut targets = Vec::with_capacity(sources.len());
+        for path in sources {
+            match ops::snapshot(&path) {
+                Ok(shot) => targets.push((path, shot)),
+                Err(error) => {
+                    self.stats.errors += 1;
+                    self.refresh_both();
+                    return Outcome::Error(error.wire());
+                }
+            }
+        }
+        self.delete_exact(targets, mode)
+    }
+
+    /// Удаление по готовым снимкам: их снял либо выбор, либо вопрос об удалении (`FM-85`).
+    /// Расхождение — отказ `element-changed`, ничего не удалено.
+    pub fn delete_exact(
+        &mut self,
+        targets: Vec<(std::path::PathBuf, ops::Snapshot)>,
+        mode: DeleteMode,
+    ) -> Outcome {
+        if targets.is_empty() {
+            return Outcome::Error("nothing-selected".to_string());
+        }
+        let planned = targets.len();
+        self.finish_planned("delete", planned, |cancel| {
+            ops::remove_exact(&targets, mode, cancel)
+        })
     }
 
     pub fn create_dir_here(&mut self, name: &str) -> Outcome {

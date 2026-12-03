@@ -41,13 +41,29 @@ impl Shell {
         moving: bool,
         ignore_space: bool,
     ) -> Outcome {
-        let id = self.jobs.enqueue_transfer(
+        self.run_transfer_seen(kind, sources, destination, policy, moving, ignore_space, None)
+    }
+
+    /// То же, но с ожиданием: `seen` — снимок назначения из диалога конфликта (`FM-53`, №2).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_transfer_seen(
+        &mut self,
+        kind: &'static str,
+        sources: &[PathBuf],
+        destination: &Path,
+        policy: ConflictPolicy,
+        moving: bool,
+        ignore_space: bool,
+        seen: Option<tn_fs::ops::Snapshot>,
+    ) -> Outcome {
+        let id = self.jobs.enqueue_transfer_seen(
             kind,
             moving,
             sources.to_vec(),
             destination.to_path_buf(),
             policy,
             ignore_space,
+            seen,
         );
         self.stats.scans += 0;
         Outcome::Queued(id)
@@ -226,20 +242,6 @@ impl Shell {
     /// (`drain_jobs` — разбирает всё до конца) и кадр окна (`tick_budgeted` — сколько успевает за
     /// бюджет). Правила применения у них обязаны быть одни, иначе `wait` и окно покажут разное.
     pub(crate) fn take_job_result(&mut self, finished: jobs::Finished) -> Option<Outcome> {
-        if let Some(index) = self
-            .queued_undo
-            .iter()
-            .position(|(id, _)| *id == finished.id)
-        {
-            let (_, plan) = self.queued_undo.remove(index);
-            if finished.undo.is_none()
-                && finished.result.as_ref().is_ok_and(|report| report.canceled)
-            {
-                self.undo_log.push(plan);
-                self.refresh_both();
-                return Some(Outcome::Error("canceled".to_string()));
-            }
-        }
         {
             // Быстрый просмотр: содержимое того файла, что заказали. Если курсор
             // уже ушёл дальше — ответ устарел, и показывать его нельзя.
@@ -336,20 +338,6 @@ impl Shell {
                     Err(error) => Outcome::Error(error.wire()),
                 });
             }
-            if let Some(undone) = finished.undo.clone() {
-                self.refresh_both();
-                return Some(match (undone.is_clean(), finished.result.as_ref()) {
-                    (true, _) => Outcome::Done,
-                    (false, _) => Outcome::Error(format!(
-                        "undo-partial: {}",
-                        undone
-                            .failed
-                            .first()
-                            .map(|(path, why)| format!("{} — {why}", path.display()))
-                            .unwrap_or_default()
-                    )),
-                });
-            }
             if let Some(low) = finished.low_space {
                 self.pending_op = Some(PendingOp {
                     kind: finished.kind,
@@ -357,6 +345,7 @@ impl Shell {
                     remaining: finished.sources.clone(),
                     destination: finished.destination.clone(),
                     policy: finished.policy,
+                    seen: None,
                 });
                 let root = tn_fs::drives::volume_root(&finished.destination);
                 let dialog = Dialog::low_space(
@@ -369,7 +358,6 @@ impl Shell {
             match finished.result {
                 Ok(report) => {
                     self.remember_op(finished.kind, report.clone());
-                    self.remember_undo(finished.kind, &report, finished.trash);
                     self.refresh_both();
                     // Вырезанное переживает вставку только пока она не удалась:
                     // иначе второй Ctrl+V «вернул» бы уже перенесённые файлы.
@@ -392,6 +380,7 @@ impl Shell {
                             remaining: finished.sources[index..].to_vec(),
                             destination: finished.destination.clone(),
                             policy: ConflictPolicy::Ask,
+                            seen: pending.seen.clone(),
                         });
                         let dialog = Dialog::conflict(
                             &pending.source.display().to_string(),
@@ -474,15 +463,17 @@ impl Shell {
             other => return Outcome::Error(format!("bad-choice: {}", other.id())),
         };
 
+        let seen = pending.seen.clone();
         if apply_all {
             let remaining = pending.remaining.clone();
-            return self.run_transfer_opts(
+            return self.run_transfer_seen(
                 pending.kind,
                 &remaining,
                 &pending.destination,
                 policy,
                 pending.moving,
                 true,
+                None, // «заменить всё» — согласие на каждый элемент, сверять нечего
             );
         }
 
@@ -492,13 +483,14 @@ impl Shell {
         let Some(head) = pending.remaining.first().cloned() else {
             return Outcome::Done;
         };
-        let first = self.run_transfer_opts(
+        let first = self.run_transfer_seen(
             pending.kind,
             &[head],
             &pending.destination,
             policy,
             pending.moving,
             true,
+            seen,
         );
         let rest: Vec<PathBuf> = pending.remaining[1..].to_vec();
         if rest.is_empty() {
@@ -531,14 +523,11 @@ impl Shell {
         )
     }
 
-    /// Общий хвост операции: прогон, отчёт, перечитывание панелей. Режим удаления известен здесь,
-    /// потому что от него зависит, попадёт ли удалённое в журнал отмены как восстановимое или как
-    /// потерянное навсегда.
-    pub(crate) fn finish_with_trash<F>(
+    /// Общий хвост операции: прогон, отчёт, перечитывание панелей.
+    pub(crate) fn finish_planned<F>(
         &mut self,
         kind: &'static str,
         planned: usize,
-        trash: bool,
         run: F,
     ) -> Outcome
     where
@@ -549,7 +538,6 @@ impl Shell {
             Ok(report) => {
                 let outcome = report_outcome(kind, &report, planned);
                 self.remember_op(kind, report.clone());
-                self.remember_undo(kind, &report, trash);
                 self.refresh_both();
                 outcome
             }
@@ -570,7 +558,6 @@ impl Shell {
             Ok((_path, report)) => {
                 let outcome = report_outcome(kind, &report, 1);
                 self.remember_op(kind, report.clone());
-                self.remember_undo(kind, &report, false);
                 self.refresh_both();
                 outcome
             }
@@ -586,86 +573,6 @@ impl Shell {
     }
 
     /// Глубина журнала отмены: десять шагов — это столько, сколько человек ещё
-    /// помнит, что делал, и столько, сколько не жалко держать в памяти.
-    pub(crate) const UNDO_DEPTH: usize = 10;
-
-    /// Записать операцию в журнал отмены.
-    /// Решение принимается по отчёту, а не по намерению: половина операции, прерванной конфликтом,
-    /// запоминается в `pending_undo` и склеивается с продолжением, а не выдаётся за готовую отмену.
-    /// Прерванная отменой операция — не то же самое: в отчёте её сделанное названо (`created`,
-    /// `removed`), и отмена по нему вернёт ровно названное. Чего в отчёте нет — остатков
-    /// `.tn-part-*`: их убирает человек, и `Ctrl+Z` о них не молчит, а не обещает.
-    pub(crate) fn remember_undo(&mut self, kind: &str, report: &OpReport, trash: bool) {
-        if report.canceled {
-            self.pending_undo = None;
-            let plan = UndoPlan::from_report(kind, report, trash);
-            if plan.is_empty() {
-                // Ничего не успели: обещать нечего, и честный ответ — «вернуть нельзя».
-                self.undo_gap = Some(format!("{kind}: прервано, вернуть нельзя"));
-                return;
-            }
-            self.undo_gap = None;
-            self.push_undo(plan);
-            return;
-        }
-        let plan = match self.pending_undo.take() {
-            Some(mut pending) => {
-                pending.merge(UndoPlan::from_report(kind, report, trash));
-                pending
-            }
-            None => UndoPlan::from_report(kind, report, trash),
-        };
-        if report.pending.is_some() {
-            // Ещё не конец: ждём продолжения после ответа в диалоге.
-            self.pending_undo = Some(plan);
-            return;
-        }
-        if plan.is_empty() {
-            return;
-        }
-        self.undo_gap = None;
-        self.push_undo(plan);
-    }
-
-    /// Положить готовый план в журнал, помня про глубину: десять шагов — столько, сколько
-    /// человек ещё помнит, что делал.
-    fn push_undo(&mut self, plan: UndoPlan) {
-        self.undo_log.push(plan);
-        if self.undo_log.len() > Self::UNDO_DEPTH {
-            self.undo_log.remove(0);
-        }
-    }
-
-    /// Сколько шагов можно отменить — для строки состояния и `state`.
-    pub fn undo_steps(&self) -> usize {
-        self.undo_log.len()
-    }
-
-    /// Что отменится следующим `Ctrl+Z` — имя операции и сколько путей.
-    pub fn undo_next(&self) -> Option<(String, usize, bool)> {
-        self.undo_log
-            .last()
-            .map(|plan| (plan.kind.clone(), plan.item_count(), plan.is_complete()))
-    }
-
-    /// `Ctrl+Z`: отменить последнюю операцию. Отмена — такая же файловая работа, поэтому идёт в
-    /// очередь: у неё есть прогресс, её можно прервать, и она не держит интерфейс. Пустой журнал —
-    /// не «ничего не произошло», а названный ответ агенту.
-    pub fn undo(&mut self) -> Outcome {
-        let Some(plan) = self.undo_log.pop() else {
-            return match &self.undo_gap {
-                Some(gap) => Outcome::Error(format!("undo-gap: {gap}")),
-                None => Outcome::Error("nothing-to-undo".to_string()),
-            };
-        };
-        // Отменяем то, что можно, и запоминаем, что осталось невозвратным: `Ctrl+Z`
-        // не должен делать вид, что вернул всё.
-        self.undo_gap = plan.blocked_note();
-        let id = self.jobs.enqueue_undo(plan.clone());
-        self.queued_undo.push((id, plan));
-        Outcome::Queued(id)
-    }
-
     /// После операции перечитываются обе панели: источник мог опустеть, назначение —
     /// наполниться. Ждать этот скан некому и незачем: он применяется, когда придёт
     /// (`apply_scans`), а панель до тех пор показывает прежний список.

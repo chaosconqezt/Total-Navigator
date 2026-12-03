@@ -100,16 +100,29 @@ impl TextEncoding {
 pub enum LineEnding {
     Lf,
     Crlf,
+    /// Одиночный `CR`: старые файлы Mac и текст, собранный не нами. Пока его не было в модели,
+    /// чтение сводило такой файл к `LF`, и сохранение без единой правки меняло байты (`FM-73`).
+    Cr,
 }
 
 impl LineEnding {
-    pub const ALL: [Self; 2] = [Self::Lf, Self::Crlf];
+    pub const ALL: [Self; 3] = [Self::Lf, Self::Crlf, Self::Cr];
 
     /// Подпись для выпадающего списка.
     pub fn label(self) -> &'static str {
         match self {
             Self::Lf => "LF",
             Self::Crlf => "CRLF",
+            Self::Cr => "CR",
+        }
+    }
+
+    /// Чем кончается строка в байтах: ровно эти байты и уйдут в файл.
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Lf => "\n",
+            Self::Crlf => "\r\n",
+            Self::Cr => "\r",
         }
     }
 
@@ -118,15 +131,15 @@ impl LineEnding {
         Self::ALL.into_iter().find(|ending| ending.label() == label)
     }
 
-    /// Преобладающий EOL в уже декодированном тексте.
+    /// Преобладающий EOL в уже декодированном тексте: три стиля считаются по отдельности,
+    /// иначе одиночный `CR` проигрывал бы по определению (`FM-73`).
     pub fn detect(text: &str) -> Self {
-        let crlf = text.matches("\r\n").count();
-        let lf = text.matches('\n').count();
-        if crlf > 0 && crlf >= lf.saturating_sub(crlf) {
-            Self::Crlf
-        } else {
-            Self::Lf
-        }
+        let counts = count_endings(text);
+        let best = counts
+            .into_iter()
+            .max_by_key(|(_, count)| *count)
+            .unwrap_or((Self::Lf, 0));
+        if best.1 == 0 { Self::Lf } else { best.0 }
     }
 
     /// Приводит `\n` буфера к выбранному EOL.
@@ -135,6 +148,7 @@ impl LineEnding {
         match self {
             Self::Lf => normalized,
             Self::Crlf => normalized.replace('\n', "\r\n"),
+            Self::Cr => normalized.replace('\n', "\r"),
         }
     }
 }
@@ -242,6 +256,18 @@ fn read_text_impl(
         return Err(FsError::NotText { path });
     }
 
+    // UTF-8, объявленный BOM (или выбранный человеком), обязан быть настоящим UTF-8:
+    // `from_utf8_lossy` превратил бы неверный байт в `U+FFFD`, и сохранить файл обратно
+    // тем же содержимым было бы уже нельзя (`FM-73`). Файл, который показывают как «байты»
+    // (`force`, `F3`), потерь не несёт — там текст не пишется.
+    if !force
+        && !truncated
+        && matches!(encoding, TextEncoding::Utf8 | TextEncoding::Utf8Bom)
+        && std::str::from_utf8(bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes)).is_err()
+    {
+        return Err(FsError::NotText { path });
+    }
+
     if !force && encoding.is_utf16() && !truncated {
         let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|b| {
             if encoding == TextEncoding::Utf16Le { u16::from_le_bytes([b[0], b[1]]) }
@@ -336,10 +362,7 @@ pub fn end_lines(
         // Последний кусок после `\n` — не строка, а её отсутствие: конец строки ему не нужен.
         if index > 0 {
             let eol = eols.get(written.len()).copied().unwrap_or(fallback);
-            ended.push_str(match eol {
-                LineEnding::Lf => "\n",
-                LineEnding::Crlf => "\r\n",
-            });
+            ended.push_str(eol.text());
             written.push(eol);
         }
         ended.push_str(line);
@@ -617,7 +640,10 @@ fn recreate_missing(path: &Path, parent: &Path, contents: &[u8]) -> Result<Publi
     let result = (|| -> Result<(), FsError> {
         fill_temporary(&mut file, contents, None, &path)?;
         drop(file);
-        std::fs::rename(&temporary, &path).map_err(|error| FsError::from_io(&error, &path))
+        // Между проверкой «файла нет» и этой строкой имя мог занять чужой файл: `rename`
+        // на Unix заменил бы его молча, а это данные, которых мы не читали (`FM-73`).
+        // Публикация без замены: занятое имя — отказ, чужое остаётся целым.
+        crate::ops::publish_without_overwrite(&temporary, &path)
     })();
     if let Err(error) = result {
         let _ = std::fs::remove_file(&temporary);
@@ -709,34 +735,43 @@ fn fill_temporary(
 pub fn line_endings(text: &str) -> Vec<LineEnding> {
     let bytes = text.as_bytes();
     let mut eols = Vec::new();
-    for (index, byte) in bytes.iter().enumerate() {
-        if *byte != b'\n' {
-            continue;
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\r' if bytes.get(index + 1) == Some(&b'\n') => {
+                eols.push(LineEnding::Crlf);
+                index += 2;
+                continue;
+            }
+            b'\r' => eols.push(LineEnding::Cr),
+            b'\n' => eols.push(LineEnding::Lf),
+            _ => {}
         }
-        eols.push(if index > 0 && bytes[index - 1] == b'\r' {
-            LineEnding::Crlf
-        } else {
-            LineEnding::Lf
-        });
+        index += 1;
     }
     eols
 }
 
 pub fn mixed_newlines(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let mut crlf = false;
-    let mut lone = false;
-    for (index, byte) in bytes.iter().enumerate() {
-        if *byte != b'\n' {
-            continue;
-        }
-        if index > 0 && bytes[index - 1] == b'\r' {
-            crlf = true;
-        } else {
-            lone = true;
+    count_endings(text)
+        .into_iter()
+        .filter(|(_, count)| *count > 0)
+        .count()
+        > 1
+}
+
+/// Сколько концов строк каждого стиля. Одна функция на `detect`, `line_endings` и `mixed`:
+/// три разбора одних байтов разъезжались молча.
+fn count_endings(text: &str) -> [(LineEnding, usize); 3] {
+    let mut counts = [(LineEnding::Lf, 0), (LineEnding::Crlf, 0), (LineEnding::Cr, 0)];
+    for eol in line_endings(text) {
+        match eol {
+            LineEnding::Lf => counts[0].1 += 1,
+            LineEnding::Crlf => counts[1].1 += 1,
+            LineEnding::Cr => counts[2].1 += 1,
         }
     }
-    crlf && lone
+    counts
 }
 
 fn normalize_newlines(text: &str) -> String {
@@ -1007,6 +1042,69 @@ mod tests {
         let written = write_text_file_checked(&path, "two", TextEncoding::Utf8, LineEnding::Lf, None);
         assert!(written.is_ok(), "с подтверждением: {written:?}");
         assert_eq!(std::fs::read(&path).expect("байты"), b"two");
+    }
+
+    /// `FM-73` №3: файл с одиночным `CR`. Раньше чтение сводило его к `LF`, и сохранение без
+    /// единой правки меняло байты. Теперь `CR` — такой же конец строки в модели, и круговой рейс
+    /// «прочитать → записать без правок» побайтовый.
+    #[test]
+    fn a_cr_only_file_survives_a_round_trip_byte_for_byte() {
+        let path = temp_file("cr.txt", b"one\rtwo\rthree\r");
+        let file = super::read_text_file(&path, 1 << 20).expect("чтение");
+        assert_eq!(file.line_ending, super::LineEnding::Cr, "стиль файла назван");
+        assert_eq!(file.text, "one\ntwo\nthree\n", "в буфере всегда `\\n`");
+        assert_eq!(file.eols, vec![super::LineEnding::Cr; 3]);
+        assert!(!file.mixed, "один стиль — не смесь");
+
+        let written = super::write_text_file_keeping_eols(
+            &path,
+            &file.text,
+            file.encoding,
+            &file.eols,
+            file.line_ending,
+            Some(super::content_hash(&file.bytes)),
+        )
+        .expect("запись без правок");
+        assert_eq!(written.bytes, b"one\rtwo\rthree\r", "те же байты");
+        assert_eq!(std::fs::read(&path).expect("байты"), b"one\rtwo\rthree\r");
+    }
+
+    /// `FM-73` №2: BOM объявил UTF-8, а байт неверный. `from_utf8_lossy` превратил бы его в
+    /// `U+FFFD`, и сохранить файл обратно тем же уже нельзя — поэтому отказ до открытия.
+    #[test]
+    fn a_utf8_bom_file_with_a_bad_byte_is_refused_instead_of_mangled() {
+        let bytes = [0xEF, 0xBB, 0xBF, b'a', 0xFF, b'b'];
+        let path = temp_file("bad-utf8.txt", &bytes);
+        assert!(matches!(
+            super::read_text_file(&path, 1 << 20),
+            Err(FsError::NotText { .. })
+        ));
+        assert_eq!(std::fs::read(&path).expect("байты"), bytes, "файл не тронут");
+        // Показ «как байты» (`F3`, forced) потерь не несёт: там текст не пишется.
+        assert!(super::read_text_file_forced(&path, 1 << 20, None).is_ok());
+    }
+
+    /// `FM-73` №1: файл удалили снаружи, человек ответил «Заменить на диске». Воссоздание идёт
+    /// **без замены**: имя, занятое кем-то за это время, — отказ, чужой файл цел.
+    #[test]
+    fn recreating_a_deleted_file_never_replaces_one_that_appeared_meanwhile() {
+        let dir = std::env::temp_dir().join(format!("tn-recreate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("каталог");
+        let target = dir.join("note.txt");
+        std::fs::write(&target, b"someone else\n").expect("чужой файл");
+
+        let part = dir.join(".tn-part-note");
+        std::fs::write(&part, b"our text").expect("временное имя");
+        let result = crate::ops::publish_without_overwrite(&part, &target);
+
+        assert!(
+            matches!(result, Err(FsError::AlreadyExists { .. })),
+            "занятое имя — отказ: {result:?}"
+        );
+        assert_eq!(std::fs::read(&target).expect("байты"), b"someone else\n");
+        assert!(!part.exists(), "временное имя убрано");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Висящая ссылка — не «файла нет»: заменить её регулярным файлом значило бы потерять ссылку.

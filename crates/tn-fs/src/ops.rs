@@ -147,9 +147,15 @@ impl Snapshot {
     /// Тот ли это ещё элемент: файл могли подменить, пока мы работали.
     pub fn still_same(&self) -> bool {
         match snapshot(&self.path) {
-            Ok(now) => now.id == self.id && now.size == self.size && now.modified == self.modified,
+            Ok(now) => self.same_element(&now),
             Err(_) => false,
         }
+    }
+
+    /// Сверка двух снимков: идентичность (inode/путь), размер и время. Имя в счёт не идёт —
+    /// оно у снимка ровно одно и то же, а подменить файл под ним может кто угодно.
+    pub fn same_element(&self, now: &Snapshot) -> bool {
+        self.id == now.id && self.size == now.size && self.modified == now.modified
     }
 }
 
@@ -174,12 +180,15 @@ pub struct PendingConflict {
     pub source: PathBuf,
     pub destination: PathBuf,
     pub both_dirs: bool,
+    /// Что именно стояло в назначении, когда человек отвечал. Ответ «заменить» относится к **этому**
+    /// элементу, а не к тому, что окажется по пути позже (`FM-53`, №2): расхождение — отказ.
+    pub seen: Option<Snapshot>,
 }
 
 /// Итог операции: что сделано, что пропущено, что осталось на диске.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OpReport {
-    /// Error after a partial result; completed changes remain available for undo.
+    /// Ошибка после частичного результата: сделанное перечислено ниже полями отчёта.
     pub error: Option<FsError>,
     pub files: usize,
     pub dirs: usize,
@@ -191,10 +200,10 @@ pub struct OpReport {
     /// Недописанные временные имена, которые мы намеренно не убрали: их видно
     /// пользователю, и решение об удалении — его (`FS-SAFETY.md` §1.5).
     pub parts_left: Vec<PathBuf>,
-    /// Что появилось в месте назначения целиком и раньше не существовало: отмена
-    /// уберёт ровно это (`UndoPlan`).
+    /// Что появилось в месте назначения целиком и раньше не существовало: это наше,
+    /// и отчёт обязан назвать это по имени.
     pub created: Vec<PathBuf>,
-    /// Что уехало с исходного места: `(откуда, куда)`. Отмена вернёт обратно.
+    /// Что уехало с исходного места: `(откуда, куда)` — по этому видно обратный путь.
     pub moved: Vec<(PathBuf, PathBuf)>,
     /// Что удалено: пути на исходном месте. В корзину — вернуть можно, окончательно — нет.
     pub removed: Vec<PathBuf>,
@@ -206,6 +215,14 @@ pub struct OpReport {
 impl OpReport {
     pub fn items(&self) -> usize {
         self.files + self.dirs
+    }
+
+    /// Назвать путь один раз: отчёт идёт по дереву и по верхнему уровню одновременно, и без
+    /// этой проверки необратимое («перезаписано») называлось бы дважды (`FM-74`, №3).
+    fn name_once(list: &mut Vec<PathBuf>, path: &Path) {
+        if !list.iter().any(|seen| seen == path) {
+            list.push(path.to_path_buf());
+        }
     }
 
     fn merge(&mut self, other: OpReport) {
@@ -254,7 +271,20 @@ pub fn copy(
     policy: ConflictPolicy,
     control: &dyn Control,
 ) -> Result<OpReport, FsError> {
-    run_copy(sources, destination, policy, control, false)
+    run_copy(sources, destination, policy, control, false, None)
+}
+
+/// Копия с ожиданием: `seen` — снимок назначения из диалога конфликта. При `Overwrite` элемент,
+/// по которому человек отвечал, сверяется с этим снимком **перед** копией; расхождение — отказ
+/// (`FM-53`, №2). Без снимка — тот же `copy`.
+pub fn copy_seen(
+    sources: &[PathBuf],
+    destination: &Path,
+    policy: ConflictPolicy,
+    control: &dyn Control,
+    seen: Option<&Snapshot>,
+) -> Result<OpReport, FsError> {
+    run_copy(sources, destination, policy, control, false, seen)
 }
 
 /// Перенос: `rename`, а на другом томе — копия, проверка, снятие источника.
@@ -264,7 +294,18 @@ pub fn move_entries(
     policy: ConflictPolicy,
     control: &dyn Control,
 ) -> Result<OpReport, FsError> {
-    run_copy(sources, destination, policy, control, true)
+    run_copy(sources, destination, policy, control, true, None)
+}
+
+/// Перенос с ожиданием: то же, что `copy_seen`, для `move_entries`.
+pub fn move_seen(
+    sources: &[PathBuf],
+    destination: &Path,
+    policy: ConflictPolicy,
+    control: &dyn Control,
+    seen: Option<&Snapshot>,
+) -> Result<OpReport, FsError> {
+    run_copy(sources, destination, policy, control, true, seen)
 }
 
 fn run_copy(
@@ -273,6 +314,7 @@ fn run_copy(
     policy: ConflictPolicy,
     control: &dyn Control,
     moving: bool,
+    seen: Option<&Snapshot>,
 ) -> Result<OpReport, FsError> {
     // Назначение остаётся тем, что назвал человек: отчёт и диалог конфликта
     // показывают его путь. Канонический путь (на Windows с `\\?\`) нужен только
@@ -293,7 +335,7 @@ fn run_copy(
             report.canceled = true;
             return Ok(report);
         }
-        let part = match one_entry(source, destination, policy, control, moving, &mut report) {
+        let part = match one_entry(source, destination, policy, control, moving, seen, &mut report) {
             Ok(part) => part,
             // Сделанное и оставленное называются вместе с ошибкой: голый `Err` терял бы и
             // отчёт, и журнал отмены (`FS-SAFETY.md` §1.5).
@@ -304,7 +346,7 @@ fn run_copy(
             Err(error) => return Err(error),
         };
         report.merge(part);
-        if report.pending.is_some() {
+        if report.pending.is_some() || report.error.is_some() {
             return Ok(report);
         }
     }
@@ -332,6 +374,7 @@ fn one_entry(
     policy: ConflictPolicy,
     control: &dyn Control,
     moving: bool,
+    seen: Option<&Snapshot>,
     report: &mut OpReport,
 ) -> Result<OpReport, FsError> {
     // 1. Снимок источника.
@@ -351,17 +394,29 @@ fn one_entry(
         // Копирование элемента в его же каталог: ничего не делаем.
         out.skipped.push(source.to_path_buf());
         return Ok(out);
-    } else if std::fs::symlink_metadata(&candidate).is_ok() {
-        let both_dirs = shot.is_dir
-            && std::fs::symlink_metadata(&candidate)
-                .map(|meta| meta.is_dir())
-                .unwrap_or(false);
+    } else if let Ok(dest_meta) = std::fs::symlink_metadata(&candidate) {
+        let both_dirs = shot.is_dir && dest_meta.is_dir();
+        // Файл против каталога по одному имени: замена необратима, а «объединить» и «оставить оба»
+        // тут ничего не значат. Это отказ, а не диалог — подтверждать человеку нечего
+        // (`FS-SAFETY.md` §4, решение 03.12 по `FM-53`, №5).
+        let source_is_dir = shot.is_dir && !shot.is_symlink;
+        let dest_is_dir = dest_meta.is_dir() && !dest_meta.file_type().is_symlink();
+        if !matches!(policy, ConflictPolicy::Skip | ConflictPolicy::KeepBoth)
+            && source_is_dir != dest_is_dir
+        {
+            return Err(FsError::Io {
+                path: Some(candidate),
+                message: "файл и каталог с одним именем: замена не выполняется, сначала уберите одно"
+                    .to_string(),
+            });
+        }
         match policy {
             ConflictPolicy::Ask => {
                 out.pending = Some(PendingConflict {
                     source: source.to_path_buf(),
-                    destination: candidate,
+                    destination: candidate.clone(),
                     both_dirs,
+                    seen: snapshot(&candidate).ok(),
                 });
                 return Ok(out);
             }
@@ -416,8 +471,9 @@ fn one_entry(
                 ConflictPolicy::Ask => {
                     out.pending = Some(PendingConflict {
                         source: source.to_path_buf(),
-                        destination: target,
+                        destination: target.clone(),
                         both_dirs: shot.is_dir,
+                        seen: snapshot(&target).ok(),
                     });
                     return Ok(out);
                 }
@@ -440,14 +496,45 @@ fn one_entry(
     if policy == ConflictPolicy::Merge && shot.is_dir && existed {
         ensure_disjoint_merge(source, &target)?;
     }
-    let allow_overwrite = policy == ConflictPolicy::Overwrite;
-    // Каталог, которого на месте не было, создаётся первым ребёнком копии — и в отчёте он тоже
-    // появляется первым. Иначе прерванное копирование оставляло в назначении дерево, о котором
-    // отчёт не знал, и отмена не могла его убрать, не тронув чужого: внутри только наше.
-    let created_root = !existed && !moving && shot.is_dir;
-    if created_root {
-        out.created.push(target.clone());
+    // Ответ «заменить» относится к тому элементу, который человек видел в диалоге. Если по пути
+    // уже другое — не заменяем: иначе подмена между ответом и публикацией уносила бы чужой файл
+    // в резерв и удаляла его (`FM-53`, №2).
+    if policy == ConflictPolicy::Overwrite
+        && let Some(seen) = seen
+        && seen.path == target
+        && !seen.still_same()
+    {
+        return Err(FsError::Io {
+            path: Some(target),
+            message: "назначение изменилось после подтверждения; ничего не заменено".to_string(),
+        });
     }
+    let allow_overwrite = policy == ConflictPolicy::Overwrite;
+    // Корень считается **нашим** только тогда, когда его создал наш `create_dir`, а не «имени не
+    // было, когда мы смотрели»: между сверкой и созданием каталог мог появиться, и внутри уже
+    // чужое (`FM-74`, №1). Создаём корень здесь, чтобы ответ был фактом, и записываем его в отчёт
+    // сразу — прерванное копирование оставляет в назначении дерево, о котором отчёт обязан знать.
+    // Перенос между томами идёт копией: новое дерево в назначении — тоже наше, и его надо
+    // назвать, иначе прерванный перенос оставляет в назначении ничей кусок (`FM-74`, №2).
+    let mut created_root = false;
+    let mut foreign_root = false;
+    if !existed && shot.is_dir {
+        match claim_root(&target)? {
+            RootClaim::Ours => {
+                created_root = true;
+                out.created.push(target.clone());
+            }
+            // Каталог появился, пока мы сверяли: внутрь мы пишем, но он не наш.
+            RootClaim::Foreign => foreign_root = true,
+        }
+    }
+    // Дерево источника до копии: правка ребёнка время каталога не меняет, поэтому корневой сверки
+    // мало — сверяем всё дерево (`FM-53`, №1).
+    let source_tree = if moving && shot.is_dir && !shot.is_symlink {
+        Some(tree_snapshot(source)?)
+    } else {
+        None
+    };
     let copied = match copy_tree(source, &target, control, &mut out, allow_overwrite) {
         Ok(copied) => copied,
         Err(error) => {
@@ -462,21 +549,49 @@ fn one_entry(
         report.canceled = true;
         return Ok(out);
     }
+    if created_root {
+        // Права корня — после детей, как и в `copy_tree`: у каталога 0555 копия не смогла бы
+        // записать в себя ни одного ребёнка.
+        let permissions = std::fs::metadata(source)
+            .map_err(|error| FsError::from_io(&error, source))?
+            .permissions();
+        std::fs::set_permissions(&target, permissions)
+            .map_err(|error| FsError::from_io(&error, &target))?;
+    }
 
     if moving {
         // 6. Проверка источника перед снятием: тот ли элемент, что читали.
-        if !shot.still_same() {
-            return Err(FsError::Io {
-                path: Some(source.to_path_buf()),
-                message: "источник изменился во время переноса; не удалён".to_string(),
+        // Отказы сверки уходят в отчёт, а не мимо него: уже сделанная копия должна попасть
+        // в журнал отмены (`FS-SAFETY.md` §1.5).
+        // Отказ сверки не прячет готовую копию: она на диске, и отчёт обязан её назвать
+        // (`FM-74`, №2) — иначе дерево в назначении выглядит ничьим.
+        let stop = |out: &mut OpReport, path: PathBuf, message: &str| {
+            out.error = Some(FsError::Io {
+                path: Some(path),
+                message: message.to_string(),
             });
+            OpReport::name_once(&mut out.created, &target);
+        };
+        if !shot.still_same() {
+            stop(&mut out, source.to_path_buf(), "источник изменился во время переноса; не удалён");
+            return Ok(out);
+        }
+        // Содержимое источника: свежие правки детей корневой снимок не видит.
+        if let Some(before) = &source_tree {
+            let now = tree_snapshot(source)?;
+            if &now != before {
+                stop(
+                    &mut out,
+                    source.to_path_buf(),
+                    "содержимое источника изменилось во время переноса; не удалён",
+                );
+                return Ok(out);
+            }
         }
         // Проверка копии: размер совпал — иначе источник не снимаем.
         if !same_size(&shot, &target) {
-            return Err(FsError::Io {
-                path: Some(target),
-                message: "копия не совпала по размеру; источник сохранён".to_string(),
-            });
+            stop(&mut out, target.clone(), "копия не совпала по размеру; источник сохранён");
+            return Ok(out);
         }
         if shot.is_dir {
             std::fs::remove_dir_all(source).map_err(|error| FsError::from_io(&error, source))?;
@@ -499,16 +614,40 @@ fn one_entry(
         } else {
             out.overwritten.push(target);
         }
-    } else if existed {
-        // Сюда попадает «объединить» для папки, которая уже была.
-        out.merged.push(target);
+    } else if existed || foreign_root {
+        // Папка была (или появилась, пока мы сверяли): внутри есть и чужое — это «объединено».
+        OpReport::name_once(&mut out.merged, &target);
     } else if !created_root {
         // Каталог уже назван выше — второй раз его в отчёт не кладём.
-        out.created.push(target);
+        OpReport::name_once(&mut out.created, &target);
     }
     Ok(out)
 }
 
+/// Чей корень копии: ответ даёт сам `create_dir`, а не прежняя сверка «имени не было».
+///
+/// Между проверкой и созданием каталог мог появиться, и внутри уже чужое — назвать такой корень
+/// своим значило бы обещать, что внутри только наше (`FM-74`, №1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RootClaim {
+    /// Создали мы — дерево целиком наше.
+    Ours,
+    /// Имя заняли между сверкой и созданием — внутрь пишем, но корень не наш.
+    Foreign,
+}
+
+fn claim_root(target: &Path) -> Result<RootClaim, FsError> {
+    match std::fs::create_dir(target) {
+        Ok(()) => Ok(RootClaim::Ours),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(RootClaim::Foreign),
+        Err(error) => Err(FsError::from_io(&error, target)),
+    }
+}
+
+/// «Объединить» — только для **непересекающихся** деревьев (`FS-SAFETY.md` §4): совпавшее имя
+/// внутри — отказ `already-exists` с путём, а не диалог. Обещание «встаёт на паузу и спрашивает»
+/// относится к конфликту верхнего уровня; здесь решение человека 03.12 — закрепить отказ, а не вести
+/// диалог из глубины дерева (`FM-53`, №6).
 fn ensure_disjoint_merge(source: &Path, target: &Path) -> Result<(), FsError> {
     let entries = std::fs::read_dir(source).map_err(|e| FsError::from_io(&e, source))?;
     for entry in entries {
@@ -683,7 +822,12 @@ fn copy_tree(
     if shot.is_dir {
         let created = match std::fs::create_dir(target) {
             Ok(()) => true,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Каталог был не нашим: внутрь пишем поверх чужого, и это надо назвать сразу,
+                // а не после успеха всего дерева (`FM-74`, №3).
+                OpReport::name_once(&mut report.merged, target);
+                false
+            }
             Err(e) => return Err(FsError::from_io(&e, target)),
         };
         report.dirs += 1;
@@ -731,6 +875,12 @@ fn copy_file(
     })?;
     std::fs::create_dir_all(parent).map_err(|error| FsError::from_io(&error, parent))?;
 
+    // Заменяем чужое — и называем это **до** публикации: если следующий файл упадёт, отчёт
+    // об ошибке обязан помнить, что прежнее содержимое уже потеряно (`FM-74`, №3).
+    let replacing = allow_overwrite && std::fs::symlink_metadata(target).is_ok();
+    if replacing {
+        OpReport::name_once(&mut report.overwritten, target);
+    }
     let (part, complete) = write_part(source, part_path(parent), control, report)?;
     if !complete {
         // Недописанное имя оставляем на месте: решение об удалении — за пользователем.
@@ -774,7 +924,7 @@ fn sync_dir(dir: &Path) {
 /// затирается), затем `.tn-part-*` переименовывается поверх **своего** резерва. Плата — более широкое
 /// окно отказа: упади процесс между резервом и `rename`, под финальным именем останется пустой файл,
 /// а рядом — готовый `.tn-part-*`; источник не тронут, и оба имени видны человеку.
-fn publish_without_overwrite(part: &Path, target: &Path) -> Result<(), FsError> {
+pub(crate) fn publish_without_overwrite(part: &Path, target: &Path) -> Result<(), FsError> {
     match std::fs::hard_link(part, target) {
         Ok(()) => return std::fs::remove_file(part).map_err(|e| FsError::from_io(&e, part)),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -905,6 +1055,18 @@ fn publish(part: &Path, target: &Path) -> Result<(), FsError> {
     let parent = target.parent().unwrap_or(Path::new("."));
     let backup = backup_path(parent);
     std::fs::rename(target, &backup).map_err(|error| FsError::from_io(&error, target))?;
+    // Каталог резервом файла не станет: `remove_file` на нём падал, ошибка проглатывалась и в
+    // назначении оставался невидимый `.tn-backup-*` с чужим деревом (`FM-53`, №5). Возвращаем как
+    // было и отказываем — тип уже сверили выше, здесь только гонка.
+    if std::fs::symlink_metadata(&backup).is_ok_and(|meta| meta.is_dir()) {
+        let _ = std::fs::rename(&backup, target);
+        let _ = std::fs::remove_file(part);
+        return Err(FsError::Io {
+            path: Some(target.to_path_buf()),
+            message: "по пути оказался каталог: замена не выполняется, сначала уберите его"
+                .to_string(),
+        });
+    }
     match std::fs::rename(part, target) {
         Ok(()) => {
             let _ = std::fs::remove_file(&backup);
@@ -1106,7 +1268,48 @@ pub fn remove(
                 control.add_file();
             }
             Err(error) if report.items() > 0 => {
-                // Сделанное остаётся в отчёте и уходит в журнал отмены.
+                // Сделанное остаётся в отчёте: молча потерять уже удалённое — соврать.
+                report.error = Some(error);
+                return Ok(report);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(report)
+}
+
+/// Удаление выбранного элемента: `targets` — пары «путь + снимок на момент выбора»
+/// (`FS-SAFETY.md` §3, `FM-80`). Перед каждым удалением снимок сверяется: если по пути уже
+/// другой элемент, удаление встаёт с `element-changed`, а не снимает «то, что сейчас по пути».
+/// Стоп на первом расхождении: отчёт называет, что удалено, а что осталось.
+///
+/// Окно между сверкой и самим `remove_*`/`trash::delete` остаётся: атомарной сверки с удалением
+/// в `std` нет, и обещать её нельзя.
+pub fn remove_exact(
+    targets: &[(PathBuf, Snapshot)],
+    mode: DeleteMode,
+    control: &dyn Control,
+) -> Result<OpReport, FsError> {
+    let paths: Vec<PathBuf> = targets.iter().map(|(path, _)| path.clone()).collect();
+    refuse_busy(&paths)?;
+    let mut report = OpReport::default();
+    for (path, expected) in targets {
+        if control.is_cancelled() {
+            report.canceled = true;
+            return Ok(report);
+        }
+        match remove_one_checked(path, Some(expected), mode) {
+            Ok(shot) => {
+                if shot.is_dir {
+                    report.dirs += 1;
+                } else {
+                    report.files += 1;
+                    report.bytes += shot.size;
+                }
+                report.removed.push(path.clone());
+                control.add_file();
+            }
+            Err(error) if report.items() > 0 => {
                 report.error = Some(error);
                 return Ok(report);
             }
@@ -1118,7 +1321,23 @@ pub fn remove(
 
 /// Один путь: снимок (тот ли элемент) и удаление. Снимок возвращается для счёта в отчёте.
 fn remove_one(path: &Path, mode: DeleteMode) -> Result<Snapshot, FsError> {
+    remove_one_checked(path, None, mode)
+}
+
+/// То же, но с обязательством: элемент по пути должен быть тем самым, что выбрал человек.
+fn remove_one_checked(
+    path: &Path,
+    expected: Option<&Snapshot>,
+    mode: DeleteMode,
+) -> Result<Snapshot, FsError> {
     let shot = snapshot(path)?;
+    if let Some(expected) = expected
+        && !expected.same_element(&shot)
+    {
+        return Err(FsError::ElementChanged {
+            path: path.to_path_buf(),
+        });
+    }
     match mode {
         DeleteMode::Trash => trash::delete(path).map_err(|error| FsError::Io {
             path: Some(path.to_path_buf()),
@@ -1226,8 +1445,47 @@ pub fn rename_in_place(path: &Path, new_name: &str) -> Result<PathBuf, FsError> 
             }
         }
     }
-    std::fs::rename(path, &target).map_err(|error| FsError::from_io(&error, &target))?;
+    // `rename` на Unix молча заменяет существующий файл: проверка «имя свободно» выше — не защита
+    // от того, что имя заняли между проверкой и вызовом. Поэтому не заменяем вовсе (`FM-53`, №3).
+    relocate_without_overwrite(path, &target, shot.is_dir)?;
     Ok(target)
+}
+
+/// Перемещение внутри каталога **без замены** чужого имени: файл — жёсткая ссылка и снятие
+/// источника, каталог — резерв каталога и `rename` в него, без жёстких ссылок — резерв файла через
+/// `create_new` и `rename` поверх **своего** резерва. `std::fs` атомарного `RENAME_NOREPLACE` не
+/// даёт, а `libc` в проекте нет (`FM-53`, №3).
+fn relocate_without_overwrite(path: &Path, target: &Path, is_dir: bool) -> Result<(), FsError> {
+    match rename_without_overwrite(path, target, is_dir)? {
+        RenameAttempt::Renamed => return Ok(()),
+        RenameAttempt::Occupied => {
+            return Err(FsError::AlreadyExists {
+                path: target.to_path_buf(),
+            });
+        }
+        RenameAttempt::NeedsCopy => {}
+    }
+    if is_dir {
+        return Err(FsError::Io {
+            path: Some(target.to_path_buf()),
+            message: "каталог нельзя переименовать без замены на этой файловой системе".to_string(),
+        });
+    }
+    let reservation = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target);
+    if let Err(error) = reservation {
+        return Err(FsError::from_io(&error, target));
+    }
+    match std::fs::rename(path, target) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            // Резерв убираем: пустое имя под финальным именем — не наш файл.
+            let _ = std::fs::remove_file(target);
+            Err(FsError::from_io(&error, target))
+        }
+    }
 }
 
 /// Сколько файлов и байт предстоит перенести: оценка объёма для прогресса.
@@ -1285,6 +1543,27 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     /// Каталог на тест: уникален и не пересекается с интеграционными тестами.
+    /// `FM-74`, №1: чей корень копии — решает `create_dir`, а не прежняя сверка «имени не было».
+    #[test]
+    fn the_root_belongs_to_whoever_created_it() {
+        let dir = temp_dir("root-claim");
+        let target = dir.join("tree");
+        assert_eq!(claim_root(&target).expect("создание"), RootClaim::Ours);
+        assert!(target.is_dir());
+        assert_eq!(
+            claim_root(&target).expect("второй раз"),
+            RootClaim::Foreign,
+            "имя уже занято — корень не наш"
+        );
+        let file = dir.join("note.txt");
+        std::fs::write(&file, b"x").expect("файл");
+        assert_eq!(
+            claim_root(&file).expect("имя занято файлом"),
+            RootClaim::Foreign
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn temp_dir(name: &str) -> PathBuf {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -1600,130 +1879,34 @@ mod tests {
         assert!(!same_size(&shot, &dir.join("f")), "файл вместо каталога — не совпало");
         assert!(!same_size(&shot, &dir.join("missing")), "нет цели — не совпало");
     }
+
+    /// `FM-53`, №3: `std::fs::rename` заменяет файл молча, поэтому «без замены» — отдельный путь.
+    /// Окно гонки в тесте не воспроизвести, поэтому проверяется сам приём, а не проверка перед ним.
+    #[test]
+    fn relocate_without_overwrite_never_replaces_a_foreign_file() {
+        let dir = temp_dir("relocate");
+        let source = dir.join("a");
+        std::fs::write(&source, b"mine").expect("файл");
+        let taken = dir.join("b");
+        std::fs::write(&taken, b"foreign").expect("файл");
+        let error = relocate_without_overwrite(&source, &taken, false)
+            .expect_err("занятое имя не заменяется");
+        assert!(matches!(error, FsError::AlreadyExists { .. }), "{error:?}");
+        assert_eq!(std::fs::read(&taken).expect("чужой файл"), b"foreign");
+        assert_eq!(std::fs::read(&source).expect("источник"), b"mine");
+
+        let free = dir.join("c");
+        relocate_without_overwrite(&source, &free, false).expect("свободное имя");
+        assert_eq!(std::fs::read(&free).expect("перенесён"), b"mine");
+        assert!(!source.exists(), "источник снят");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }
 
-// ------------------------------------------------------------------ отмена
 
-/// Что нужно, чтобы вернуть операцию назад. Собирается **из отчёта**, а не из намерения: отчёт —
-/// запись о том, что операция действительно сделала, поэтому отменить можно ровно сделанное.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct UndoPlan {
-    /// Имя операции, чтобы человек видел, что отменяет (`copy`, `move`, `delete`).
-    pub kind: String,
-    /// Что появилось и раньше не существовало — это убираем.
-    pub created: Vec<PathBuf>,
-    /// Что уехало: `(откуда, куда)` — это возвращаем на место.
-    pub moved: Vec<(PathBuf, PathBuf)>,
-    /// Что удалено в корзину — это достаём из корзины.
-    pub trashed: Vec<PathBuf>,
-    /// Что удалено окончательно: вернуть нельзя, и мы это говорим.
-    pub permanent: Vec<PathBuf>,
-    /// Что залито в чужой каталог или затёрто: вернуть нельзя, не тронув чужого.
-    pub merged: Vec<PathBuf>,
-    pub overwritten: usize,
-    /// Snapshots of outputs; refuse destructive undo after external changes.
-    pub guards: Vec<(PathBuf, Vec<Snapshot>)>,
-}
-
-impl UndoPlan {
-    /// План отмены по отчёту операции. `trash` — была ли корзина (иначе удаление
-    /// окончательное, и такие пути попадают в `permanent`).
-    pub fn from_report(kind: &str, report: &OpReport, trash: bool) -> Self {
-        Self {
-            kind: kind.to_string(),
-            created: report.created.clone(),
-            moved: report.moved.clone(),
-            trashed: if trash { report.removed.clone() } else { Vec::new() },
-            permanent: if trash { Vec::new() } else { report.removed.clone() },
-            merged: report.merged.clone(),
-            overwritten: report.overwritten.len(),
-            guards: report.created.iter().chain(report.moved.iter().map(|(_, to)| to))
-                .filter_map(|path| tree_snapshot(path).ok().map(|entries| (path.clone(), entries))).collect(),
-        }
-    }
-
-    /// Есть ли что отменять.
-    pub fn is_empty(&self) -> bool {
-        self.created.is_empty()
-            && self.moved.is_empty()
-            && self.trashed.is_empty()
-            && self.permanent.is_empty()
-            && self.merged.is_empty()
-            && self.overwritten == 0
-    }
-
-    /// Отменится ли операция целиком: всё вернётся, ничего не потеряно.
-    pub fn is_complete(&self) -> bool {
-        self.permanent.is_empty() && self.merged.is_empty() && self.overwritten == 0
-    }
-
-    /// Склеить два плана одной операции, прерванной конфликтом: первая половина
-    /// и продолжение — это одна отмена, а не две.
-    pub fn merge(&mut self, other: UndoPlan) {
-        for path in other.created {
-            if !self.created.contains(&path) {
-                self.created.push(path);
-            }
-        }
-        for pair in other.moved {
-            if !self.moved.contains(&pair) {
-                self.moved.push(pair);
-            }
-        }
-        for path in other.trashed {
-            if !self.trashed.contains(&path) {
-                self.trashed.push(path);
-            }
-        }
-        for path in other.permanent {
-            if !self.permanent.contains(&path) {
-                self.permanent.push(path);
-            }
-        }
-        for path in other.merged {
-            if !self.merged.contains(&path) {
-                self.merged.push(path);
-            }
-        }
-        // Планы старой операции склеиваются в новую: имя — последнее.
-        self.guards.extend(other.guards);
-        self.overwritten += other.overwritten;
-        self.kind = other.kind;
-    }
-
-    /// Почему отмена будет неполной — одной строкой для статуса, или `None`,
-    /// если отменится всё.
-    pub fn blocked_note(&self) -> Option<String> {
-        if self.permanent.len() == 1 {
-            return Some(format!(
-                "{} удалён окончательно",
-                self.permanent[0].display()
-            ));
-        }
-        if !self.permanent.is_empty() {
-            return Some(format!("{} удалено окончательно", self.permanent.len()));
-        }
-        if !self.merged.is_empty() {
-            return Some(format!("{} залито в существующие каталоги", self.merged.len()));
-        }
-        if self.overwritten > 0 {
-            return Some(format!("перезаписано файлов: {}", self.overwritten));
-        }
-        None
-    }
-
-    /// Сколько путей план трогает — для строки состояния.
-    pub fn item_count(&self) -> usize {
-        self.created.len()
-            + self.moved.len()
-            + self.trashed.len()
-            + self.permanent.len()
-            + self.merged.len()
-            + self.overwritten
-    }
-}
-
-// Never follow directory symlinks while checking an undo boundary.
+/// Снимок дерева: что именно лежит по пути — с идентичностью, размером и временем каждого элемента.
+/// Нужен сверке источника перед его снятием при переносе (`FM-53`, №1).
 fn tree_snapshot(root: &Path) -> Result<Vec<Snapshot>, FsError> {
     let shot = snapshot(root)?;
     let is_dir = shot.is_dir && !shot.is_symlink;
@@ -1737,181 +1920,4 @@ fn tree_snapshot(root: &Path) -> Result<Vec<Snapshot>, FsError> {
         for child in children { result.extend(tree_snapshot(&child)?); }
     }
     Ok(result)
-}
-
-fn undo_output_unchanged(plan: &UndoPlan, path: &Path) -> bool {
-    plan.guards.iter().find(|(root, _)| root == path)
-        .is_some_and(|(_, expected)| tree_snapshot(path).is_ok_and(|now| now == *expected))
-}
-
-/// Что вышло из отмены.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct UndoReport {
-    pub restored: usize,
-    pub removed: usize,
-    /// Что вернуть не удалось и почему — по одному пути, а не «ошибка вообще».
-    pub failed: Vec<(PathBuf, String)>,
-}
-
-impl UndoReport {
-    pub fn is_clean(&self) -> bool {
-        self.failed.is_empty()
-    }
-}
-
-/// Отменяет операцию: возвращает перенесённое, убирает созданное, достаёт из корзины удалённое.
-/// Порядок важен — сначала возврат (`moved`), потом удаление созданного: иначе можно снести каталог, в
-/// который уже что-то вернули. Что вернуть нельзя (окончательное удаление, «объединить», перезапись) —
-/// названные причины в `failed`, а не выдумка и не ошибка отмены.
-pub fn undo(plan: &UndoPlan, control: &dyn Control) -> Result<UndoReport, FsError> {
-    let mut report = UndoReport::default();
-    // `Path::exists` идёт **по ссылке**: у битой символической ссылки он отвечает «нет», хотя запись
-    // на диске есть. Спрашиваем про саму запись — иначе отмена переноса оставляла бы её навсегда.
-    let present = |path: &Path| std::fs::symlink_metadata(path).is_ok();
-
-    for (from, to) in plan.moved.iter().rev() {
-        if control.is_cancelled() {
-            report.failed.push((to.clone(), "undo canceled".to_string()));
-            return Ok(report);
-        }
-        if !undo_output_unchanged(plan, to) {
-            report.failed.push((to.clone(), "output changed or уже нет; not touched".to_string()));
-            continue;
-        }
-        if !present(to) {
-            report.failed.push((to.clone(), "уже нет на новом месте".to_string()));
-            continue;
-        }
-        if present(from) {
-            report.failed.push((from.clone(), "исходное место занято".to_string()));
-            continue;
-        }
-        if let Some(parent) = from.parent()
-            && !parent.exists()
-        {
-            std::fs::create_dir_all(parent).map_err(|error| FsError::from_io(&error, parent))?;
-        }
-        match std::fs::rename(to, from) {
-            Ok(()) => {
-                report.restored += 1;
-                control.add_file();
-            }
-            Err(error) if is_cross_device(&error) && from.file_name() == to.file_name() => {
-                let parent = from.parent().unwrap_or(Path::new("."));
-                match move_entries(std::slice::from_ref(to), parent, ConflictPolicy::Ask, control) {
-                    Ok(result) if result.pending.is_none() && !result.canceled && result.error.is_none() => { report.restored += 1; },
-                    Ok(_) => report.failed.push((to.clone(), "cross-device undo incomplete".to_string())),
-                    Err(error) => report.failed.push((to.clone(), error.to_string())),
-                }
-            }
-            Err(error) => report.failed.push((to.clone(), error.to_string())),
-        }
-    }
-
-    for path in plan.created.iter().rev() {
-        if control.is_cancelled() {
-            report.failed.push((path.clone(), "undo canceled".to_string()));
-            return Ok(report);
-        }
-        if !undo_output_unchanged(plan, path) {
-            report.failed.push((path.clone(), "output changed or уже нет; not touched".to_string()));
-            continue;
-        }
-        match std::fs::symlink_metadata(path) {
-            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
-                match std::fs::remove_dir_all(path) {
-                    Ok(()) => {
-                        report.removed += 1;
-                        control.add_file();
-                    }
-                    Err(error) => report.failed.push((path.clone(), error.to_string())),
-                }
-            }
-            Ok(_) => match std::fs::remove_file(path) {
-                Ok(()) => {
-                    report.removed += 1;
-                    control.add_file();
-                }
-                Err(error) => report.failed.push((path.clone(), error.to_string())),
-            },
-            Err(_) => report
-                .failed
-                .push((path.clone(), "уже нет на новом месте".to_string())),
-        }
-    }
-
-    restore_from_trash(&plan.trashed, control, &mut report);
-
-    for path in &plan.permanent {
-        report
-            .failed
-            .push((path.clone(), "удалено окончательно; вернуть нельзя".to_string()));
-    }
-    for path in &plan.merged {
-        report.failed.push((
-            path.clone(),
-            "залито в существующий каталог; отмена тронула бы чужое".to_string(),
-        ));
-    }
-    if plan.overwritten > 0 {
-        report.failed.push((
-            PathBuf::new(),
-            format!("перезаписано элементов: {} — прежние не вернуть", plan.overwritten),
-        ));
-    }
-
-    Ok(report)
-}
-
-/// Достаёт из корзины то, что туда положили. Ищем по исходному пути и берём
-/// самое свежее совпадение: два файла с одним именем в одной папке в корзине
-/// различимы только временем.
-fn restore_from_trash(paths: &[PathBuf], control: &dyn Control, report: &mut UndoReport) {
-    if paths.is_empty() {
-        return;
-    }
-    let items = match trash::os_limited::list() {
-        Ok(items) => items,
-        Err(error) => {
-            for path in paths {
-                report
-                    .failed
-                    .push((path.clone(), format!("корзина недоступна: {error}")));
-            }
-            return;
-        }
-    };
-    for path in paths {
-        if control.is_cancelled() {
-            return;
-        }
-        let Some(name) = path.file_name().map(|name| name.to_os_string()) else {
-            report.failed.push((path.clone(), "у пути нет имени".to_string()));
-            continue;
-        };
-        let parent = path.parent().map(Path::to_path_buf);
-        let found = items
-            .iter()
-            .filter(|item| {
-                item.name == name
-                    && parent
-                        .as_ref()
-                        .map(|parent| item.original_parent == *parent)
-                        .unwrap_or(true)
-            })
-            .max_by_key(|item| item.time_deleted)
-            .cloned();
-        match found {
-            Some(item) => match trash::os_limited::restore_all([item]) {
-                Ok(()) => {
-                    report.restored += 1;
-                    control.add_file();
-                }
-                Err(error) => report.failed.push((path.clone(), error.to_string())),
-            },
-            None => report
-                .failed
-                .push((path.clone(), "в корзине не нашлось".to_string())),
-        }
-    }
 }

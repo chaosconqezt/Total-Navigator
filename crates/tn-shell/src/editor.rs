@@ -1228,14 +1228,16 @@ impl Shell {
         Outcome::Done
     }
 
-    /// Клик по концу строки в статусе первой версии: `LF` ↔ `CRLF`.
+    /// Клик по концу строки в статусе первой версии: `LF` ↔ `CRLF`. Файл с одиночным `CR`
+    /// (`FM-73`) переключается в `LF`: `CR` в первой версии не было, и возврат «назад» к нему
+    /// человек делает только через `editor eol CR`.
     pub fn editor_toggle_line_ending(&mut self) -> Outcome {
         let Some(current) = self.editor.as_ref().map(|editor| editor.line_ending()) else {
             return Outcome::Error("no-editor".to_string());
         };
         let next = match current {
             tn_fs::LineEnding::Lf => tn_fs::LineEnding::Crlf,
-            tn_fs::LineEnding::Crlf => tn_fs::LineEnding::Lf,
+            tn_fs::LineEnding::Crlf | tn_fs::LineEnding::Cr => tn_fs::LineEnding::Lf,
         };
         self.editor_set_line_ending(next.label())
     }

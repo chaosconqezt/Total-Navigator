@@ -70,7 +70,7 @@ use thumbs::{Stamp, ThumbCache};
 use tn_fs::{CancelToken, DirStamp, FsError, OpReport, WatchProbe};
 
 // Рендеры не зависят от `tn-fs` напрямую: политики и режимы приходят через оболочку.
-pub use tn_fs::ops::{ConflictPolicy, DeleteMode, UndoPlan, UndoReport};
+pub use tn_fs::ops::{ConflictPolicy, DeleteMode};
 
 
 /// Сколько строк панели печатать в текстовом экране.
@@ -364,6 +364,9 @@ struct PendingOp {
     remaining: Vec<PathBuf>,
     destination: PathBuf,
     policy: ConflictPolicy,
+    /// Что человек видел в диалоге: ответ относится к этому снимку, а не к тому, что по пути сейчас
+    /// (`FM-53`, №2).
+    seen: Option<tn_fs::ops::Snapshot>,
 }
 
 /// Открытое меню: какой раздел и какой пункт подсвечен.
@@ -601,7 +604,6 @@ pub struct Shell {
     /// Журнал отмены: что можно вернуть назад, от свежего к старому.
     /// Хранится **в памяти сессии** и только по отчётам операций: отмена обещает ровно то, что
     /// операция записала в отчёте (`docs/UNDO.md`); глубина — десять шагов.
-    undo_log: Vec<UndoPlan>,
     /// Открытый просмотр (`F3`) и `Enter` на файле: пока он открыт, стрелки
     /// листают файл, а не список (`INVARIANTS.md` I20).
     viewer: Option<Viewer>,
@@ -616,10 +618,7 @@ pub struct Shell {
     mass_rename: Option<MassRenameInput>,
     /// Начало прерванной конфликтом операции: её отчёт ещё не полон, но план
     /// отмены уже копится, чтобы отмена не потеряла первую половину.
-    pending_undo: Option<UndoPlan>,
-    queued_undo: Vec<(u64, UndoPlan)>,
     /// Операция, которую отменить нельзя, и причина — чтобы `Ctrl+Z` не молчал.
-    undo_gap: Option<String>,
     /// Сколько строк панели видно на экране — свойство **окна**, а не модели:
     /// протокол показывает 12 строк (`RENDER_WINDOW`), живое окно — сколько влезло.
     /// По этому числу принимаются все решения о прокрутке (колесо, `PgUp`, «курсор виден»).
@@ -720,6 +719,9 @@ pub struct Shell {
     /// Файл, который ждёт ответа на вопрос «сохранить изменения?»: `F4` по
     /// грязному буферу спрашивает, а не заменяет правку молча (находка A).
     pending_open: Option<std::path::PathBuf>,
+    /// Вопрос об удалении несёт **элементы**, а не имена: снимки сняты в момент, когда человек
+    /// смотрел на панель, и ответ относится к ним (`FS-SAFETY.md` §3, `FM-85`).
+    pending_delete: Option<Vec<(std::path::PathBuf, tn_fs::ops::Snapshot)>>,
     /// Те же часы для просмотра: своя частота, свой файл.
     last_viewer_watch: Instant,
 }

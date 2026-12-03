@@ -84,7 +84,7 @@ fn the_window_size_comes_from_the_frontend_and_moves_paging_with_it() {
 }
 
 #[test]
-fn the_hint_line_names_the_marks_and_the_step_undo_would_take() {
+fn the_hint_line_names_the_marks() {
     // Строка состояния окна собирается здесь, а не во вьюхе: иначе окно и
     // протокол считали бы по-своему (I16).
     let dir = work_dir("hint");
@@ -102,18 +102,10 @@ fn the_hint_line_names_the_marks_and_the_step_undo_would_take() {
         shell.hint_line()
     );
 
-    // Создание каталога — шаг, который `Ctrl+Z` уберёт.
+    // Создание каталога сводку не меняет: обещать отмену больше нечем (`FM-76`).
     let outcome = shell.create_dir_here("made");
     assert_eq!(outcome, Outcome::Done);
-    let hint = shell.hint_line();
-    assert!(hint.contains("отменить: mkdir"), "{hint}");
-
-    // Отмена возвращает назад: журнал пуст, обещания нет.
-    shell.settle_scans();
-    assert_eq!(shell.undo(), Outcome::Queued(1));
-    shell.wait_jobs(Duration::from_secs(5));
-    assert_eq!(shell.undo_steps(), 0);
-    assert!(!dir.join("made").exists(), "созданное убрано отменой");
+    assert!(dir.join("made").is_dir(), "каталог создан");
     assert!(
         !shell.hint_line().contains("отменить"),
         "{}",
@@ -670,10 +662,10 @@ impl tn_fs::ops::Control for CancelAfter {
 }
 
 #[test]
-fn an_interrupted_copy_of_a_directory_is_undone_as_a_whole() {
+fn an_interrupted_copy_of_a_directory_names_what_it_created() {
     // Прерванное копирование каталога оставляет в назначении кусок дерева. Он создан нами
-    // целиком, поэтому отмена убирает его — но только если отчёт о нём знает: раньше
-    // `created` пополнялся лишь после успеха, и кусок оставался навсегда.
+    // целиком, и отчёт обязан его назвать: раньше `created` пополнялся лишь после успеха,
+    // и кусок оставался безымянным — а безымянное не убрать ни отменой, ни человеком.
     let dir = work_dir("undo-interrupted");
     let source = dir.join("tree");
     std::fs::create_dir_all(&source).expect("источник");
@@ -697,12 +689,5 @@ fn an_interrupted_copy_of_a_directory_is_undone_as_a_whole() {
     .expect("отчёт");
     assert!(report.canceled);
     assert_eq!(report.created, vec![target.clone()], "созданное названо");
-
-    let mut shell = Shell::new(&dir).expect("оболочка");
-    shell.remember_undo("copy", &report, false);
-    assert_eq!(shell.undo_steps(), 1, "прерванная копия отменяема");
-
-    shell.undo();
-    shell.wait_jobs(Duration::from_secs(5));
-    assert!(!target.exists(), "кусок дерева убран целиком");
+    assert!(target.exists(), "кусок дерева на диске");
 }

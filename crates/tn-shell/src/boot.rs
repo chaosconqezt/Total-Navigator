@@ -76,10 +76,6 @@ impl Shell {
             keys_note: None,
             last_job: None,
             views: HashMap::new(),
-            undo_log: Vec::new(),
-            pending_undo: None,
-            queued_undo: Vec::new(),
-            undo_gap: None,
             viewer: None,
             preview_cache: tn_core::preview::PreviewCache::new(),
             editor: None,
@@ -106,6 +102,7 @@ impl Shell {
             last_watch: Instant::now(),
             last_editor_watch: Instant::now(),
             pending_open: None,
+            pending_delete: None,
             last_viewer_watch: Instant::now(),
         };
         shell.load(Side::Left, left, false)?;

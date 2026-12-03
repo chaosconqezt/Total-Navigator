@@ -243,7 +243,6 @@ pub enum Command {
     CommandPalette,
     KeySettings,
     CleanParts,
-    Undo,
     DirSize,
     /// Поиск файлов по маске и содержимому (`Alt+F7`).
     SearchFiles,
@@ -369,7 +368,6 @@ impl Command {
         Command::CommandPalette,
         Command::KeySettings,
         Command::CleanParts,
-        Command::Undo,
         Command::DirSize,
         Command::SearchFiles,
         Command::MarkUpExtend,
@@ -550,7 +548,6 @@ impl Command {
             Command::CommandPalette => "command_palette",
             Command::KeySettings => "key_settings",
             Command::CleanParts => "clean_parts",
-            Command::Undo => "undo",
             Command::DirSize => "dir_size",
             Command::SearchFiles => "search_files",
             Command::MarkUpExtend => "mark_up_extend",

@@ -75,7 +75,10 @@ fn menu_labels_do_not_smuggle_shortcuts_and_stubs_are_honest() {
     // Меню — данные (`tn-core/src/menu.rs`). Подпись пункта не содержит клавишу:
     // она едет отдельным полем. У заглушки клавиша записана явно и по алфавиту TC.
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tn-core/src/menu.rs");
-    let source = fs::read_to_string(&path).expect("menu.rs читается");
+    let full = fs::read_to_string(&path).expect("menu.rs читается");
+    // Правило — про данные меню, а не про ожидания его тестов: в `mod tests` подписи
+    // собираются строками (`"… (Ctrl+R)"`) и клавишу в подписи не протаскивают.
+    let source = full.split("#[cfg(test)]").next().unwrap_or(&full).to_string();
     let mut violations = Vec::new();
     let mut stubs = 0;
 

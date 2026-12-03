@@ -1,6 +1,6 @@
 //! Операции, очередь, поиск — семья дверей протокола (`docs/HEADLESS.md` §3).
 //!
-//! `copy`, `move`, `delete`, `mkdir`, `touch`, `rename`, `undo`, `paste`, `clipboard`,
+//! `copy`, `move`, `delete`, `mkdir`, `touch`, `rename`, `paste`, `clipboard`,
 //! `parts`, `clean-parts`, `search`, `terminal`, `job`, `pause`, `resume`, `wait`.
 //! Поведение здесь не живёт — только разбор строки и вызов двери модели.
 
@@ -65,7 +65,6 @@ pub(super) fn handle(
         // «Все колонки»: имя (или путь), размер, дата через табуляцию.
         "terminal" => report(&mut out, shell.open_terminal_here()),
         // Быстрый просмотр `Ctrl+Q`: включить, выключить, дождаться, показать.
-        "undo" => report(&mut out, shell.undo()),
         "paste" => {
             let policy = match conflict_policy(rest) {
                 Ok(policy) => policy,

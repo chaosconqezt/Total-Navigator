@@ -144,9 +144,14 @@ fn line_endings_switch_marks_dirty_and_survives_a_save() {
     assert_eq!(written, b"one\r\ntwo\r\n");
     // Неизвестное имя — отказ, а не «ближайшее похожее».
     assert!(matches!(
-        shell.editor_set_line_ending("CR"),
+        shell.editor_set_line_ending("CRLF-old"),
         Outcome::Error(ref message) if message.starts_with("unknown-line-ending")
     ));
+    // `CR` — известный конец строки с захода 77 (`FM-73`): файл с одиночным `CR` пишется теми же
+    // байтами, и выбрать этот стиль руками тоже можно.
+    assert_eq!(shell.editor_set_line_ending("CR"), Outcome::Done);
+    assert!(matches!(shell.editor_save(), Outcome::Done));
+    assert_eq!(std::fs::read(&path).expect("файл"), b"one\rtwo\r");
 }
 
 // ---- Заход 49: усечённый файл и смешанные концы строк (`F4-16`, `F4-17`) ----

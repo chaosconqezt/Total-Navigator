@@ -41,9 +41,9 @@ impl Shell {
         self.measuring.as_deref()
     }
 
-    /// Короткая сводка для строки состояния окна: что отмечено, что можно
-    /// отменить, что считается. Текст живёт здесь, а не во вьюхе, — иначе окно и
-    /// протокол начнут считать по-своему (I16).
+    /// Короткая сводка для строки состояния окна: что отмечено, что считается.
+    /// Текст живёт здесь, а не во вьюхе, — иначе окно и протокол начнут считать
+    /// по-своему (I16).
     pub fn hint_line(&self) -> String {
         let pane = self.pane(self.active);
         let mut parts: Vec<String> = Vec::new();
@@ -52,16 +52,6 @@ impl Shell {
                 "отмечено {} ({})",
                 pane.marked_count(),
                 human_size(pane.marked_bytes())
-            ));
-        }
-        if let Some((kind, items, complete)) = self.undo_next() {
-            parts.push(format!(
-                "отменить: {kind} ({items}{})",
-                if complete {
-                    ""
-                } else {
-                    ", не целиком"
-                }
             ));
         }
         if self.measuring.is_some() {

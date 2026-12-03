@@ -201,6 +201,13 @@ button.ghost { padding: 4px 9px; }
 .body table { border-collapse: collapse; margin: 10px 0; font-size: 13px; }
 .body th, .body td { border: 1px solid var(--line); padding: 5px 9px; text-align: left; vertical-align: top; }
 .body th { background: var(--panel-2); }
+.body .status-note {
+  color: var(--dim);
+  border-left: 3px solid var(--line);
+  padding-left: 12px;
+  margin: 10px 0;
+}
+
 .body blockquote { border-left: 3px solid var(--line); margin: 10px 0; padding-left: 12px; color: var(--dim); }
 
 textarea.editor {

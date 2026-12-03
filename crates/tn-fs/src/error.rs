@@ -33,6 +33,10 @@ pub enum FsError {
     /// Файл изменился снаружи между чтением и записью: молча перезаписывать
     /// чужую правку нельзя, человек должен решить сам (`F5`/«Перезаписать»).
     ChangedOnDisk { path: PathBuf },
+    /// По пути, выбранному человеком, теперь другой элемент: подменили, пока задача ждала
+    /// очереди или шёл диалог. Удалять «то, что сейчас по пути» нельзя (`FS-SAFETY.md` §3,
+    /// `FM-80`) — для окончательного удаления это потеря чужих данных.
+    ElementChanged { path: PathBuf },
     Io { path: Option<PathBuf>, message: String },
 }
 
@@ -77,6 +81,7 @@ impl FsError {
             FsError::BadAttributes { .. } => "bad-attributes",
             FsError::Canceled => "canceled",
             FsError::ChangedOnDisk { .. } => "changed-on-disk",
+            FsError::ElementChanged { .. } => "element-changed",
             FsError::Io { .. } => "io",
         }
     }
@@ -91,7 +96,8 @@ impl FsError {
             | FsError::NotText { path }
             | FsError::SpecialFile { path }
             | FsError::MissingPart { path, .. }
-            | FsError::ChangedOnDisk { path } => Some(path),
+            | FsError::ChangedOnDisk { path }
+            | FsError::ElementChanged { path } => Some(path),
             FsError::Io { path, .. } => path.as_deref(),
             FsError::BadName { .. }
             | FsError::Unsupported { .. }
@@ -131,6 +137,11 @@ impl fmt::Display for FsError {
             }
             FsError::Canceled => write!(f, "отменено"),
             FsError::ChangedOnDisk { .. } => write!(f, "файл изменён снаружи"),
+            FsError::ElementChanged { path } => write!(
+                f,
+                "элемент изменился с момента выбора, не удалён: {}",
+                path.display()
+            ),
             FsError::Io { path, message } => match path {
                 Some(path) => write!(f, "{}: {message}", path.display()),
                 None => write!(f, "{message}"),

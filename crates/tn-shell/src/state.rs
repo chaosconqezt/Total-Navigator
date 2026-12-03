@@ -20,9 +20,6 @@ impl Shell {
         // Очередь задач: агент видит и «сколько открыто», и «где сейчас» —
         // одно число `jobs` в статусе недостаточно, чтобы отменить нужное.
 
-        // Журнал отмены: агент видит, сколько шагов помнит сессия и что вернёт
-        // следующий `undo` — иначе `Ctrl+Z` был бы игрой в угадайку.
-
         // Кэш превью — отдельным блоком, а не внутри `viewer`: он живёт дольше
         // окна, и `F3`, `Esc`, `state` должны видеть те же числа.
         let preview = self.preview_cache.stats();
@@ -56,7 +53,6 @@ impl Shell {
             "thumbs": self.thumbs_json(),
             "quick": self.quick_json(),
             "last_op": self.last_op_json(),
-            "undo": self.undo_json(),
             "jobs": self.jobs_json(),
             // Куда уйдёт клавиша без приставки: `viewer`, `editor` или `null` (`FM-48`).
             // Поле читают агент и тесты: `key @viewer …` не должен быть догадкой.
@@ -336,22 +332,6 @@ impl Shell {
             "paused": self.jobs.paused(),
             "open_ids": open_ids,
             "current": self.current_job_json(),
-        })
-    }
-
-    /// Блок `undo` контракта `state`.
-    fn undo_json(&self) -> Value {
-        json!({
-            "steps": self.undo_log.len(),
-            "next": match self.undo_next() {
-                Some((kind, count, complete)) => json!({
-                    "kind": kind,
-                    "items": count,
-                    "complete": complete,
-                }),
-                None => Value::Null,
-            },
-            "gap": self.undo_gap,
         })
     }
 

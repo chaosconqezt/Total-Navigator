@@ -224,14 +224,8 @@ impl Shell {
         self.pending_op = None;
         // Вопрос о правке закрыт без ответа — отложенный файл тоже.
         self.pending_open = None;
-        if let Some(plan) = self.pending_undo.take()
-            && !plan.is_empty()
-        {
-            self.undo_log.push(plan);
-            if self.undo_log.len() > Self::UNDO_DEPTH {
-                self.undo_log.remove(0);
-            }
-        }
+        // И вопрос об удалении: снимки относятся к ответу, которого не будет.
+        self.pending_delete = None;
         // Форма массового переименования закрыта — её снимок тоже.
         self.mass_rename = None;
         if was_filter {
@@ -292,7 +286,14 @@ impl Shell {
                         ConfirmAction::TrashDelete => DeleteMode::Trash,
                         _ => DeleteMode::Permanent,
                     };
-                    self.delete_selection(mode)
+                    // Снимок из вопроса, а не новый: вопрос и действие относятся к одному
+                    // элементу, иначе имя подменили бы между ними (`FM-85`).
+                    match self.pending_delete.take() {
+                        Some(targets) => self.delete_exact(targets, mode),
+                        // Дверь, поднявшая вопрос без снимков (протокол, старый путь):
+                        // поведение прежнее — снимок снимается в момент действия.
+                        None => self.delete_selection(mode),
+                    }
                 }
                 // Смешанные концы строк: «Привести к LF» меняет буфер, затем запись;
                 // «Оставить как было» пишет файл как есть; «Отмена» не пишет ничего.

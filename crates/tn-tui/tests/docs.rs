@@ -28,11 +28,11 @@ const PROCESS_DOCS: &[&str] = &[
     "docs/START.md",
     "docs/INDEX.md",
     "docs/PLAN.md",
+    "docs/JOURNAL.md",
     "docs/SKILLS.md",
     "docs/UNDO.md",
     "docs/PORT.md",
     "docs/PLAN-archive.md",
-    "docs/PORT-BACKLOG.md",
     "docs/REFERENCES.md",
     "docs/SANDBOX.md",
     "docs/tasks/decided.md",
@@ -287,14 +287,14 @@ fn cell_is_line_range(cell: &str) -> bool {
     seen
 }
 
-/// Строка захода в `PLAN.md` — итог, а не пересказ захода. Предел появился после того, как
+/// Строка захода в `JOURNAL.md` — итог, а не пересказ захода. Предел появился после того, как
 /// отдельные строки выросли до 5 000 символов: агент читал таблицу и захлёбывался ещё до кода.
 /// История заходов 5–40 уехала в `PLAN-archive.md` и там предела не имеет — её читают вопросом.
 #[test]
-fn the_plan_rows_stay_readable() {
+fn the_journal_rows_stay_readable() {
     const ROW_LIMIT: usize = 1200;
     let mut too_long = Vec::new();
-    for line in read("docs/PLAN.md").lines() {
+    for line in read("docs/JOURNAL.md").lines() {
         if !line.starts_with("| **Заход") {
             continue;
         }
@@ -460,6 +460,56 @@ fn dependencies_point_at_real_cards_and_do_not_loop() {
 }
 
 #[test]
+fn a_card_file_is_named_after_its_id() {
+    // `ls tasks` должен читаться как список ID: имя = `<id в нижнем регистре>-<slug>.md`,
+    // номер — три цифры. Иначе связь «ID ↔ файл» живёт только в голове.
+    let mut wrong = Vec::new();
+    for (id, (name, _)) in open_cards() {
+        let expected_prefix = match id.split_once('-') {
+            Some((kind, rest)) => {
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                let tail: String = rest.chars().skip(digits.len()).collect();
+                format!("{}-{}{}-", kind.to_lowercase(), format!("{digits:0>3}"), tail)
+            }
+            None => {
+                wrong.push(format!("{id}: ID без «-»"));
+                continue;
+            }
+        };
+        if !name.starts_with(&expected_prefix) || !name.ends_with(".md") {
+            wrong.push(format!("{name}: ожидалось имя на «{expected_prefix}…md»"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "файлы карточек названы не по ID:\n{}\n\
+         Имя = `<id>-<slug>.md`, номер тремя цифрами: `fm-053-tot-li-element.md`.",
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn the_roadmap_backlog_names_every_open_card() {
+    // Бэклог в `roadmap/` — вид из карточек. Забыли пересобрать — тест скажет.
+    let text = fs::read_to_string(root().join("roadmap/FM_roadmap.md")).expect("roadmap читается");
+    let begin = text.find("<!-- backlog:begin").expect("в roadmap есть метка backlog:begin");
+    let end = text.find("<!-- backlog:end").expect("в roadmap есть метка backlog:end");
+    let block = &text[begin..end];
+    let mut missing = Vec::new();
+    for (id, (name, _)) in open_cards() {
+        if !block.contains(&format!("**{id}**")) {
+            missing.push(format!("{id} ({name})"));
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "в бэклоге roadmap нет карточек: {}\n\
+         Пересоберите вид: `python3 scripts/cards.py --roadmap`.",
+        missing.join(", ")
+    );
+}
+
+#[test]
 fn a_closed_card_leaves_the_queue() {
     let mut closed = Vec::new();
     for (id, (name, text)) in open_cards() {
@@ -470,7 +520,7 @@ fn a_closed_card_leaves_the_queue() {
     assert!(
         closed.is_empty(),
         "в `tasks/` лежат закрытые карточки: {}\n\
-         Закрытая уезжает в `archive/` (его агент не читает), итог — строка «Заход N» в `PLAN.md`.",
+         Закрытая уезжает в `archive/` (его агент не читает), итог — строка «Заход N» в `docs/JOURNAL.md`.",
         closed.join(", ")
     );
 }
@@ -495,7 +545,7 @@ fn tasks_holds_the_queue_not_an_archive() {
     assert!(
         unexpected.is_empty(),
         "в docs/tasks лежит не карточка очереди: {}\n\
-         Закрытая карточка удаляется, её итог — строка «Заход N» в PLAN.md.",
+         Закрытая карточка удаляется, её итог — строка «Заход N» в `docs/JOURNAL.md`.",
         unexpected
             .iter()
             .map(|n| n.as_str())
@@ -892,5 +942,37 @@ fn every_mechanism_address_in_the_map_exists() {
         "карта механики уводит в пустоту:\n{}\n\
          Файл или структура названы по-старому — поправьте адрес в ARCHITECTURE.md §1а.",
         problems.join("\n")
+    );
+}
+
+/// Архив — место закрытых. Карточка, уехавшая в `archive/`, обязана быть `[x]`: иначе «закрыто» и «лежит
+/// в архиве» расходятся, и переоткрывать нечего — файл уже спрятан от агента.
+#[test]
+fn a_carded_file_in_the_archive_is_closed() {
+    let mut loose = Vec::new();
+    let dir = root().join("archive");
+    if dir.is_dir() {
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .expect("archive/ читается")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        for name in names {
+            let is_card = name.starts_with("fm-") || name.starts_with("f3-") || name.starts_with("f4-");
+            if !is_card || !name.ends_with(".md") {
+                continue;
+            }
+            let text = read(&format!("archive/{name}"));
+            if !text.contains("**Статус:** [x]") {
+                loose.push(name);
+            }
+        }
+    }
+    assert!(
+        loose.is_empty(),
+        "в archive/ лежит незакрытая карточка: {}\n\
+         Переоткрытие — вернуть файл в tasks/ со статусом `[ ]` и строкой `**Переоткрыта:**`.",
+        loose.join(", ")
     );
 }

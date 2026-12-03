@@ -112,52 +112,6 @@ fn saving_selection_refuses_to_replace_an_existing_user_file() {
     );
 }
 #[test]
-fn canceling_a_conflict_does_not_attach_old_copy_to_next_mkdir_undo() {
-    let f = Fixture::new();
-    f.write("left/a.txt", b"a");
-    f.write("left/b.txt", b"b");
-    f.write("right/b.txt", b"old");
-    let replies = f.run(&[
-        "mark *.txt",
-        "copy",
-        "wait",
-        "key escape",
-        "mkdir new",
-        "undo",
-        "wait",
-        "quit",
-    ]);
-    assert_eq!(replies[6], "ok");
-    assert!(!f.path("left/new").exists());
-    assert!(f.path("right/a.txt").exists());
-    assert_eq!(fs::read(f.path("right/b.txt")).unwrap(), b"old");
-}
-#[test]
-fn canceling_queued_undo_keeps_the_original_journal_step() {
-    let f = Fixture::new();
-    f.write("left/a", b"a");
-    let replies = f.run(&[
-        "cursor 2",
-        "copy",
-        "wait",
-        "pause",
-        "undo",
-        "job cancel 2",
-        "state",
-        "resume",
-        "undo",
-        "wait",
-        "quit",
-    ]);
-    assert!(
-        replies[6].contains("\"undo\":{\"steps\":1"),
-        "{}",
-        replies[6]
-    );
-    assert_eq!(replies[9], "ok");
-    assert!(!f.path("right/a").exists());
-}
-#[test]
 fn refresh_keeps_marks_across_all_scan_batches() {
     let f = Fixture::new();
     for i in 0..250 {

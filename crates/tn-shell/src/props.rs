@@ -4,12 +4,12 @@
 
 use super::*;
 
-/// Что ответить на операцию: конфликт и отмена должны быть слышны, а не тонуть в `ok`.
+/// Что ответить на операцию: конфликт и ошибка должны быть слышны, а не тонуть в `ok`.
 pub(crate) fn report_outcome(kind: &str, report: &OpReport, planned: usize) -> Outcome {
     let _ = (kind, planned);
     if let Some(error) = &report.error {
         return Outcome::Error(format!(
-            "{}; partial operation retained for undo",
+            "{}; partial operation, сделанное перечислено в отчёте",
             error.wire()
         ));
     }

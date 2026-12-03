@@ -91,6 +91,33 @@ fn a_failed_result_write_leaves_a_warning_after_the_journal_becomes_readable_aga
 }
 
 #[test]
+fn a_new_operation_after_a_torn_journal_tail_remains_visible() {
+    use std::io::Write;
+    let dir = work_dir("recovery-after-torn-tail");
+    let path = dir.join("operations.jsonl");
+    let journal = journal::Journal::at(path.clone());
+    assert!(journal.intent(&journal::Intent {
+        id: 77, op: "copy".to_string(), sources: vec![dir.join("old")],
+        destination: None, trash: false, at: journal::now(), pid: 123,
+    }));
+    let mut file = std::fs::OpenOptions::new().append(true).open(&path).expect("журнал");
+    file.write_all(b"{\"kind\":\"result\",\"id\":77,\"sta").expect("обрывок");
+    drop(file);
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    shell.journal = journal::Journal::at(path);
+    let id = shell.journal_intent("move", &[dir.join("new")], None, false);
+    assert!(id.is_some());
+    let items = shell.recovery_items().expect("журнал");
+    assert_eq!(items.len(), 2, "оба намерения видны после обрыва");
+    assert!(items.iter().any(|(item, _)| item.intent.sources == vec![dir.join("new")]));
+    shell.journal_result(id, "done");
+    let items = shell.recovery_items().expect("журнал");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].0.intent.sources, vec![dir.join("old")]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn a_delete_writes_its_intent_and_its_result() {
     let dir = work_dir("recovery-delete");
     std::fs::write(dir.join("gone.txt"), b"x").expect("файл");

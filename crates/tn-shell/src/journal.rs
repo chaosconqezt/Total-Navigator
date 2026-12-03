@@ -14,7 +14,7 @@
 //! не пишется никогда. Запись идёт через `write_all` + `sync_data`: без `fsync` «журнал на диске» —
 //! обещание без доказательства, а плата — один `sync` на операцию, не на файл.
 
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
@@ -387,12 +387,24 @@ impl Journal {
         let Some(_guard) = self.try_write_lock() else { return false; };
         let Ok(mut file) = std::fs::OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(&self.path)
         else {
             return false;
         };
-        let mut line = value.to_string();
+        // После обрыва последняя строка может не иметь перевода строки. Следующая запись
+        // не должна приклеиваться к ней и исчезать при разборе. Осмотр и дописывание идут
+        // под одним кооперативным замком; если хвост прочитать нельзя, запись не подтверждаем.
+        let Ok(length) = file.metadata().map(|metadata| metadata.len()) else { return false; };
+        let mut line = String::new();
+        if length > 0 {
+            if file.seek(SeekFrom::End(-1)).is_err() { return false; }
+            let mut last = [0u8; 1];
+            if file.read_exact(&mut last).is_err() { return false; }
+            if last[0] != b'\n' { line.push('\n'); }
+        }
+        line.push_str(&value.to_string());
         line.push('\n');
         if file.write_all(line.as_bytes()).is_err() {
             return false;
@@ -548,6 +560,42 @@ mod tests {
         let open = journal.interrupted().expect("чтение журнала");
         assert_eq!(open.len(), 1, "{open:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writing_after_a_torn_tail_keeps_the_new_operation_readable() {
+        let dir = dir("append-after-torn");
+        let path = dir.join(JOURNAL_NAME);
+        let journal = Journal::at(path.clone());
+        assert!(journal.intent(&intent(7, vec![dir.join("old")])));
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).expect("журнал");
+        file.write_all(b"{\"kind\":\"result\",\"id\":7,\"sta").expect("обрывок");
+        drop(file);
+        assert!(journal.intent(&intent(8, vec![dir.join("new")])));
+        let open = journal.interrupted().expect("журнал");
+        assert_eq!(open.iter().map(|item| item.intent.id).collect::<Vec<_>>(), vec![7, 8]);
+        assert!(journal.result(8, "done"));
+        let open = journal.interrupted().expect("журнал");
+        assert_eq!(open.iter().map(|item| item.intent.id).collect::<Vec<_>>(), vec![7]);
+        let history = journal.history().expect("история");
+        assert!(history.iter().any(|entry| entry.id == 8 && entry.state.as_deref() == Some("done")));
+        assert!(history.iter().any(|entry| entry.id == 7 && entry.interrupted()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn writing_after_a_complete_line_without_newline_preserves_both_records() {
+        let dir = dir("append-after-no-newline");
+        let path = dir.join(JOURNAL_NAME);
+        let journal = Journal::at(path.clone());
+        assert!(journal.intent(&intent(1, vec![dir.join("first")])));
+        let mut body = std::fs::read(&path).expect("журнал");
+        assert_eq!(body.pop(), Some(b'\n'));
+        std::fs::write(&path, body).expect("строка без перевода");
+        assert!(journal.intent(&intent(2, vec![dir.join("second")])));
+        let open = journal.interrupted().expect("журнал");
+        assert_eq!(open.iter().map(|item| item.intent.id).collect::<Vec<_>>(), vec![1, 2]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Старые намерения не разбираются: месяц спустя это уже не авария.

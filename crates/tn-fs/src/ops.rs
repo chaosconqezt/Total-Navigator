@@ -363,6 +363,9 @@ pub struct OpReport {
     pub moved: Vec<(PathBuf, PathBuf)>,
     /// Что удалено: пути на исходном месте. В корзину — вернуть можно, окончательно — нет.
     pub removed: Vec<PathBuf>,
+    /// Удаление началось, но вернуло ошибку: эти пути могли измениться, фактический итог неизвестен.
+    /// Они не включаются в `removed` или счётчик сделанного.
+    pub possibly_changed: Vec<PathBuf>,
     /// Что залито в **уже существующий** каталог («объединить»): отмена за это не
     /// берётся, потому что внутри лежит и чужое, и наше.
     pub merged: Vec<PathBuf>,
@@ -385,7 +388,7 @@ pub enum OpState {
     Canceled,
     /// Ошибка на первом же шаге: не сделано ничего, и это надо сказать прямо, а не «завершено».
     Failed,
-    /// Часть сделана, часть нет — из-за ошибки или отмены; что осталось, названо в `OpReport`.
+    /// Часть сделана либо могла измениться, но точный итог неизвестен; пути названы в `OpReport`.
     Partial,
 }
 
@@ -397,7 +400,7 @@ impl OpReport {
     // Имена могут появиться до счётчиков: например, корень создан, а чтение источника уже не удалось.
     fn has_effects(&self) -> bool {
         self.items() > 0 || !self.parts_left.is_empty() || !self.created.is_empty()
-            || !self.moved.is_empty() || !self.removed.is_empty()
+            || !self.moved.is_empty() || !self.removed.is_empty() || !self.possibly_changed.is_empty()
             || !self.overwritten.is_empty() || !self.merged.is_empty()
     }
 
@@ -418,7 +421,7 @@ impl OpReport {
             return OpState::Partial;
         }
         if self.canceled {
-            return OpState::Canceled;
+            return if self.has_effects() { OpState::Partial } else { OpState::Canceled };
         }
         OpState::Done
     }
@@ -444,6 +447,9 @@ impl OpReport {
             .unwrap_or_default();
         // Оговорки могут относиться к уже выполненному шагу: последующая ошибка или вопрос
         // не должны прятать путь оставшегося резерва.
+        let uncertain_tail = self.possibly_changed.iter().map(|path|
+            format!("; результат удаления неизвестен, проверьте {}", path.display())
+        ).collect::<String>();
         let notes_tail = if self.notes.is_empty() {
             String::new()
         } else {
@@ -453,13 +459,16 @@ impl OpReport {
             let created = if self.items() == 0 {
                 self.created.first().map(|path| format!(", создано: {}", path.display())).unwrap_or_default()
             } else { String::new() };
-            return Some(format!("{}{done_tail}{created}{left}{notes_tail}", error.wire()));
+            return Some(format!("{}{done_tail}{created}{left}{uncertain_tail}{notes_tail}", error.wire()));
         }
         if let Some(pending) = &self.pending {
             return Some(format!("needs-decision: {}{notes_tail}", pending.destination.display()));
         }
         if self.canceled {
-            return Some(format!("canceled{done_tail}{left}{notes_tail}"));
+            let created = if self.items() == 0 {
+                self.created.first().map(|path| format!(", создано: {}", path.display())).unwrap_or_default()
+            } else { String::new() };
+            return Some(format!("canceled{done_tail}{created}{left}{notes_tail}"));
         }
         if !self.parts_left.is_empty() {
             return Some(format!("parts-left{left}{notes_tail}"));
@@ -491,6 +500,7 @@ impl OpReport {
         self.created.extend(other.created);
         self.moved.extend(other.moved);
         self.removed.extend(other.removed);
+        self.possibly_changed.extend(other.possibly_changed);
         self.merged.extend(other.merged);
         self.notes.extend(other.notes);
         self.verify_failed.extend(other.verify_failed);
@@ -2294,7 +2304,13 @@ pub enum DeleteMode {
     Permanent,
 }
 
-/// Удаление. Корзина — по умолчанию; окончательное — только по явному требованию.
+/// Временный общий отказ для UI и всех файловых дверей без опасного fallback.
+pub fn trash_removal_unavailable() -> FsError {
+    FsError::Unsupported { what: "удаление в корзину временно отключено: нет проверенного безопасного переноса" }
+}
+
+/// Удаление: корзина временно отключена; окончательное — только по явному требованию,
+/// для файлов и пустых каталогов.
 ///
 /// Ошибка на одном из путей не отменяет уже сделанного и **не прячет** его: как в `run_copy`,
 /// отчёт возвращается с `error`, и в нём перечислено удалённое. Голый `Err` означал бы, что
@@ -2304,16 +2320,26 @@ pub fn remove(
     mode: DeleteMode,
     control: &dyn Control,
 ) -> Result<OpReport, FsError> {
+    if mode == DeleteMode::Trash {
+        return Err(trash_removal_unavailable());
+    }
     // Занятый файл — стоп до первого изменения (`FS-SAFETY.md` §6): операция не выполняется
     // вовсе, а не «сколько успели».
     refuse_busy(paths)?;
+    remove_with(paths, mode, control, remove_one)
+}
+
+fn remove_with(
+    paths: &[PathBuf], mode: DeleteMode, control: &dyn Control,
+    mut remove: impl FnMut(&Path, DeleteMode) -> Result<Snapshot, RemoveFailure>,
+) -> Result<OpReport, FsError> {
     let mut report = OpReport::default();
     for path in paths {
         if control.is_cancelled() {
             report.canceled = true;
             return Ok(report);
         }
-        match remove_one(path, mode) {
+        match remove(path, mode) {
             Ok(shot) => {
                 if shot.is_dir {
                     report.dirs += 1;
@@ -2324,12 +2350,7 @@ pub fn remove(
                 report.removed.push(path.clone());
                 control.add_file();
             }
-            Err(error) if report.items() > 0 => {
-                // Сделанное остаётся в отчёте: молча потерять уже удалённое — соврать.
-                report.error = Some(error);
-                return Ok(report);
-            }
-            Err(error) => return Err(error),
+            Err(failure) => return finish_remove_error(report, path, failure),
         }
     }
     Ok(report)
@@ -2340,15 +2361,25 @@ pub fn remove(
 /// другой элемент, удаление встаёт с `element-changed`, а не снимает «то, что сейчас по пути».
 /// Стоп на первом расхождении: отчёт называет, что удалено, а что осталось.
 ///
-/// Окно между сверкой и самим `remove_*`/`trash::delete` остаётся: атомарной сверки с удалением
-/// в `std` нет, и обещать её нельзя.
+/// Окно между сверкой и `remove_file`/`remove_dir` остаётся: атомарной сверки с удалением
+/// в `std` нет. Рекурсивное удаление и корзина временно отключены.
 pub fn remove_exact(
     targets: &[Confirmed],
     mode: DeleteMode,
     control: &dyn Control,
 ) -> Result<OpReport, FsError> {
+    if mode == DeleteMode::Trash {
+        return Err(trash_removal_unavailable());
+    }
     let paths: Vec<PathBuf> = targets.iter().map(|given| given.path.clone()).collect();
     refuse_busy(&paths)?;
+    remove_exact_with(targets, mode, control, |path, given, mode| remove_one_checked(path, Some(given), mode))
+}
+
+fn remove_exact_with(
+    targets: &[Confirmed], mode: DeleteMode, control: &dyn Control,
+    mut remove: impl FnMut(&Path, &Confirmed, DeleteMode) -> Result<Snapshot, RemoveFailure>,
+) -> Result<OpReport, FsError> {
     let mut report = OpReport::default();
     for given in targets {
         let path = &given.path;
@@ -2356,7 +2387,7 @@ pub fn remove_exact(
             report.canceled = true;
             return Ok(report);
         }
-        match remove_one_checked(path, Some(given), mode) {
+        match remove(path, given, mode) {
             Ok(shot) => {
                 if shot.is_dir {
                     report.dirs += 1;
@@ -2367,18 +2398,33 @@ pub fn remove_exact(
                 report.removed.push(path.clone());
                 control.add_file();
             }
-            Err(error) if report.items() > 0 => {
-                report.error = Some(error);
-                return Ok(report);
-            }
-            Err(error) => return Err(error),
+            Err(failure) => return finish_remove_error(report, path, failure),
         }
     }
     Ok(report)
 }
 
+/// Ошибка до вызова удаления не означает изменений; после вызова итог может быть неизвестен.
+struct RemoveFailure { error: FsError, possible_change: bool }
+impl From<FsError> for RemoveFailure {
+    fn from(error: FsError) -> Self { Self { error, possible_change: false } }
+}
+impl RemoveFailure {
+    fn uncertain(error: FsError) -> Self { Self { error, possible_change: true } }
+}
+
+fn finish_remove_error(mut report: OpReport, path: &Path, failure: RemoveFailure) -> Result<OpReport, FsError> {
+    if failure.possible_change { report.possibly_changed.push(path.to_path_buf()); }
+    if report.has_effects() {
+        report.error = Some(failure.error);
+        Ok(report)
+    } else {
+        Err(failure.error)
+    }
+}
+
 /// Один путь: снимок (тот ли элемент) и удаление. Снимок возвращается для счёта в отчёте.
-fn remove_one(path: &Path, mode: DeleteMode) -> Result<Snapshot, FsError> {
+fn remove_one(path: &Path, mode: DeleteMode) -> Result<Snapshot, RemoveFailure> {
     remove_one_checked(path, None, mode)
 }
 
@@ -2389,53 +2435,71 @@ fn remove_one_checked(
     path: &Path,
     expected: Option<&Confirmed>,
     mode: DeleteMode,
-) -> Result<Snapshot, FsError> {
+) -> Result<Snapshot, RemoveFailure> {
+    remove_one_checked_with(path, expected, mode, remove_directory)
+}
+
+fn remove_one_checked_with(
+    path: &Path,
+    expected: Option<&Confirmed>,
+    mode: DeleteMode,
+    remove_dir: impl FnOnce(&Path) -> Result<(), RemoveFailure>,
+) -> Result<Snapshot, RemoveFailure> {
     let shot = snapshot(path)?;
     if let Some(expected) = expected {
         if !expected.shot.same_element(&shot) {
             return Err(FsError::ElementChanged {
                 path: path.to_path_buf(),
-            });
+            }.into());
         }
-        // Каталог удаляется целиком: появившийся внутри файл — тоже. Корневой снимок этого не
-        // видит, поэтому сверяется всё дерево, что человек подтверждал (аудит к `FM-80`).
+        // Повторная сверка ранее снятого дерева: она не атомарна с удалением. Само удаление
+        // не рекурсивно и отказывает для непустого каталога.
         if let Some(before) = &expected.tree {
             let now = tree_snapshot(path)?;
             if &now != before {
                 return Err(FsError::ElementChanged {
                     path: path.to_path_buf(),
-                });
+                }.into());
             }
         }
     }
     match mode {
-        DeleteMode::Trash => trash::delete(path).map_err(|error| FsError::Io {
-            path: Some(path.to_path_buf()),
-            message: error.to_string(),
-        })?,
+        // В trash 5.4 freedesktop перенос заменяет временную заглушку, а EXDEV копирует и
+        // затем снимает исходник. Оба пути не связывают проверку имён с изменением диска.
+        // До безопасного механизма не вызываем платформенную корзину и не удаляем окончательно.
+        DeleteMode::Trash => return Err(trash_removal_unavailable().into()),
         DeleteMode::Permanent => {
             if shot.is_dir && !shot.is_symlink {
-                remove_directory(path)?;
+                remove_dir(path)?;
             } else {
-                std::fs::remove_file(path).map_err(|error| FsError::from_io(&error, path))?;
+                std::fs::remove_file(path).map_err(|error| RemoveFailure::uncertain(FsError::from_io(&error, path)))?;
             }
         }
     }
     Ok(shot)
 }
 
-/// `remove_dir_all` может удалить часть дерева до ошибки: не называем такой отказ «ничего не удалено».
-fn remove_directory(path: &Path) -> Result<(), FsError> {
-    remove_directory_with(path, |path| std::fs::remove_dir_all(path))
+/// Непустые каталоги не удаляем рекурсивно: снимок дерева не защищает новые вложения после
+/// проверки. `remove_dir` атомарно отказывает, если каталог непуст на момент вызова.
+fn remove_directory(path: &Path) -> Result<(), RemoveFailure> {
+    remove_directory_with(path, |path| std::fs::remove_dir(path))
 }
 
-fn remove_directory_with<F>(path: &Path, remove: F) -> Result<(), FsError>
+fn remove_directory_with<F>(path: &Path, remove: F) -> Result<(), RemoveFailure>
 where
     F: FnOnce(&Path) -> std::io::Result<()>,
 {
-    remove(path).map_err(|error| FsError::Io {
-        path: Some(path.to_path_buf()),
-        message: format!("удаление каталога не завершено ({error}); часть содержимого могла быть удалена, проверьте дерево"),
+    remove(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::DirectoryNotEmpty {
+            return FsError::Io {
+                path: Some(path.to_path_buf()),
+                message: "непустой каталог: окончательное рекурсивное удаление временно отключено".to_string(),
+            }.into();
+        }
+        RemoveFailure::uncertain(FsError::Io {
+            path: Some(path.to_path_buf()),
+            message: format!("удаление каталога не завершено ({error}); проверьте каталог, результат может быть неизвестен"),
+        })
     })
 }
 
@@ -3460,7 +3524,7 @@ mod tests {
         let report = move_entries(std::slice::from_ref(&source), &target_root, ConflictPolicy::Ask, &control).expect("отчёт");
         assert!(report.canceled, "отмена названа: {report:?}");
         assert!(report.error.is_none(), "отмена не ошибка: {report:?}");
-        assert_eq!(report.state(), OpState::Canceled);
+        assert_eq!(report.state(), OpState::Partial);
         assert_eq!(std::fs::read(&source).unwrap(), b"payload");
         assert_eq!(std::fs::read(&target).unwrap(), b"payload");
         assert!(report.created.contains(&target), "копия названа");
@@ -3567,7 +3631,144 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_recursive_deletion_warns_that_part_of_the_tree_may_be_gone() {
+    fn simulated_uncertain_directory_error_is_reported_even_on_first_path() {
+        let dir = temp_dir("uncertain-delete-first");
+        let tree = dir.join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        std::fs::write(tree.join("first"), b"a").unwrap();
+        std::fs::write(tree.join("second"), b"b").unwrap();
+        let later = dir.join("later");
+        std::fs::write(&later, b"keep").unwrap();
+        let report = remove_with(&[tree.clone(), later.clone()], DeleteMode::Permanent, &CancelToken::new(),
+            |path, mode| remove_one_checked_with(path, None, mode, |path| remove_directory_with(path, |path| {
+                std::fs::remove_file(path.join("first"))?;
+                Err(std::io::Error::other("simulated partial recursive failure"))
+            }))).unwrap();
+        assert_eq!(report.state(), OpState::Partial);
+        assert_eq!(report.items(), 0);
+        assert!(report.removed.is_empty());
+        assert_eq!(report.possibly_changed, vec![tree.clone()]);
+        let summary = report.summary().unwrap();
+        assert!(summary.contains("результат удаления неизвестен") && summary.contains(&tree.display().to_string()));
+        assert!(!tree.join("first").exists());
+        assert_eq!(std::fs::read(tree.join("second")).unwrap(), b"b");
+        assert_eq!(std::fs::read(later).unwrap(), b"keep");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn simulated_uncertain_directory_error_keeps_completed_paths() {
+        let dir = temp_dir("uncertain-delete-after");
+        let first = dir.join("first");
+        let tree = dir.join("tree");
+        let later = dir.join("later");
+        std::fs::write(&first, b"one").unwrap();
+        std::fs::create_dir(&tree).unwrap();
+        std::fs::write(tree.join("a"), b"a").unwrap();
+        std::fs::write(tree.join("b"), b"b").unwrap();
+        std::fs::write(&later, b"keep").unwrap();
+        let confirmed: Vec<_> = [&first, &tree, &later].into_iter().map(|path| confirm(path).unwrap()).collect();
+        let report = remove_exact_with(&confirmed, DeleteMode::Permanent, &CancelToken::new(), |path, given, mode| {
+            remove_one_checked_with(path, Some(given), mode, |path| remove_directory_with(path, |path| {
+                std::fs::remove_file(path.join("a"))?;
+                Err(std::io::Error::other("partial deletion"))
+            }))
+        }).unwrap();
+        assert_eq!(report.state(), OpState::Partial);
+        assert_eq!(report.removed, vec![first.clone()]);
+        assert_eq!(report.possibly_changed, vec![tree.clone()]);
+        assert_eq!(report.items(), 1);
+        assert!(!first.exists() && !tree.join("a").exists());
+        assert_eq!(std::fs::read(tree.join("b")).unwrap(), b"b");
+        assert_eq!(std::fs::read(later).unwrap(), b"keep");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn nonempty_directory_is_never_recursively_deleted() {
+        let dir = temp_dir("no-recursive-delete");
+        let tree = dir.join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        let child = tree.join("keep");
+        std::fs::write(&child, b"valuable").unwrap();
+        let chosen = confirm(&tree).unwrap();
+        let error = remove_exact(&[chosen], DeleteMode::Permanent, &CancelToken::new()).unwrap_err();
+        assert!(error.wire().contains("рекурсивное удаление временно отключено"));
+        assert_eq!(std::fs::read(child).unwrap(), b"valuable");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn directory_becoming_nonempty_after_snapshot_is_not_removed() {
+        let dir = temp_dir("directory-late-child");
+        let tree = dir.join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        let chosen = confirm(&tree).unwrap();
+        let child = tree.join("new");
+        let failure = remove_one_checked_with(&tree, Some(&chosen), DeleteMode::Permanent, |path| {
+            std::fs::write(&child, b"foreign").unwrap();
+            remove_directory(path)
+        }).err().expect("новый файл препятствует удалению");
+        assert!(!failure.possible_change);
+        assert!(failure.error.wire().contains("рекурсивное удаление временно отключено"));
+        assert_eq!(std::fs::read(child).unwrap(), b"foreign");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn empty_directory_can_still_be_removed() {
+        let dir = temp_dir("delete-empty-dir");
+        let tree = dir.join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        let report = remove_exact(&[confirm(&tree).unwrap()], DeleteMode::Permanent, &CancelToken::new()).unwrap();
+        assert_eq!(report.dirs, 1);
+        assert_eq!(report.state(), OpState::Done);
+        assert!(!tree.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn disabled_trash_refuses_before_snapshot_or_cancellation() {
+        let missing = PathBuf::from("/tn-missing-trash-guard-test");
+        let token = CancelToken::new();
+        token.cancel();
+        assert_eq!(remove(&[missing], DeleteMode::Trash, &token).unwrap_err().code(), "unsupported");
+        assert_eq!(remove_exact(&[], DeleteMode::Trash, &token).unwrap_err().code(), "unsupported");
+    }
+
+    #[test]
+    fn trash_removal_refuses_before_touching_selected_files() {
+        let dir = temp_dir("trash-disabled");
+        let file = dir.join("file");
+        std::fs::write(&file, b"data").unwrap();
+        let chosen = confirm(&file).unwrap();
+        for result in [
+            remove(std::slice::from_ref(&file), DeleteMode::Trash, &CancelToken::new()),
+            remove_exact(&[chosen], DeleteMode::Trash, &CancelToken::new()),
+        ] {
+            let error = result.expect_err("безопасной корзины пока нет");
+            assert_eq!(error.code(), "unsupported");
+            assert!(error.wire().contains("корзину временно отключено"));
+            assert_eq!(std::fs::read(&file).unwrap(), b"data");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cancellation_after_a_named_effect_is_partial_even_without_a_count() {
+        let path = PathBuf::from("/named-root");
+        let none = OpReport { canceled: true, ..OpReport::default() };
+        assert_eq!(none.state(), OpState::Canceled);
+        let created = OpReport { canceled: true, created: vec![path], ..OpReport::default() };
+        assert_eq!(created.items(), 0);
+        assert_eq!(created.state(), OpState::Partial);
+        assert!(created.summary().unwrap().contains("/named-root"));
+        let counted = OpReport { canceled: true, files: 1, ..OpReport::default() };
+        assert_eq!(counted.state(), OpState::Partial);
+    }
+
+    #[test]
+    fn a_simulated_directory_failure_warns_that_the_result_is_unknown() {
         let dir = temp_dir("partial-recursive-delete");
         let tree = dir.join("tree");
         std::fs::create_dir(&tree).expect("каталог");
@@ -3577,7 +3778,7 @@ mod tests {
             std::fs::remove_file(path.join("first"))?;
             Err(std::io::Error::other("сбой после удаления первого файла"))
         }).expect_err("неполное удаление");
-        assert!(error.wire().contains("часть содержимого могла быть удалена"), "{error:?}");
+        assert!(error.error.wire().contains("результат может быть неизвестен"));
         assert!(!tree.join("first").exists());
         assert_eq!(std::fs::read(tree.join("second")).expect("второй файл цел"), b"b");
         let _ = std::fs::remove_dir_all(&dir);

@@ -3,13 +3,13 @@
 
 #[cfg(target_os = "linux")]
 #[test]
-fn verified_duplicate_goes_to_isolated_trash() {
+fn verified_duplicate_refuses_while_trash_is_disabled() {
     use std::fs;
     use std::path::Path;
     use std::process::Command;
     use tn_fs::dupes::{self, Confirm, HashCache};
     use tn_fs::dupes_verify::RemovalPlan;
-    use tn_fs::ops::{CancelToken, OpState};
+    use tn_fs::ops::CancelToken;
 
     const ENV: &str = "TN_DUPE_TRASH_TEST_DIR";
     if let Some(root) = std::env::var_os(ENV) {
@@ -22,13 +22,13 @@ fn verified_duplicate_goes_to_isolated_trash() {
         let report = dupes::find(&[a.clone(), b.clone()], &token, &mut HashCache::new(), Confirm::Bytes);
         let plan = RemovalPlan::new(&report, std::slice::from_ref(&a)).unwrap();
         let competing = RemovalPlan::new(&report, std::slice::from_ref(&b)).unwrap();
-        let done = plan.execute(&token).unwrap();
-        assert_eq!(done.state(), OpState::Done);
-        assert_eq!(done.removed, vec![a.clone()]);
-        assert!(!a.exists());
+        let error = plan.execute(&token).expect_err("корзина отключена");
+        assert_eq!(error.code(), "unsupported");
+        assert_eq!(fs::read(&a).unwrap(), b"same bytes");
         assert_eq!(fs::read(&b).unwrap(), b"same bytes");
-        assert!(tn_fs::trashcan::list().unwrap().iter().any(|item| item.original == a));
-        assert!(competing.execute(&token).is_err(), "повторная задача не удаляет последнюю копию");
+        assert!(!tn_fs::trashcan::list().unwrap().iter().any(|item| item.original == a));
+        assert!(competing.execute(&token).is_err());
+        assert_eq!(fs::read(&a).unwrap(), b"same bytes");
         assert_eq!(fs::read(&b).unwrap(), b"same bytes");
         return;
     }
@@ -37,7 +37,7 @@ fn verified_duplicate_goes_to_isolated_trash() {
     fs::create_dir_all(root.join("data")).unwrap();
     fs::create_dir_all(root.join("home")).unwrap();
     let status = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "verified_duplicate_goes_to_isolated_trash", "--nocapture", "--test-threads=1"])
+        .args(["--exact", "verified_duplicate_refuses_while_trash_is_disabled", "--nocapture", "--test-threads=1"])
         .env(ENV, &root)
         .env("HOME", root.join("home"))
         .env("XDG_DATA_HOME", root.join("data"))

@@ -8,7 +8,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use tn_fs::ops::{self, CancelToken, DeleteMode};
@@ -73,11 +73,8 @@ fn run_scenario(work: &Path) {
         DeleteMode::Trash,
         &CancelToken::new(),
     );
-    let error = outcome.expect_err("корзины нет — значит отказ, а не тихое удаление");
-    assert_eq!(
-        error.path().map(PathBuf::from),
-        Some(doomed.clone()),
-        "отказ называет элемент, который не удалён: {error:?}"
-    );
+    let error = outcome.expect_err("корзина отключена, окончательного удаления нет");
+    assert_eq!(error.code(), "unsupported");
+    assert!(error.wire().contains("корзину временно отключено"));
     assert!(doomed.exists(), "файл на месте после отказа");
 }

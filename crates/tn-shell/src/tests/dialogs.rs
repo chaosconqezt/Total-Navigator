@@ -684,6 +684,24 @@ fn a_canceled_delete_question_forgets_the_snapshots() {
 }
 
 #[test]
+fn f8_refuses_unavailable_trash_without_deleting_or_opening_a_question() {
+    let dir = work_dir("trash-disabled-dialog");
+    let path = dir.join("keep.txt");
+    std::fs::write(&path, b"keep").unwrap();
+    let mut shell = Shell::new(&dir).unwrap();
+    shell.settle_scans();
+    shell.pane_mut(Side::Left).set_cursor_to_path(&path);
+    let outcome = shell.dispatch(Command::Delete);
+    assert!(matches!(outcome, Outcome::Error(ref error) if error.contains("корзину временно отключено")));
+    assert!(shell.dialog().is_none());
+    assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+    assert!(matches!(shell.dispatch(Command::DeletePermanent), Outcome::Question(_)));
+    assert_eq!(shell.dialog_cancel(), Outcome::Done);
+    assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn delete_question_shows_the_names_of_the_selected_items() {
     let dir = work_dir("delete-names");
     for index in 1..=6 {
@@ -696,7 +714,7 @@ fn delete_question_shows_the_names_of_the_selected_items() {
     shell
         .pane_mut(Side::Left)
         .set_cursor_to_path(&dir.join("file-1.txt"));
-    assert!(matches!(shell.dispatch(Command::Delete), Outcome::Question(_)));
+    assert!(matches!(shell.dispatch(Command::DeletePermanent), Outcome::Question(_)));
     let prompt = shell.dialog().expect("вопрос удаления").prompt.clone();
     assert!(prompt.contains("file-1.txt"), "{prompt}");
     assert!(!prompt.contains("1 шт."), "{prompt}");
@@ -791,7 +809,7 @@ fn a_refused_delete_question_leaves_no_confirmation_behind() {
     shell
         .pane_mut(Side::Left)
         .set_cursor_to_path(&dir.join("one.txt"));
-    assert!(matches!(shell.dispatch(Command::Delete), Outcome::Question(_)));
+    assert!(matches!(shell.dispatch(Command::DeletePermanent), Outcome::Question(_)));
     assert!(shell.pending_delete.is_some(), "подтверждение ждёт ответа");
     assert!(matches!(shell.dialog_choose(Choice::No), Outcome::Done));
     assert!(

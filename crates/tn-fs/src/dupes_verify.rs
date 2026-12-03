@@ -1,8 +1,8 @@
 //! Проверка двух выбранных записей перед будущим удалением дубликатов.
 //!
 //! План строится без файлового ввода-вывода из снимков поиска; выполнение повторно сравнивает
-//! файлы перед каждым шагом и отправляет только выбранные записи в корзину. Дверь оболочки пока
-//! отключена до интеграции очереди. Linux удерживает O_PATH-дескриптор и открывает именно его
+//! файлы перед каждым шагом в тестовом стенде. Реальное выполнение и дверь оболочки отключены
+//! до безопасной корзины и интеграции очереди. Linux удерживает O_PATH-дескриптор и открывает именно его
 //! через проверенный procfs. На остальных платформах проверка отказывает.
 
 use std::collections::{HashMap, HashSet};
@@ -10,7 +10,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::error::FsError;
-use crate::ops::{self, Confirmed, Control, DeleteMode, FileId, OpReport, Snapshot};
+use crate::ops::{self, Confirmed, Control, FileId, OpReport, Snapshot};
 
 const CHUNK: usize = 64 * 1024;
 // Защищает планы в разных очередях одного процесса. Другие процессы и обычные удаления
@@ -83,15 +83,11 @@ impl RemovalPlan {
         Ok(Self { pairs })
     }
 
-    /// Выполнять только в рабочем потоке: чтение файлов может быть долгим. Никаких режимов
-    /// безвозвратного удаления нет. При ошибке после успеха отчёт перечисляет удалённые пути.
-    /// Проверка и системная корзина не атомарны с внешними изменениями файлов или каталогов.
-    /// Планы внутри процесса выполняются последовательно; другие процессы и обычные файловые
-    /// операции в блокировке не участвуют и могут изменить оставляемую копию.
-    pub fn execute(&self, control: &dyn Control) -> Result<OpReport, FsError> {
-        self.execute_with(control, |target, control| {
-            ops::remove_exact(std::slice::from_ref(target), DeleteMode::Trash, control)
-        })
+    /// Пока корзина отключена, выполнение отказывает до чтения и до изменений диска.
+    /// Подготовительный механизм перепроверки остаётся недоступным для реального удаления.
+    pub fn execute(&self, _control: &dyn Control) -> Result<OpReport, FsError> {
+        // Корзина отключена; план не должен запускать дорогую проверку или удалять без неё.
+        Err(ops::trash_removal_unavailable())
     }
 
     fn execute_with(
@@ -133,6 +129,7 @@ impl RemovalPlan {
                     total.dirs += one.dirs;
                     total.bytes += one.bytes;
                     total.removed.append(&mut one.removed);
+                    total.possibly_changed.append(&mut one.possibly_changed);
                     total.notes.append(&mut one.notes);
                     if one.canceled { total.canceled = true; return Ok(total); }
                     if let Some(error) = one.error { total.error = Some(error); return Ok(total); }
@@ -296,7 +293,7 @@ mod tests {
     }
 
     fn simulated_trash(target: &Confirmed, _: &dyn Control) -> Result<OpReport, FsError> {
-        // Только тестовая подмена: в настоящем коде всегда вызывается remove_exact с Trash.
+        // Только тестовая подмена: настоящее выполнение сейчас отключено.
         if !target.shot.still_same() { return Err(changed(&target.path)); }
         fs::remove_file(&target.path).map_err(|error| FsError::from_io(&error, &target.path))?;
         Ok(OpReport { files: 1, bytes: target.shot.size, removed: vec![target.path.clone()], ..OpReport::default() })
@@ -335,6 +332,17 @@ mod tests {
         r.groups.extend(r2.groups);
         r.snapshots.extend(r2.snapshots);
         assert!(RemovalPlan::new(&r, &[a.path.clone(), b.path.clone()]).is_err());
+    }
+
+    #[test]
+    fn real_plan_refuses_before_deleting_while_trash_is_disabled() {
+        let dir = Temp::new();
+        let a = dir.file("a", b"abc");
+        let b = dir.file("b", b"abc");
+        let plan = RemovalPlan::new(&report(&[a.clone(), b.clone()]), &[a.path.clone()]).unwrap();
+        assert_eq!(plan.execute(&ops::CancelToken::new()).unwrap_err().code(), "unsupported");
+        assert_eq!(fs::read(a.path).unwrap(), b"abc");
+        assert_eq!(fs::read(b.path).unwrap(), b"abc");
     }
 
     #[test]
@@ -380,6 +388,23 @@ mod tests {
         assert_eq!(result.state(), ops::OpState::Partial);
         assert!(result.error.is_some());
         assert!(b.path.exists());
+    }
+
+    #[test]
+    fn uncertain_removal_path_is_not_lost_by_plan_aggregation() {
+        let dir = Temp::new();
+        let a = dir.file("a", b"abc");
+        let b = dir.file("b", b"abc");
+        let plan = RemovalPlan::new(&report(&[a.clone(), b.clone()]), &[a.path.clone()]).unwrap();
+        let result = plan.execute_with(&ops::CancelToken::new(), |target, _| Ok(OpReport {
+            error: Some(FsError::Io { path: Some(target.path.clone()), message: "результат неизвестен".to_string() }),
+            possibly_changed: vec![target.path.clone()],
+            ..OpReport::default()
+        })).unwrap();
+        assert_eq!(result.state(), ops::OpState::Partial);
+        assert_eq!(result.possibly_changed, vec![a.path.clone()]);
+        assert!(result.removed.is_empty());
+        assert!(a.path.exists() && b.path.exists());
     }
 
     #[test]

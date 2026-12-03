@@ -696,6 +696,9 @@ impl Shell {
         if paths.is_empty() {
             return Outcome::Error("nothing-selected".to_string());
         }
+        if action == ConfirmAction::TrashDelete {
+            return Outcome::Error(tn_fs::ops::trash_removal_unavailable().wire());
+        }
         let targets = match super::tools::confirm_all(&paths) {
             Ok(targets) => targets,
             Err(error) => return Outcome::Error(error.wire()),

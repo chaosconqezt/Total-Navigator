@@ -272,19 +272,7 @@ impl Shell {
         let state = if finished.low_space.is_some() {
             "pending"
         } else {
-            match &finished.result {
-                Err(FsError::Canceled) => "canceled",
-                Err(_) => "failed",
-                Ok(report) if report.pending.is_some() => "pending",
-                // Отмена после выполненных элементов не означает, что ничего не произошло.
-                Ok(report) if report.canceled && report.items() > 0 => "partial",
-                Ok(report) => match report.state() {
-                    tn_fs::OpState::Done => "done",
-                    tn_fs::OpState::Canceled => "canceled",
-                    tn_fs::OpState::Failed => "failed",
-                    tn_fs::OpState::Partial => "partial",
-                },
-            }
+            crate::props::journal_result_state(&finished.result)
         };
         self.close_journal_of_job(finished.id, state);
         // Прежде чем разбирать итог — решается судьба остатка, который ждал именно его.

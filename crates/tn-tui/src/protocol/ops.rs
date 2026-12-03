@@ -154,8 +154,7 @@ pub(super) fn handle(
             }
         }
         "clean-parts" => report(&mut out, shell.clean_parts()),
-        // Корзина (`FM-77`): список и возврат. Возврат — обычное действие, а не отмена:
-        // записи корзины возвращаются на свои места, чужое не перезаписывается.
+        // Корзина (`FM-77`): список доступен, возврат временно отказывает с причиной.
         "trash-list" => match shell.trash_items() {
             Ok(items) if items.is_empty() => {
                 let _ = writeln!(out, "trash: none");

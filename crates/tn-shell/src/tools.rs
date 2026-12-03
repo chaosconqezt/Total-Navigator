@@ -552,6 +552,9 @@ impl Shell {
         if sources.is_empty() {
             return Outcome::Error("nothing-selected".to_string());
         }
+        if mode == DeleteMode::Trash {
+            return Outcome::Error(tn_fs::ops::trash_removal_unavailable().wire());
+        }
         match confirm_all(&sources) {
             Ok(targets) => self.delete_exact(targets, mode),
             Err(error) => {
@@ -633,8 +636,8 @@ impl Shell {
         tn_fs::trashcan::list()
     }
 
-    /// Вернуть записи корзины на их места. Замены не бывает: место занято — строка отчёта,
-    /// а не перезапись чужого файла (`FS-SAFETY.md` §3, §7).
+    /// Проверить запрос на возврат из корзины: сам возврат временно отключён, чтобы не
+    /// перезаписать подставленное назначение (`FS-SAFETY.md` §7).
     pub fn trash_restore(
         &mut self,
         targets: &[PathBuf],
@@ -659,13 +662,10 @@ impl Shell {
         // будет видно, что удаление начиналось (`FM-62`). Запись не отменяет удаление.
         let paths: Vec<PathBuf> = targets.iter().map(|seen| seen.path.clone()).collect();
         let entry = self.journal_intent("delete", &paths, None, mode == DeleteMode::Trash);
-        let outcome = self.finish_planned("delete", planned, |cancel| {
-            ops::remove_exact(&targets, mode, cancel)
-        });
-        match &outcome {
-            Outcome::Error(_) => self.journal_result(entry, "failed"),
-            _ => self.journal_result(entry, "done"),
-        }
+        let result = ops::remove_exact(&targets, mode, &tn_fs::ops::CancelToken::new());
+        let state = crate::props::journal_result_state(&result);
+        let outcome = self.finish_planned("delete", planned, |_| result);
+        self.journal_result(entry, state);
         outcome
     }
 

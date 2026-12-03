@@ -252,15 +252,19 @@ fn directory_into_itself_is_refused() {
 }
 
 #[test]
-fn permanent_delete_removes_tree_and_trash_mode_is_available() {
+fn permanent_delete_refuses_a_nonempty_tree_but_removes_an_empty_directory() {
     let temp = TempDir::new("delete");
     let dir = temp.join("doomed");
     fs::create_dir_all(dir.join("nested")).unwrap();
     fs::write(dir.join("nested/file.txt"), "x").unwrap();
-
-    let report = ops::remove(std::slice::from_ref(&dir), DeleteMode::Permanent, &cancel_fresh()).unwrap();
+    let error = ops::remove(std::slice::from_ref(&dir), DeleteMode::Permanent, &cancel_fresh()).unwrap_err();
+    assert!(error.wire().contains("рекурсивное удаление временно отключено"));
+    assert_eq!(fs::read(dir.join("nested/file.txt")).unwrap(), b"x");
+    let empty = temp.join("empty");
+    fs::create_dir(&empty).unwrap();
+    let report = ops::remove(std::slice::from_ref(&empty), DeleteMode::Permanent, &cancel_fresh()).unwrap();
     assert_eq!(report.dirs, 1);
-    assert!(!dir.exists());
+    assert!(!empty.exists());
 }
 
 /// Копия не должна терять содержимое: сверяем байты, а не только наличие файла.

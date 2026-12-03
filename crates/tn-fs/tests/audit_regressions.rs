@@ -588,7 +588,7 @@ fn the_four_states_of_an_operation_are_told_apart() {
     assert_eq!(done.state(), tn_fs::OpState::Done);
 
     let canceled = tn_fs::OpReport { files: 1, canceled: true, ..Default::default() };
-    assert_eq!(canceled.state(), tn_fs::OpState::Canceled);
+    assert_eq!(canceled.state(), tn_fs::OpState::Partial);
 
     let failed = tn_fs::OpReport {
         error: Some(tn_fs::FsError::AlreadyExists { path: PathBuf::from("/x") }),
@@ -622,7 +622,7 @@ fn a_canceled_split_names_the_parts_it_already_made() {
     assert_eq!(report.created.len(), 1, "готовая часть названа: {:?}", report.created);
     assert!(report.created[0].exists(), "она и правда на диске");
     assert!(report.parts_left.is_empty(), "недописанной части не осталось");
-    assert_eq!(report.state(), tn_fs::OpState::Canceled);
+    assert_eq!(report.state(), tn_fs::OpState::Partial);
     assert_eq!(report.summary().as_deref(), Some("canceled, сделано: 1"));
 }
 
@@ -661,23 +661,12 @@ fn a_canceled_join_names_the_half_made_file() {
 
 /// Отмена, считающая проверки: удаление спрашивает её на каждом пути.
 #[test]
-fn a_canceled_trash_removal_names_what_already_went_to_the_trash() {
+fn trash_removal_is_disabled_without_a_permanent_delete_fallback() {
     let f = Fixture::new();
-    let paths: Vec<PathBuf> = (1..=3)
-        .map(|index| f.write(&format!("left/gone-{index}.txt"), b"x"))
-        .collect();
-    let control = CancelOnCheck { checks: AtomicUsize::new(0), limit: 1 };
-    let report = ops::remove(&paths, DeleteMode::Trash, &control).expect("отчёт, а не отказ");
-    if report.error.is_some() {
-        // Корзины в песочнице нет: это причина, а не провал теста.
-        eprintln!("корзина недоступна: {:?}", report.error);
-        return;
-    }
-    assert!(report.canceled, "отмена названа");
-    assert_eq!(report.removed, vec![paths[0].clone()], "первый ушёл в корзину и назван");
-    assert!(!paths[0].exists(), "его нет на месте");
-    assert!(paths[1].exists() && paths[2].exists(), "остальные не тронуты");
-    assert_eq!(report.state(), tn_fs::OpState::Canceled);
+    let path = f.write("left/keep.txt", b"keep");
+    let error = ops::remove(std::slice::from_ref(&path), DeleteMode::Trash, &idle()).expect_err("корзина отключена");
+    assert_eq!(error.code(), "unsupported");
+    assert_eq!(fs::read(path).unwrap(), b"keep");
 }
 
 #[test]
@@ -691,7 +680,7 @@ fn a_canceled_permanent_removal_names_what_is_already_gone() {
     assert!(report.canceled);
     assert_eq!(report.removed, vec![paths[0].clone()]);
     assert!(paths[1].exists() && paths[2].exists(), "остаток на месте");
-    assert_eq!(report.state(), tn_fs::OpState::Canceled);
+    assert_eq!(report.state(), tn_fs::OpState::Partial);
 }
 
 #[test]
@@ -708,7 +697,7 @@ fn a_canceled_move_on_one_volume_leaves_the_rest_in_place() {
     assert!(right.join("move-1.txt").exists());
     assert!(!paths[0].exists(), "источник первого снят");
     assert!(paths[1].exists() && paths[2].exists(), "остальные лежат на месте");
-    assert_eq!(report.state(), tn_fs::OpState::Canceled);
+    assert_eq!(report.state(), tn_fs::OpState::Partial);
 }
 
 /// Отказ **посреди** переноса: второй элемент — FIFO. Операция уже перенесла первый, и отчёт
@@ -1284,17 +1273,15 @@ fn a_file_inside_a_directory_that_appeared_after_the_question_saves_the_whole_di
 }
 
 #[test]
-fn a_directory_that_did_not_change_is_still_deleted() {
-    // Обратная сторона №9: сверка дерева не должна мешать обычному удалению.
+fn an_unchanged_nonempty_directory_is_refused_and_preserved() {
     let f = Fixture::new();
     let doomed = f.path("left/doomed");
     fs::create_dir_all(doomed.join("nested")).unwrap();
     fs::write(doomed.join("nested/known.txt"), b"known").unwrap();
     let confirmed = tn_fs::confirm(&doomed).expect("подтверждение");
-
-    let report = ops::remove_exact(&[confirmed], DeleteMode::Permanent, &idle()).expect("удалено");
-    assert_eq!(report.dirs, 1);
-    assert!(!doomed.exists());
+    let error = ops::remove_exact(&[confirmed], DeleteMode::Permanent, &idle()).expect_err("рекурсивное удаление отключено");
+    assert!(error.wire().contains("рекурсивное удаление временно отключено"));
+    assert_eq!(fs::read(doomed.join("nested/known.txt")).unwrap(), b"known");
 }
 
 /// Правка источника **с восстановлением времени изменения**: метаданные такие же, байты другие.

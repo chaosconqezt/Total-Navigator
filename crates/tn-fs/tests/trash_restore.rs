@@ -11,7 +11,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use tn_fs::ops::{self, CancelToken, Control, DeleteMode, OpState};
+use tn_fs::ops::{CancelToken, Control, OpState};
 use tn_fs::trashcan::{self, RestoreProblem};
 
 const SCENARIO: &str = "TN_TRASH_RESTORE_WORK";
@@ -33,7 +33,7 @@ impl Control for CancelAfter {
 }
 
 #[test]
-fn a_file_can_come_back_from_the_trash_without_any_undo() {
+fn trash_restore_refuses_without_changing_real_trash_entries() {
     if let Some(work) = std::env::var_os(SCENARIO) {
         run_scenario(Path::new(&work));
         return;
@@ -50,7 +50,7 @@ fn a_file_can_come_back_from_the_trash_without_any_undo() {
     let status = Command::new(std::env::current_exe().expect("путь к тесту"))
         .args([
             "--exact",
-            "a_file_can_come_back_from_the_trash_without_any_undo",
+            "trash_restore_refuses_without_changing_real_trash_entries",
             "--nocapture",
             "--test-threads=1",
         ])
@@ -69,11 +69,9 @@ fn run_scenario(work: &Path) {
     let file = work.join("note.txt");
     fs::write(&file, "вернуть меня").expect("файл");
 
-    // 1. Отправили в корзину — и видим это в списке корзины: путь тот же, что был.
-    let report = ops::remove(std::slice::from_ref(&file), DeleteMode::Trash, &idle)
-        .expect("корзина доступна в своём каталоге данных");
-    assert_eq!(report.removed, vec![file.clone()], "{report:?}");
-    assert!(!file.exists(), "файл ушёл из исходного места");
+    // Записи создаёт только тестовая системная корзина в изолированном дочернем процессе.
+    trash::delete(&file).expect("подготовить запись в тестовой корзине");
+    assert!(!file.exists());
 
     let items = trashcan::list().expect("список корзины читается");
     let found = items
@@ -83,23 +81,24 @@ fn run_scenario(work: &Path) {
     assert_eq!(found.name(), "note.txt");
     assert!(found.deleted_at > 0, "время удаления известно: {found:?}");
 
-    // 2. Вернули — обычной командой, без `Ctrl+Z` и без истории операций.
-    let back = trashcan::restore(std::slice::from_ref(&file), &idle).expect("возврат не падает");
-    assert_eq!(back.restored, vec![file.clone()], "{back:?}");
-    assert_eq!(back.state(), OpState::Done);
-    assert_eq!(fs::read_to_string(&file).unwrap(), "вернуть меня");
+    // 2. Приложение не вызывает небезопасное восстановление и оставляет запись в корзине.
+    let back = trashcan::restore(std::slice::from_ref(&file), &idle).expect("отчёт");
+    assert!(back.restored.is_empty());
+    assert_eq!(back.failed[0].problem, RestoreProblem::Unavailable);
+    assert_eq!(back.state(), OpState::Failed);
+    assert!(!file.exists(), "даже заглушка не создана");
+    assert!(trashcan::list().unwrap().iter().any(|item| item.original == file));
 
-    // 3. Второй раз — честный отказ: записи больше нет, а не «успешно вернули ничего».
-    let again = trashcan::restore(std::slice::from_ref(&file), &idle).expect("отчёт, а не падение");
-    assert!(again.restored.is_empty(), "второго возврата не было: {again:?}");
-    assert_eq!(again.failed.len(), 1);
+    // 3. Неизвестный путь по-прежнему различается с отключённым возвратом.
+    let missing = work.join("missing.txt");
+    let again = trashcan::restore(std::slice::from_ref(&missing), &idle).expect("отчёт");
     assert_eq!(again.failed[0].problem, RestoreProblem::Missing);
-    assert_eq!(again.state(), OpState::Failed, "нечего возвращать — это не успех");
+    assert_eq!(again.state(), OpState::Failed);
 
     // 4. Место занято — отказ, и чужой файл цел.
     let other = work.join("report.txt");
     fs::write(&other, "удалённая версия").expect("файл");
-    ops::remove(std::slice::from_ref(&other), DeleteMode::Trash, &idle).expect("в корзину");
+    trash::delete(&other).expect("тестовая корзина");
     fs::write(&other, "новая версия").expect("новый файл на том же месте");
     let busy = trashcan::restore(std::slice::from_ref(&other), &idle).expect("отчёт");
     assert!(busy.restored.is_empty(), "{busy:?}");
@@ -114,19 +113,19 @@ fn run_scenario(work: &Path) {
     let twice = work.join("twice.txt");
     for version in ["первая", "вторая"] {
         fs::write(&twice, version).expect("файл");
-        ops::remove(std::slice::from_ref(&twice), DeleteMode::Trash, &idle).expect("в корзину");
+        trash::delete(&twice).expect("тестовая корзина");
     }
     let twins = trashcan::restore(std::slice::from_ref(&twice), &idle).expect("отчёт");
     assert!(twins.restored.is_empty(), "ни одну не вернули наугад: {twins:?}");
     assert_eq!(twins.failed[0].problem, RestoreProblem::Twice);
     assert!(!twice.exists(), "на месте ничего не появилось");
 
-    // 5. Отмена посреди: часть вернулась и названа, остальное — в `left`, а не «неизвестно где».
+    // 5. Отмена посреди: первый отказ назван, до второго не дошли.
     let mut pair = Vec::new();
     for name in ["first.txt", "second.txt"] {
         let path = work.join(name);
         fs::write(&path, name).expect("файл");
-        ops::remove(std::slice::from_ref(&path), DeleteMode::Trash, &idle).expect("в корзину");
+        trash::delete(&path).expect("тестовая корзина");
         pair.push(path);
     }
     let stop = CancelAfter {
@@ -135,8 +134,9 @@ fn run_scenario(work: &Path) {
     };
     let stopped = trashcan::restore(&pair, &stop).expect("отчёт");
     assert!(stopped.canceled, "отмена названа: {stopped:?}");
-    assert_eq!(stopped.restored, vec![pair[0].clone()], "первый вернулся");
+    assert!(stopped.restored.is_empty());
+    assert_eq!(stopped.failed[0].problem, RestoreProblem::Unavailable);
     assert_eq!(stopped.left, vec![pair[1].clone()], "до второго не дошли и сказали это");
-    assert_eq!(stopped.state(), OpState::Partial);
-    assert!(pair[0].exists() && !pair[1].exists(), "диск сходится с отчётом");
+    assert_eq!(stopped.state(), OpState::Failed);
+    assert!(!pair[0].exists() && !pair[1].exists(), "ни одна запись не восстановлена");
 }

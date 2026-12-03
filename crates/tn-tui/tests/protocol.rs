@@ -1131,18 +1131,12 @@ fn name_mask_and_confirm_dialogs_do_their_job() {
     assert_eq!(answers[2], "ok");
     assert!(answers[3].contains("\"marks\":{\"count\":3"), "{}", answers[3]);
 
-    // F8: удаление спрашивает подтверждение и только потом работает.
-    let script = ["mark *.txt", "key f8", "dialog", "answer yes", "quit"];
+    // F8 отказывает до вопроса и не переключается на окончательное удаление.
+    let script = ["mark *.txt", "key f8", "quit"];
     let answers = run(&script, &dir);
-    assert!(answers[1].contains("question: Удалить"), "{}", answers[1]);
-    assert!(answers[2].contains("prompt: Отправить в корзину"), "{}", answers[2]);
-    assert!(
-        answers[2].contains("a10.txt"),
-        "в вопросе есть имя удаляемого: {}",
-        answers[2]
-    );
-    assert_eq!(answers[3], "ok");
-    assert!(!dir.join("a10.txt").exists(), "после «Да» файл удалён");
+    assert!(answers[1].starts_with("error: unsupported:"), "{}", answers[1]);
+    assert!(answers[1].contains("корзину временно отключено"), "{}", answers[1]);
+    assert!(dir.join("a10.txt").exists(), "файл остался на месте");
 }
 
 #[test]

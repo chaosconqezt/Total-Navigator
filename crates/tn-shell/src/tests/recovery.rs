@@ -142,6 +142,65 @@ fn separate_shells_write_matching_tokens_and_do_not_close_each_other() {
 }
 
 #[test]
+fn partial_delete_is_recorded_as_partial_not_failed() {
+    let dir = work_dir("journal-partial-delete");
+    let first = dir.join("first.txt");
+    let second = dir.join("second.txt");
+    std::fs::write(&first, b"one").unwrap();
+    std::fs::write(&second, b"two").unwrap();
+    let targets = vec![tn_fs::ops::confirm(&first).unwrap(), tn_fs::ops::confirm(&second).unwrap()];
+    std::fs::write(&second, b"a different and longer file").unwrap();
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).unwrap();
+    let journal_path = journal_at(&mut shell, &dir);
+    let outcome = shell.delete_exact(targets, DeleteMode::Permanent);
+    assert!(matches!(outcome, Outcome::Error(_)));
+    assert!(!first.exists());
+    assert_eq!(std::fs::read(&second).unwrap(), b"a different and longer file");
+    let last = shell.last_op.as_ref().expect("частичный отчёт");
+    assert_eq!(last.report.state(), tn_fs::OpState::Partial);
+    assert_eq!(last.report.removed, vec![first]);
+    let entries = lines(&journal_path);
+    assert_eq!(entries[1]["state"], "partial");
+    assert!(shell.state_json().contains("\"state\":\"partial\""));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn uncertain_delete_is_visible_in_state_even_with_zero_completed_items() {
+    let dir = work_dir("uncertain-delete-state");
+    let path = dir.join("tree");
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).unwrap();
+    let report = OpReport {
+        error: Some(tn_fs::FsError::Io { path: Some(path.clone()), message: "ошибка удаления".to_string() }),
+        possibly_changed: vec![path.clone()],
+        ..OpReport::default()
+    };
+    let outcome = shell.finish_planned("delete", 1, |_| Ok(report));
+    assert!(matches!(outcome, Outcome::Error(ref message) if message.contains("результат удаления неизвестен")));
+    let state = shell.state_json();
+    assert!(state.contains("\"state\":\"partial\""), "{state}");
+    assert!(state.contains("\"possibly_changed\":"), "{state}");
+    assert!(state.contains(&path.display().to_string()), "{state}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn failed_delete_does_not_reuse_an_old_partial_report_in_the_journal() {
+    let dir = work_dir("journal-old-report");
+    let path = dir.join("file");
+    std::fs::write(&path, b"old").unwrap();
+    let target = tn_fs::ops::confirm(&path).unwrap();
+    std::fs::write(&path, b"different and longer").unwrap();
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).unwrap();
+    let journal_path = journal_at(&mut shell, &dir);
+    shell.remember_op("old", OpReport { files: 1, canceled: true, ..Default::default() });
+    assert!(matches!(shell.delete_exact(vec![target], DeleteMode::Permanent), Outcome::Error(_)));
+    assert_eq!(lines(&journal_path)[1]["state"], "failed");
+    assert_eq!(std::fs::read(path).unwrap(), b"different and longer");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn a_delete_writes_its_intent_and_its_result() {
     let dir = work_dir("recovery-delete");
     std::fs::write(dir.join("gone.txt"), b"x").expect("файл");

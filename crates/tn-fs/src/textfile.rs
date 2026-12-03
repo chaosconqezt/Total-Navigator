@@ -237,7 +237,7 @@ pub fn read_text_file_forced(
 /// было проверить без гонки с файлом.
 fn read_is_truncated(read: usize, before: u64, after: u64, limit: u64) -> bool {
     let read = read as u64;
-    read > limit || before > limit || after > read
+    read > limit || before > limit || before > read || after > read
 }
 
 fn read_text_impl(
@@ -246,12 +246,22 @@ fn read_text_impl(
     chosen: Option<TextEncoding>,
     force: bool,
 ) -> Result<TextFile, FsError> {
-    let path = path.as_ref().to_path_buf();
-    // Каталог и специальный файл (FIFO, сокет) — отказ до `open`: `open` на FIFO блокирует
-    // поток без отмены, а `F4` читает в потоке окна.
-    let metadata = crate::ops::regular_file(&path)?;
+    read_text_impl_with(path.as_ref(), limit, chosen, force, || {})
+}
 
-    let file = std::fs::File::open(&path).map_err(|error| FsError::from_io(&error, &path))?;
+fn read_text_impl_with(
+    path: &Path,
+    limit: u64,
+    chosen: Option<TextEncoding>,
+    force: bool,
+    after_read: impl FnOnce(),
+) -> Result<TextFile, FsError> {
+    let path = path.to_path_buf();
+    // Linux закрепляет обычный файл до чтения: подменённый FIFO не блокирует F3/F4.
+    // Для ссылок helper сначала разрешает путь; на других ОС остаётся гонка открытия.
+    let file = crate::ops::open_regular_for_copy(&path)?;
+    let metadata = file.metadata().map_err(|error| FsError::from_io(&error, &path))?;
+    let before = crate::ops::snapshot_from_metadata(&path, &metadata);
     let mut bytes = Vec::new();
     // Читаем на байт больше предела: иначе «усечено» решается только по метаданным, снятым
     // **до** чтения. Файл, выросший в этом промежутке, давал полный по виду буфер, в котором
@@ -261,9 +271,18 @@ fn read_text_impl(
         .take(limit.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|error| FsError::from_io(&error, &path))?;
-    let after = file.metadata().map(|meta| meta.len()).unwrap_or(metadata.len());
-    let limited = limit as usize;
-    let truncated = read_is_truncated(bytes.len(), metadata.len(), after, limit);
+    after_read();
+    let after = file.metadata().map_err(|error| FsError::from_io(&error, &path))?;
+    let current = std::fs::metadata(&path).map_err(|_| FsError::ChangedOnDisk { path: path.clone() })?;
+    // Метка, размер и байты должны относиться к одному открытому объекту. Подмена имени
+    // или обычная правка во время чтения — отказ, а не буфер для дальнейшего сохранения.
+    if !before.same_element(&crate::ops::snapshot_from_metadata(&path, &after))
+        || !before.same_element(&crate::ops::snapshot_from_metadata(&path, &current))
+    {
+        return Err(FsError::ChangedOnDisk { path });
+    }
+    let limited = usize::try_from(limit).unwrap_or(usize::MAX);
+    let truncated = read_is_truncated(bytes.len(), metadata.len(), after.len(), limit);
     if bytes.len() > limited {
         bytes.truncate(limited);
     }
@@ -796,9 +815,11 @@ fn write_bytes_atomically_checked_using(
         return write_in_place(path, contents, expected);
     }
 
+    let target_shot = crate::ops::snapshot_from_metadata(path, &metadata);
     let (temporary, mut file) = create_temporary(parent, path)?;
-    let result = (|| -> Result<(), FsError> {
+    let result = (|| -> Result<crate::ops::Snapshot, FsError> {
         fill_temporary(&mut file, contents, Some(&metadata.permissions()), path)?;
+        let written = temporary_snapshot(&file, &temporary)?;
         drop(file);
         after_fill(&temporary);
         if let Some(expected) = expected {
@@ -810,11 +831,15 @@ fn write_bytes_atomically_checked_using(
                 });
             }
         }
-        Ok(())
+        if !written.still_same() {
+            return Err(FsError::ElementChanged { path: temporary.clone() });
+        }
+        Ok(written)
     })();
-    if let Err(error) = result {
-        return Err(FsError::WithTemporary { cause: Box::new(error), temporary });
-    }
+    let written = match result {
+        Ok(written) => written,
+        Err(error) => return Err(FsError::WithTemporary { cause: Box::new(error), temporary }),
+    };
     let backup = crate::ops::backup_path(parent);
     before_backup(path, &backup);
     let failed = |reason: String| FsError::Io {
@@ -839,6 +864,10 @@ fn write_bytes_atomically_checked_using(
     let checked = (|| -> Result<(), String> {
         let meta = std::fs::symlink_metadata(&backup).map_err(|e| e.to_string())?;
         if !meta.file_type().is_file() { return Err("резерв не является обычным файлом".to_string()); }
+        if !target_shot.same_element(&crate::ops::snapshot_from_metadata(&backup, &meta)) {
+            return Err("резерв не совпадает с выбранным назначением".to_string());
+        }
+        if !written.still_same() { return Err("временная часть изменилась".to_string()); }
         if let Some(expected) = expected {
             let current = file_content_hash(&backup).map_err(|e| e.to_string())?;
             if current != expected { return Err("содержимое назначения изменилось до резервирования".to_string()); }
@@ -849,7 +878,12 @@ fn write_bytes_atomically_checked_using(
         return Err(FsError::WithTemporary { cause: Box::new(failed(reason)), temporary });
     }
     match rename(&temporary, path) {
-        Some(Ok(())) => Ok(Published::Replaced(backup)),
+        Some(Ok(())) => {
+            if crate::ops::verify_published(&written, path, &[]).is_err() {
+                return Err(FsError::WithTemporary { cause: Box::new(failed("публикация выполнена, но назначение не совпало с записанной частью или не проверено".to_string())), temporary });
+            }
+            Ok(Published::Replaced(backup))
+        },
         Some(Err(error)) => Err(FsError::WithTemporary { cause: Box::new(failed(error.to_string())), temporary }),
         None => Err(FsError::WithTemporary { cause: Box::new(failed("атомарная публикация недоступна".to_string())), temporary }),
     }
@@ -872,9 +906,13 @@ fn write_bytes_new_using(path: &Path, contents: &[u8], after_fill: impl FnOnce(&
     let result = (|| {
         // Прав у нового файла взять неоткуда: `create_temporary` ставит 0600 — закрытый по умолчанию.
         fill_temporary(&mut file, contents, None, path)?;
+        let written = temporary_snapshot(&file, &temporary)?;
         drop(file);
         after_fill(&temporary);
-        publish(&temporary, path)
+        check_new_target_and_temporary(path, &written)?;
+        let publication = publish(&temporary, path)?;
+        crate::ops::verify_published(&written, path, &publication.clone().notes())?;
+        Ok(publication)
     })();
     result.map(|published| published.notes())
         .map_err(|error| FsError::WithTemporary { cause: Box::new(error), temporary })
@@ -896,16 +934,38 @@ fn recreate_missing_using(path: &Path, parent: &Path, contents: &[u8], after_fil
     let (temporary, mut file) = create_temporary(parent, &path)?;
     let result = (|| {
         fill_temporary(&mut file, contents, None, &path)?;
+        let written = temporary_snapshot(&file, &temporary)?;
         drop(file);
         after_fill(&temporary);
+        check_new_target_and_temporary(&path, &written)?;
         // Без замены: занятое имя — отказ, чужое остаётся целым.
-        publish(&temporary, &path)
+        let publication = publish(&temporary, &path)?;
+        crate::ops::verify_published(&written, &path, &publication.clone().notes())?;
+        Ok(publication)
     })();
     match result {
         Ok(crate::ops::Publication::Renamed) => Ok(Published::Renamed),
         Ok(crate::ops::Publication::Linked(name)) => Ok(Published::Linked(name)),
         Err(error) => Err(FsError::WithTemporary { cause: Box::new(error), temporary }),
     }
+}
+
+/// Снимок созданного открытого файла, а не того, что могло появиться под его именем.
+fn temporary_snapshot(file: &std::fs::File, path: &Path) -> Result<crate::ops::Snapshot, FsError> {
+    let metadata = file.metadata().map_err(|error| FsError::from_io(&error, path))?;
+    Ok(crate::ops::snapshot_from_metadata(path, &metadata))
+}
+
+fn check_new_target_and_temporary(target: &Path, written: &crate::ops::Snapshot) -> Result<(), FsError> {
+    match std::fs::symlink_metadata(target) {
+        Ok(_) => return Err(FsError::AlreadyExists { path: target.to_path_buf() }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+        Err(error) => return Err(FsError::from_io(&error, target)),
+    }
+    if !written.still_same() {
+        return Err(FsError::ElementChanged { path: written.path.clone() });
+    }
+    Ok(())
 }
 
 /// Больше одного имени у файла (Unix): замена inode разъединила бы имена молча.
@@ -1144,6 +1204,21 @@ fn stamp_of(metadata: &std::fs::Metadata) -> FileStamp {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn text_read_rejects_replacement_after_bytes_were_read() {
+        let path = temp_file("read-substituted", b"original");
+        let dir = path.parent().unwrap();
+        let saved = dir.join("saved.txt");
+        let result = super::read_text_impl_with(&path, 1024, None, false, || {
+            std::fs::rename(&path, &saved).unwrap();
+            std::fs::write(&path, b"different content").unwrap();
+        });
+        assert!(matches!(result, Err(crate::FsError::ChangedOnDisk { .. })));
+        assert_eq!(std::fs::read(&saved).unwrap(), b"original");
+        assert_eq!(std::fs::read(&path).unwrap(), b"different content");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn a_chosen_encoding_wins_over_the_detector_and_keeps_the_rest_of_the_file() {
         // Байты `E9 E8` валидны и в 1251, и в 1252: автоопределитель говорит одно, человек — другое.
@@ -1608,6 +1683,89 @@ mod tests {
         assert_eq!(std::fs::read(&recreated).unwrap(), b"recovered");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn editor_reports_a_temporary_substituted_during_publication() {
+        let context = temp_file("publish-race-context", b"context");
+        let dir = context.parent().unwrap();
+        let target = dir.join("publish-race-target");
+        let saved = dir.join("publish-race-saved");
+        let error = super::write_bytes_new_using(&target, b"our text", |_| {}, |part, target| {
+            std::fs::rename(part, &saved).unwrap();
+            std::fs::write(part, b"foreign").unwrap();
+            crate::ops::publish_without_overwrite(part, target)
+        }).unwrap_err();
+        assert!(error.wire().contains("публикация выполнена"));
+        assert!(error.wire().contains(&target.display().to_string()));
+        assert!(error.temporary_path().is_some());
+        assert_eq!(std::fs::read(&target).unwrap(), b"foreign");
+        assert_eq!(std::fs::read(&saved).unwrap(), b"our text");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn editor_replacement_reports_substitution_during_second_rename() {
+        let path = temp_file("replace-publication-race", b"original");
+        let saved = path.parent().unwrap().join("replace-publication-saved");
+        let mut calls = 0;
+        let mut backup = None;
+        let error = super::write_bytes_atomically_checked_using(&path, b"edited", None, |_| {}, |_, _| {},
+            |_, name| backup = Some(name.to_path_buf()), |source, target| {
+                calls += 1;
+                if calls == 2 {
+                    std::fs::rename(source, &saved).unwrap();
+                    std::fs::write(source, b"foreign").unwrap();
+                }
+                crate::ops::atomic_rename_no_replace(source, target)
+            }).unwrap_err();
+        assert!(error.wire().contains("публикация выполнена"));
+        assert!(error.wire().contains(&backup.as_ref().unwrap().display().to_string()));
+        assert_eq!(std::fs::read(&path).unwrap(), b"foreign");
+        assert_eq!(std::fs::read(&saved).unwrap(), b"edited");
+        assert_eq!(std::fs::read(backup.unwrap()).unwrap(), b"original");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn editor_refuses_a_substituted_temporary_before_publishing_a_new_file() {
+        use std::os::unix::fs::symlink;
+        let context = temp_file("temp-swap-context", b"context");
+        let dir = context.parent().unwrap();
+        let target = dir.join("new");
+        let foreign = dir.join("foreign");
+        let saved = dir.join("saved");
+        std::fs::write(&foreign, b"foreign").unwrap();
+        let error = super::write_bytes_new_with(&target, b"ours", |part| {
+            std::fs::rename(part, &saved).unwrap();
+            symlink(&foreign, part).unwrap();
+        }).unwrap_err();
+        assert_eq!(error.code(), "element-changed");
+        assert!(!target.exists());
+        assert!(std::fs::symlink_metadata(error.temporary_path().unwrap()).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign");
+        assert_eq!(std::fs::read(&saved).unwrap(), b"ours");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn editor_refuses_a_different_inode_with_identical_contents_in_backup() {
+        let path = temp_file("editor-target-identity", b"same bytes");
+        let saved = path.with_extension("saved");
+        let mut reserved = None;
+        let error = super::write_bytes_atomically_checked_hooks(&path, b"edited", None, |_| {},
+            |target, backup| {
+                std::fs::rename(target, &saved).unwrap();
+                std::fs::write(target, b"same bytes").unwrap();
+                reserved = Some(backup.to_path_buf());
+            }, |_, _| {}).unwrap_err();
+        let backup = reserved.unwrap();
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(&saved).unwrap(), b"same bytes");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"same bytes");
+        assert_eq!(std::fs::read(error.temporary_path().unwrap()).unwrap(), b"edited");
+        assert!(error.wire().contains(&backup.display().to_string()));
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn editor_replacement_preserves_old_bytes_and_reports_backup() {
@@ -1925,6 +2083,7 @@ mod truncation_tests {
     /// Обычный маленький файл усечённым не называется: иначе `F4` открывал бы всё «только для чтения».
     #[test]
     fn a_file_that_fits_is_not_truncated() {
+        assert!(read_is_truncated(49, 50, 49, 64));
         assert!(!read_is_truncated(50, 50, 50, 64));
         assert!(!read_is_truncated(64, 64, 64, 64));
     }

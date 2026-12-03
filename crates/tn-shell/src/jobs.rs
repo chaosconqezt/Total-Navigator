@@ -122,9 +122,9 @@ pub enum ReportWork {
     /// «Проверить CRC-суммы…»: файл-список `.sfv`.
     Verify(PathBuf),
     /// «Разбить файл…»: путь и размер части в байтах (строка поля уже разобрана).
-    Split { path: PathBuf, part: u64 },
+    Split { shot: tn_fs::ops::Snapshot, part: u64 },
     /// «Собрать файлы…»: часть под курсором, с неё и идём.
-    Join(PathBuf),
+    Join(tn_fs::ops::Snapshot),
     /// «Сравнить каталоги»: две панели; рекурсия и скрытие одинаковых — отдельные пункты.
     CompareDirs {
         left: PathBuf,
@@ -719,9 +719,9 @@ fn run_report_task(report: &ReportWork, control: &dyn Control) -> Result<ReportD
                 report: None,
             })
         }
-        ReportWork::Split { path, part } => {
+        ReportWork::Split { shot, part } => {
             // Ошибка не уносит сделанного: отчёт назовёт готовые части и остаток (`FM-84`).
-            let report = tn_fs::split::split_file_with(path, *part, control);
+            let report = tn_fs::split::split_file_confirmed_with(shot, *part, control);
             Ok(ReportDone {
                 title: String::new(),
                 body: String::new(),
@@ -732,8 +732,8 @@ fn run_report_task(report: &ReportWork, control: &dyn Control) -> Result<ReportD
                 report: Some(report),
             })
         }
-        ReportWork::Join(first) => {
-            let report = tn_fs::split::join_parts_with(first, control);
+        ReportWork::Join(shot) => {
+            let report = tn_fs::split::join_parts_confirmed_with(shot, control);
             Ok(ReportDone {
                 title: String::new(),
                 body: String::new(),

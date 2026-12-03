@@ -44,7 +44,7 @@ pub fn quick_view(path: impl AsRef<Path>) -> Result<QuickView, FsError> {
     let path = path.as_ref();
     let metadata = std::fs::metadata(path).map_err(|error| FsError::from_io(&error, path))?;
     if metadata.is_dir() {
-        return Ok(directory_view(path));
+        return directory_view(path);
     }
     if let Some(info) = crate::image::image_info(path) {
         return Ok(QuickView {
@@ -58,30 +58,30 @@ pub fn quick_view(path: impl AsRef<Path>) -> Result<QuickView, FsError> {
     match crate::textfile::read_text_file(path, QUICK_BYTES) {
         Ok(file) => Ok(text_view(path, file)),
         // Двоичный файл текстом не читается — показываем hex, а не отказ.
-        Err(FsError::NotText { .. }) => Ok(hex_view(path, metadata.len())),
+        Err(FsError::NotText { .. }) => hex_view(path, metadata.len()),
         Err(error) => Err(error),
     }
 }
 
-fn directory_view(path: &Path) -> QuickView {
+fn directory_view(path: &Path) -> Result<QuickView, FsError> {
     let mut names: Vec<String> = Vec::new();
     let mut total = 0usize;
-    if let Ok(entries) = std::fs::read_dir(path) {
-        for entry in entries.flatten() {
-            total += 1;
-            let name = entry.file_name().to_string_lossy().to_string();
-            let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
-            names.push(if is_dir { format!("{name}/") } else { name });
-        }
+    let entries = std::fs::read_dir(path).map_err(|error| FsError::from_io(&error, path))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| FsError::from_io(&error, path))?;
+        total += 1;
+        let name = entry.file_name().to_string_lossy().to_string();
+        let is_dir = entry.file_type().map_err(|error| FsError::from_io(&error, &entry.path()))?.is_dir();
+        names.push(if is_dir { format!("{name}/") } else { name });
     }
     names.sort();
     names.truncate(QUICK_LINES);
-    QuickView {
+    Ok(QuickView {
         path: path.to_path_buf(),
         kind: "dir",
         note: format!("каталог · записей: {total}"),
         lines: names,
-    }
+    })
 }
 
 fn text_view(path: &Path, file: crate::textfile::TextFile) -> QuickView {
@@ -105,17 +105,15 @@ fn text_view(path: &Path, file: crate::textfile::TextFile) -> QuickView {
     }
 }
 
-fn hex_view(path: &Path, size: u64) -> QuickView {
+fn hex_view(path: &Path, size: u64) -> Result<QuickView, FsError> {
     // Читаем только то, что поместится на экран: `std::fs::read` тянул в память
     // весь файл ради 256 байт, и `Ctrl+Q` на образе диска стоил гигабайты.
     const SHOWN: usize = QUICK_LINES * 16;
     let mut bytes = Vec::new();
-    // FIFO под именем заблокировал бы `open` навсегда — только обычные файлы.
-    if crate::ops::regular_file(path).is_ok()
-        && let Ok(file) = std::fs::File::open(path)
-    {
-        let _ = file.take(SHOWN as u64).read_to_end(&mut bytes);
-    }
+    // Отказ чтения не выдаём за пустой hex; Linux открывает проверенный объект.
+    let file = crate::ops::open_regular_for_copy(path)?;
+    file.take(SHOWN as u64).read_to_end(&mut bytes)
+        .map_err(|error| FsError::from_io(&error, path))?;
     let lines: Vec<String> = bytes
         .chunks(16)
         .enumerate()
@@ -134,13 +132,13 @@ fn hex_view(path: &Path, size: u64) -> QuickView {
             format!("{:08x}  {:<47}  |{}|", index * 16, hex.join(" "), text)
         })
         .collect();
-    QuickView {
+    Ok(QuickView {
         path: path.to_path_buf(),
         kind: "hex",
         // Размер — файла, а не прочитанного куска: кусок теперь маленький.
         note: format!("двоичный · {size} байт"),
         lines,
-    }
+    })
 }
 
 /// Размер для подписи: `512 Б`, `12 Кб`, `3.4 Мб` — коротко, как в панели. Правило одно на всё

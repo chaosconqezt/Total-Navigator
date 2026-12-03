@@ -52,9 +52,17 @@ pub fn checksums_with(
     control: &dyn crate::ops::Control,
 ) -> Result<Checksums, FsError> {
     let path = path.as_ref();
-    crate::ops::regular_file(path)?;
-    let file = std::fs::File::open(path).map_err(|error| FsError::from_io(&error, path))?;
-    let mut reader = BufReader::new(file);
+    let file = crate::ops::open_regular_for_copy(path)?;
+    checksums_from_reader(file, path, control)
+}
+
+/// Считать именно открытый файл, например временную часть до её публикации.
+pub(crate) fn checksums_from_reader(
+    reader: impl Read,
+    path: &Path,
+    control: &dyn crate::ops::Control,
+) -> Result<Checksums, FsError> {
+    let mut reader = BufReader::new(reader);
     let mut crc = crc32fast::Hasher::new();
     let mut md5 = Md5::new();
     let mut sha = Sha256::new();
@@ -91,8 +99,7 @@ pub fn sha256_with(
     control: &dyn crate::ops::Control,
 ) -> Result<String, FsError> {
     let path = path.as_ref();
-    crate::ops::regular_file(path)?;
-    let file = std::fs::File::open(path).map_err(|error| FsError::from_io(&error, path))?;
+    let file = crate::ops::open_regular_for_copy(path)?;
     let mut reader = BufReader::new(file);
     let mut sha = Sha256::new();
     let mut buffer = vec![0u8; CHUNK];
@@ -251,17 +258,35 @@ pub fn verify_sfv_with(
     control: &dyn crate::ops::Control,
 ) -> Result<VerifyReport, FsError> {
     let list = list.as_ref();
-    crate::ops::regular_file(list)?;
-    let text = std::fs::read_to_string(list).map_err(|error| FsError::from_io(&error, list))?;
-    let base: PathBuf = list.parent().unwrap_or(Path::new(".")).to_path_buf();
+    let mut list_file = crate::ops::open_regular_for_copy(list)?;
+    let mut text = String::new();
+    list_file.read_to_string(&mut text).map_err(|error| FsError::from_io(&error, list))?;
+    let base: PathBuf = list.parent().filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new(".")).to_path_buf();
+    let canonical_base = std::fs::canonicalize(&base).map_err(|error| FsError::from_io(&error, &base))?;
     let parsed = parse_sfv_detailed(&text);
     let mut rows = Vec::new();
     for entry in parsed.entries {
         if control.is_cancelled() {
             return Err(FsError::Canceled);
         }
-        let path = base.join(entry.name.replace('\\', "/"));
-        match checksums_with(&path, control) {
+        let Some(relative) = sfv_relative_path(&entry.name) else {
+            rows.push(VerifyRow { name: entry.name, expected: entry.crc32, actual: None, problem: Some("путь") });
+            continue;
+        };
+        let path = canonical_base.join(relative);
+        let resolved = match std::fs::canonicalize(&path) {
+            Ok(resolved) if resolved.starts_with(&canonical_base) => resolved,
+            Ok(_) => {
+                rows.push(VerifyRow { name: entry.name, expected: entry.crc32, actual: None, problem: Some("путь") });
+                continue;
+            }
+            Err(_) => {
+                rows.push(VerifyRow { name: entry.name, expected: entry.crc32, actual: None, problem: Some("нет") });
+                continue;
+            }
+        };
+        match checksums_sfv_file(&resolved, control) {
             Err(FsError::Canceled) => return Err(FsError::Canceled),
             Ok(actual) => {
                 let problem = (actual.crc32 != entry.crc32).then_some("bad");
@@ -286,6 +311,43 @@ pub fn verify_sfv_with(
     })
 }
 
+#[cfg(target_os = "linux")]
+fn checksums_sfv_file(path: &Path, control: &dyn crate::ops::Control) -> Result<Checksums, FsError> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|error| FsError::from_io(&error, path))?;
+    if !metadata.file_type().is_file() {
+        return Err(FsError::ElementChanged { path: path.to_path_buf() });
+    }
+    let shot = crate::ops::snapshot_from_metadata(path, &metadata);
+    let file = crate::ops::open_regular_snapshot_read(&shot)?;
+    let result = checksums_from_reader(&file, path, control)?;
+    let after = file.metadata().map_err(|error| FsError::from_io(&error, path))?;
+    if !shot.same_element(&crate::ops::snapshot_from_metadata(path, &after)) || !shot.still_same() {
+        return Err(FsError::ElementChanged { path: path.to_path_buf() });
+    }
+    Ok(result)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn checksums_sfv_file(path: &Path, control: &dyn crate::ops::Control) -> Result<Checksums, FsError> {
+    checksums_with(path, control)
+}
+
+/// В списке разрешены только относительные имена внутри его каталога. Правила применяются
+/// одинаково к разделителям Windows и Unix, даже если список создан на другой ОС.
+fn sfv_relative_path(name: &str) -> Option<PathBuf> {
+    use std::path::Component;
+    let normalized = name.replace('\\', "/");
+    if normalized.is_empty() || normalized.starts_with('/') || normalized.contains(':') {
+        return None;
+    }
+    let path = Path::new(&normalized);
+    if path.components().any(|component| !matches!(component, Component::Normal(_) | Component::CurDir)) {
+        return None;
+    }
+    if !path.components().any(|component| matches!(component, Component::Normal(_))) { return None; }
+    Some(path.to_path_buf())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,6 +357,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).expect("каталог");
         path
+    }
+
+    #[test]
+    fn sfv_rejects_absolute_and_parent_paths_without_reading_them() {
+        let root = dir("sfv-outside");
+        let inside = root.join("inside");
+        std::fs::create_dir(&inside).unwrap();
+        let foreign = root.join("foreign.txt");
+        std::fs::write(&foreign, b"123456789").unwrap();
+        let list = inside.join("list.sfv");
+        std::fs::write(&list, format!("../foreign.txt CBF43926\n{} CBF43926\nC:\\foreign.txt CBF43926\n", foreign.display())).unwrap();
+        let report = verify_sfv(&list).unwrap();
+        assert_eq!(report.rows.len(), 3);
+        assert!(report.rows.iter().all(|row| row.problem == Some("путь") && row.actual.is_none()));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sfv_rejects_symlink_that_resolves_outside_its_directory() {
+        use std::os::unix::fs::symlink;
+        let root = dir("sfv-symlink-outside");
+        let inside = root.join("inside");
+        std::fs::create_dir(&inside).unwrap();
+        let foreign = root.join("foreign.txt");
+        std::fs::write(&foreign, b"123456789").unwrap();
+        symlink(&foreign, inside.join("link.txt")).unwrap();
+        let list = inside.join("list.sfv");
+        std::fs::write(&list, "link.txt CBF43926\n").unwrap();
+        let report = verify_sfv(&list).unwrap();
+        assert_eq!(report.rows[0].problem, Some("путь"));
+        assert_eq!(report.rows[0].actual, None);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

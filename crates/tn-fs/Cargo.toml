@@ -22,3 +22,12 @@ image.workspace = true
 # Переименование без замены: безопасная обёртка системного renameat2/renameatx_np.
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 rustix = { version = "1.1.6", features = ["fs"] }
+
+# Опытный Windows-адаптер пока используется только в платформенных тестах.
+# Для рабочих операций остаётся отказ, пока не проверены источники и поведение ФС.
+[features]
+experimental-linux-delete = []
+experimental-windows-rename = ["dep:atomicwrites"]
+
+[target.'cfg(windows)'.dependencies]
+atomicwrites = { version = "=0.4.4", optional = true }

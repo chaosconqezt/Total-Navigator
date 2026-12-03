@@ -178,7 +178,7 @@ impl fmt::Display for FsError {
             FsError::ChangedOnDisk { .. } => write!(f, "файл изменён снаружи"),
             FsError::ElementChanged { path } => write!(
                 f,
-                "элемент изменился с момента выбора, не удалён: {}",
+                "элемент изменился, операция остановлена: {}",
                 path.display()
             ),
             FsError::SymlinkAttributes { path } => write!(

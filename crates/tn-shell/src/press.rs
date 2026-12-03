@@ -38,10 +38,11 @@ impl Shell {
 
     /// Слои над окнами: диалог, настройка клавиш, меню, палитра — по порядку.
     pub(crate) fn press_over_windows(&mut self, text: &str) -> Option<Outcome> {
-        if self.dialog.is_some()
-            && let Some(outcome) = self.press_in_dialog(text)
-        {
-            return Some(outcome);
+        if self.dialog.is_some() {
+            // Модальный слой забирает и неизвестные клавиши: иначе Delete/F5/F6
+            // с открытым списком управляли файлами скрытой панели.
+            return Some(self.press_in_dialog(text).unwrap_or_else(||
+                Outcome::Error("dialog-open".to_string())));
         }
         if self.keys.is_some()
             && let Some(outcome) = self.press_in_keys(text)
@@ -199,7 +200,7 @@ impl Shell {
                 let chord = Chord::parse(other)?;
                 match chord.key {
                     tn_core::keys::Key::Char(ch)
-                        if is_date_row && (ch.is_ascii_digit() || matches!(ch, '-' | ':')) =>
+                        if is_date_row && !chord.ctrl && !chord.alt && (ch.is_ascii_digit() || matches!(ch, '-' | ':')) =>
                     {
                         if let Some(dialog) = self.dialog.as_mut() {
                             dialog.append_row_date(ch);
@@ -207,7 +208,7 @@ impl Shell {
                         Some(Outcome::Done)
                     }
                     tn_core::keys::Key::Char(ch)
-                        if has_input && (ch.is_alphanumeric() || " ._-*?;".contains(ch)) =>
+                        if has_input && !chord.ctrl && !chord.alt && (ch.is_alphanumeric() || " ._-*?;".contains(ch)) =>
                     {
                         let typed = if chord.shift {
                             ch.to_uppercase().to_string()
@@ -328,6 +329,10 @@ impl Shell {
         // Очередь двигается до команды: ответ на `status` обязан видеть уже
         // законченную работу, а не ту, что была закончена до неё.
         let _ = self.drain_jobs();
+        // Протокольная команда также не должна обходить открытый модальный вопрос.
+        if self.dialog.is_some() {
+            return Outcome::Error("dialog-open".to_string());
+        }
         let outcome = self.dispatch_command(command);
         self.ensure_visible_all();
         outcome

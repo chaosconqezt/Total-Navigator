@@ -118,6 +118,93 @@ fn a_new_operation_after_a_torn_journal_tail_remains_visible() {
 }
 
 #[test]
+fn damaged_journal_is_visible_and_cannot_be_dismissed_as_complete() {
+    let dir = work_dir("recovery-damaged-warning");
+    let path = dir.join("operations.jsonl");
+    let journal = journal::Journal::at(path.clone());
+    let item = journal::Intent { id: 94, op: "copy".to_string(), sources: vec![dir.join("source")],
+        destination: None, trash: false, at: journal::now(), pid: 1, token: journal::Token::Legacy };
+    assert!(journal.intent(&item));
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    file.write_all(b"{broken\n").unwrap();
+    drop(file);
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).unwrap();
+    shell.journal = journal::Journal::at(path.clone());
+    assert!(shell.recovery_text().contains("повреждённых строк журнала: 1"));
+    assert!(shell.history_text().contains("повреждённых строк журнала: 1"));
+    assert!(shell.recovery_json()["warning"].as_str().is_some());
+    assert!(matches!(shell.recovery_dismiss(item.id, item.pid, item.at), Outcome::Question(_)));
+    assert_eq!(shell.dialog_choose(Choice::Yes), Outcome::Error("recovery-journal-corrupt".to_string()));
+    assert_eq!(journal.interrupted().unwrap().len(), 1);
+    std::fs::write(&path, b"{broken\n").unwrap();
+    assert!(shell.recovery_text().contains("повреждённых строк"));
+    assert!(!shell.history_text().contains("история пуста"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn queued_split_does_not_use_a_replacement() {
+    let dir = work_dir("queued-split-replaced");
+    let source = dir.join("source.bin");
+    std::fs::write(&source, b"chosen").unwrap();
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).unwrap();
+    let journal_path = journal_at(&mut shell, &dir);
+    shell.settle_scans();
+    shell.pane_mut(Side::Left).set_cursor_to_path(&source);
+    shell.pause_jobs();
+    assert!(matches!(shell.apply_split("2"), Outcome::Queued(_)));
+    std::fs::rename(&source, dir.join("saved")).unwrap();
+    std::fs::write(&source, b"foreign replacement").unwrap();
+    shell.resume_jobs();
+    shell.wait_jobs(std::time::Duration::from_secs(30));
+    assert!(!tn_fs::split::part_path(&source, 1).exists());
+    assert_eq!(std::fs::read(&source).unwrap(), b"foreign replacement");
+    let entries = lines(&journal_path);
+    assert_eq!(entries[1]["state"], "failed");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn split_and_join_journal_the_actual_outcome() {
+    let dir = work_dir("journal-split-join");
+    let source = dir.join("file.bin");
+    std::fs::write(&source, b"abcd").unwrap();
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).unwrap();
+    let journal_path = journal_at(&mut shell, &dir);
+    shell.settle_scans();
+    shell.pane_mut(Side::Left).set_cursor_to_path(&source);
+    // Занятая часть заставляет движок отказать до записи: журнал не должен назвать это done.
+    let first = tn_fs::split::part_path(&source, 1);
+    std::fs::write(&first, b"foreign").unwrap();
+    assert!(matches!(shell.apply_split("2"), Outcome::Queued(_)));
+    shell.wait_jobs(std::time::Duration::from_secs(30));
+    let entries = lines(&journal_path);
+    assert_eq!(entries[0]["op"], "split");
+    assert_eq!(entries[1]["state"], "failed");
+    assert_eq!(std::fs::read(&first).unwrap(), b"foreign");
+    std::fs::remove_file(&first).unwrap();
+    shell.settle_scans();
+    shell.pane_mut(Side::Left).set_cursor_to_path(&source);
+    assert!(matches!(shell.apply_split("2"), Outcome::Queued(_)));
+    shell.wait_jobs(std::time::Duration::from_secs(30));
+    let entries = lines(&journal_path);
+    assert_eq!(entries[2]["op"], "split");
+    assert_eq!(entries[3]["state"], "done");
+    // Для join итог уже занят исходником: отказ тоже обязан быть в журнале.
+    shell.refresh_both();
+    shell.settle_scans();
+    shell.pane_mut(Side::Left).set_cursor_to_path(&first);
+    assert!(matches!(shell.join_parts_here(), Outcome::Queued(_)));
+    shell.wait_jobs(std::time::Duration::from_secs(30));
+    let entries = lines(&journal_path);
+    assert_eq!(entries[4]["op"], "join");
+    assert_eq!(entries[5]["state"], "failed");
+    assert_eq!(std::fs::read(&source).unwrap(), b"abcd");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn separate_shells_write_matching_tokens_and_do_not_close_each_other() {
     let dir = work_dir("recovery-two-sessions");
     let path = dir.join("operations.jsonl");
@@ -176,7 +263,7 @@ fn uncertain_delete_is_visible_in_state_even_with_zero_completed_items() {
         ..OpReport::default()
     };
     let outcome = shell.finish_planned("delete", 1, |_| Ok(report));
-    assert!(matches!(outcome, Outcome::Error(ref message) if message.contains("результат удаления неизвестен")));
+    assert!(matches!(outcome, Outcome::Error(ref message) if message.contains("результат изменения неизвестен")));
     let state = shell.state_json();
     assert!(state.contains("\"state\":\"partial\""), "{state}");
     assert!(state.contains("\"possibly_changed\":"), "{state}");
@@ -325,6 +412,37 @@ fn restore_refuses_instead_of_pretending() {
     }
     // Отказ ничего не закрыл: намерение по-прежнему в отчёте.
     assert_eq!(shell.recovery_items().expect("чтение журнала").len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_counts_dangling_symlinks_and_does_not_call_errors_missing() {
+    let dir = work_dir("recovery-presence");
+    let journal_path = dir.join("operations.jsonl");
+    let dangling = dir.join("link");
+    std::os::unix::fs::symlink(dir.join("missing"), &dangling).unwrap();
+    let not_dir = dir.join("not-a-directory");
+    std::fs::write(&not_dir, b"file").unwrap();
+    let unknown = not_dir.join("child");
+    let journal = journal::Journal::at(journal_path.clone());
+    assert!(journal.intent(&journal::Intent {
+        id: 1, op: "move".into(), sources: vec![dangling.clone(), unknown.clone()],
+        destination: Some(unknown), trash: false, at: journal::now(), pid: 1,
+        token: journal::Token::Legacy,
+    }));
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).unwrap();
+    shell.journal = journal::Journal::at(journal_path);
+    let items = shell.recovery_items().unwrap();
+    assert_eq!(items[0].1.sources_left, 1);
+    assert_eq!(items[0].1.sources_unknown, 1);
+    assert!(!items[0].1.destination_exists);
+    assert!(items[0].1.destination_unknown);
+    let state = shell.state_json();
+    assert!(state.contains("\"sources_unknown\":1"), "{state}");
+    assert!(state.contains("\"destination_unknown\":true"), "{state}");
+    let text = shell.recovery_text();
+    assert!(text.contains("идентичность не проверена"));
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

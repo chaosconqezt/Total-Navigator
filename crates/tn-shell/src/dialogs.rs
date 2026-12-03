@@ -9,6 +9,15 @@ impl Shell {
     }
 
     pub fn dialog_open(&mut self, dialog: Dialog) -> Outcome {
+        if !matches!(dialog.kind, DialogKind::Name(NameAction::Rename)) {
+            self.rename_target = None;
+        }
+        if !matches!(dialog.kind, DialogKind::Split) { self.split_target = None; }
+        if !matches!(dialog.kind, DialogKind::Attributes) { self.attributes_target = None; }
+        if !matches!(dialog.kind, DialogKind::Properties) {
+            self.properties_targets.clear();
+            self.properties_snapshots.clear();
+        }
         let title = dialog.title.clone();
         self.dialog = Some(dialog);
         Outcome::Question(title)
@@ -248,6 +257,11 @@ impl Shell {
         self.editor_intent = None;
         // И вопросы об удалении: снимки относятся к ответу, которого не будет.
         self.pending_delete = None;
+        self.rename_target = None;
+        self.split_target = None;
+        self.attributes_target = None;
+        self.properties_targets.clear();
+        self.properties_snapshots.clear();
         self.recovery_pending_parts.clear();
         self.recovery_pending_dismiss = None;
         // Форма массового переименования закрыта — её снимок тоже.
@@ -288,6 +302,13 @@ impl Shell {
         }
         self.dialog = None;
         if matches!(choice, Choice::Cancel | Choice::No) {
+            self.rename_target = None;
+            self.split_target = None;
+            self.attributes_target = None;
+            if matches!(dialog.kind, DialogKind::Properties) {
+                self.properties_targets.clear();
+                self.properties_snapshots.clear();
+            }
             self.pending_op = None;
             self.editor_intent = None;
             // «Нет» — такой же отказ, как `Esc`: подтверждение относится к ответу, которого не будет,
@@ -317,7 +338,7 @@ impl Shell {
         let outcome = match dialog.kind {
             DialogKind::Name(NameAction::CreateDir) => self.create_dir_here(&dialog.text),
             DialogKind::Name(NameAction::CreateFile) => self.create_file_here(&dialog.text),
-            DialogKind::Name(NameAction::Rename) => self.rename_cursor(&dialog.text),
+            DialogKind::Name(NameAction::Rename) => self.rename_from_dialog(&dialog.text),
             // Имя сохранённого запроса (`FM-65`): файлов не касается, только вход поиска.
             DialogKind::Name(NameAction::QuerySave) => self.apply_query_save_now(&dialog.text),
             DialogKind::Name(NameAction::QueryRename) => match self.query_edit.take() {
@@ -458,9 +479,9 @@ impl Shell {
             }
             DialogKind::Split => {
                 // Диалог уже снят — снимок `dialog` держит введённый размер.
-                self.apply_split(&dialog.text)
+                self.split_from_dialog(&dialog.text)
             }
-            DialogKind::Attributes => self.apply_attributes(&dialog.text),
+            DialogKind::Attributes => self.attributes_from_dialog(&dialog.text),
             // Поиск: три поля формы. Поля читаются до начала обхода — форма
             // закрывается сразу, дальше идёт задача в очереди.
             DialogKind::Search => match choice {

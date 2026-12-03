@@ -73,13 +73,13 @@ impl Shell {
         }
     }
 
-    /// Записать привязки: только отличия от умолчаний, атомарной заменой.
+    /// Записать привязки: только отличия от умолчаний, с сохранением резерва.
     pub(crate) fn save_keys(&mut self) {
         let text = tn_core::key_config::to_text(&self.map);
         match tn_fs::config::write(&self.keys_path, &text) {
-            Ok(()) => self.keys_note = None,
+            Ok(warnings) => self.keys_note = (!warnings.is_empty()).then(|| warnings.join("; ")),
             Err(error) => {
-                self.keys_note = Some(format!("настройки не сохранены: {}", error.code()));
+                self.keys_note = Some(format!("настройки не сохранены: {}", error.wire()));
             }
         }
     }
@@ -499,8 +499,15 @@ impl Shell {
         // назначения (`FM-55`, №9). Прежде панель сама опускала их в нижний регистр, и на Linux
         // `README.txt` с соседом `Readme.txt` считался занятым именем.
         let existing: std::collections::HashSet<String> = pane.all_names().into_iter().collect();
+        let mut snapshots = Vec::with_capacity(sources.len());
+        for source in &sources {
+            match ops::snapshot(&source.path) {
+                Ok(shot) => snapshots.push(shot),
+                Err(error) => return Outcome::Error(error.wire()),
+            }
+        }
         let count = sources.len();
-        self.mass_rename = Some(MassRenameInput { sources, existing });
+        self.mass_rename = Some(MassRenameInput { sources, snapshots, existing });
         let outcome = self.dialog_open(Dialog::mass_rename(count));
         self.refresh_mass_rename();
         outcome
@@ -543,8 +550,13 @@ impl Shell {
             let Some(name) = to.file_name().map(|name| name.to_os_string()) else {
                 continue;
             };
+            // План относится к снимку при показе, а не к новому объекту по прежнему имени.
+            let Some(shot) = input.snapshots.iter().find(|shot| shot.path == from) else {
+                failure = Some(FsError::ElementChanged { path: from });
+                break;
+            };
             // Имя на диск идёт байтами: у не-UTF-8 имени строка потеряла бы исходные байты.
-            match ops::rename_in_place_os(&from, &name) {
+            match ops::rename_in_place_os_checked(shot, &name) {
                 Ok(path) => {
                     report.files += 1;
                     report.moved.push((from, path));

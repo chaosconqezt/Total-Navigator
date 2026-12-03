@@ -1,7 +1,8 @@
 //! Настройки на диске: единственное место, где программа пишет свои файлы.
 //! Путь один: `$TN_CONFIG_DIR`, иначе `$XDG_CONFIG_HOME/total-navigator`, иначе
 //! `$HOME/.config/total-navigator` (переменная нужна тестам — иначе прогон переписывал бы настоящие
-//! настройки). Запись атомарная (временное имя → `rename`): потерянные настройки = «клавиши сбросились».
+//! настройки). Изменение настроек использует временный файл и публикацию без замены;
+//! прежняя версия сохраняется в резерве и называется в предупреждении.
 
 use std::path::{Path, PathBuf};
 
@@ -51,35 +52,90 @@ pub fn keys_path() -> PathBuf {
 
 /// Прочитать файл, если он есть. Отсутствие файла — не ошибка: это умолчания.
 pub fn read(path: &Path) -> Result<Option<String>, FsError> {
-    match std::fs::read_to_string(path) {
+    #[cfg(target_os = "linux")]
+    let text = (|| -> std::io::Result<String> {
+        use std::io::Read;
+        let mut file = crate::ops::open_regular_nofollow_read(path)?;
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
+        Ok(text)
+    })();
+    #[cfg(not(target_os = "linux"))]
+    let text = std::fs::read_to_string(path);
+    match text {
         Ok(text) => Ok(Some(text)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(FsError::from_io(&error, path)),
     }
 }
 
-/// Записать файл атомарно: временное имя рядом, потом `rename`.
-pub fn write(path: &Path, text: &str) -> Result<(), FsError> {
+/// Запись конфигурации без обычного `rename`, заменяющего произвольное имя.
+/// Успех возвращает предупреждения о резерве или сохранённом временном имени. Каталог и его
+/// родительские компоненты должны быть доверенными: сверка и перенос не атомарны.
+pub fn write(path: &Path, text: &str) -> Result<Vec<String>, FsError> {
+    write_with(path, text, |_| {})
+}
+
+fn write_with(path: &Path, text: &str, after_fill: impl FnOnce(&Path)) -> Result<Vec<String>, FsError> {
+    use std::io::Write;
     let parent = path.parent().ok_or_else(|| FsError::Io {
         path: Some(path.to_path_buf()),
         message: "у файла настроек нет каталога".to_string(),
     })?;
     std::fs::create_dir_all(parent).map_err(|error| FsError::from_io(&error, parent))?;
-    // Временное имя — по имени файла и с номером процесса: два экземпляра программы пишут настройки
-    // одновременно, и общее имя `.keys.conf.part` означало бы, что один читает чужую половину строки.
-    // Имя файла в нём потому, что `write` пишет не только `keys.conf`.
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
+    let expected = match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => Some(crate::ops::snapshot_from_metadata(path, &metadata)),
+        Ok(_) => return Err(FsError::Io { path: Some(path.to_path_buf()), message: "настройки: назначение не является обычным файлом".to_string() }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(FsError::from_io(&error, path)),
+    };
+    let name = path.file_name().map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "config".to_string());
-    let spare = parent.join(format!(".{name}.part.{}", std::process::id()));
-    std::fs::write(&spare, text).map_err(|error| FsError::from_io(&error, &spare))?;
-    std::fs::rename(&spare, path).map_err(|error| {
-        // Не оставляем мусор рядом с настройками, если переименовать не вышло.
-        let _ = std::fs::remove_file(&spare);
-        FsError::from_io(&error, path)
-    })?;
-    Ok(())
+    let initial = parent.join(format!(".{name}.part.{}", std::process::id()));
+    let (spare, mut file) = create_spare(&initial)?;
+    let result = (|| -> Result<Vec<String>, FsError> {
+        file.write_all(text.as_bytes()).map_err(|error| FsError::from_io(&error, &spare))?;
+        file.sync_all().map_err(|error| FsError::from_io(&error, &spare))?;
+        let metadata = file.metadata().map_err(|error| FsError::from_io(&error, &spare))?;
+        let written = crate::ops::snapshot_from_metadata(&spare, &metadata);
+        drop(file);
+        after_fill(&spare);
+        if !written.still_same() { return Err(FsError::ElementChanged { path: spare.clone() }); }
+        let notes = if let Some(expected) = expected.as_ref() {
+            if !expected.still_same() { return Err(FsError::ElementChanged { path: path.to_path_buf() }); }
+            crate::ops::publish_guarded(&spare, path, Some(expected), Some(&written))?
+        } else {
+            crate::ops::publish_without_overwrite(&spare, path)?.notes()
+        };
+        crate::ops::verify_published(&written, path, &notes)?;
+        Ok(notes)
+    })();
+    result.map_err(|cause| FsError::WithTemporary { cause: Box::new(cause), temporary: spare })
+}
+
+fn create_spare(initial: &Path) -> Result<(PathBuf, std::fs::File), FsError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut candidate = initial.to_path_buf();
+    for _ in 0..64 {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let mut name = initial.as_os_str().to_os_string();
+                name.push(format!("-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
+                candidate = PathBuf::from(name);
+            }
+            Err(error) => return Err(FsError::from_io(&error, &candidate)),
+        }
+    }
+    Err(FsError::Io { path: Some(initial.to_path_buf()), message: "не удалось занять временное имя настроек".to_string() })
 }
 
 #[cfg(test)]
@@ -129,6 +185,62 @@ mod tests {
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(left, vec!["dirs.conf".to_string()], "рядом только сам файл");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn planted_temporary_symlink_is_not_truncated_or_removed() {
+        use std::os::unix::fs::symlink;
+        let dir = scratch("planted-spare");
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("keys.conf");
+        let foreign = dir.join("foreign");
+        let spare = dir.join(format!(".keys.conf.part.{}", std::process::id()));
+        std::fs::write(&foreign, b"foreign").unwrap();
+        symlink(&foreign, &spare).unwrap();
+        write(&target, "our config").unwrap();
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign");
+        assert_eq!(std::fs::read(&target).unwrap(), b"our config");
+        assert!(std::fs::symlink_metadata(&spare).unwrap().file_type().is_symlink());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn substituted_spare_is_not_published_or_cleaned_up() {
+        use std::os::unix::fs::symlink;
+        let dir = scratch("substituted-spare");
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("keys.conf");
+        let foreign = dir.join("foreign");
+        let saved = dir.join("saved");
+        std::fs::write(&foreign, b"foreign").unwrap();
+        let error = write_with(&target, "our config", |spare| {
+            std::fs::rename(spare, &saved).unwrap();
+            symlink(&foreign, spare).unwrap();
+        }).unwrap_err();
+        assert_eq!(error.code(), "element-changed");
+        assert!(!target.exists());
+        assert!(std::fs::symlink_metadata(error.temporary_path().unwrap()).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign");
+        assert_eq!(std::fs::read(&saved).unwrap(), b"our config");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn replacement_keeps_and_reports_the_previous_config() {
+        let dir = scratch("backup");
+        let target = dir.join("keys.conf");
+        write(&target, "old").unwrap();
+        let warnings = write(&target, "new").unwrap();
+        let backup = std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().path())
+            .find(|path| path.file_name().unwrap().to_string_lossy().starts_with(".tn-backup-"))
+            .unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"old");
+        assert!(warnings.iter().any(|warning| warning.contains(&backup.display().to_string())));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

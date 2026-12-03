@@ -96,6 +96,126 @@ fn a_bad_hex_is_refused_and_an_empty_palette_answers_honestly() {
 }
 
 #[test]
+fn modal_pick_blocks_file_commands_including_direct_dispatch() {
+    let dir = work_dir("modal-blocks-files");
+    let file = dir.join("chosen.txt");
+    std::fs::write(&file, b"keep").unwrap();
+    let mut shell = Shell::new(&dir).unwrap();
+    shell.settle_scans();
+    shell.pane_mut(Side::Left).set_cursor_to_path(&file);
+    shell.dialog_open(Dialog::pick("список", vec!["строка".to_string()], None));
+    for key in ["delete", "f5", "f6", "f8", "shift-delete", "ctrl-v"] {
+        assert_eq!(shell.press(key), Outcome::Error("dialog-open".to_string()), "{key}");
+        assert!(shell.dialog().is_some_and(|dialog| dialog.kind == DialogKind::Pick));
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+    }
+    for command in [Command::DeletePermanent, Command::Rename, Command::Paste] {
+        assert_eq!(shell.dispatch(command), Outcome::Error("dialog-open".to_string()));
+        assert!(shell.dialog().is_some_and(|dialog| dialog.kind == DialogKind::Pick));
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+    }
+    assert_eq!(shell.delete_selection(DeleteMode::Permanent), Outcome::Error("dialog-open".to_string()));
+    assert_eq!(shell.rename_cursor("new.txt"), Outcome::Error("dialog-open".to_string()));
+    assert_eq!(shell.copy_selection(ConflictPolicy::Ask), Outcome::Error("dialog-open".to_string()));
+    assert_eq!(shell.create_file_here("new.txt"), Outcome::Error("dialog-open".to_string()));
+    assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+    assert_eq!(shell.dialog_cancel(), Outcome::Done);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn dialog_does_not_insert_control_shortcuts_as_text() {
+    let dir = work_dir("modal-control-text");
+    let mut shell = Shell::new(&dir).unwrap();
+    shell.dialog_open(Dialog::name(NameAction::CreateFile, "original"));
+    let before = shell.dialog().unwrap().text.clone();
+    assert_eq!(shell.press("ctrl-v"), Outcome::Error("dialog-open".to_string()));
+    assert_eq!(shell.dialog().unwrap().text, before);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn split_dialog_refuses_a_replacement_before_enqueue() {
+    let dir = work_dir("split-dialog-replaced");
+    let source = dir.join("file.bin");
+    std::fs::write(&source, b"chosen").unwrap();
+    let mut shell = Shell::new(&dir).unwrap();
+    shell.settle_scans();
+    shell.pane_mut(Side::Left).set_cursor_to_path(&source);
+    assert!(matches!(shell.ask_split(), Outcome::Question(_)));
+    std::fs::rename(&source, dir.join("saved")).unwrap();
+    std::fs::write(&source, b"foreign replacement").unwrap();
+    assert!(matches!(shell.dialog_choose(Choice::Ok), Outcome::Error(ref text) if text.contains("element-changed")));
+    assert!(!tn_fs::split::part_path(&source, 1).exists());
+    assert_eq!(std::fs::read(&source).unwrap(), b"foreign replacement");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn attributes_dialog_refuses_a_replacement() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = work_dir("attributes-dialog-replaced");
+    let source = dir.join("file.txt");
+    std::fs::write(&source, b"chosen").unwrap();
+    let mut shell = Shell::new(&dir).unwrap();
+    shell.settle_scans();
+    shell.pane_mut(Side::Left).set_cursor_to_path(&source);
+    assert!(matches!(shell.ask_attributes(), Outcome::Question(_)));
+    shell.dialog_select_all();
+    shell.dialog_type("777");
+    std::fs::rename(&source, dir.join("saved")).unwrap();
+    std::fs::write(&source, b"replacement").unwrap();
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(matches!(shell.dialog_choose(Choice::Ok), Outcome::Error(ref text) if text.contains("element-changed")));
+    assert_eq!(std::fs::metadata(&source).unwrap().permissions().mode() & 0o777, 0o600);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rename_dialog_does_not_rename_a_replacement() {
+    let dir = work_dir("rename-replaced");
+    let original = dir.join("item.txt");
+    let saved = dir.join("saved");
+    std::fs::write(&original, b"chosen").unwrap();
+    let mut shell = Shell::new(&dir).unwrap();
+    shell.settle_scans();
+    shell.pane_mut(Side::Left).set_cursor_to_path(&original);
+    assert!(matches!(shell.dispatch(Command::Rename), Outcome::Question(_)));
+    shell.dialog_select_all();
+    shell.dialog_type("new.txt");
+    std::fs::rename(&original, &saved).unwrap();
+    std::fs::write(&original, b"foreign replacement").unwrap();
+    let outcome = shell.dialog_accept();
+    assert!(matches!(outcome, Outcome::Error(ref text) if text.contains("element-changed")), "{outcome:?}");
+    assert_eq!(std::fs::read(&original).unwrap(), b"foreign replacement");
+    assert_eq!(std::fs::read(&saved).unwrap(), b"chosen");
+    assert!(!dir.join("new.txt").exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn mass_rename_stops_when_a_previewed_entry_is_replaced() {
+    let dir = work_dir("mass-rename-replaced");
+    let original = dir.join("item.txt");
+    let saved = dir.join("saved");
+    std::fs::write(&original, b"chosen").unwrap();
+    let mut shell = Shell::new(&dir).unwrap();
+    shell.settle_scans();
+    shell.mark_mask("*.txt");
+    assert!(matches!(shell.open_mass_rename(), Outcome::Question(_)));
+    let fields = ["new-".to_string(), String::new(), String::new(), String::new(), String::new()];
+    std::fs::rename(&original, &saved).unwrap();
+    std::fs::write(&original, b"foreign replacement").unwrap();
+    let outcome = shell.apply_mass_rename(&fields);
+    assert!(matches!(outcome, Outcome::Error(ref text) if text.contains("element-changed")), "{outcome:?}");
+    assert_eq!(std::fs::read(&original).unwrap(), b"foreign replacement");
+    assert_eq!(std::fs::read(&saved).unwrap(), b"chosen");
+    assert!(!dir.join("new-item.txt").exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn mass_rename_applies_the_plan() {
     // `Ctrl+M` целиком: форма, превью по модели, применение пар.
     let dir = work_dir("mass-rename");

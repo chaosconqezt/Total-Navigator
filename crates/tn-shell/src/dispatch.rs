@@ -554,16 +554,18 @@ impl Shell {
             Command::CreateDir => self.dialog_open(Dialog::name(NameAction::CreateDir, "")),
             Command::CreateFile => self.dialog_open(Dialog::name(NameAction::CreateFile, "")),
             Command::Rename => {
-                let initial = self
-                    .pane(side)
-                    .cursor_entry()
+                let entry = self.pane(side).cursor_entry()
                     .filter(|entry| entry.kind() != EntryKind::Parent)
-                    .map(|entry| entry.display().to_string())
-                    .unwrap_or_default();
-                if initial.is_empty() {
-                    Outcome::Error("nothing-selected".to_string())
-                } else {
-                    self.dialog_open(Dialog::name(NameAction::Rename, &initial))
+                    .cloned();
+                match entry {
+                    None => Outcome::Error("nothing-selected".to_string()),
+                    Some(entry) => match ops::snapshot(entry.path()) {
+                        Err(error) => Outcome::Error(error.wire()),
+                        Ok(shot) => {
+                            self.rename_target = Some(shot);
+                            self.dialog_open(Dialog::name(NameAction::Rename, &entry.display().to_string()))
+                        }
+                    },
                 }
             }
             Command::Delete => self.ask_delete(ConfirmAction::TrashDelete),

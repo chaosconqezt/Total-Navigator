@@ -72,6 +72,17 @@ impl Shell {
         format!("не удалось прочитать журнал {}: {error}; состояние операций неизвестно", self.journal.path().display())
     }
 
+    /// Предупреждения о текущем сбое записи и о неразобранных строках журнала.
+    pub(crate) fn journal_warnings(&self) -> std::io::Result<Option<String>> {
+        let damaged = self.journal.damaged_count()?;
+        let mut warnings = Vec::new();
+        if let Some(warning) = &self.journal_warning { warnings.push(warning.clone()); }
+        if damaged > 0 {
+            warnings.push(format!("повреждённых строк журнала: {damaged}; история и состояние операций могут быть неполными"));
+        }
+        Ok((!warnings.is_empty()).then(|| warnings.join("; ")))
+    }
+
     /// Текст отчёта: что прервалось, когда и что известно. Никаких догадок — «неизвестно» так и
     /// называется.
     pub fn recovery_text(&self) -> String {
@@ -79,8 +90,12 @@ impl Shell {
             Ok(items) => items,
             Err(error) => return self.journal_read_error(&error),
         };
+        let warning = match self.journal_warnings() {
+            Ok(warning) => warning,
+            Err(error) => return self.journal_read_error(&error),
+        };
         if items.is_empty() {
-            if let Some(warning) = &self.journal_warning { return warning.clone(); }
+            if let Some(warning) = warning { return warning; }
             return match self.journal.has_hidden() {
                 Ok(true) => "нет видимых записей для разбора; скрытые записи остаются в истории".to_string(),
                 Ok(false) => "незавершённых операций нет".to_string(),
@@ -89,8 +104,8 @@ impl Shell {
         }
         let mut lines = Vec::new();
         lines.push(format!("журнал: {}", self.journal.path().display()));
-        if let Some(warning) = &self.journal_warning {
-            lines.push(warning.clone());
+        if let Some(warning) = warning {
+            lines.push(warning);
         }
         for (index, (item, known)) in items.iter().enumerate() {
             let intent = &item.intent;
@@ -101,19 +116,31 @@ impl Shell {
                 timefmt::from_secs(intent.at as i64)
                     .map(timefmt::format_time)
                     .unwrap_or_else(|| "время неизвестно".to_string()),
-                "начата"
+                "требует проверки; подробный итог в журнале не хранится"
             ));
             lines.push(format!("   id {} pid {} at {}", intent.id, intent.pid, intent.at));
             lines.push(format!(
-                "   пути: источников {} — на месте {}, назначение {}",
+                "   пути: источников {} — имён на месте {}, неизвестно {}, назначение {} (идентичность не проверена)",
                 known.sources_total,
                 known.sources_left,
+                known.sources_unknown,
                 if known.destination_exists {
                     "есть"
+                } else if known.destination_unknown {
+                    "неизвестно"
                 } else {
-                    "нет или неизвестно"
+                    "нет или не указано"
                 }
             ));
+            for source in &intent.sources {
+                lines.push(format!("   источник: {}", source.display()));
+            }
+            if let Some(destination) = &intent.destination {
+                lines.push(format!("   назначение: {}", destination.display()));
+            }
+            if intent.op == "split" || intent.op == "join" {
+                lines.push("   проверьте части с числовыми расширениями и собранный файл вручную; их принадлежность не доказана".to_string());
+            }
             if !known.parts.is_empty() {
                 lines.push(format!(
                     "   временные файлы: {} (первый — {})",
@@ -146,8 +173,10 @@ impl Shell {
         parts.sort();
         parts.dedup();
         if parts.is_empty() {
-            if let Some(warning) = &self.journal_warning {
-                return Outcome::Error(warning.clone());
+            match self.journal_warnings() {
+                Ok(Some(warning)) => return Outcome::Error(warning),
+                Err(error) => return Outcome::Error(self.journal_read_error(&error)),
+                Ok(None) => {}
             }
             return Outcome::Error("recovery-nothing-to-clean".to_string());
         }
@@ -249,8 +278,10 @@ impl Shell {
             Err(error) => return Outcome::Error(self.journal_read_error(&error)),
         };
         if items.is_empty() {
-            if let Some(warning) = &self.journal_warning {
-                return Outcome::Error(warning.clone());
+            match self.journal_warnings() {
+                Ok(Some(warning)) => return Outcome::Error(warning),
+                Err(error) => return Outcome::Error(self.journal_read_error(&error)),
+                Ok(None) => {}
             }
             return Outcome::Error("recovery-nothing-to-restore".to_string());
         }
@@ -274,7 +305,14 @@ impl Shell {
                 "warning": self.journal_warning.as_ref(),
             }),
         };
-        if items.is_empty() && self.journal_warning.is_none() {
+        let warning = match self.journal_warnings() {
+            Ok(warning) => warning,
+            Err(error) => return serde_json::json!({
+                "count": null, "ops": [], "error": self.journal_read_error(&error),
+                "warning": self.journal_warning.as_ref(),
+            }),
+        };
+        if items.is_empty() && warning.is_none() {
             return serde_json::Value::Null;
         }
         let ops: Vec<serde_json::Value> = items
@@ -288,13 +326,15 @@ impl Shell {
                     "trash": item.intent.trash,
                     "sources": known.sources_total,
                     "sources_left": known.sources_left,
+                    "sources_unknown": known.sources_unknown,
+                    "destination_unknown": known.destination_unknown,
                     "destination": item.intent.destination.as_ref().map(|path| path.display().to_string()),
                     "destination_exists": known.destination_exists,
                     "parts": known.parts.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
                 })
             })
             .collect();
-        if let Some(warning) = &self.journal_warning {
+        if let Some(warning) = warning {
             serde_json::json!({ "count": ops.len(), "ops": ops, "warning": warning })
         } else {
             serde_json::json!({ "count": ops.len(), "ops": ops })

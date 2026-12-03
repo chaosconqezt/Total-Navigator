@@ -30,7 +30,7 @@ impl Shell {
 
     /// Единая постановка подтверждённой передачи: журнал до запуска, оба снимка — в задачу.
     #[allow(clippy::too_many_arguments)]
-    fn run_transfer_confirmed(
+    pub(crate) fn run_transfer_confirmed(
         &mut self,
         kind: &'static str,
         moving: bool,
@@ -271,6 +271,15 @@ impl Shell {
         // перезапуске исход оставшейся работы неизвестен (`FM-62`).
         let state = if finished.low_space.is_some() {
             "pending"
+        } else if let Some(report) = &finished.report {
+            match report {
+                Ok(done) => match &done.report {
+                    Some(report) => crate::props::state_word(report.state()),
+                    None => "failed", // у журналируемой операции обязан быть итог движка
+                },
+                Err(FsError::Canceled) => "canceled",
+                Err(_) => "failed",
+            }
         } else {
             crate::props::journal_result_state(&finished.result)
         };
@@ -438,7 +447,17 @@ impl Shell {
                     // иначе второй Ctrl+V «вернул» бы уже перенесённые файлы.
                     if finished.kind == "cut-paste" && report.pending.is_none() && !report.canceled
                     {
-                        self.clipboard = clipboard_after_paste(self.clipboard.take(), &finished.sources);
+                        // Результат не должен изменять снимки нового буфера с теми же именами.
+                        if self.clipboard_confirmed.as_ref() == finished.confirmed.as_ref() {
+                            self.clipboard = clipboard_after_paste(self.clipboard.take(), &finished.sources);
+                            if let Some(clipboard) = &self.clipboard {
+                                if let Some(confirmed) = &mut self.clipboard_confirmed {
+                                    confirmed.retain(|item| clipboard.paths.contains(&item.path));
+                                }
+                            } else {
+                                self.clipboard_confirmed = None;
+                            }
+                        }
                     }
                     if let Some(pending) = report.pending.clone() {
                         let index = finished
@@ -766,7 +785,12 @@ fn clipboard_after_paste(
     if !clipboard.cut || clipboard.paths != sources {
         return Some(clipboard);
     }
-    clipboard.paths.retain(|path| path.exists());
+    // `Path::exists` следует ссылке и превращает ошибки в false: битая ссылка или
+    // недоступный источник не являются доказательством успешного переноса.
+    clipboard.paths.retain(|path| match std::fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    });
     if clipboard.paths.is_empty() {
         None
     } else {
@@ -806,6 +830,20 @@ mod clipboard_tests {
             clipboard_after_paste(Some(copied.clone()), &[PathBuf::from("/nowhere/a.txt")]),
             Some(copied)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_is_still_a_clipboard_entry() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("tn-clip-dangling-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = dir.join("link");
+        symlink(dir.join("missing"), &link).unwrap();
+        let selected = Clipboard { paths: vec![link.clone()], cut: true };
+        assert_eq!(clipboard_after_paste(Some(selected.clone()), &[link]), Some(selected));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Свой вырезанный набор: исчезнувшие пути уходят, оставшиеся остаются вырезанными.

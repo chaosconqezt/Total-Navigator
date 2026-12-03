@@ -59,6 +59,7 @@ pub fn drives() -> Vec<PathBuf> {
 /// Раскодировать восьмеричные коды вида `\040` из `/proc/mounts`: ядро пишет их для пробела,
 /// табуляции, перевода строки и самого слэша. Всё остальное остаётся как есть (`\041` — не наш
 /// случай), обрывок кода (`/media/хвост\`) — тоже, без паники.
+#[cfg(target_os = "linux")]
 fn unescape_mount(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(bytes.len());
@@ -231,6 +232,8 @@ mod tests {
         assert_eq!(drive_label(Path::new("/")), "/");
     }
 
+    /// Разбор `/proc/mounts` — только Linux: на других ОС этого файла нет и раскодировать нечего.
+    #[cfg(target_os = "linux")]
     #[test]
     fn octal_escapes_from_proc_mounts_are_decoded() {
         // Флешка с меткой «My Disk»: без раскодирования путь в меню дисков и в

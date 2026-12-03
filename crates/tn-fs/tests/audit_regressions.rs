@@ -145,7 +145,11 @@ fn ask_publication_does_not_overwrite_a_file_created_during_copy() {
         contents: b"foreign",
         done: AtomicUsize::new(0),
     };
-    assert!(ops::copy(&[src], &f.path("right"), ConflictPolicy::Ask, &control).is_err());
+    let result = ops::copy(&[src], &f.path("right"), ConflictPolicy::Ask, &control);
+    let report = result.expect("остаток и ошибка приходят вместе");
+    assert!(matches!(report.error, Some(tn_fs::FsError::AlreadyExists { .. })));
+    assert_eq!(report.parts_left.len(), 1, "готовая часть названа в отчёте");
+    assert_eq!(fs::read(&report.parts_left[0]).unwrap(), b"source");
     assert_eq!(fs::read(target).unwrap(), b"foreign");
 }
 
@@ -267,10 +271,12 @@ fn copy_does_not_write_through_a_symlink_squatting_on_the_part_name() {
 }
 
 /// Правка ребёнка источника, пока идёт перенос: срабатывает на первом блоке копии.
+#[cfg(unix)]
 struct EditChildDuringCopy {
     child: PathBuf,
     done: AtomicUsize,
 }
+#[cfg(unix)]
 impl Control for EditChildDuringCopy {
     fn is_cancelled(&self) -> bool {
         false
@@ -354,6 +360,11 @@ fn overwrite_with_a_matching_snapshot_still_works() {
     .expect("замена по совпавшему снимку");
     assert!(done.error.is_none());
     assert_eq!(fs::read(f.path("right/file")).unwrap(), b"source");
+    // Успешная замена убирает резерв прежней версии: рядом с файлом ничего не остаётся.
+    let backup = fs::read_dir(f.path("right")).unwrap().flatten().map(|entry| entry.path())
+        .find(|path| path.file_name().unwrap().to_string_lossy().starts_with(".tn-backup-"));
+    assert!(backup.is_none(), "резерв убран: {backup:?}");
+    assert!(done.notes.is_empty(), "{:?}", done.notes);
 }
 
 
@@ -579,7 +590,7 @@ fn the_four_states_of_an_operation_are_told_apart() {
     assert_eq!(done.state(), tn_fs::OpState::Done);
 
     let canceled = tn_fs::OpReport { files: 1, canceled: true, ..Default::default() };
-    assert_eq!(canceled.state(), tn_fs::OpState::Canceled);
+    assert_eq!(canceled.state(), tn_fs::OpState::Partial);
 
     let failed = tn_fs::OpReport {
         error: Some(tn_fs::FsError::AlreadyExists { path: PathBuf::from("/x") }),
@@ -613,7 +624,7 @@ fn a_canceled_split_names_the_parts_it_already_made() {
     assert_eq!(report.created.len(), 1, "готовая часть названа: {:?}", report.created);
     assert!(report.created[0].exists(), "она и правда на диске");
     assert!(report.parts_left.is_empty(), "недописанной части не осталось");
-    assert_eq!(report.state(), tn_fs::OpState::Canceled);
+    assert_eq!(report.state(), tn_fs::OpState::Partial);
     assert_eq!(report.summary().as_deref(), Some("canceled, сделано: 1"));
 }
 
@@ -651,24 +662,27 @@ fn a_canceled_join_names_the_half_made_file() {
 // ---- FM-86: отказы по всем операциям --------------------------------------------------
 
 /// Отмена, считающая проверки: удаление спрашивает её на каждом пути.
+#[cfg(unix)]
 #[test]
-fn a_canceled_trash_removal_names_what_already_went_to_the_trash() {
+fn trash_without_a_usable_trash_refuses_without_a_permanent_delete_fallback() {
     let f = Fixture::new();
-    let paths: Vec<PathBuf> = (1..=3)
-        .map(|index| f.write(&format!("left/gone-{index}.txt"), b"x"))
-        .collect();
-    let control = CancelOnCheck { checks: AtomicUsize::new(0), limit: 1 };
-    let report = ops::remove(&paths, DeleteMode::Trash, &control).expect("отчёт, а не отказ");
-    if report.error.is_some() {
-        // Корзины в песочнице нет: это причина, а не провал теста.
-        eprintln!("корзина недоступна: {:?}", report.error);
-        return;
-    }
-    assert!(report.canceled, "отмена названа");
-    assert_eq!(report.removed, vec![paths[0].clone()], "первый ушёл в корзину и назван");
-    assert!(!paths[0].exists(), "его нет на месте");
-    assert!(paths[1].exists() && paths[2].exists(), "остальные не тронуты");
-    assert_eq!(report.state(), tn_fs::OpState::Canceled);
+    let doomed = f.path("left/kept.txt");
+    fs::write(&doomed, b"keep").unwrap();
+    // Корзину некуда создать: рядом лежит файл с тем же именем.
+    let blocked = f.path("blocked");
+    fs::write(&blocked, b"not a dir").unwrap();
+    let roots = tn_fs::trashbin::Roots::at(blocked.join("Trash"));
+
+    let outcome = tn_fs::trashbin::put_in(&roots, std::slice::from_ref(&doomed), &idle());
+
+    let message = match outcome {
+        Ok(report) => format!("{report:?}"),
+        Err(error) => {
+            assert_eq!(error.code(), "trash-unavailable", "{error:?}");
+            error.wire()
+        }
+    };
+    assert_eq!(fs::read(&doomed).unwrap(), b"keep", "файл на месте: {message}");
 }
 
 #[test]
@@ -682,7 +696,7 @@ fn a_canceled_permanent_removal_names_what_is_already_gone() {
     assert!(report.canceled);
     assert_eq!(report.removed, vec![paths[0].clone()]);
     assert!(paths[1].exists() && paths[2].exists(), "остаток на месте");
-    assert_eq!(report.state(), tn_fs::OpState::Canceled);
+    assert_eq!(report.state(), tn_fs::OpState::Partial);
 }
 
 #[test]
@@ -699,7 +713,7 @@ fn a_canceled_move_on_one_volume_leaves_the_rest_in_place() {
     assert!(right.join("move-1.txt").exists());
     assert!(!paths[0].exists(), "источник первого снят");
     assert!(paths[1].exists() && paths[2].exists(), "остальные лежат на месте");
-    assert_eq!(report.state(), tn_fs::OpState::Canceled);
+    assert_eq!(report.state(), tn_fs::OpState::Partial);
 }
 
 /// Отказ **посреди** переноса: второй элемент — FIFO. Операция уже перенесла первый, и отчёт
@@ -782,13 +796,13 @@ fn a_join_that_meets_a_directory_where_a_part_should_be_names_the_half_file() {
     assert_eq!(report.state(), tn_fs::OpState::Partial);
 }
 
-/// Второй том для проверок `EXDEV` (рядом с `other_volume`, но без `Fixture` в `/dev/shm`):
-/// `/home/user` и `/tmp` — разные ФС. `None` — тома одного
-/// устройства, и ячейка матрицы остаётся «не проверено» с этой причиной.
+/// Второй том для `EXDEV`: на Linux используем `/dev/shm`, если он доступен и отличается
+/// от временного каталога. Имя занимаем эксклюзивно, не удаляя чужие тестовые каталоги.
 fn home_volume(name: &str) -> Option<PathBuf> {
-    let dir = PathBuf::from("/home/user").join(format!(".tn-exdev-{name}"));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).ok()?;
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let base = if cfg!(target_os = "linux") { "/dev/shm" } else { "/home/user" };
+    let dir = PathBuf::from(base).join(format!(".tn-exdev-{name}-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    fs::create_dir(&dir).ok()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -803,7 +817,7 @@ fn home_volume(name: &str) -> Option<PathBuf> {
 }
 
 #[test]
-fn a_canceled_move_across_volumes_names_what_already_moved() {
+fn a_move_across_volumes_stops_after_the_first_unfinished_copy() {
     let Some(right) = home_volume("cancel") else {
         eprintln!("второго тома нет: ячейка остаётся непроверенной");
         return;
@@ -812,21 +826,19 @@ fn a_canceled_move_across_volumes_names_what_already_moved() {
     let paths: Vec<PathBuf> = (1..=3)
         .map(|index| f.write(&format!("left/across-{index}.txt"), b"x"))
         .collect();
-    // Отмена **по границе файла**: у копии между томами проверка идёт и внутри файла, и счётчик
-    // проверок отменил бы первый же блок.
     let control = CancelAfter { files: AtomicUsize::new(0), limit: 1 };
     let report = ops::move_entries(&paths, &right, ConflictPolicy::Ask, &control).expect("отчёт");
-    assert!(report.canceled, "отмена названа");
-    assert_eq!(report.moved.len(), 1, "первое перенесено и названо");
-    assert!(!paths[0].exists(), "источник первого снят после сверки копии");
-    assert!(paths[1].exists() && paths[2].exists(), "остальные не тронуты");
-    assert_eq!(report.state(), tn_fs::OpState::Canceled);
+    assert_eq!(report.state(), tn_fs::OpState::Partial, "{report:?}");
+    assert!(report.summary().unwrap().contains("источник не удалён"));
+    assert!(report.moved.is_empty(), "ни один исходник не снят");
+    assert!(report.created.contains(&right.join("across-1.txt")));
+    assert!(paths.iter().all(|path| path.exists()), "все источники на месте");
+    assert!(!right.join("across-2.txt").exists(), "следующий шаг не начинался");
     let _ = fs::remove_dir_all(&right);
 }
 
 #[test]
-fn a_move_across_volumes_that_stops_on_a_pipe_names_what_moved() {
-    // Ошибка посередине на другом томе: FIFO не копируется (`regular_file`), а первый уже уехал.
+fn a_move_across_volumes_preserves_a_later_pipe_and_the_first_source() {
     let Some(right) = home_volume("pipe") else {
         eprintln!("второго тома нет: ячейка остаётся непроверенной");
         return;
@@ -841,12 +853,13 @@ fn a_move_across_volumes_that_stops_on_a_pipe_names_what_moved() {
     }
     let report = ops::move_entries(&[first.clone(), pipe.clone()], &right, ConflictPolicy::Ask, &idle())
         .expect("отчёт, а не голый отказ");
-    assert!(report.error.is_some(), "отказ назван");
-    assert_eq!(report.moved.len(), 1, "перенесённое названо");
-    assert!(!first.exists(), "источник снят только после сверки копии");
-    assert!(right.join("first.txt").exists(), "копия на другом томе на месте");
-    assert!(pipe.exists(), "второй источник не тронут");
     assert_eq!(report.state(), tn_fs::OpState::Partial);
+    assert!(report.summary().unwrap().contains("источник не удалён"));
+    assert!(report.moved.is_empty());
+    assert!(report.created.contains(&right.join("first.txt")));
+    assert_eq!(fs::read(&first).unwrap(), b"one");
+    assert_eq!(fs::read(right.join("first.txt")).unwrap(), b"one");
+    assert!(pipe.exists(), "второй источник не тронут");
     let _ = fs::remove_dir_all(&right);
 }
 
@@ -1275,18 +1288,17 @@ fn a_file_inside_a_directory_that_appeared_after_the_question_saves_the_whole_di
     assert!(doomed.join("nested/appeared.txt").exists(), "новый файл цел: {message}");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
-fn a_directory_that_did_not_change_is_still_deleted() {
-    // Обратная сторона №9: сверка дерева не должна мешать обычному удалению.
+fn an_unchanged_nonempty_directory_is_removed_with_its_contents() {
     let f = Fixture::new();
     let doomed = f.path("left/doomed");
     fs::create_dir_all(doomed.join("nested")).unwrap();
     fs::write(doomed.join("nested/known.txt"), b"known").unwrap();
     let confirmed = tn_fs::confirm(&doomed).expect("подтверждение");
-
-    let report = ops::remove_exact(&[confirmed], DeleteMode::Permanent, &idle()).expect("удалено");
-    assert_eq!(report.dirs, 1);
-    assert!(!doomed.exists());
+    let report = ops::remove_exact(&[confirmed], DeleteMode::Permanent, &idle()).expect("удаление");
+    assert!(!doomed.exists(), "дерево снято: {report:?}");
+    assert!(report.possibly_changed.is_empty(), "{report:?}");
 }
 
 /// Правка источника **с восстановлением времени изменения**: метаданные такие же, байты другие.
@@ -1352,26 +1364,36 @@ fn saving_a_new_file_never_replaces_one_that_appeared_meanwhile() {
     // проверкой и записью, считался назначением и заменялся без вопроса.
     let f = Fixture::new();
     let target = f.write("right/taken.txt", b"someone else");
-    let attempt = tn_fs::write_text_file_new(&target, "ours", tn_fs::TextEncoding::Utf8, tn_fs::LineEnding::Lf);
-    let message = match attempt {
-        Ok(_) => "записано".to_string(),
-        Err(error) => error.wire(),
+    let error = tn_fs::write_text_file_new(&target, "ours", tn_fs::TextEncoding::Utf8, tn_fs::LineEnding::Lf)
+        .expect_err("занятое имя не заменяется");
+    assert_eq!(error.code(), "already-exists");
+    let temporary = match &error {
+        tn_fs::FsError::WithTemporary { temporary, .. } => temporary.clone(),
+        other => panic!("ошибка не называет кандидат на остаток: {other:?}"),
     };
-    assert!(message.starts_with("already-exists"), "{message}");
+    assert!(error.wire().contains(&temporary.display().to_string()));
     assert_eq!(fs::read(&target).unwrap(), b"someone else", "чужой файл цел");
+    assert_eq!(fs::read(&temporary).unwrap(), b"ours", "неудачная попытка оставлена для проверки");
 
-    // Свободное имя — создаётся, и рядом не остаётся временных имён.
+    // Новое имя публикуется без замены. Атомарный rename не оставляет ещё одной части;
+    // fallback через hard link оставляет её и обязательно называет в предупреждении.
     let fresh = f.path("right/fresh.txt");
-    tn_fs::write_text_file_new(&fresh, "ours", tn_fs::TextEncoding::Utf8, tn_fs::LineEnding::Lf)
+    let written = tn_fs::write_text_file_new(&fresh, "fresh", tn_fs::TextEncoding::Utf8, tn_fs::LineEnding::Lf)
         .expect("новый файл");
-    assert_eq!(fs::read(&fresh).unwrap(), b"ours");
-    let leftovers: Vec<String> = fs::read_dir(f.path("right"))
-        .unwrap()
-        .flatten()
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| name.starts_with(".tn-part-"))
+    assert_eq!(fs::read(&fresh).unwrap(), b"fresh");
+    let leftovers: Vec<PathBuf> = fs::read_dir(f.path("right"))
+        .unwrap().map(|entry| entry.unwrap().path())
+        .filter(|path| path.file_name().unwrap().to_string_lossy().starts_with(".tn-part-"))
         .collect();
-    assert!(leftovers.is_empty(), "{leftovers:?}");
+    assert!(leftovers.contains(&temporary), "первый остаток не удалён: {leftovers:?}");
+    let new_parts: Vec<_> = leftovers.iter().filter(|path| **path != temporary).collect();
+    assert!(new_parts.len() <= 1, "лишние остатки: {new_parts:?}");
+    if let Some(part) = new_parts.first() {
+        assert_eq!(fs::read(part).unwrap(), b"fresh");
+        assert!(written.warnings.iter().any(|warning| warning.contains(&part.display().to_string())), "остаток назван: {:?}", written.warnings);
+    } else {
+        assert!(written.warnings.is_empty(), "rename не требует предупреждения: {:?}", written.warnings);
+    }
 }
 
 #[test]

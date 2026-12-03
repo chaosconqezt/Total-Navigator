@@ -341,6 +341,29 @@ fn a_marked_pair_shows_mixed_bits_and_writes_only_the_touched_one() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn properties_reject_a_replaced_object_before_applying() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = work_dir("props-replaced");
+    let selected = dir.join("item.txt");
+    let original = dir.join("saved");
+    std::fs::write(&selected, b"original").unwrap();
+    let mut shell = Shell::new(&dir).unwrap();
+    shell.settle_scans();
+    assert_eq!(shell.mark_mask("*.txt"), Outcome::Done);
+    assert!(matches!(shell.dispatch(Command::Properties), Outcome::Question(_)));
+    cursor_to_row(&mut shell, "u-w");
+    assert_eq!(shell.dialog_toggle_row(), Outcome::Done);
+    std::fs::rename(&selected, &original).unwrap();
+    std::fs::write(&selected, b"foreign object").unwrap();
+    std::fs::set_permissions(&selected, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let result = shell.dialog_accept();
+    assert!(matches!(result, Outcome::Error(ref message) if message.contains("element-changed")), "{result:?}");
+    assert_eq!(std::fs::metadata(&selected).unwrap().permissions().mode() & 0o777, 0o640);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn reverse_sort_turns_the_direction_without_changing_the_key() {
     // «В обратном порядке» — не новая сортировка, а перевёрнутое направление

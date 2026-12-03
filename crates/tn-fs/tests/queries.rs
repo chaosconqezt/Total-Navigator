@@ -100,27 +100,40 @@ fn the_conditions_go_to_disk_and_the_results_never_do() {
 }
 
 #[test]
-fn a_failed_write_leaves_the_old_file_whole() {
-    // Атомарность видно только по последствиям: запись идёт временным именем рядом и `rename`,
-    // поэтому неудачная запись не оставляет половины — старый файл цел.
+fn an_occupied_temporary_name_is_preserved_and_old_content_is_retained() {
+    // Чужое временное имя не трогаем; старое содержимое остаётся в назначении или резерве.
     let dir = scratch("atomic");
     let path = dir.join("queries.json");
     search::save_queries(&path, &[sample("первый", Root::Panel)]).expect("первая запись");
     let before = std::fs::read_to_string(&path).expect("файл после первой записи");
 
-    // Временное имя занято каталогом: `write` срывается ещё на нём, до `rename`.
-    // Имя — то же, что строит `config::write`: `.{имя файла}.part.{pid}`.
+    // Занятое старое временное имя остаётся нетронутым; теперь выбирается следующее имя.
+    // На ОС без атомарного резервирования обновление может отказаться, но прежняя версия
+    // должна остаться либо в назначении, либо в названном резерве.
     let spare = dir.join(format!(".queries.json.part.{}", std::process::id()));
     std::fs::create_dir_all(&spare).expect("каталог на месте временного имени");
     let outcome = search::save_queries(&path, &[sample("второй", Root::Panel)]);
-    assert!(
-        outcome.is_err(),
-        "запись поверх не удалась — и это не тишина: {outcome:?}"
-    );
-    assert_eq!(
-        std::fs::read_to_string(&path).expect("файл"),
-        before,
-        "неудачная запись не тронула старый файл: половины не бывает"
-    );
+    assert!(spare.is_dir(), "чужой каталог не удалён");
+    let backup = std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().path())
+        .find(|path| path.file_name().unwrap().to_string_lossy().starts_with(".tn-backup-"));
+    match outcome {
+        Ok(warnings) => {
+<<<<<<< HEAD
+            // Успешная запись не оставляет резерва прежней версии рядом с файлом настроек.
+            assert!(backup.is_none(), "резерв убран: {backup:?}");
+            assert!(warnings.is_empty(), "{warnings:?}");
+=======
+            let backup = backup.expect("прежняя версия сохранена");
+            assert_eq!(std::fs::read_to_string(&backup).unwrap(), before);
+            assert!(warnings.iter().any(|note| note.contains(&backup.display().to_string())));
+>>>>>>> d563ceb3b9dce1ca7384a4759d7b5f45597e259b
+            assert!(std::fs::read_to_string(&path).unwrap().contains("второй"));
+        }
+        Err(_) => {
+            let preserved = backup.unwrap_or(path.clone());
+            assert_eq!(std::fs::read_to_string(preserved).unwrap(), before,
+                "предыдущая версия не потеряна при отказе");
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

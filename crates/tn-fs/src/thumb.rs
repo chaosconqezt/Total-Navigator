@@ -18,6 +18,10 @@ pub const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Предел исходной стороны: 20000 px — уже не картинка, а проверка терпения.
 pub const MAX_SOURCE_SIDE: u32 = 20_000;
+/// Общий предел пикселей отдельно от сторон: 20 000 × 20 000 — слишком много для превью.
+pub const MAX_SOURCE_PIXELS: u64 = 16 * 1024 * 1024;
+/// Ограничение внутренних выделений декодера (image помечает его как best effort).
+const MAX_DECODER_ALLOC: u64 = 128 * 1024 * 1024;
 
 /// Готовая миниатюра: RGBA8, готова к показу без дальнейшего декодирования.
 #[derive(Clone, PartialEq, Eq)]
@@ -57,39 +61,60 @@ impl Thumb {
     }
 }
 
-/// Формат по расширению — только для подписи: решает всё декодер, а не имя.
-fn format_name(path: &Path) -> &'static str {
-    match crate::image::image_info(path) {
-        Some(info) => info.format,
-        None => "?",
-    }
-}
-
 /// Сделать миниатюру: не больше `max` по каждой стороне, пропорции сохранены.
 ///
 /// `Err(FsError::Unsupported)` — не картинка, формат не поддержан или файл велик.
 pub fn thumbnail(path: impl AsRef<Path>, max: u32) -> Result<Thumb, FsError> {
-    let path = path.as_ref();
+    thumbnail_with(path.as_ref(), max, || {})
+}
+
+fn thumbnail_with(path: &Path, max: u32, after_read: impl FnOnce()) -> Result<Thumb, FsError> {
+    use std::io::Read as _;
     let max = max.max(1);
-    // Каталог и специальный файл (FIFO — `open` блокируется навсегда) — отказ до чтения.
-    let metadata = crate::ops::regular_file(path)?;
+    // Читаем один проверенный объект с жёстким пределом, включая случай роста во время чтения.
+    let file = crate::ops::open_regular_for_copy(path)?;
+    let metadata = file.metadata().map_err(|error| FsError::from_io(&error, path))?;
     if metadata.len() > MAX_SOURCE_BYTES {
-        return Err(FsError::Unsupported {
-            what: "картинка больше 64 МБ",
-        });
+        return Err(FsError::Unsupported { what: "картинка больше 64 МБ" });
     }
-    // `image` читает файл сам: сигнатура и декодер — его дело, а не наше.
-    let mut reader = image::ImageReader::open(path)
-        .map_err(|error| FsError::from_io(&error, path))?
-        .with_guessed_format()
+    let before = crate::ops::snapshot_from_metadata(path, &metadata);
+    let mut bytes = Vec::new();
+    (&file).take(MAX_SOURCE_BYTES + 1).read_to_end(&mut bytes)
         .map_err(|error| FsError::from_io(&error, path))?;
-    // Предел стороны — **до** декодирования, по заголовку: «бомба» в 100 КБ с размером
-    // 50 000×50 000 иначе разворачивается в гигабайты RGBA раньше, чем мы взглянем на размеры
-    // (проверка ниже когда-то стояла единственной — и была после `decode`). Декодер сверяет
-    // размеры из заголовка с лимитом и отвечает `ImageError::Limits`, не выделяя буфер.
+    if bytes.len() as u64 > MAX_SOURCE_BYTES {
+        return Err(FsError::Unsupported { what: "картинка больше 64 МБ" });
+    }
+    after_read();
+    let after = file.metadata().map_err(|error| FsError::from_io(&error, path))?;
+    let current = std::fs::metadata(path).map_err(|_| FsError::ElementChanged { path: path.to_path_buf() })?;
+    if bytes.len() as u64 != metadata.len()
+        || !before.same_element(&crate::ops::snapshot_from_metadata(path, &after))
+        || !before.same_element(&crate::ops::snapshot_from_metadata(path, &current))
+    {
+        return Err(FsError::ElementChanged { path: path.to_path_buf() });
+    }
+    // И подпись, и декодер получают один и тот же ограниченный буфер, а не заново открытое имя.
+    let format = crate::image::info_of(&bytes).map(|info| info.format).unwrap_or("?");
+    // Проверяем размер в пикселях до развёртывания изображения. Ограничение памяти image
+    // не строгое для всех декодеров, поэтому оно дополняет, а не заменяет проверку заголовка.
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_SOURCE_SIDE);
     limits.max_image_height = Some(MAX_SOURCE_SIDE);
+    limits.max_alloc = Some(MAX_DECODER_ALLOC);
+    let mut probe = image::ImageReader::new(std::io::Cursor::new(bytes.as_slice()))
+        .with_guessed_format().map_err(|error| FsError::from_io(&error, path))?;
+    probe.limits(limits.clone());
+    let dimensions = probe.into_dimensions().map_err(|_| FsError::Unsupported {
+        what: "не удалось проверить размеры картинки",
+    })?;
+    if dimensions.0 == 0 || dimensions.1 == 0
+        || dimensions.0 > MAX_SOURCE_SIDE || dimensions.1 > MAX_SOURCE_SIDE
+        || u64::from(dimensions.0) * u64::from(dimensions.1) > MAX_SOURCE_PIXELS
+    {
+        return Err(FsError::Unsupported { what: "картинка превышает предел размеров или пикселей" });
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes.as_slice()))
+        .with_guessed_format().map_err(|error| FsError::from_io(&error, path))?;
     reader.limits(limits);
     let decoded = reader.decode().map_err(|error| match error {
         image::ImageError::Limits(_) => FsError::Unsupported {
@@ -100,6 +125,9 @@ pub fn thumbnail(path: impl AsRef<Path>, max: u32) -> Result<Thumb, FsError> {
         },
     })?;
     let source = (decoded.width(), decoded.height());
+    if source != dimensions {
+        return Err(FsError::Unsupported { what: "размеры картинки изменились при декодировании" });
+    }
     if source.0 == 0 || source.1 == 0 {
         return Err(FsError::Unsupported {
             what: "пустая картинка",
@@ -122,7 +150,7 @@ pub fn thumbnail(path: impl AsRef<Path>, max: u32) -> Result<Thumb, FsError> {
         height: scaled.height(),
         pixels: scaled.into_raw(),
         source,
-        format: format_name(path),
+        format,
     })
 }
 
@@ -160,6 +188,22 @@ mod tests {
             *pixel = image::Rgb([(x % 256) as u8, 128, 255 - (x % 256) as u8]);
         }
         image.save_with_format(path, format).expect("картинка записана");
+    }
+
+    #[test]
+    fn thumbnail_rejects_a_replacement_after_reading() {
+        let dir = work_dir("substituted");
+        let path = dir.join("image.png");
+        let saved = dir.join("saved.png");
+        write_image(&path, 4, 4, image::ImageFormat::Png);
+        let result = thumbnail_with(&path, THUMB_MAX, || {
+            std::fs::rename(&path, &saved).unwrap();
+            std::fs::write(&path, b"foreign replacement").unwrap();
+        });
+        assert!(matches!(result, Err(FsError::ElementChanged { .. })));
+        assert_eq!(std::fs::read(&path).unwrap(), b"foreign replacement");
+        assert!(saved.exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -260,6 +304,15 @@ mod tests {
         png.extend(chunk(b"IHDR", &ihdr));
         png.extend(chunk(b"IEND", &[]));
         png
+    }
+
+    #[test]
+    fn pixel_area_is_limited_even_when_each_side_is_acceptable() {
+        let dir = work_dir("pixel-area");
+        let path = dir.join("wide.png");
+        std::fs::write(&path, png_header(5000, 5000)).unwrap();
+        assert!(matches!(thumbnail(&path, THUMB_MAX), Err(FsError::Unsupported { .. })));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Сто байт, которые разворачиваются в гигабайты RGBA: отказ обязан прийти из заголовка,

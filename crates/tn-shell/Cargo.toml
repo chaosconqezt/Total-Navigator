@@ -8,6 +8,8 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+# Случайный ключ намерения: связь результата не опирается на PID и повторяемый счётчик.
+getrandom = "0.3.4"
 tn-core.workspace = true
 tn-fs.workspace = true
 # Терминал: `open_terminal` без фичи `system` — зависимостей не тянет.

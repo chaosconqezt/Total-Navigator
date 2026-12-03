@@ -99,7 +99,7 @@ pub struct AttributePatch {
 }
 
 /// Правка даты: тронутая строка и её новое значение.
-/// Здесь только «изменён»: его ставит `std::fs::File::set_times` — без нового крейта и без `unsafe`.
+/// Здесь только «изменён»: на Linux через проверенный дескриптор, на остальных ОС через `set_times`.
 /// Дату создания `std` не меняет вовсе (на Windows это ручка файла и `SetFileTime`), а на *nix её не
 /// правит и система, поэтому «создан» в окне остаётся показом.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -160,12 +160,59 @@ pub fn apply_patch(path: &Path, patch: &AttributePatch) -> Result<(), FsError> {
     }
     // Даты — до битов: «только чтение», поставленное первым, закрыло бы запись
     // времени на том же файле, и окно соврало бы про порядок.
+    let mut changed_time = false;
     if let Some(times) = &patch.times
         && let Some(modified) = times.modified
     {
         set_modified(path, modified)?;
+        changed_time = true;
     }
-    platform_apply(path, patch)
+    match platform_apply(path, patch) {
+        Err(error) if changed_time => Err(FsError::Io {
+            path: Some(path.to_path_buf()),
+            message: format!("дата уже изменена, следующий шаг завершился ошибкой и тоже мог частично измениться: {}", error.wire()),
+        }),
+        result => result,
+    }
+}
+
+/// Патч окна свойств применяет шаги только к показанному снимку. Между шагами
+/// имя может измениться: тогда следующий шаг отказывает и называет частичный эффект.
+#[cfg(target_os = "linux")]
+pub fn apply_patch_confirmed(shot: &crate::ops::Snapshot, patch: &AttributePatch) -> Result<(), FsError> {
+    if patch.is_empty() { return Ok(()); }
+    if patch.permissions.is_none() && patch.attributes.is_some_and(|attributes| attributes.hidden || attributes.system || attributes.archive) {
+        return Err(FsError::Unsupported { what: "скрытый/системный/архивный атрибут" });
+    }
+    let mut current = shot.clone();
+    let mut changed_time = false;
+    if let Some(when) = patch.times.and_then(|times| times.modified) {
+        current = set_modified_checked(&current, when, || {})?;
+        changed_time = true;
+    }
+    let apply_bits = || -> Result<(), FsError> {
+        if let Some(mode) = patch.permissions {
+            crate::link::set_permissions_confirmed(&current, crate::Perms { mode: mode & 0o777 })
+        } else if let Some(attributes) = patch.attributes {
+            if attributes.hidden || attributes.system || attributes.archive {
+                return Err(FsError::Unsupported { what: "скрытый/системный/архивный атрибут" });
+            }
+            crate::link::set_readonly_confirmed(&current, attributes.readonly)
+        } else { Ok(()) }
+    };
+    match apply_bits() {
+        Err(error) if changed_time => Err(FsError::Io {
+            path: Some(shot.path.clone()),
+            message: format!("дата уже изменена, следующий шаг мог частично измениться: {}", error.wire()),
+        }),
+        result => result,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn apply_patch_confirmed(_shot: &crate::ops::Snapshot, patch: &AttributePatch) -> Result<(), FsError> {
+    if patch.is_empty() { return Ok(()); }
+    Err(FsError::Unsupported { what: "изменение свойств выбранного объекта без гонки на этой платформе" })
 }
 
 /// Биты патча — платформенно: Windows пишет четыре бита, Unix — права.
@@ -210,6 +257,7 @@ fn platform_apply(path: &Path, patch: &AttributePatch) -> Result<(), FsError> {
 /// `set_times` есть с 1.75 и не требует ни крейта, ни `unsafe`. Ручка нужна с правом записи (Windows
 /// иначе отказывает по правам), а каталог на Unix открывается только на чтение — поэтому пробуем оба
 /// вида и говорим ошибкой, лишь когда не вышло ни одного.
+#[cfg(not(target_os = "linux"))]
 fn set_modified(path: &Path, when: std::time::SystemTime) -> Result<(), FsError> {
     // Файл или каталог: `open` на запись FIFO блокируется до появления читателя — навсегда.
     let kind = std::fs::metadata(path)
@@ -228,6 +276,67 @@ fn set_modified(path: &Path, when: std::time::SystemTime) -> Result<(), FsError>
     };
     file.set_times(times)
         .map_err(|error| FsError::from_io(&error, path))
+}
+
+/// Linux: дата меняется через удерживаемый O_PATH и проверенный procfs, без открытия FIFO
+/// и без перехода по подменённой заключительной ссылке.
+#[cfg(target_os = "linux")]
+fn set_modified(path: &Path, when: std::time::SystemTime) -> Result<(), FsError> {
+    set_modified_with(path, when, || {})
+}
+
+#[cfg(target_os = "linux")]
+fn set_modified_with(path: &Path, when: std::time::SystemTime, before_open: impl FnOnce()) -> Result<(), FsError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|error| FsError::from_io(&error, path))?;
+    if meta.file_type().is_symlink() {
+        return Err(FsError::SymlinkAttributes { path: path.to_path_buf() });
+    }
+    if !(meta.is_file() || meta.is_dir()) {
+        return Err(FsError::SpecialFile { path: path.to_path_buf() });
+    }
+    let expected = crate::ops::snapshot_from_metadata(path, &meta);
+    set_modified_checked(&expected, when, before_open).map(|_| ())
+}
+
+#[cfg(target_os = "linux")]
+fn set_modified_checked(expected: &crate::ops::Snapshot, when: std::time::SystemTime, before_open: impl FnOnce()) -> Result<crate::ops::Snapshot, FsError> {
+    use std::os::fd::AsRawFd;
+    use rustix::fs::{self, AtFlags, Mode, OFlags, Timespec, Timestamps, UTIME_OMIT};
+    let path = expected.path.as_path();
+    if expected.is_symlink { return Err(FsError::SymlinkAttributes { path: path.to_path_buf() }); }
+    let (seconds, nanos) = match when.duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => (i128::from(duration.as_secs()), duration.subsec_nanos()),
+        Err(error) => {
+            let duration = error.duration();
+            let nanos = duration.subsec_nanos();
+            (-(i128::from(duration.as_secs())) - if nanos == 0 { 0 } else { 1 },
+             if nanos == 0 { 0 } else { 1_000_000_000 - nanos })
+        }
+    };
+    let seconds = i64::try_from(seconds).map_err(|_| FsError::Io { path: Some(path.to_path_buf()), message: "дата вне допустимого диапазона".to_string() })?;
+    let times = Timestamps {
+        last_access: Timespec { tv_sec: 0, tv_nsec: UTIME_OMIT },
+        last_modification: Timespec { tv_sec: seconds, tv_nsec: nanos as _ },
+    };
+    before_open();
+    let err = |error: rustix::io::Errno| FsError::from_io(&std::io::Error::from_raw_os_error(error.raw_os_error()), path);
+    let handle = std::fs::File::from(fs::open(path, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()).map_err(err)?);
+    let opened = handle.metadata().map_err(|error| FsError::from_io(&error, path))?;
+    if !expected.same_element(&crate::ops::snapshot_from_metadata(path, &opened)) || !expected.still_same() {
+        return Err(FsError::ElementChanged { path: path.to_path_buf() });
+    }
+    if !(opened.is_file() || opened.is_dir()) { return Err(FsError::SpecialFile { path: path.to_path_buf() }); }
+    let proc = fs::open("/proc/self/fd", OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).map_err(err)?;
+    if fs::fstatfs(&proc).map_err(err)?.f_type as u64 != 0x9fa0 {
+        return Err(FsError::Unsupported { what: "нет проверенного procfs для изменения даты" });
+    }
+    fs::utimensat(&proc, handle.as_raw_fd().to_string().as_str(), &times, AtFlags::empty()).map_err(err)?;
+    let after = handle.metadata().map_err(|error| FsError::Io { path: Some(path.to_path_buf()), message: format!("дата изменена, но повторная проверка не удалась: {error}") })?;
+    let updated = crate::ops::snapshot_from_metadata(path, &after);
+    if !updated.still_same() {
+        return Err(FsError::Io { path: Some(path.to_path_buf()), message: "дата изменена у открытого объекта, но имя изменилось; проверьте оба пути".to_string() });
+    }
+    Ok(updated)
 }
 
 /// Что диалог показывает сейчас: на Windows — буквы атрибутов, на Unix — права.
@@ -259,6 +368,27 @@ fn platform_text(path: &Path) -> Result<String, FsError> {
 /// Применить строку из диалога: на Windows — буквы атрибутов, на Unix — права.
 pub fn apply_text(path: &Path, text: &str) -> Result<(), FsError> {
     platform_apply_text(path, text)
+}
+
+/// Текстовая форма действует на объект из снимка, а не на нынешний курсор или подменённое имя.
+#[cfg(target_os = "linux")]
+pub fn apply_text_confirmed(shot: &crate::ops::Snapshot, text: &str) -> Result<(), FsError> {
+    if shot.is_symlink { return Err(FsError::SymlinkAttributes { path: shot.path.clone() }); }
+    if !shot.still_same() { return Err(FsError::ElementChanged { path: shot.path.clone() }); }
+    if let Some(attributes) = Attributes::parse(text) {
+        if attributes.hidden || attributes.system || attributes.archive {
+            return Err(FsError::Unsupported { what: "скрытый/системный/архивный атрибут" });
+        }
+        crate::link::set_readonly_confirmed(shot, attributes.readonly)
+    } else {
+        let perms = crate::Perms::parse(text).ok_or_else(|| FsError::BadAttributes { text: text.to_string() })?;
+        crate::link::set_permissions_confirmed(shot, perms)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn apply_text_confirmed(_shot: &crate::ops::Snapshot, _text: &str) -> Result<(), FsError> {
+    Err(FsError::Unsupported { what: "изменение атрибутов выбранного объекта без гонки на этой платформе" })
 }
 
 #[cfg(windows)]
@@ -393,6 +523,42 @@ mod tests {
         assert_eq!(Attributes::from_mask(0x400).mask(), 0);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn confirmed_readonly_uses_the_opened_objects_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tn-attrs-confirmed-readonly-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("file");
+        std::fs::write(&file, b"data").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o751)).unwrap();
+        let shot = crate::ops::snapshot(&file).unwrap();
+        apply_text_confirmed(&shot, "r").unwrap();
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o551);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unsupported_confirmed_attributes_are_rejected_before_changing_time() {
+        let dir = std::env::temp_dir().join(format!("tn-attrs-unsupported-time-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("file");
+        std::fs::write(&file, b"data").unwrap();
+        let shot = crate::ops::snapshot(&file).unwrap();
+        let before = std::fs::metadata(&file).unwrap().modified().unwrap();
+        let patch = AttributePatch {
+            attributes: Some(Attributes { hidden: true, ..Attributes::default() }),
+            times: Some(TimePatch { modified: Some(std::time::UNIX_EPOCH) }),
+            ..AttributePatch::default()
+        };
+        assert!(matches!(apply_patch_confirmed(&shot, &patch), Err(FsError::Unsupported { .. })));
+        assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), before);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn unix_keeps_read_only_and_refuses_the_windows_only_bits() {
@@ -505,6 +671,28 @@ mod patch_tests {
         .expect("права ставятся");
         assert!(read(&file).expect("атрибуты").readonly);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn changed_date_does_not_follow_a_substituted_symlink() {
+        use std::os::unix::fs::symlink;
+        let dir = scratch("time-swap");
+        let selected = dir.join("selected");
+        let saved = dir.join("saved");
+        let foreign = dir.join("foreign");
+        std::fs::write(&selected, b"selected").unwrap();
+        std::fs::write(&foreign, b"foreign").unwrap();
+        let before = std::fs::metadata(&foreign).unwrap().modified().unwrap();
+        let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        let result = set_modified_with(&selected, when, || {
+            std::fs::rename(&selected, &saved).unwrap();
+            symlink(&foreign, &selected).unwrap();
+        });
+        assert!(matches!(result, Err(FsError::ElementChanged { .. })));
+        assert_eq!(std::fs::metadata(&foreign).unwrap().modified().unwrap(), before);
+        assert_eq!(std::fs::read(&saved).unwrap(), b"selected");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -108,6 +108,9 @@ fn a_hard_link_is_the_same_record_not_a_duplicate() {
     assert!(group.line().contains("та же ссылка"), "{}", group.line());
 }
 
+// Ссылку на Windows без прав разработчика не создать, поэтому сценарий только на Unix; сама
+// ветка «ссылка пропускается с причиной» от платформы не зависит и живёт в `tn-fs/src/dupes.rs`.
+#[cfg(unix)]
 #[test]
 fn a_symlink_is_skipped_with_a_reason_and_not_followed() {
     // `FM-54`: ссылка — запись, а не цель. Развернуть её значило бы искать дубликаты там, куда
@@ -353,4 +356,18 @@ fn walk(root: &Path) -> Vec<(PathBuf, u64, Vec<u8>)> {
     }
     found.sort_by(|left, right| left.0.cmp(&right.0));
     found
+}
+
+#[test]
+fn report_keeps_original_snapshots_only_for_group_members() {
+    let temp = TempDir::new("snapshots");
+    let a = temp.file("a", b"same");
+    let b = temp.file("b", b"same");
+    let other = temp.file("other", b"different");
+    let report = find(&[a.clone(), b.clone(), other.clone()], Confirm::Bytes);
+    assert_eq!(report.snapshots.len(), 2);
+    assert!(report.snapshots[&a].still_same());
+    assert!(!report.snapshots.contains_key(&other));
+    fs::write(&a, b"new content").unwrap();
+    assert!(!report.snapshots[&a].still_same(), "отчёт сохраняет исходный, а не новый снимок");
 }

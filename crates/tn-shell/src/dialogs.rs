@@ -9,6 +9,15 @@ impl Shell {
     }
 
     pub fn dialog_open(&mut self, dialog: Dialog) -> Outcome {
+        if !matches!(dialog.kind, DialogKind::Name(NameAction::Rename)) {
+            self.rename_target = None;
+        }
+        if !matches!(dialog.kind, DialogKind::Split) { self.split_target = None; }
+        if !matches!(dialog.kind, DialogKind::Attributes) { self.attributes_target = None; }
+        if !matches!(dialog.kind, DialogKind::Properties) {
+            self.properties_targets.clear();
+            self.properties_snapshots.clear();
+        }
         let title = dialog.title.clone();
         self.dialog = Some(dialog);
         Outcome::Question(title)
@@ -246,8 +255,15 @@ impl Shell {
         self.pending_op = None;
         // Вопрос о правке закрыт без ответа — намерение тоже.
         self.editor_intent = None;
-        // И вопрос об удалении: снимки относятся к ответу, которого не будет.
+        // И вопросы об удалении: снимки относятся к ответу, которого не будет.
         self.pending_delete = None;
+        self.rename_target = None;
+        self.split_target = None;
+        self.attributes_target = None;
+        self.properties_targets.clear();
+        self.properties_snapshots.clear();
+        self.recovery_pending_parts.clear();
+        self.recovery_pending_dismiss = None;
         // Форма массового переименования закрыта — её снимок тоже.
         self.mass_rename = None;
         if was_filter {
@@ -286,11 +302,20 @@ impl Shell {
         }
         self.dialog = None;
         if matches!(choice, Choice::Cancel | Choice::No) {
+            self.rename_target = None;
+            self.split_target = None;
+            self.attributes_target = None;
+            if matches!(dialog.kind, DialogKind::Properties) {
+                self.properties_targets.clear();
+                self.properties_snapshots.clear();
+            }
             self.pending_op = None;
             self.editor_intent = None;
             // «Нет» — такой же отказ, как `Esc`: подтверждение относится к ответу, которого не будет,
             // и оставленный снимок однажды удалил бы старый выбор (`FM-85`, уточнено аудитом).
             self.pending_delete = None;
+            self.recovery_pending_parts.clear();
+            self.recovery_pending_dismiss = None;
             // Форма массового переименования отменена: её снимок больше не нужен.
             self.mass_rename = None;
             if dialog.is_filter() {
@@ -313,7 +338,7 @@ impl Shell {
         let outcome = match dialog.kind {
             DialogKind::Name(NameAction::CreateDir) => self.create_dir_here(&dialog.text),
             DialogKind::Name(NameAction::CreateFile) => self.create_file_here(&dialog.text),
-            DialogKind::Name(NameAction::Rename) => self.rename_cursor(&dialog.text),
+            DialogKind::Name(NameAction::Rename) => self.rename_from_dialog(&dialog.text),
             // Имя сохранённого запроса (`FM-65`): файлов не касается, только вход поиска.
             DialogKind::Name(NameAction::QuerySave) => self.apply_query_save_now(&dialog.text),
             DialogKind::Name(NameAction::QueryRename) => match self.query_edit.take() {
@@ -356,6 +381,10 @@ impl Shell {
                     Choice::Yes => self.recovery_clean_now(),
                     _ => Outcome::Done,
                 },
+                ConfirmAction::RecoveryDismiss => match choice {
+                    Choice::Yes => self.recovery_dismiss_now(),
+                    _ => Outcome::Done,
+                },
                 // Смешанные концы строк: «Привести к LF» меняет буфер, затем запись;
                 // «Оставить как было» пишет файл как есть; «Отмена» не пишет ничего.
                 ConfirmAction::EditorMixedEol => match choice {
@@ -364,12 +393,18 @@ impl Shell {
                         if let Outcome::Error(code) = saved {
                             return Outcome::Error(code);
                         }
+                        if let Some(question) = self.dialog() {
+                            return Outcome::Question(question.title.clone());
+                        }
                         self.resume_editor_intent()
                     }
                     Choice::KeepAsIs => {
                         let saved = self.editor_save_as_was();
                         if let Outcome::Error(code) = saved {
                             return Outcome::Error(code);
+                        }
+                        if let Some(question) = self.dialog() {
+                            return Outcome::Question(question.title.clone());
                         }
                         self.resume_editor_intent()
                     }
@@ -415,7 +450,11 @@ impl Shell {
                         }
                         self.resume_editor_intent()
                     }
-                    _ => Outcome::Done,
+                    _ => {
+                        // Отказ от замены отменяет и отложенное закрытие/открытие.
+                        self.editor_intent = None;
+                        Outcome::Done
+                    }
                 },
                 // «Перечитать» — это `F5` с силой: буфер заменяется тем, что на диске.
                 ConfirmAction::EditorReload => match choice {
@@ -440,9 +479,9 @@ impl Shell {
             }
             DialogKind::Split => {
                 // Диалог уже снят — снимок `dialog` держит введённый размер.
-                self.apply_split(&dialog.text)
+                self.split_from_dialog(&dialog.text)
             }
-            DialogKind::Attributes => self.apply_attributes(&dialog.text),
+            DialogKind::Attributes => self.attributes_from_dialog(&dialog.text),
             // Поиск: три поля формы. Поля читаются до начала обхода — форма
             // закрывается сразу, дальше идёт задача в очереди.
             DialogKind::Search => match choice {
@@ -464,6 +503,7 @@ impl Shell {
                 self.navigate(self.active, &path)
             }
             DialogKind::Properties => self.apply_properties(&dialog),
+            DialogKind::EditorSaveWarning => self.resume_editor_intent(),
             DialogKind::Report => Outcome::Done,
             // Массовое переименование: план уже посчитан, остаётся выполнить пары.
             // Поля приходят аргументом — диалог к этому моменту уже закрыт.

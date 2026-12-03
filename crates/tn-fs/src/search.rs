@@ -94,7 +94,7 @@ pub struct SearchReport {
     pub truncated: bool,
     /// Обход остановлен человеком (`Esc`).
     pub cancelled: bool,
-    /// Каталоги, которые не открылись: их не видно, и об этом надо сказать.
+    /// Пути или записи, которые не удалось прочитать: результат поиска неполон.
     pub failed: Vec<(PathBuf, String)>,
 }
 
@@ -113,7 +113,7 @@ impl SearchReport {
             text.push_str(" · поиск прерван");
         }
         if !self.failed.is_empty() {
-            text.push_str(&format!(" · каталогов не открыто: {}", self.failed.len()));
+            text.push_str(&format!(" · не прочитано путей или записей: {}", self.failed.len()));
         }
         text.push_str(&format!(" · просмотрено записей: {}", self.scanned));
         text
@@ -224,7 +224,7 @@ impl SavedQuery {
     }
 }
 
-/// Имя файла сохранённых запросов рядом с настройками: тот же каталог, тот же атомарный `write`.
+/// Имя файла сохранённых запросов рядом с настройками: тот же каталог и защищённая публикация.
 pub fn queries_path() -> PathBuf {
     crate::config::dir().join("queries.json")
 }
@@ -261,8 +261,8 @@ pub fn load_queries(path: &Path) -> SavedQueries {
     }
 }
 
-/// Записать файл запросов атомарно (`config::write`: временное имя → `rename`).
-pub fn save_queries(path: &Path, queries: &[SavedQuery]) -> Result<(), FsError> {
+/// Записать запросы без замены внезапно занятого имени; возвратить предупреждения о резерве.
+pub fn save_queries(path: &Path, queries: &[SavedQuery]) -> Result<Vec<String>, FsError> {
     crate::config::write(path, &queries_text(queries))
 }
 
@@ -362,7 +362,13 @@ pub fn search(query: &SearchQuery, control: &dyn Control) -> SearchReport {
 
         let mut children: Vec<PathBuf> = Vec::new();
         for entry in entries {
-            let Ok(entry) = entry else { continue };
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    report.failed.push((directory.clone(), format!("ошибка чтения записи: {error}")));
+                    continue;
+                }
+            };
             let path = entry.path();
             report.scanned += 1;
             since_check += 1;
@@ -376,12 +382,18 @@ pub fn search(query: &SearchQuery, control: &dyn Control) -> SearchReport {
 
             // Симлинк — не каталог и не файл для обхода: `metadata` развернула бы
             // ссылку, а разворачивать её здесь нельзя.
-            let kind = entry.file_type().ok();
-            let is_dir = kind.map(|kind| kind.is_dir()).unwrap_or(false);
+            let kind = match entry.file_type() {
+                Ok(kind) => kind,
+                Err(error) => {
+                    report.failed.push((path, format!("ошибка чтения типа: {error}")));
+                    continue;
+                }
+            };
+            let is_dir = kind.is_dir();
             // Поиск по содержимому ссылку не открывает: за ней может быть файл вне корня, который
             // человек не выбирал (`FS-SAFETY.md` §7, `FM-54`, №4). По имени ссылка остаётся
             // попаданием, и размер у неё — свой, из `metadata()` записи, а не у цели.
-            let is_link = kind.map(|kind| kind.is_symlink()).unwrap_or(false);
+            let is_link = kind.is_symlink();
             let hidden = path
                 .file_name()
                 .map(|name| name.to_string_lossy().starts_with('.'))
@@ -405,7 +417,13 @@ pub fn search(query: &SearchQuery, control: &dyn Control) -> SearchReport {
                 continue;
             }
 
-            let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+            let size = match entry.metadata() {
+                Ok(meta) => meta.len(),
+                Err(error) => {
+                    report.failed.push((path, format!("ошибка чтения метаданных: {error}")));
+                    continue;
+                }
+            };
             match query.content.as_deref() {
                 None => report.hits.push(SearchHit {
                     path,
@@ -414,18 +432,19 @@ pub fn search(query: &SearchQuery, control: &dyn Control) -> SearchReport {
                     text: None,
                 }),
                 Some(text) => {
-                    if is_link {
-                        continue;
-                    }
-                    if let Some((line, source)) = first_line_with(&path, text) {
-                        report.hits.push(SearchHit {
+                    if is_link || !kind.is_file() { continue; }
+                    match first_line_with(&path, text) {
+                        Ok(Some((line, source))) => report.hits.push(SearchHit {
                             path,
                             size,
                             line: Some(line),
                             text: Some(source),
-                        });
-                    } else {
-                        continue;
+                        }),
+                        Ok(None) => continue,
+                        Err(error) => {
+                            report.failed.push((path, error.wire()));
+                            continue;
+                        }
                     }
                 }
             }
@@ -449,23 +468,42 @@ pub fn search(query: &SearchQuery, control: &dyn Control) -> SearchReport {
 
 /// Первая строка файла с искомым текстом (без учёта регистра). Читается не больше
 /// [`CONTENT_LIMIT`] байт: искать в гигабайтном логе целиком — это уже другая задача, и обещать её нельзя.
-fn first_line_with(path: &Path, needle: &str) -> Option<(usize, String)> {
+fn first_line_with(path: &Path, needle: &str) -> Result<Option<(usize, String)>, FsError> {
+    first_line_with_hook(path, needle, || {})
+}
+
+fn first_line_with_hook(path: &Path, needle: &str, before_open: impl FnOnce()) -> Result<Option<(usize, String)>, FsError> {
     use std::io::Read as _;
 
-    // FIFO в дереве поиска заблокировал бы поток очереди без отмены.
-    crate::ops::regular_file(path).ok()?;
-    let file = std::fs::File::open(path).ok()?;
+    // Поиск не следует ссылкам и не открывает спецфайлы. На Linux связываем снимок
+    // с O_PATH и проверенным procfs, чтобы подменённый FIFO не заблокировал очередь.
+    let metadata = std::fs::symlink_metadata(path).map_err(|error| FsError::from_io(&error, path))?;
+    if !metadata.file_type().is_file() { return Err(FsError::ElementChanged { path: path.to_path_buf() }); }
+    let shot = crate::ops::snapshot_from_metadata(path, &metadata);
+    before_open();
+    #[cfg(target_os = "linux")]
+    let file = crate::ops::open_regular_snapshot_read(&shot)?;
+    #[cfg(not(target_os = "linux"))]
+    let file = std::fs::File::open(path).map_err(|error| FsError::from_io(&error, path))?;
+    let opened = file.metadata().map_err(|error| FsError::from_io(&error, path))?;
+    if !opened.is_file() || !shot.same_element(&crate::ops::snapshot_from_metadata(path, &opened))
+        || !shot.still_same()
+    { return Err(FsError::ElementChanged { path: path.to_path_buf() }); }
     let mut probe = Vec::new();
-    file.take(CONTENT_LIMIT).read_to_end(&mut probe).ok()?;
+    (&file).take(CONTENT_LIMIT).read_to_end(&mut probe).map_err(|error| FsError::from_io(&error, path))?;
+    let after = file.metadata().map_err(|error| FsError::from_io(&error, path))?;
+    if !shot.same_element(&crate::ops::snapshot_from_metadata(path, &after)) || !shot.still_same() {
+        return Err(FsError::ElementChanged { path: path.to_path_buf() });
+    }
     // Обрезанный на середине UTF-8 символ не должен ломать сравнение.
     let text = String::from_utf8_lossy(&probe);
     let needle = needle.to_lowercase();
     for (index, line) in text.lines().enumerate() {
         if line.to_lowercase().contains(&needle) {
-            return Some((index + 1, line.trim_end().to_string()));
+            return Ok(Some((index + 1, line.trim_end().to_string())));
         }
     }
-    None
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -499,6 +537,43 @@ mod tests {
             std::fs::create_dir_all(parent).expect("каталог");
         }
         std::fs::write(path, text).expect("файл");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn content_search_does_not_follow_a_substituted_symlink() {
+        use std::os::unix::fs::symlink;
+        let dir = work_dir("content-substitution");
+        let source = dir.join("selected.txt");
+        let saved = dir.join("saved.txt");
+        let foreign = dir.join("foreign.txt");
+        write(&source, "chosen");
+        write(&foreign, "secret needle");
+        let found = first_line_with_hook(&source, "needle", || {
+            std::fs::rename(&source, &saved).unwrap();
+            symlink(&foreign, &source).unwrap();
+        });
+        assert!(matches!(found, Err(FsError::ElementChanged { .. })), "{found:?}");
+        assert_eq!(std::fs::read(&saved).unwrap(), b"chosen");
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"secret needle");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn content_search_does_not_open_a_substituted_fifo() {
+        let dir = work_dir("content-fifo");
+        let source = dir.join("selected.txt");
+        let saved = dir.join("saved.txt");
+        write(&source, "chosen");
+        let found = first_line_with_hook(&source, "chosen", || {
+            std::fs::rename(&source, &saved).unwrap();
+            rustix::fs::mkfifoat(rustix::fs::CWD, &source,
+                rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR).unwrap();
+        });
+        assert!(matches!(found, Err(FsError::ElementChanged { .. })), "{found:?}");
+        assert_eq!(std::fs::read(&saved).unwrap(), b"chosen");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

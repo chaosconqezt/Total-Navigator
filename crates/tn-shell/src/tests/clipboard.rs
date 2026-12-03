@@ -133,6 +133,28 @@ fn columns_save_ansi_writes_crlf_and_ascii_only() {
 }
 
 #[test]
+fn replacement_after_cut_is_not_moved_by_paste() {
+    let left = work_dir("cut-replaced-left");
+    let right = work_dir("cut-replaced-right");
+    let source = left.join("a.txt");
+    std::fs::write(&source, b"chosen").unwrap();
+    let mut shell = Shell::with_scans(&left, &right, ScanPool::default()).unwrap();
+    shell.settle_scans();
+    shell.pane_mut(Side::Left).set_cursor_to_path(&source);
+    assert_eq!(shell.clipboard_set(true), Outcome::Done);
+    std::fs::rename(&source, left.join("saved")).unwrap();
+    std::fs::write(&source, b"replacement").unwrap();
+    assert_eq!(shell.dispatch(Command::SwitchPane), Outcome::Done);
+    assert!(matches!(shell.paste(ConflictPolicy::Ask), Outcome::Queued(_)));
+    assert!(matches!(shell.wait_jobs(std::time::Duration::from_secs(30)), Outcome::Error(_)));
+    assert_eq!(std::fs::read(&source).unwrap(), b"replacement");
+    assert_eq!(std::fs::read(left.join("saved")).unwrap(), b"chosen");
+    assert!(!right.join("a.txt").exists());
+    let _ = std::fs::remove_dir_all(left);
+    let _ = std::fs::remove_dir_all(right);
+}
+
+#[test]
 fn finishing_a_paste_does_not_clear_a_clipboard_that_changed_meanwhile() {
     // Приёмка `FM-89`, пункт 4: правило «буфер чистится, только если он всё ещё про эту вставку»
     // проверялось юнит-тестом чистой функции `clipboard_after_paste`. Через очередь проверки не

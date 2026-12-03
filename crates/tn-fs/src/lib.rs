@@ -10,7 +10,11 @@
 pub mod busy;
 pub mod drives;
 pub mod digest;
+#[cfg(target_os = "linux")]
+mod delete;
 pub mod dupes;
+// Готовит план и выполняет перепроверку; дверь оболочки пока закрыта до интеграционных тестов.
+pub mod dupes_verify;
 pub mod error;
 pub mod image;
 pub mod link;
@@ -26,6 +30,7 @@ pub mod scan;
 pub mod quick;
 pub mod search;
 pub mod thumb;
+pub mod trashbin;
 pub mod trashcan;
 pub mod split;
 pub mod textfile;

@@ -870,6 +870,120 @@ fn a_second_question_waits_its_turn_instead_of_evicting_the_first() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn overwriting_after_a_conflict_checks_the_destination_for_copy_and_move() {
+    for (moving, choice, replace) in [
+        (false, Choice::Overwrite, true),
+        (true, Choice::Overwrite, true),
+        (false, Choice::OverwriteAll, true),
+        (true, Choice::OverwriteAll, true),
+        (false, Choice::Overwrite, false),
+        (true, Choice::Overwrite, false),
+    ] {
+        let dir = work_dir(if moving { "conflict-seen-move" } else { "conflict-seen-copy" });
+        let left = dir.join("left");
+        let right = dir.join("right");
+        std::fs::create_dir_all(&left).expect("источник");
+        std::fs::create_dir_all(&right).expect("назначение");
+        let source = left.join("a.txt");
+        let target = right.join("a.txt");
+        std::fs::write(&source, b"source").expect("источник");
+        std::fs::write(&target, b"old target").expect("назначение");
+        let mut shell = Shell::with_scans(&left, &right, ScanPool::default()).expect("оболочка");
+        shell.settle_scans();
+        assert!(matches!(shell.transfer("test-transfer", &[source.clone()], &right, tn_fs::ops::ConflictPolicy::Ask, moving), Outcome::Queued(_)));
+        assert!(matches!(shell.wait_jobs(std::time::Duration::from_secs(30)), Outcome::Question(_)));
+        shell.pause_jobs();
+        std::fs::rename(&target, right.join("old-target")).expect("прежняя запись");
+        if replace {
+            std::fs::write(&target, b"new target").expect("подмена назначения");
+        }
+        assert!(matches!(shell.dialog_choose(choice), Outcome::Queued(_)));
+        shell.resume_jobs();
+        let result = shell.wait_jobs(std::time::Duration::from_secs(30));
+        if replace {
+            assert!(matches!(result, Outcome::Error(_)), "подмена должна быть отклонена: {result:?}");
+            assert_eq!(std::fs::read(&target).expect("назначение"), b"new target");
+            assert_eq!(std::fs::read(&source).expect("источник"), b"source");
+        } else {
+            // Исчезнувшее назначение — свободное имя, а не согласие заменить новый объект.
+            assert_eq!(std::fs::read(&target).expect("новая копия или перенесённый файл"), b"source");
+            if !moving {
+                assert_eq!(result, Outcome::Done);
+                assert_eq!(std::fs::read(&source).expect("источник копии"), b"source");
+            } else if source.exists() {
+                assert!(matches!(result, Outcome::Error(ref text) if text.contains("источник не удалён")), "копирующий перенос: {result:?}");
+                assert_eq!(std::fs::read(&source).unwrap(), b"source");
+            } else {
+                assert_eq!(result, Outcome::Done, "атомарный перенос: {result:?}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn overwrite_all_still_checks_confirmed_sources() {
+    let dir = work_dir("overwrite-all-sources");
+    let left = dir.join("left");
+    let right = dir.join("right");
+    std::fs::create_dir_all(&left).expect("источник");
+    std::fs::create_dir_all(&right).expect("назначение");
+    let first = left.join("a.txt");
+    let second = left.join("b.txt");
+    std::fs::write(&first, b"first").expect("файл");
+    std::fs::write(&second, b"second").expect("файл");
+    std::fs::write(right.join("a.txt"), b"occupied").expect("конфликт");
+    let mut shell = Shell::with_scans(&left, &right, ScanPool::default()).expect("оболочка");
+    shell.settle_scans();
+    assert!(matches!(shell.transfer("move", &[first.clone(), second.clone()], &right, tn_fs::ops::ConflictPolicy::Ask, true), Outcome::Queued(_)));
+    assert!(matches!(shell.wait_jobs(std::time::Duration::from_secs(30)), Outcome::Question(_)));
+    shell.pause_jobs();
+    std::fs::rename(&second, left.join("old-second")).expect("прежний источник");
+    std::fs::write(&second, b"new second").expect("подмена источника");
+    assert!(matches!(shell.dialog_choose(Choice::OverwriteAll), Outcome::Queued(_)));
+    shell.resume_jobs();
+    let result = shell.wait_jobs(std::time::Duration::from_secs(30));
+    assert!(matches!(result, Outcome::Error(_)), "должен быть отказ: {result:?}");
+    assert_eq!(std::fs::read(&second).expect("подменённый источник"), b"new second");
+    assert!(!right.join("b.txt").exists(), "подменённый файл не перенесён");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_search_result_waits_for_an_existing_conflict_question() {
+    let dir = work_dir("search-after-conflict");
+    let left = dir.join("left");
+    let right = dir.join("right");
+    std::fs::create_dir_all(&left).expect("источник");
+    std::fs::create_dir_all(&right).expect("назначение");
+    let source = left.join("a.txt");
+    std::fs::write(&source, b"source").expect("файл");
+    std::fs::write(right.join("a.txt"), b"occupied").expect("конфликт");
+    let mut shell = Shell::with_scans(&left, &right, ScanPool::default()).expect("оболочка");
+    shell.settle_scans();
+    shell.pause_jobs();
+    assert!(matches!(
+        shell.transfer("copy", &[source.clone()], &right, tn_fs::ops::ConflictPolicy::Ask, false),
+        Outcome::Queued(_)
+    ));
+    assert_eq!(shell.search_start("*.txt", "", false), Outcome::Done);
+    shell.resume_jobs();
+
+    assert!(matches!(shell.wait_jobs(std::time::Duration::from_secs(30)), Outcome::Question(_)));
+    let start = std::time::Instant::now();
+    while shell.held_results.is_empty() && start.elapsed() < std::time::Duration::from_secs(30) {
+        let _ = shell.drain_jobs();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(!shell.held_results.is_empty(), "поиск ждёт ответа на конфликт");
+    assert!(shell.dialog().is_some_and(|dialog| matches!(&dialog.kind, DialogKind::Conflict)));
+    assert!(matches!(shell.dialog_choose(Choice::Skip), Outcome::Question(_)));
+    assert!(shell.dialog().is_some_and(|dialog| matches!(&dialog.kind, DialogKind::Pick)));
+    assert!(source.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(unix)]
 #[test]
 fn mass_rename_applies_the_rule_to_the_bytes_of_a_name_that_is_not_utf8() {

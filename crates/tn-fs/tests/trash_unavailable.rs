@@ -1,4 +1,4 @@
-//! `FM-56`, дыра 7: корзина недоступна. Обещание `FS-SAFETY.md` §7 — окончательное удаление только
+//! `FM-56`, дыра 7 и `FM-92`: корзина недоступна. Обещание `FS-SAFETY.md` §7 — окончательное удаление только
 //! с отдельным согласием, а не «корзина не вышла, значит снесём».
 //!
 //! Подменить `XDG_DATA_HOME` в своём процессе нельзя: `std::env::set_var` в этой редакции —
@@ -8,7 +8,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use tn_fs::ops::{self, CancelToken, DeleteMode};
@@ -73,11 +73,9 @@ fn run_scenario(work: &Path) {
         DeleteMode::Trash,
         &CancelToken::new(),
     );
-    let error = outcome.expect_err("корзины нет — значит отказ, а не тихое удаление");
-    assert_eq!(
-        error.path().map(PathBuf::from),
-        Some(doomed.clone()),
-        "отказ называет элемент, который не удалён: {error:?}"
-    );
+    // Никакого «корзина не вышла — снесём»: отказ назван, файл на месте.
+    let error = outcome.expect_err("корзины нет, окончательного удаления нет");
+    assert_eq!(error.code(), "trash-unavailable", "{error:?}");
+    assert!(error.wire().contains("не создать"), "{error:?}");
     assert!(doomed.exists(), "файл на месте после отказа");
 }

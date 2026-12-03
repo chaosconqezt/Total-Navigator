@@ -171,6 +171,81 @@ pub fn permissions(path: &Path) -> Option<Perms> {
 /// режим чужого файла. Правило §7 «ссылка это запись, её цель — чужая запись» действует и здесь:
 /// без слова человека цель не трогается (`FM-54`, №3).
 pub fn set_permissions(path: &Path, perms: Perms) -> Result<(), FsError> {
+    #[cfg(target_os = "linux")]
+    { set_permissions_linux_with(path, perms, || {}) }
+    #[cfg(not(target_os = "linux"))]
+    { set_permissions_by_path(path, perms) }
+}
+
+/// Закрепить запись через O_PATH, затем менять права через удерживаемый проверенный procfs.
+/// Имя всё ещё может измениться после сверки: в этом случае права уже изменены у открытого
+/// объекта, а не у подставленной ссылки, и ошибка сообщает о возможном эффекте.
+#[cfg(target_os = "linux")]
+fn set_permissions_linux_with(path: &Path, perms: Perms, before_open: impl FnOnce()) -> Result<(), FsError> {
+    let initial = std::fs::symlink_metadata(path).map_err(|error| FsError::from_io(&error, path))?;
+    if initial.file_type().is_symlink() {
+        return Err(FsError::SymlinkAttributes { path: path.to_path_buf() });
+    }
+    let expected = crate::ops::snapshot_from_metadata(path, &initial);
+    set_permissions_linux_checked(&expected, perms, before_open)
+}
+
+/// Применить права к показанному ранее объекту, а не к его замене.
+#[cfg(target_os = "linux")]
+pub fn set_permissions_confirmed(expected: &crate::ops::Snapshot, perms: Perms) -> Result<(), FsError> {
+    set_permissions_linux_checked(expected, perms, || {})
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn set_permissions_confirmed(_expected: &crate::ops::Snapshot, _perms: Perms) -> Result<(), FsError> {
+    Err(FsError::Unsupported { what: "изменение прав выбранного объекта без гонки на этой платформе" })
+}
+
+#[cfg(target_os = "linux")]
+fn set_permissions_linux_checked(expected: &crate::ops::Snapshot, perms: Perms, before_open: impl FnOnce()) -> Result<(), FsError> {
+    change_permissions_linux_checked(expected, before_open, |_| perms)
+}
+
+/// Вычислять изменение readonly из прав самого удерживаемого объекта, а не по имени.
+#[cfg(target_os = "linux")]
+pub(crate) fn set_readonly_confirmed(expected: &crate::ops::Snapshot, readonly: bool) -> Result<(), FsError> {
+    change_permissions_linux_checked(expected, || {}, |current| Perms {
+        mode: if readonly { current.mode & !0o222 } else { current.mode | 0o200 },
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn change_permissions_linux_checked(expected: &crate::ops::Snapshot, before_open: impl FnOnce(), change: impl FnOnce(Perms) -> Perms) -> Result<(), FsError> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::PermissionsExt;
+    use rustix::fs::{self, AtFlags, Mode, OFlags};
+    let path = &expected.path;
+    if expected.is_symlink { return Err(FsError::SymlinkAttributes { path: path.to_path_buf() }); }
+    before_open();
+    let err = |error: rustix::io::Errno| FsError::from_io(&std::io::Error::from_raw_os_error(error.raw_os_error()), path);
+    let handle = std::fs::File::from(fs::open(path, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()).map_err(err)?);
+    let opened = handle.metadata().map_err(|error| FsError::from_io(&error, path))?;
+    if opened.file_type().is_symlink()
+        || !expected.same_element(&crate::ops::snapshot_from_metadata(path, &opened))
+        || !expected.still_same()
+    {
+        return Err(FsError::ElementChanged { path: path.to_path_buf() });
+    }
+    let perms = change(Perms { mode: opened.permissions().mode() & 0o777 });
+    let proc = fs::open("/proc/self/fd", OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).map_err(err)?;
+    if fs::fstatfs(&proc).map_err(err)?.f_type as u64 != 0x9fa0 {
+        return Err(FsError::Unsupported { what: "нет проверенного procfs для изменения прав" });
+    }
+    fs::chmodat(&proc, handle.as_raw_fd().to_string().as_str(), Mode::from_raw_mode(perms.mode & 0o777), AtFlags::empty())
+        .map_err(err)?;
+    if !expected.still_same() {
+        return Err(FsError::Io { path: Some(path.to_path_buf()), message: "права изменены у открытого объекта, но имя изменилось; проверьте оба пути".to_string() });
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_permissions_by_path(path: &Path, perms: Perms) -> Result<(), FsError> {
     if let Ok(metadata) = std::fs::symlink_metadata(path)
         && metadata.file_type().is_symlink()
     {
@@ -245,6 +320,27 @@ mod tests {
         set_permissions(&target, perms).expect("сменили");
         assert_eq!(permissions(&target).map(Perms::octal), Some("600".into()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn permissions_do_not_follow_a_symlink_substituted_before_open() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = dir("permissions-swap");
+        let selected = dir.join("selected");
+        let saved = dir.join("saved");
+        let foreign = dir.join("foreign");
+        std::fs::write(&selected, b"selected").unwrap();
+        std::fs::write(&foreign, b"foreign").unwrap();
+        std::fs::set_permissions(&foreign, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let result = set_permissions_linux_with(&selected, Perms { mode: 0o777 }, || {
+            std::fs::rename(&selected, &saved).unwrap();
+            symlink(&foreign, &selected).unwrap();
+        });
+        assert!(matches!(result, Err(FsError::ElementChanged { .. })));
+        assert_eq!(std::fs::metadata(&foreign).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read(saved).unwrap(), b"selected");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

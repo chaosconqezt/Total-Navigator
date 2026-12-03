@@ -554,16 +554,18 @@ impl Shell {
             Command::CreateDir => self.dialog_open(Dialog::name(NameAction::CreateDir, "")),
             Command::CreateFile => self.dialog_open(Dialog::name(NameAction::CreateFile, "")),
             Command::Rename => {
-                let initial = self
-                    .pane(side)
-                    .cursor_entry()
+                let entry = self.pane(side).cursor_entry()
                     .filter(|entry| entry.kind() != EntryKind::Parent)
-                    .map(|entry| entry.display().to_string())
-                    .unwrap_or_default();
-                if initial.is_empty() {
-                    Outcome::Error("nothing-selected".to_string())
-                } else {
-                    self.dialog_open(Dialog::name(NameAction::Rename, &initial))
+                    .cloned();
+                match entry {
+                    None => Outcome::Error("nothing-selected".to_string()),
+                    Some(entry) => match ops::snapshot(entry.path()) {
+                        Err(error) => Outcome::Error(error.wire()),
+                        Ok(shot) => {
+                            self.rename_target = Some(shot);
+                            self.dialog_open(Dialog::name(NameAction::Rename, &entry.display().to_string()))
+                        }
+                    },
                 }
             }
             Command::Delete => self.ask_delete(ConfirmAction::TrashDelete),
@@ -700,6 +702,25 @@ impl Shell {
             Ok(targets) => targets,
             Err(error) => return Outcome::Error(error.wire()),
         };
+        if action == ConfirmAction::TrashDelete {
+            // Так делают все файловые менеджеры: в корзину — сразу, вопрос задаётся только там,
+            // где корзины нет. Безвозвратное удаление — решение человека, а не следствие отказа.
+            let available = match self.trash_roots() {
+                Ok(roots) => tn_fs::trashbin::availability_in(&roots, &paths),
+                Err(error) => Err(error),
+            };
+            return match available {
+                Ok(()) => self.delete_exact(targets, DeleteMode::Trash),
+                Err(error) => {
+                    let names = selection_names(&paths);
+                    let outcome = self.dialog_open(Dialog::delete_without_trash(&names, &error.to_string()));
+                    if self.dialog.is_some() {
+                        self.pending_delete = Some(targets);
+                    }
+                    outcome
+                }
+            };
+        }
         let names = selection_names(&paths);
         let outcome = self.dialog_open(Dialog::confirm(action, &names));
         if self.dialog.is_some() {

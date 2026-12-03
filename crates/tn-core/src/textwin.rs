@@ -76,6 +76,73 @@ pub fn clamp_scroll(current: usize, delta: isize, last: usize) -> usize {
     next.clamp(0, last as isize) as usize
 }
 
+/// Верх окна по доле хода ползунка. Координаты вне полосы прижимаются к краям;
+/// NaN и бесконечность не являются координатой мыши и не меняют положение.
+pub fn scroll_for_fraction(total: usize, visible: usize, fraction: f64) -> Option<usize> {
+    if !fraction.is_finite() {
+        return None;
+    }
+    let last = total.saturating_sub(visible.max(1));
+    let fraction = fraction.clamp(0.0, 1.0);
+    if fraction == 1.0 {
+        return Some(last);
+    }
+    Some(((last as f64 * fraction).round() as usize).min(last))
+}
+
+/// Геометрия ползунка внутри измеренного трека, в пикселях от его верхнего края.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollTrack {
+    pub thumb_top: f64,
+    pub thumb_height: f64,
+    pub travel: f64,
+}
+
+impl ScrollTrack {
+    /// Минимальный ползунок остаётся видимым, но не больше самого трека.
+    pub fn new(height: f64, total: usize, visible: usize, scroll: usize) -> Option<Self> {
+        if !height.is_finite() || height <= 0.0 {
+            return None;
+        }
+        let total = total.max(1);
+        let visible = visible.clamp(1, total);
+        let thumb_height =
+            (height * visible as f64 / total as f64).clamp(24.0_f64.min(height), height);
+        let travel = (height - thumb_height).max(0.0);
+        let last = total - visible;
+        let fraction = if last == 0 {
+            0.0
+        } else {
+            scroll.min(last) as f64 / last as f64
+        };
+        Some(Self {
+            thumb_top: travel * fraction,
+            thumb_height,
+            travel,
+        })
+    }
+
+    /// Место захвата: внутри ползунка сохраняет смещение; клик по треку центрирует его.
+    pub fn grab_offset(&self, y: f64) -> Option<f64> {
+        if !y.is_finite() || self.travel <= 0.0 {
+            return None;
+        }
+        Some(if y >= self.thumb_top && y <= self.thumb_top + self.thumb_height {
+            y - self.thumb_top
+        } else {
+            self.thumb_height / 2.0
+        })
+    }
+
+    /// Доля хода ползунка от координаты указателя и места захвата.
+    pub fn fraction(&self, y: f64, grab_offset: f64) -> Option<f64> {
+        if !y.is_finite() || !grab_offset.is_finite() || self.travel <= 0.0 {
+            return None;
+        }
+        Some(((y - grab_offset) / self.travel).clamp(0.0, 1.0))
+    }
+}
+
 /// Верх окна, при котором строка `line` (с единицы) стоит посередине. Сверху и снизу остаётся
 /// контекст: найденное посреди экрана читается, а найденное в последней строке — нет.
 pub fn centered_scroll(line: usize, visible: usize, last: usize) -> usize {
@@ -124,6 +191,47 @@ mod tests {
     }
 
     #[test]
+    fn track_fraction_places_the_window_inside_the_bounds() {
+        assert_eq!(scroll_for_fraction(100, 10, 0.0), Some(0));
+        assert_eq!(scroll_for_fraction(100, 10, 0.5), Some(45));
+        assert_eq!(scroll_for_fraction(100, 10, 1.0), Some(90));
+        assert_eq!(scroll_for_fraction(100, 10, -2.0), Some(0));
+        assert_eq!(scroll_for_fraction(100, 10, 4.0), Some(90));
+        assert_eq!(scroll_for_fraction(4, 10, 0.5), Some(0));
+        assert_eq!(scroll_for_fraction(0, 0, 0.5), Some(0));
+        assert_eq!(
+            scroll_for_fraction(usize::MAX, 1, 1.0),
+            Some(usize::MAX - 1)
+        );
+        assert_eq!(scroll_for_fraction(100, 10, f64::NAN), None);
+        assert_eq!(scroll_for_fraction(100, 10, f64::INFINITY), None);
+    }
+
+    #[test]
+    fn measured_track_preserves_the_grab_point_and_clamps_outside() {
+        let track = ScrollTrack::new(100.0, 100, 10, 45).expect("полоса");
+        assert_eq!(track.thumb_height, 24.0);
+        assert_eq!(track.travel, 76.0);
+        assert_eq!(track.thumb_top, 38.0);
+        let grab = track.grab_offset(43.0).expect("захват");
+        assert_eq!(grab, 5.0);
+        assert_eq!(track.fraction(43.0, grab), Some(0.5));
+        assert_eq!(track.fraction(-100.0, grab), Some(0.0));
+        assert_eq!(track.fraction(200.0, grab), Some(1.0));
+        assert_eq!(track.grab_offset(90.0), Some(12.0));
+        assert_eq!(track.fraction(90.0, 12.0), Some(1.0));
+        assert_eq!(track.grab_offset(f64::NAN), None);
+        assert_eq!(track.fraction(f64::INFINITY, grab), None);
+        assert_eq!(ScrollTrack::new(0.0, 100, 10, 0), None);
+        let short = ScrollTrack::new(10.0, 100, 10, 0).expect("короткая полоса");
+        assert_eq!(short.thumb_height, 10.0);
+        assert_eq!(short.grab_offset(5.0), None);
+        let fits = ScrollTrack::new(100.0, 2, 10, 0).expect("полоса");
+        assert_eq!(fits.travel, 0.0);
+        assert_eq!(fits.fraction(50.0, 0.0), None);
+    }
+
+    #[test]
     fn scrolling_stops_at_both_ends_and_a_found_line_lands_in_the_middle() {
         assert_eq!(clamp_scroll(0, -5, 10), 0, "выше начала окна нет");
         assert_eq!(clamp_scroll(10, 5, 10), 10, "ниже конца окна нет");
@@ -165,6 +273,31 @@ impl TextKind {
             TextKind::Viewer => "Esc закрыть",
             TextKind::Editor => "F2 записать · Esc закрыть",
         }
+    }
+}
+
+/// Заголовки окна правки: несохранённый буфер и внешнее изменение — разные факты.
+/// Маркер `•` живёт и в шапке окна, и в заголовке ОС; внешнее изменение только в шапке.
+pub fn editor_window_titles(name: &str, dirty: bool, external: bool) -> (String, String) {
+    let name = if dirty { format!("• {name}") } else { name.to_string() };
+    let header = if external { format!("{name} · изменён на диске") } else { name.clone() };
+    (header, format!("{name} — Total Navigator — правка"))
+}
+
+#[cfg(test)]
+mod editor_window_title_tests {
+    use super::editor_window_titles;
+
+    #[test]
+    fn unsaved_and_external_changes_are_distinct_in_both_titles() {
+        assert_eq!(editor_window_titles("заметки.txt", false, false),
+            ("заметки.txt".to_string(), "заметки.txt — Total Navigator — правка".to_string()));
+        assert_eq!(editor_window_titles("заметки.txt", true, false),
+            ("• заметки.txt".to_string(), "• заметки.txt — Total Navigator — правка".to_string()));
+        assert_eq!(editor_window_titles("заметки.txt", true, true),
+            ("• заметки.txt · изменён на диске".to_string(), "• заметки.txt — Total Navigator — правка".to_string()));
+        assert_eq!(editor_window_titles("заметки.txt", false, true),
+            ("заметки.txt · изменён на диске".to_string(), "заметки.txt — Total Navigator — правка".to_string()));
     }
 }
 

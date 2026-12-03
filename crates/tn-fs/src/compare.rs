@@ -69,11 +69,10 @@ pub fn compare_files_with(
     right: &Path,
     control: &dyn crate::ops::Control,
 ) -> Result<CompareReport, FsError> {
-    // `open` на FIFO блокировал бы поток без отмены — отказ до него.
-    crate::ops::regular_file(left)?;
-    crate::ops::regular_file(right)?;
-    let mut a = std::fs::File::open(left).map_err(|error| FsError::from_io(&error, left))?;
-    let mut b = std::fs::File::open(right).map_err(|error| FsError::from_io(&error, right))?;
+    // На Linux проверяем и удерживаем именно открытые обычные файлы: подмена на FIFO
+    // между проверкой пути и открытием не должна блокировать поток сравнения.
+    let mut a = crate::ops::open_regular_for_copy(left)?;
+    let mut b = crate::ops::open_regular_for_copy(right)?;
     let left_size = a
         .metadata()
         .map_err(|error| FsError::from_io(&error, left))?
@@ -334,11 +333,13 @@ fn compare_level(
     for key in keys {
         // Имя берём у той стороны, где запись есть: путь строится от `OsString`, а не от
         // строки с заменителем.
-        let name = left_names
-            .get(key)
-            .or_else(|| right_names.get(key))
-            .map(|named| named.name.clone())
-            .expect("ключ есть хотя бы с одной стороны");
+        let Some(named) = left_names.get(key).or_else(|| right_names.get(key)) else {
+            return Err(FsError::Io {
+                path: Some(prefix.to_path_buf()),
+                message: "не удалось сопоставить имя при сравнении каталогов".to_string(),
+            });
+        };
+        let name = named.name.clone();
         let relative = prefix.join(&name);
         let shown = relative.to_string_lossy().into_owned();
         let left_is_dir = left_names.get(key).map(|named| named.is_dir);

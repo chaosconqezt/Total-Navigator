@@ -32,15 +32,24 @@ impl Shell {
             journal.trim();
             journal
         };
+        // В юнит-тестах корзина своя: F8 в тесте не имеет права трогать настоящую корзину
+        // человека (журнал по той же причине молчит — см. выше).
+        let trash_root = cfg!(test).then(|| {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            std::env::temp_dir().join(format!("tn-test-trash-{}-{id}", std::process::id()))
+        });
         let mut shell = Self {
             branch: [false; 2],
             branch_failed: [Vec::new(), Vec::new()],
             scan_failed: [None, None],
             saved_selection: Vec::new(),
             journal,
-            journal_seq: 0,
+            trash_root,
+            journal_warning: None,
             journal_of_job: HashMap::new(),
             recovery_pending_parts: Vec::new(),
+            recovery_pending_dismiss: None,
             verify: tn_fs::ops::VerifyMode::Off,
             dupes: None,
             dupe_cache: tn_fs::dupes::HashCache::new(),
@@ -72,9 +81,11 @@ impl Shell {
             quit: false,
             last_op: None,
             clipboard: None,
+            clipboard_confirmed: None,
             system_clipboard: Box::new(NullClipboard),
             last_clipboard: None,
             properties_targets: Vec::new(),
+            properties_snapshots: Vec::new(),
             terminal_program: None,
             quick: QuickState::default(),
             free_cache: HashMap::new(),
@@ -105,6 +116,9 @@ impl Shell {
             preview_cache: tn_core::preview::PreviewCache::new(),
             editor: None,
             mass_rename: None,
+            rename_target: None,
+            split_target: None,
+            attributes_target: None,
             window_rows: RENDER_WINDOW,
             text_rows: [None, None],
             text_cols: [None, None],
@@ -425,6 +439,11 @@ impl Shell {
 
     pub fn has_quit(&self) -> bool {
         self.quit
+    }
+
+    /// Забрать запрос выхода один раз: окно может отказать и показать причину, не закрываясь позже.
+    pub fn take_quit(&mut self) -> bool {
+        std::mem::take(&mut self.quit)
     }
 
     pub fn navigate(&mut self, side: Side, path: &Path) -> Outcome {

@@ -5,7 +5,6 @@
 //! без единого вызывающего и без отмены внутри длинной строки. Вернётся вместе с тем, кому он нужен,
 //! и сразу с отменой; до тех пор `PagedFile` обещает только то, что делает.
 
-use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -58,7 +57,8 @@ impl PagedFile {
             return Ok(Vec::new());
         }
 
-        let file = File::open(&self.path).map_err(|error| FsError::from_io(&error, &self.path))?;
+        let file = crate::ops::open_regular_for_copy(&self.path)?;
+        let before = self.read_snapshot(&file)?;
         let mut reader = BufReader::with_capacity(READ_BUFFER_BYTES, file);
 
         // Пропуск строк идёт от начала файла: индекса контрольных точек нет, и это названо в
@@ -69,6 +69,7 @@ impl PagedFile {
                 .map_err(|error| FsError::from_io(&error, &self.path))?
                 .is_none()
             {
+                self.check_read_snapshot(reader.get_ref(), &before)?;
                 return Ok(Vec::new());
             }
         }
@@ -95,6 +96,7 @@ impl PagedFile {
             }
             lines.push(text);
         }
+        self.check_read_snapshot(reader.get_ref(), &before)?;
         Ok(lines)
     }
 
@@ -107,13 +109,39 @@ impl PagedFile {
             return Ok(Vec::new());
         }
 
-        let mut file = File::open(&self.path).map_err(|error| FsError::from_io(&error, &self.path))?;
+        let mut file = crate::ops::open_regular_for_copy(&self.path)?;
+        let before = self.read_snapshot(&file)?;
         file.seek(SeekFrom::Start(offset))
             .map_err(|error| FsError::from_io(&error, &self.path))?;
         let mut bytes = vec![0u8; len];
         file.read_exact(&mut bytes)
             .map_err(|error| FsError::from_io(&error, &self.path))?;
+        self.check_read_snapshot(&file, &before)?;
         Ok(bytes)
+    }
+
+    fn read_snapshot(&self, file: &std::fs::File) -> Result<crate::ops::Snapshot, FsError> {
+        let meta = file.metadata().map_err(|error| FsError::from_io(&error, &self.path))?;
+        let shot = crate::ops::snapshot_from_metadata(&self.path, &meta);
+        if meta.len() != self.size || !self.path_matches(&shot) {
+            return Err(FsError::ElementChanged { path: self.path.clone() });
+        }
+        Ok(shot)
+    }
+
+    fn path_matches(&self, shot: &crate::ops::Snapshot) -> bool {
+        std::fs::metadata(&self.path).ok().is_some_and(|meta|
+            shot.same_element(&crate::ops::snapshot_from_metadata(&self.path, &meta)))
+    }
+
+    fn check_read_snapshot(&self, file: &std::fs::File, before: &crate::ops::Snapshot) -> Result<(), FsError> {
+        let after = file.metadata().map_err(|error| FsError::from_io(&error, &self.path))?;
+        if !before.same_element(&crate::ops::snapshot_from_metadata(&self.path, &after))
+            || !self.path_matches(before)
+        {
+            return Err(FsError::ElementChanged { path: self.path.clone() });
+        }
+        Ok(())
     }
 }
 

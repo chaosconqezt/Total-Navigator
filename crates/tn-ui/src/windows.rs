@@ -7,7 +7,6 @@
 use gpui_kit::component::Selectable as _;
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::IconName;
-use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -17,6 +16,7 @@ use gpui_kit::{
 
 use crate::dialog::{dialog_layer, theme_button, theme_icon_button};
 use crate::dropdown::{dropdown, menu_bar};
+use crate::dropdown::dropdown_layer;
 use crate::gui::{
     MENU_BAR_HEIGHT, MENU_MIN_WIDTH, NavigatorRoot, Palette, ansi_color, class_color, fade,
     hex_color, wheel_rows,
@@ -189,38 +189,117 @@ fn ansi_line(palette: Palette, text: &str, wrap: bool) -> gpui_kit::Div {
     line
 }
 
-/// Вертикальный скроллбар для оконного показа строк: модель двигает окно
-/// строками, а полоса показывает, где это окно стоит в файле.
-fn scroll_bar(
+/// Геометрия трека приходит после раскладки, а место захвата живёт между кадрами.
+#[derive(Clone, Default)]
+struct ScrollPointer {
+    bounds: std::rc::Rc<std::cell::Cell<Option<(f32, f32)>>>,
+    grab: std::rc::Rc<std::cell::Cell<Option<f64>>>,
+}
+
+trait ScrollHost: Sized + 'static {
+    fn scroll_pointer(&self) -> &ScrollPointer;
+    fn scroll_fraction(&mut self, fraction: f64, cx: &mut Context<Self>);
+}
+
+/// Движение обрабатывается на корне окна, а не только над узким треком:
+/// при выходе указателя в текст захват не пропадает и текст не выделяется.
+fn scroll_pointer_move<V: ScrollHost>(
+    this: &mut V,
+    event: &gpui_kit::MouseMoveEvent,
+    total: usize,
+    visible: usize,
+    scroll: usize,
+    cx: &mut Context<V>,
+) {
+    let pointer = this.scroll_pointer().clone();
+    if event.pressed_button != Some(gpui_kit::MouseButton::Left) {
+        pointer.grab.set(None);
+        return;
+    }
+    let (Some(grab), Some((top, height))) = (pointer.grab.get(), pointer.bounds.get()) else {
+        return;
+    };
+    let y = f64::from(f32::from(event.position.y) - top);
+    if let Some(fraction) = tn_core::textwin::ScrollTrack::new(height.into(), total, visible, scroll)
+        .and_then(|track| track.fraction(y, grab))
+    {
+        this.scroll_fraction(fraction, cx);
+    }
+}
+
+/// Полоса измеряет реальный трек после раскладки. И рисунок, и мышь пользуются
+/// одной геометрией; при изменении высоты запрашивается следующий кадр.
+fn scroll_bar<V: ScrollHost>(
+    id: &'static str,
     palette: Palette,
     total: usize,
     visible: usize,
     scroll: usize,
-    track_height: f32,
-) -> gpui_kit::Div {
-    let total = total.max(1);
-    let visible = visible.clamp(1, total);
-    let track = track_height.max(1.0);
-    let thumb_height = (track * visible as f32 / total as f32).clamp(24.0_f32.min(track), track);
-    let travel = (track - thumb_height).max(0.0);
-    let last = total.saturating_sub(visible).max(1);
-    let thumb_top = travel * (scroll.min(last) as f32 / last as f32);
+    pointer: ScrollPointer,
+    cx: &mut Context<V>,
+) -> impl IntoElement {
+    let height = pointer
+        .bounds
+        .get()
+        .map(|(_, height)| height)
+        .unwrap_or(0.0);
+    let track = tn_core::textwin::ScrollTrack::new(height.into(), total, visible, scroll);
+    let measured = pointer.clone();
+    let weak = cx.weak_entity();
     div()
+        .on_children_prepainted(move |bounds, _window, cx| {
+            let next = bounds.first().map(|bounds| {
+                (f32::from(bounds.origin.y), f32::from(bounds.size.height))
+            });
+            let old_height = measured.bounds.get().map(|(_, height)| height);
+            measured.bounds.set(next);
+            if old_height != next.map(|(_, height)| height) {
+                let weak = weak.clone();
+                cx.defer(move |cx| {
+                    let _ = weak.update(cx, |_this, cx| cx.notify());
+                });
+            }
+        })
+        .id(id)
         .flex_none()
-        .relative()
         .w(px(SCROLLBAR_WIDTH))
         .h_full()
-        .overflow_hidden()
         .bg(fade(palette.border, 0.5))
+        .on_mouse_down(
+            gpui_kit::MouseButton::Left,
+            cx.listener(move |this: &mut V, event: &gpui_kit::MouseDownEvent, _window, cx| {
+                let pointer = this.scroll_pointer().clone();
+                pointer.grab.set(None);
+                let Some((top, height)) = pointer.bounds.get() else {
+                    return;
+                };
+                let Some(track) =
+                    tn_core::textwin::ScrollTrack::new(height.into(), total, visible, scroll)
+                else {
+                    return;
+                };
+                let y = f64::from(f32::from(event.position.y) - top);
+                let Some(grab) = track.grab_offset(y) else {
+                    return;
+                };
+                pointer.grab.set(Some(grab));
+                if let Some(fraction) = track.fraction(y, grab) {
+                    this.scroll_fraction(fraction, cx);
+                }
+            }),
+        )
+        // Единственный ребёнок занимает весь трек — его реальные границы измеряются выше.
         .child(
-            div()
-                .absolute()
-                .right(px(2.))
-                .top(px(thumb_top))
-                .w(px(6.))
-                .h(px(thumb_height))
-                .rounded(px(gpui_kit_theme::RADIUS_CONTROL))
-                .bg(palette.text_muted),
+            div().relative().w_full().h_full().overflow_hidden().children(track.map(|track| {
+                div()
+                    .absolute()
+                    .right(px(2.))
+                    .top(px(track.thumb_top as f32))
+                    .w(px(6.))
+                    .h(px(track.thumb_height as f32))
+                    .rounded(px(gpui_kit_theme::RADIUS_CONTROL))
+                    .bg(palette.text_muted)
+            })),
         )
 }
 
@@ -350,19 +429,6 @@ fn chrome_muted(palette: Palette, text: impl Into<SharedString>) -> gpui_kit::Di
 /// `F3` и `F4` — переключатели, потом действия, потом закрытие.
 fn chrome_actions() -> gpui_kit::Div {
     div().flex().flex_row().items_center().gap_1().flex_none()
-}
-
-/// Кнопка-действие шапки: иконка темы `ICON_BUTTON_SIZE` и подсказка с клавишей.
-///
-/// Иконка вместо слова — потому что подпись «Перечитать (F5)» шириной `BUTTON_WIDTH`
-/// в шапке из пяти кнопок выдавливала название файла; название и клавиша живут в
-/// подсказке, а слово остаётся у переключателей — их состояние надо видеть, а не помнить.
-fn chrome_action(
-    id: &'static str,
-    icon: IconName,
-    hint: String,
-) -> gpui_kit::component::button::Button {
-    theme_icon_button(id, icon).outline().tooltip(hint)
 }
 
 /// Левая половина футера: сведения о файле. Место кончается — сведения ужимаются
@@ -526,7 +592,7 @@ fn window_menu<V: MenuHost>(
             .map(|(_, x)| *x)
             .unwrap_or(0.0)
             .min((viewport_width - MENU_MIN_WIDTH).max(0.0));
-        dropdown(
+        let content = dropdown(
             lines.clone(),
             anchor,
             // Под полосой меню: шапка окна (с иконочными кнопками) + сама полоса.
@@ -537,7 +603,10 @@ fn window_menu<V: MenuHost>(
             |this: &mut V, item: usize, window: &mut Window, cx: &mut Context<V>| {
                 this.menu_run_item(item, window, cx);
             },
-        )
+        );
+        dropdown_layer(CHROME_BAR_HEIGHT + MENU_BAR_HEIGHT, content, cx, |this: &mut V, cx| {
+            this.menu_close(cx);
+        })
     });
     (bar, menu_open)
 }
@@ -611,6 +680,8 @@ fn open_options(
 pub struct ViewerWindow {
     root: gpui_kit::Entity<NavigatorRoot>,
     focus: FocusHandle,
+    focus_initialized: bool,
+    scroll_pointer: ScrollPointer,
     /// Смена модели (поиск, прокрутка из другого окна, вотчер) обязана дойти до
     /// этого окна: чтение `Entity` в `render` само подписки не создаёт.
     _root_changes: gpui_kit::Subscription,
@@ -649,6 +720,8 @@ impl ViewerWindow {
         Self {
             root,
             focus,
+            focus_initialized: false,
+            scroll_pointer: ScrollPointer::default(),
             _root_changes: root_changes,
             search: None,
             section_x: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
@@ -708,19 +781,18 @@ impl ViewerWindow {
         // Всё — модели, включая кегль и перенос: там же, где протокол, живут
         // стрелки, страницы, поиск, `F8` по ошибкам, `Ctrl+=` и `Alt+Z`. Окно
         // ничего не решает само — иначе клавиша и протокол расходились бы.
-        let Some(text) = text else { return };
-        // Открытая строка поиска забирает клавиши себе: буква печатается, а не
-        // превращается в привязку. `Esc` закрывает полосу, а не просмотр.
+        // Открытая строка поиска забирает клавиши себе. Пунктуация может не иметь имени
+        // привязки, но всё равно является вводом: не отбрасываем её до этой ветки.
         if self.search.is_some() {
-            match text.as_str() {
-                "escape" | "ctrl-f" => {
+            match text.as_deref() {
+                Some("escape" | "ctrl-f") => {
                     self.search = None;
                     cx.notify();
                 }
-                "enter" => self.search_now(cx),
-                "f3" => self.search_step(1, cx),
-                "shift-f3" => self.search_step(-1, cx),
-                "backspace" => {
+                Some("enter") => self.search_now(cx),
+                Some("f3") => self.search_step(1, cx),
+                Some("shift-f3") => self.search_step(-1, cx),
+                Some("backspace") => {
                     if let Some(query) = self.search.as_mut() {
                         query.pop();
                     }
@@ -729,7 +801,7 @@ impl ViewerWindow {
                 _ => {
                     // `Ctrl`/`Alt` — не буква: сочетание уходит дальше по слоям,
                     // а в поле попадает только чистый набор.
-                    if modifiers.control || modifiers.alt {
+                    if modifiers.control || modifiers.alt || modifiers.platform {
                         return;
                     }
                     if let Some(ch) = typed_char(&event.keystroke.key, modifiers.shift) {
@@ -742,6 +814,7 @@ impl ViewerWindow {
             }
             return;
         }
+        let Some(text) = text else { return };
         // `Ctrl+F` — поиск в самом окне, как `viewer.find` первой версии (и то же — `Enter` на
         // «Поиск…» в раскрытом меню окна, чтобы диалог не открывался позади просмотра).
         let menu_runs_search = text == "enter" && {
@@ -785,11 +858,27 @@ impl ViewerWindow {
     }
 }
 
+impl ScrollHost for ViewerWindow {
+    fn scroll_pointer(&self) -> &ScrollPointer {
+        &self.scroll_pointer
+    }
+
+    fn scroll_fraction(&mut self, fraction: f64, cx: &mut Context<Self>) {
+        self.root.update(cx, |root, cx| {
+            root.viewer_scroll_fraction(fraction);
+            cx.notify();
+        });
+        cx.notify();
+    }
+}
+
 impl Render for ViewerWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.focus.is_focused(window) {
+        let modal_open = self.root.read(cx).shell().dialog().is_some();
+        if crate::input::should_focus_root(self.focus.is_focused(window), self.focus_initialized, modal_open) {
             window.focus(&self.focus, cx);
         }
+        self.focus_initialized |= self.focus.is_focused(window);
         let palette = gpui_kit_theme::active_palette(cx);
         // Моноширинный шрифт — требование пользователя: имена строк и текст
         // столбиком, как в первой версии. Размер шапки не наследуется от текста.
@@ -918,7 +1007,6 @@ impl Render for ViewerWindow {
         let raw_key = shell
             .shortcut_label(Command::ToggleViewerRaw)
             .unwrap_or_default();
-        let track_height = line_height(zoom) * rows_visible as f32;
         // Ширина моноширинного знака: по ней окно переводит `x` мыши в колонку. Числа
         // выделения считает модель — окно только передаёт точку.
         let char_width = base * zoom.scale() * MONO_ADVANCE;
@@ -967,8 +1055,13 @@ impl Render for ViewerWindow {
         // вылезал за край и обрезался (`LFCtrl+F…`). Остальные — в меню и в подсказках
         // кнопок шапки, где у каждой клавиши своё место.
         let hint = format!("Ctrl+F поиск · Alt+Z перенос · {raw_hint}F5 перечитать");
+        let search_match = shell
+            .viewer()
+            .map(|viewer| (viewer.matches(), viewer.current_match()))
+            .unwrap_or((0, None));
 
         div()
+            .id("viewer-window-body")
             .relative()
             .flex()
             .flex_col()
@@ -978,6 +1071,12 @@ impl Render for ViewerWindow {
             .text_size(px(CHROME_SIZE))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
+            .on_mouse_move(cx.listener(move |this, event: &gpui_kit::MouseMoveEvent, _window, cx| {
+                scroll_pointer_move(this, event, line_count, rows_visible, scroll, cx);
+            }))
+            .on_mouse_up(gpui_kit::MouseButton::Left, cx.listener(|this, _, _window, _cx| {
+                this.scroll_pointer.grab.set(None);
+            }))
             // Колесо листает файл так же, как `wheel down 3` в протоколе: строки считает модель, окно только
             // пересылает. С `Ctrl` колесо делает то же, что `Ctrl+±`: кегль текста, а не прокрутка.
             // Разметка листается так же, как текст: строки у обоих режимов одни и те же.
@@ -1007,14 +1106,10 @@ impl Render for ViewerWindow {
                     .child(
                         chrome_actions()
                             .children((image.is_none()).then(|| {
-                                chrome_action(
-                                    "viewer-search",
-                                    IconName::Search,
-                                    tn_core::menu::tooltip(
+                                theme_icon_button("viewer-search", IconName::Search).outline().tooltip(tn_core::menu::tooltip(
                                         "Найти",
                                         shell.shortcut_label(Command::FindText).as_deref(),
-                                    ),
-                                )
+                                    ))
                                 .on_click(cx.listener(|this, _, _window, cx| {
                                     this.search = Some(String::new());
                                     cx.notify();
@@ -1074,17 +1169,13 @@ impl Render for ViewerWindow {
                                     }))
                             }))
                             .child(
-                                chrome_action(
-                                    "viewer-close",
-                                    IconName::Close,
-                                    tn_core::menu::tooltip(
+                                theme_icon_button("viewer-close", IconName::Close).outline().tooltip(tn_core::menu::tooltip(
                                         "Закрыть",
                                         Some(tn_core::menu::CLOSE_KEY),
-                                    ),
-                                )
+                                    ))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         let closed = this.root.update(cx, |root, cx| {
-                                            root.send_key("escape");
+                                            root.close_viewer();
                                             cx.notify();
                                             root.shell().viewer().is_none()
                                         });
@@ -1157,6 +1248,7 @@ impl Render for ViewerWindow {
                                           event: &gpui_kit::MouseDownEvent,
                                           _window,
                                           cx| {
+                                        this.scroll_pointer.grab.set(None);
                                         this.click_text(
                                             row_abs,
                                             f32::from(event.position.x),
@@ -1173,7 +1265,9 @@ impl Render for ViewerWindow {
                                       event: &gpui_kit::MouseMoveEvent,
                                       _window,
                                       cx| {
-                                    if event.pressed_button == Some(gpui_kit::MouseButton::Left) {
+                                    if this.scroll_pointer.grab.get().is_none()
+                                        && event.pressed_button == Some(gpui_kit::MouseButton::Left)
+                                    {
                                         this.drag_text(
                                             row_abs,
                                             f32::from(event.position.x),
@@ -1249,11 +1343,13 @@ impl Render for ViewerWindow {
                         .w_full()
                         .child(text_column)
                         .child(scroll_bar(
+                            "viewer-scrollbar",
                             palette,
                             line_count,
                             rows_visible,
                             scroll,
-                            track_height,
+                            self.scroll_pointer.clone(),
+                            cx,
                         ))
                         .into_any_element()
                 }
@@ -1287,10 +1383,7 @@ impl Render for ViewerWindow {
             }))
             // Строка поиска — над футером, как в первой версии.
             .children(self.search.as_ref().map(|query| {
-                let (matches, current) = shell
-                    .viewer()
-                    .map(|viewer| (viewer.matches(), viewer.current_match()))
-                    .unwrap_or((0, None));
+                let (matches, current) = search_match;
                 search_bar(palette, radius_control, query, matches, current)
             }))
             // Нижняя строка: сведения о файле слева (по порциям через `gap_3`), клавиши
@@ -1449,9 +1542,13 @@ menu_host!(
 pub struct EditorWindow {
     root: gpui_kit::Entity<NavigatorRoot>,
     focus: FocusHandle,
+    focus_initialized: bool,
+    scroll_pointer: ScrollPointer,
     /// Проверка, внешняя правка и курсор меняются в модели — окно обязано
     /// услышать это, а не ждать следующего нажатия.
     _root_changes: gpui_kit::Subscription,
+    /// `Root` забирает Tab до `on_key_down`; подписка живёт вместе с окном.
+    _tab_interceptor: gpui_kit::Subscription,
     /// Где отрисованы названия разделов меню — якорь раскрывашки (как у просмотра).
     section_x: std::rc::Rc<std::cell::RefCell<Vec<(usize, f32)>>>,
 }
@@ -1464,6 +1561,36 @@ impl EditorWindow {
     ) -> Self {
         let focus = cx.focus_handle().tab_stop(true);
         let root_changes = cx.observe(&root, |_, _, cx| cx.notify());
+        // Не перехватываем клавиши другого окна или сфокусированной кнопки.
+        let weak = cx.weak_entity();
+        let editor_focus = focus.clone();
+        let tab_interceptor = cx.intercept_keystrokes(move |event, window, cx| {
+            let modifiers = event.keystroke.modifiers;
+            let Some(key) = crate::input::editor_tab_key(
+                &event.keystroke.key,
+                modifiers.control,
+                modifiers.alt,
+                modifiers.shift,
+                modifiers.platform,
+            ) else {
+                return;
+            };
+            if !editor_focus.is_focused(window) {
+                return;
+            }
+            let handled = weak
+                .update(cx, |this: &mut Self, cx| {
+                    this.root.update(cx, |root, cx| {
+                        root.send_key_in(tn_core::winmenu::WindowKind::Editor, key);
+                        cx.notify();
+                    });
+                    cx.notify();
+                })
+                .is_ok();
+            if handled {
+                cx.stop_propagation();
+            }
+        });
         // Крестик окна не должен молча терять несохранённые правки: грязный
         // буфер — вето на закрытие, чистый закрывается сразу.
         let closing = root.clone();
@@ -1497,7 +1624,10 @@ impl EditorWindow {
         Self {
             root,
             focus,
+            focus_initialized: false,
+            scroll_pointer: ScrollPointer::default(),
             _root_changes: root_changes,
+            _tab_interceptor: tab_interceptor,
             section_x: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
         }
     }
@@ -1560,12 +1690,15 @@ impl EditorWindow {
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let modifiers = event.keystroke.modifiers;
-        let text = chord_text(Press::new(
-            &event.keystroke.key,
-            modifiers.control,
-            modifiers.alt,
-            modifiers.shift,
-        ));
+        let text = crate::input::editor_key_text(
+            Press::new(
+                &event.keystroke.key,
+                modifiers.control,
+                modifiers.alt,
+                modifiers.shift,
+            ),
+            modifiers.platform,
+        );
         // Ввод, клавиши правки, кегль и перенос решает модель (`tn-shell`):
         // здесь только пересылка — так окно и протокол не расходятся.
         let Some(text) = text else { return };
@@ -1582,11 +1715,27 @@ impl EditorWindow {
     }
 }
 
+impl ScrollHost for EditorWindow {
+    fn scroll_pointer(&self) -> &ScrollPointer {
+        &self.scroll_pointer
+    }
+
+    fn scroll_fraction(&mut self, fraction: f64, cx: &mut Context<Self>) {
+        self.root.update(cx, |root, cx| {
+            root.editor_scroll_fraction(fraction);
+            cx.notify();
+        });
+        cx.notify();
+    }
+}
+
 impl Render for EditorWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.focus.is_focused(window) {
+        let modal_open = self.root.read(cx).shell().dialog().is_some();
+        if crate::input::should_focus_root(self.focus.is_focused(window), self.focus_initialized, modal_open) {
             window.focus(&self.focus, cx);
         }
+        self.focus_initialized |= self.focus.is_focused(window);
         let palette = gpui_kit_theme::active_palette(cx);
         let (mono, base) = mono_font(cx);
         // Баннер — третья полоса, как в просмотре: строки считаются без него,
@@ -1655,12 +1804,13 @@ impl Render for EditorWindow {
             .and_then(|editor| editor.path().file_name())
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "правка".to_string());
-        let title = if shell.editor_external_change() {
-            format!("{file_name} · изменён на диске")
-        } else {
-            file_name.clone()
-        };
-        window.set_window_title(&format!("{file_name} — Total Navigator — правка"));
+        let dirty = shell.editor().is_some_and(|editor| editor.is_dirty());
+        let (title, os_title) = tn_core::textwin::editor_window_titles(
+            &file_name,
+            dirty,
+            shell.editor_external_change(),
+        );
+        window.set_window_title(&os_title);
         let rows = shell.editor_rows();
         let top = shell.editor_window_top();
         // Выделение — из модели: те же границы, что видит протокол
@@ -1679,18 +1829,17 @@ impl Render for EditorWindow {
             .map(|editor| editor.line_ending().label())
             .unwrap_or("—");
         let read_only = shell.editor_read_only();
-        let (cursor_row, cursor_col, dirty, total, editor_size) = match shell.editor() {
+        let (cursor_row, cursor_col, total, editor_size) = match shell.editor() {
             Some(editor) => {
                 let (row, col) = editor.cursor();
                 (
                     row,
                     col,
-                    editor.is_dirty(),
                     editor.buffer().line_count(),
                     editor.buffer().byte_len() as u64,
                 )
             }
-            None => (0, 0, false, 0, 0),
+            None => (0, 0, 0, 0),
         };
         // Горизонтальный сдвиг за кареткой: строки сдвигаются на одинаковое
         // число знаков, иначе конец длинной строки уходил бы за край вслепую.
@@ -1710,9 +1859,9 @@ impl Render for EditorWindow {
         } else {
             cursor_col.saturating_sub(visible_cols.saturating_sub(1))
         };
-        let track_height = line_height(zoom) * rows_visible as f32;
 
         div()
+            .id("editor-window-body")
             .relative()
             .flex()
             .flex_col()
@@ -1722,6 +1871,12 @@ impl Render for EditorWindow {
             .text_size(px(CHROME_SIZE))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
+            .on_mouse_move(cx.listener(move |this, event: &gpui_kit::MouseMoveEvent, _window, cx| {
+                scroll_pointer_move(this, event, total, rows_visible, top, cx);
+            }))
+            .on_mouse_up(gpui_kit::MouseButton::Left, cx.listener(|this, _, _window, _cx| {
+                this.scroll_pointer.grab.set(None);
+            }))
             // Колесо листает файл, как `editor scroll down 3` в протоколе;
             // с `Ctrl` — меняет кегль теми же шагами, что `Ctrl+±`.
             .on_scroll(
@@ -1785,13 +1940,7 @@ impl Render for EditorWindow {
                                     })),
                             )
                             .child(
-                                chrome_action(
-                                    "editor-encoding",
-                                    IconName::FileText,
-                                    // У переключения кодировки нет команды в карте клавиш
-                                    // (это дверь `Ctrl+E` и протокол), поэтому клавиша — в подсказке.
-                                    format!("Кодировка · {encoding} · Ctrl+E"),
-                                )
+                                theme_icon_button("editor-encoding", IconName::FileText).outline().tooltip(format!("Кодировка · {encoding} · Ctrl+E"))
                                 .on_click(cx.listener(|this, _, _window, cx| {
                                     this.root.update(cx, |root, cx| {
                                         root.editor_cycle_encoding();
@@ -1801,16 +1950,12 @@ impl Render for EditorWindow {
                                 })),
                             )
                             .child(
-                                chrome_action(
-                                    "editor-eol",
-                                    IconName::Replace,
-                                    tn_core::menu::tooltip(
+                                theme_icon_button("editor-eol", IconName::Replace).outline().tooltip(tn_core::menu::tooltip(
                                         &format!("Концы строк · {line_ending}"),
                                         shell
                                             .shortcut_label(Command::ToggleLineEnding)
                                             .as_deref(),
-                                    ),
-                                )
+                                    ))
                                 .on_click(cx.listener(|this, _, _window, cx| {
                                     this.root.update(cx, |root, cx| {
                                         root.editor_toggle_line_ending();
@@ -1838,19 +1983,22 @@ impl Render for EditorWindow {
                                     })),
                             )
                             .child(
-                                chrome_action(
-                                    "editor-close",
-                                    IconName::Close,
-                                    tn_core::menu::tooltip(
+                                theme_icon_button("editor-close", IconName::Close).outline().tooltip(tn_core::menu::tooltip(
                                         "Закрыть",
                                         Some(tn_core::menu::CLOSE_KEY),
-                                    ),
-                                )
+                                    ))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         let closed = this.root.update(cx, |root, cx| {
-                                            root.send_key("escape");
+                                            // Не вытесняем чужой модальный вопрос вопросом о записи.
+                                            if root.shell().dialog().is_some()
+                                                || root.shell().palette().is_some()
+                                                || root.shell().keys_screen().is_some()
+                                            {
+                                                return false;
+                                            }
+                                            let closed = root.close_editor();
                                             cx.notify();
-                                            root.shell().editor().is_none()
+                                            closed
                                         });
                                         if closed {
                                             window.remove_window();
@@ -1938,8 +2086,8 @@ impl Render for EditorWindow {
                                     .flex()
                                     .flex_row()
                                     .w_full()
-                                    .h(row_height)
-                                    .items_center()
+                                    .when(wrap, |this| this.items_start().py_1())
+                                    .when(!wrap, |this| this.h(row_height).items_center())
                                     .px_2()
                                     // Клик ставит каретку на строку и колонку: та же
                                     // дверь модели, что у `editor goto`, только с колонкой.
@@ -1950,6 +2098,7 @@ impl Render for EditorWindow {
                                                   event: &gpui_kit::MouseDownEvent,
                                                   _window,
                                                   cx| {
+                                                this.scroll_pointer.grab.set(None);
                                                 this.click_text(
                                                     number,
                                                     f32::from(event.position.x),
@@ -1968,8 +2117,8 @@ impl Render for EditorWindow {
                                               event: &gpui_kit::MouseMoveEvent,
                                               _window,
                                               cx| {
-                                            if event.pressed_button
-                                                == Some(gpui_kit::MouseButton::Left)
+                                            if this.scroll_pointer.grab.get().is_none()
+                                                && event.pressed_button == Some(gpui_kit::MouseButton::Left)
                                             {
                                                 this.drag_text(
                                                     number,
@@ -1996,12 +2145,12 @@ impl Render for EditorWindow {
                                 .child(
                                     div()
                                         .flex_1()
+                                        .min_w(px(0.))
                                         .overflow_hidden()
                                         .when(wrap, |this| this.whitespace_normal())
                                         .when(!wrap, |this| this.whitespace_nowrap())
                                         .text_color(color)
-                                        .child(text_line(
-                                            palette,
+                                        .child(text_line(palette,
                                             &text,
                                             caret,
                                             // Границы — в координатах показанной строки: `text`
@@ -2039,11 +2188,13 @@ impl Render for EditorWindow {
                             }).collect::<Vec<_>>()),
                     )
                     .child(scroll_bar(
+                        "editor-scrollbar",
                         palette,
                         total,
                         rows_visible,
                         top,
-                        track_height,
+                        self.scroll_pointer.clone(),
+                        cx,
                     ))
                     .children(colors),
             )
@@ -2150,7 +2301,7 @@ fn color_strip(
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(140.))
+            .w(px(COLOR_STRIP_WIDTH))
             .bg(palette.panel)
             .border_l_1()
             .border_color(palette.border)

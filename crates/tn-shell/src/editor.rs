@@ -9,9 +9,29 @@
 
 use super::*;
 
+/// Вопрос сохраняет исходную причину и называет возможный остаток после отказа записи.
+fn editor_overwrite_question(name: &str, error: &tn_fs::FsError) -> Dialog {
+    let mut question = Dialog::editor_overwrite(name);
+    if let Some(temporary) = error.temporary_path() {
+        question.prompt.push_str(&format!(
+            "\nПроверьте временное имя: {} (оно могло быть подменено).",
+            temporary.display()
+        ));
+    }
+    question
+}
+
+/// Отдельный тип отчёта редактора продолжает его отложенное намерение после «Ок».
+pub(crate) fn save_warning_dialog(warnings: &[String], editor: bool) -> Option<Dialog> {
+    if warnings.is_empty() { return None; }
+    let mut dialog = Dialog::report("Сохранено с предупреждением", warnings.join("\n"), None);
+    if editor { dialog.kind = DialogKind::EditorSaveWarning; }
+    Some(dialog)
+}
+
 /// Открытый редактор (`F4`).
 /// Текст правит `tn_core::edit::Buffer`, файл — `tn_fs::textfile` (та же кодировка и те
-/// же концы строк, что были в файле, атомарная запись). Окно и протокол видят одно
+/// же концы строк, что были в файле, запись с резервом). Окно и протокол видят одно
 /// состояние: строки, курсор, «изменён».
 pub struct Editor {
     /// Общее с просмотром: путь, окно, поиск, кодировка, концы строк.
@@ -745,6 +765,21 @@ impl Shell {
         Outcome::Done
     }
 
+    /// Положение ползунка: окно движется, каретка остаётся на месте.
+    pub fn editor_scroll_fraction(&mut self, fraction: f64) -> Outcome {
+        let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Editor);
+        let Some(editor) = self.editor.as_mut() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        let Some(top) =
+            tn_core::textwin::scroll_for_fraction(editor.buffer.line_count(), visible, fraction)
+        else {
+            return Outcome::Error("invalid-scroll-fraction".to_string());
+        };
+        editor.window.set_scroll(top);
+        Outcome::Done
+    }
+
     /// Клик мышью в тексте: каретка на строку и колонку (обе с нуля).
     /// Колонку окно считает по ширине моноширинного знака, модель подрезает
     /// её по длине строки — так клик за концом строки ставит каретку в конец.
@@ -909,6 +944,9 @@ impl Shell {
         self.refresh_both();
         self.refresh_editor_check();
         self.refresh_editor_colors();
+        if let Some(dialog) = save_warning_dialog(&written.warnings, true) {
+            return self.dialog_open(dialog);
+        }
         Outcome::Done
     }
 
@@ -944,8 +982,8 @@ impl Shell {
         if editor.readonly {
             return Outcome::Error("read-only".to_string());
         }
-        // Сверка идёт перед самой публикацией временного файла: между проверкой и `rename`
-        // проходит время записи буфера, и чужую правку в этом окне мы бы молча затёрли (B3).
+        // Сверка идёт перед резервированием и повторно после него; эти операции не атомарны
+        // с изменением имён, поэтому при позднем конфликте нужны пути для ручной проверки.
         // Метки мало (та же длина и та же секунда не значат тот же файл) — в запись уходит свёртка.
         let expected = if force {
             None
@@ -986,13 +1024,16 @@ impl Shell {
                 self.refresh_both();
                 // Запись — тоже повод проверить: файл мог быть поправлен целиком.
                 self.refresh_editor_check();
+                if let Some(dialog) = save_warning_dialog(&written.warnings, true) {
+                    return self.dialog_open(dialog);
+                }
                 Outcome::Done
             }
             // Чужую правку не затираем молча — даже если баннер ещё не успел
             // появиться: вопрос задаётся по факту отказа записи, а не по
             // показанному предупреждению. `force` сюда не попадает.
-            Err(tn_fs::FsError::ChangedOnDisk { .. }) if !force => {
-                let question = Dialog::editor_overwrite(&self.editor_file_name());
+            Err(error) if error.code() == "changed-on-disk" && !force => {
+                let question = editor_overwrite_question(&self.editor_file_name(), &error);
                 self.dialog_open(question)
             }
             Err(error) => Outcome::Error(error.wire()),
@@ -1910,7 +1951,7 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{shell_with_editor, work_dir};
+    use crate::tests::{expect_clean_save, shell_with_editor, work_dir};
 
     /// `auto` — такое же решение, как кодовая страница: правка возвращает определитель и
     /// говорит об этом `state.editor.encoding_auto`, а `Ctrl+E` по кругу заканчивается авто,
@@ -2326,6 +2367,7 @@ mod tests {
     }
 
     /// Быстрые победы правки: слова, дублирование строки, сохранение.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn word_motion_lines_and_ctrl_s_do_what_the_hand_expects() {
         let (mut shell, path) = shell_with_editor("fast-wins", b"one two\n");
@@ -2360,7 +2402,8 @@ mod tests {
         );
         // `Ctrl+S` пишет файл, как `F2`: этого ждёт рука, а не карта панелей.
         shell.editor_type("X");
-        assert_eq!(shell.press("ctrl-s"), Outcome::Done);
+        let outcome = shell.press("ctrl-s");
+        expect_clean_save(&mut shell, outcome);
         assert_eq!(std::fs::read_to_string(&path).expect("файл"), "two\nX");
     }
 
@@ -2488,11 +2531,28 @@ mod tests {
         ));
         // Работающий пункт идёт той же дверью, что клавиша: «Сохранить» пишет файл.
         shell.editor_type("X");
-        assert_eq!(
-            shell.window_menu_choose(WindowKind::Editor, "file", 0),
-            Outcome::Done
-        );
+        let outcome = shell.window_menu_choose(WindowKind::Editor, "file", 0);
+<<<<<<< HEAD
+        // Замена публикует новую версию и убирает резерв: `Done`, рядом с файлом ничего не копится.
+        expect_clean_save(&mut shell, outcome);
         assert_eq!(std::fs::read_to_string(&path).expect("файл"), "Xone\n");
+        let leftovers: Vec<String> = std::fs::read_dir(path.parent().expect("каталог"))
+            .expect("каталог").map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".tn-"))
+            .collect();
+        assert!(leftovers.is_empty(), "резервов не осталось: {leftovers:?}");
+=======
+        // Замена сохраняет прежнюю версию под резервным именем: успешная запись обязана
+        // показать предупреждение, а не молча оставлять данные рядом с файлом.
+        acknowledge_editor_backup(&mut shell, outcome);
+        assert_eq!(std::fs::read_to_string(&path).expect("файл"), "Xone\n");
+        let backups: Vec<_> = std::fs::read_dir(path.parent().expect("каталог"))
+            .expect("каталог").map(|entry| entry.unwrap().path())
+            .filter(|entry| entry.file_name().unwrap().to_string_lossy().starts_with(".tn-backup-"))
+            .collect();
+        assert_eq!(backups.len(), 1, "после записи назван один резерв");
+        assert_eq!(std::fs::read(&backups[0]).unwrap(), b"one\n");
+>>>>>>> d563ceb3b9dce1ca7384a4759d7b5f45597e259b
         // Пункт-состояние только показывает: нажимать в нём нечего.
         let view = shell
             .window_menus(WindowKind::Editor)
@@ -2521,18 +2581,45 @@ mod tests {
         shell.settle_scans();
         // Номер строки — с единицы, как видит человек: строка 1 — «..», файл во второй.
         assert_eq!(shell.set_cursor_row(2), Outcome::Done);
-        for command in [Command::Delete, Command::DeletePermanent] {
-            let outcome = shell.dispatch(command);
+<<<<<<< HEAD
+        // Окончательное удаление спрашивает, и у вопроса есть видимая «Отмена».
+=======
+        // F8 сейчас отказывает до вопроса и не переключается на окончательное удаление.
+        let outcome = shell.dispatch(Command::Delete);
+        assert!(matches!(outcome, Outcome::Error(ref error) if error.starts_with("unsupported:") && error.contains("корзину временно отключено")), "{outcome:?}");
+        assert!(shell.dialog().is_none());
+        assert_eq!(std::fs::read(dir.join("gone.txt")).unwrap(), b"x");
+        // Модель вопроса корзины сохраняет кнопку для будущего безопасного включения.
+        let trash_dialog = Dialog::confirm(ConfirmAction::TrashDelete, &["gone.txt".to_string()]);
+        assert!(trash_dialog.choices.contains(&Choice::Cancel));
+
+>>>>>>> d563ceb3b9dce1ca7384a4759d7b5f45597e259b
+        let outcome = shell.dispatch(Command::DeletePermanent);
+        assert!(matches!(outcome, Outcome::Question(_)), "{outcome:?}");
+        let dialog = shell.dialog().cloned().expect("вопрос открыт");
+        assert!(dialog.choices.contains(&Choice::Cancel), "у вопроса удаления нет «Отмены»: {:?}", dialog.choices);
+        assert_eq!(shell.dialog_choose(Choice::Cancel), Outcome::Done);
+        assert_eq!(std::fs::read(dir.join("gone.txt")).unwrap(), b"x", "отмена ничего не удалила");
+<<<<<<< HEAD
+
+        // F8 отправляет в корзину сразу, без вопроса — так делают все файловые менеджеры.
+        // На Windows корзины пока нет: там F8 открывает вопрос, и это тоже проверено ниже.
+        if cfg!(unix) {
+            let outcome = shell.dispatch(Command::Delete);
+            assert_eq!(outcome, Outcome::Done, "{outcome:?}");
+            assert!(shell.dialog().is_none());
+            assert!(!dir.join("gone.txt").exists(), "файл уехал в корзину");
+        } else {
+            let outcome = shell.dispatch(Command::Delete);
             assert!(matches!(outcome, Outcome::Question(_)), "{outcome:?}");
-            let dialog = shell.dialog().cloned().expect("вопрос открыт");
-            assert!(
-                dialog.choices.contains(&Choice::Cancel),
-                "у вопроса удаления нет «Отмены»: {:?}",
-                dialog.choices
-            );
-            assert_eq!(shell.dialog_choose(Choice::Cancel), Outcome::Done);
-            assert!(dir.join("gone.txt").is_file(), "отмена ничего не удалила");
+            assert_eq!(shell.dialog_cancel(), Outcome::Done);
         }
+        // Вопрос о корзине как модель тоже сохраняет видимую «Отмену»: он нужен там,
+        // где корзины нет и удаление безвозвратное.
+        let trash_dialog = Dialog::confirm(ConfirmAction::TrashDelete, &["gone.txt".to_string()]);
+        assert!(trash_dialog.choices.contains(&Choice::Cancel));
+=======
+>>>>>>> d563ceb3b9dce1ca7384a4759d7b5f45597e259b
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2540,6 +2627,7 @@ mod tests {
     /// глобальную карту: `Ctrl+V` вставлял файлы в каталог панели под открытым окном. Теперь
     /// слой правки забирает их себе (I20), а текст идёт через тот же `SystemClipboard`, что и
     /// «Копировать имена» в панелях.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn copy_and_paste_in_the_editor_move_text() {
         let dir = work_dir("editor-clip");
@@ -2578,14 +2666,16 @@ mod tests {
         // Вставка в начало файла — текст ложится как текст.
         assert_eq!(shell.press("ctrl-home"), Outcome::Done);
         assert_eq!(shell.press("ctrl-v"), Outcome::Done);
-        assert_eq!(shell.press("f2"), Outcome::Done);
+        let outcome = shell.press("f2");
+        expect_clean_save(&mut shell, outcome);
         assert_eq!(
             std::fs::read(&file).expect("байты"),
             b"one\ntwo\none\ntwo\n"
         );
         // Отмена — одна запись на вставку.
         assert_eq!(shell.press("ctrl-z"), Outcome::Done);
-        assert_eq!(shell.press("f2"), Outcome::Done);
+        let outcome = shell.press("f2");
+        expect_clean_save(&mut shell, outcome);
         assert_eq!(std::fs::read(&file).expect("байты"), b"one\ntwo\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2593,6 +2683,7 @@ mod tests {
     /// Ответ «Сохранить» в вопросе о закрытии, когда файл успели изменить снаружи. Два вопроса
     /// подряд — не ошибка: сперва «закрывать?», потом «заменить чужое?»; молчаливый `error:
     /// unsaved` означал бы, что человек не видит, чего именно ждёт программа.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn saving_from_the_close_question_respects_a_change_from_outside() {
         let dir = work_dir("editor-close-external");
@@ -2621,7 +2712,8 @@ mod tests {
         assert!(shell.editor().is_some(), "окно ещё не закрыто");
 
         // «Заменить» пишет наше и закрывает: вопрос о закрытии уже отвечен.
-        assert_eq!(shell.dialog_choose(Choice::Overwrite), Outcome::Done);
+        let outcome = shell.dialog_choose(Choice::Overwrite);
+        expect_clean_save(&mut shell, outcome);
         assert_eq!(std::fs::read(&file).expect("байты"), b"xone\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2673,6 +2765,7 @@ mod tests {
     }
 
     /// Файл изменили снаружи: редактор говорит об этом до `F2`, а не после.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn the_editor_notices_a_change_made_on_disk() {
         let dir = work_dir("external");
@@ -2721,7 +2814,8 @@ mod tests {
             shell.press("f2"),
             Outcome::Question("Файл изменён снаружи".to_string())
         );
-        assert_eq!(shell.dialog_choose(Choice::Overwrite), Outcome::Done);
+        let outcome = shell.dialog_choose(Choice::Overwrite);
+        expect_clean_save(&mut shell, outcome);
         assert_eq!(std::fs::read(&path).expect("байты"), b"one\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2797,6 +2891,7 @@ mod tests {
     }
 
     /// TOML проверяется тем же путём, а чужое расширение не проверяется вовсе.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn the_toml_is_checked_and_a_plain_text_is_not() {
         let dir = work_dir("check-toml");
@@ -2813,7 +2908,8 @@ mod tests {
             ))
         );
         // Ломаем документ набором: значение без правой части.
-        shell.press("f2");
+        let outcome = shell.press("f2");
+        expect_clean_save(&mut shell, outcome);
         assert_eq!(shell.open_edit_path(&dir.join("b.txt")), Outcome::Done);
         assert_eq!(
             shell.editor_check().cloned(),
@@ -2823,6 +2919,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn the_editor_saves_the_text_and_keeps_the_bytes_it_does_not_touch() {
         // Приёмка `F4`: файл открывается, правится, `F2` пишет его обратно той же
@@ -2841,7 +2938,8 @@ mod tests {
 
         assert_eq!(shell.editor_type("!"), Outcome::Done);
         assert!(shell.editor().expect("открыт").is_dirty(), "правка видна");
-        assert_eq!(shell.editor_save(), Outcome::Done);
+        let outcome = shell.editor_save();
+        expect_clean_save(&mut shell, outcome);
         assert!(
             !shell.editor().expect("открыт").is_dirty(),
             "после записи чисто"
@@ -2851,6 +2949,143 @@ mod tests {
             b"!one\r\ntwo\r\n",
             "концы строк сохранены"
         );
+    }
+
+    #[test]
+    fn successful_save_warning_names_the_candidate_and_marks_editor_continuation() {
+        let warnings = vec!["файл опубликован; проверьте временное имя /tmp/.tn-part-1".to_string()];
+        let dialog = save_warning_dialog(&warnings, true).unwrap();
+        assert_eq!(dialog.title, "Сохранено с предупреждением");
+        assert!(dialog.prompt.contains("/tmp/.tn-part-1"));
+        assert_eq!(dialog.kind, DialogKind::EditorSaveWarning);
+        assert_eq!(dialog.selected_choice(), Some(Choice::Ok));
+        assert!(save_warning_dialog(&[], true).is_none());
+        assert_eq!(save_warning_dialog(&warnings, false).unwrap().kind, DialogKind::Report);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hard_linked_editor_save_closes_without_a_warning_and_keeps_both_names() {
+        let dir = work_dir("editor-linked-save-warning");
+        let file = dir.join("note.txt");
+        let second = dir.join("second.txt");
+        std::fs::write(&file, b"one\n").unwrap();
+        std::fs::hard_link(&file, &second).unwrap();
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).unwrap();
+        shell.settle_scans();
+        assert_eq!(shell.open_edit_path(&file), Outcome::Done);
+        assert_eq!(shell.editor_type("edited "), Outcome::Done);
+        assert!(matches!(shell.editor_close(), Outcome::Question(_)));
+        assert_eq!(shell.dialog_choose(Choice::Save), Outcome::Done, "ответ «Сохранить» пишет и закрывает");
+        assert!(shell.editor().is_none());
+        // Резерв прежней версии убран, оба имени видят правку, временных имён не осталось.
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "edited one\n");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "edited one\n");
+        let leftovers: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".tn-"))
+            .collect();
+        assert!(leftovers.is_empty(), "рядом с файлами пусто: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    #[test]
+    fn hard_linked_editor_save_refusal_keeps_the_buffer_and_both_names() {
+        let dir = work_dir("editor-linked-unsupported");
+        let file = dir.join("note.txt");
+        let second = dir.join("second.txt");
+        std::fs::write(&file, b"one\n").unwrap();
+        std::fs::hard_link(&file, &second).unwrap();
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).unwrap();
+        shell.settle_scans();
+        assert_eq!(shell.open_edit_path(&file), Outcome::Done);
+        assert_eq!(shell.editor_type("edited "), Outcome::Done);
+        assert!(matches!(shell.editor_save(), Outcome::Error(message) if message.starts_with("unsupported")));
+        assert!(shell.editor().unwrap().is_dirty());
+        assert_eq!(std::fs::read(&file).unwrap(), b"one\n");
+        assert_eq!(std::fs::read(&second).unwrap(), b"one\n");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn ordinary_editor_save_refusal_keeps_the_buffer_and_original() {
+        let (mut shell, path) = shell_with_editor("ordinary-save-unsupported", b"one");
+        assert_eq!(shell.editor_type("edited"), Outcome::Done);
+        let outcome = shell.editor_save();
+        assert!(matches!(outcome, Outcome::Error(ref message) if message.contains("не снималось") && message.contains(".tn-part-")));
+        assert_eq!(std::fs::read(path).unwrap(), b"one");
+        assert!(shell.editor().unwrap().is_dirty());
+    }
+
+    #[test]
+    fn warning_acknowledgement_resumes_only_the_pending_editor_intent() {
+        let dir = work_dir("editor-save-warning");
+        let file = dir.join("note.txt");
+        std::fs::write(&file, b"one").unwrap();
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).unwrap();
+        shell.settle_scans();
+        assert_eq!(shell.open_edit_path(&file), Outcome::Done);
+        shell.editor_intent = Some(EditorIntent::Close);
+        let warnings = vec!["временное имя /tmp/.tn-part-1".to_string()];
+        assert!(matches!(shell.dialog_open(save_warning_dialog(&warnings, true).unwrap()), Outcome::Question(_)));
+        assert_eq!(shell.dialog_accept(), Outcome::Done);
+        assert!(shell.editor().is_none(), "после подтверждения отложенное закрытие выполнено");
+        assert_eq!(shell.open_edit_path(&file), Outcome::Done);
+        assert!(matches!(shell.dialog_open(save_warning_dialog(&warnings, true).unwrap()), Outcome::Question(_)));
+        assert_eq!(shell.dialog_accept(), Outcome::Done);
+        assert!(shell.editor().is_some(), "простое F2 не закрывает редактор");
+        let next = dir.join("next.txt");
+        std::fs::write(&next, b"next").unwrap();
+        shell.editor_intent = Some(EditorIntent::Open(next.clone()));
+        assert!(matches!(shell.dialog_open(save_warning_dialog(&warnings, true).unwrap()), Outcome::Question(_)));
+        assert_eq!(shell.dialog_accept(), Outcome::Done);
+        assert_eq!(shell.editor().unwrap().path(), next.as_path(), "отложенное открытие возобновилось");
+        shell.editor_intent = Some(EditorIntent::Close);
+        assert!(matches!(shell.dialog_open(Dialog::report("другой отчёт", String::new(), None)), Outcome::Question(_)));
+        assert_eq!(shell.dialog_accept(), Outcome::Done);
+        assert!(shell.editor().is_some(), "чужой отчёт не продолжает закрытие");
+        assert!(shell.editor_intent.is_some());
+        assert!(matches!(shell.dialog_open(save_warning_dialog(&warnings, true).unwrap()), Outcome::Question(_)));
+        assert_eq!(shell.dialog_cancel(), Outcome::Done);
+        assert!(shell.editor().is_some());
+        assert!(shell.editor_intent.is_none(), "отказ отменил намерение");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn overwrite_question_names_the_uncertain_temporary_file() {
+        let error = tn_fs::FsError::WithTemporary {
+            cause: Box::new(tn_fs::FsError::ChangedOnDisk { path: PathBuf::from("/file") }),
+            temporary: PathBuf::from("/dir/.tn-part-1-edit-2"),
+        };
+        let question = editor_overwrite_question("file", &error);
+        assert!(question.prompt.contains("/dir/.tn-part-1-edit-2"));
+        assert!(question.prompt.contains("подменено"));
+        assert_eq!(question.choices, vec![Choice::Overwrite, Choice::Cancel]);
+        assert_eq!(question.selected_choice(), Some(Choice::Cancel));
+        assert_eq!(error.code(), "changed-on-disk");
+    }
+
+    #[test]
+    fn enter_on_overwrite_question_cancels_and_forgets_pending_close() {
+        let dir = work_dir("editor-overwrite-default-cancel");
+        let file = dir.join("note.txt");
+        std::fs::write(&file, b"one").unwrap();
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).unwrap();
+        shell.settle_scans();
+        assert_eq!(shell.open_edit_path(&file), Outcome::Done);
+        assert_eq!(shell.editor_type("mine"), Outcome::Done);
+        std::fs::write(&file, b"theirs").unwrap();
+        assert!(matches!(shell.editor_close(), Outcome::Question(_)));
+        assert_eq!(shell.dialog_choose(Choice::Save), Outcome::Question("Файл изменён снаружи".to_string()));
+        assert_eq!(shell.dialog().and_then(|dialog| dialog.selected_choice()), Some(Choice::Cancel));
+        assert_eq!(shell.dialog_accept(), Outcome::Done);
+        assert_eq!(std::fs::read(&file).unwrap(), b"theirs");
+        assert!(shell.editor().is_some_and(|editor| editor.is_dirty()));
+        assert!(shell.editor_intent.is_none(), "отложенное закрытие забыто");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2933,6 +3168,7 @@ mod tests {
         assert_eq!(shell.open_edit_path(&second), Outcome::Done);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn saving_from_the_question_then_opens_the_other_file() {
         // «Сохранить» в вопросе об открытии: сначала `F2`, потом новый файл.
@@ -2949,7 +3185,8 @@ mod tests {
             shell.open_edit_path(&second),
             Outcome::Question(_)
         ));
-        assert_eq!(shell.dialog_choose(Choice::Save), Outcome::Done);
+        let outcome = shell.dialog_choose(Choice::Save);
+        expect_clean_save(&mut shell, outcome);
         assert_eq!(
             std::fs::read(&first).expect("файл"),
             b"xone\n",
@@ -3065,6 +3302,7 @@ mod tests {
         );
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_dirty_editor_asks_before_closing() {
         let dir = work_dir("editor-dirty");
@@ -3128,13 +3366,39 @@ mod tests {
             shell.press("escape"),
             Outcome::Question("Сохранить изменения?".to_string())
         );
-        assert_eq!(shell.dialog_choose(Choice::Save), Outcome::Done);
+        let outcome = shell.dialog_choose(Choice::Save);
+        expect_clean_save(&mut shell, outcome);
         assert!(shell.editor().is_none(), "окно закрыто");
         assert_eq!(
             std::fs::read(&file).expect("байты"),
             b"xone\n",
             "правка записана"
         );
+    }
+
+    #[test]
+    fn track_fraction_uses_editor_height_and_preserves_the_caret() {
+        let text = (0..40)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (mut shell, _) = shell_with_editor("editor-track", text.as_bytes());
+        shell.set_text_rows(tn_core::winmenu::WindowKind::Editor, Some(5));
+        shell.set_viewer_rows(Some(30));
+        let caret = shell.editor().expect("открыт").cursor();
+        assert_eq!(shell.editor_scroll_fraction(0.5), Outcome::Done);
+        assert_eq!(shell.editor_window_top(), 18);
+        assert_eq!(shell.editor().expect("открыт").cursor(), caret);
+        assert_eq!(
+            shell.editor_scroll_fraction(f64::INFINITY),
+            Outcome::Error("invalid-scroll-fraction".to_string())
+        );
+        assert_eq!(shell.editor_window_top(), 18);
+        assert_eq!(shell.editor_scroll_fraction(2.0), Outcome::Done);
+        assert_eq!(shell.editor_window_top(), 35);
+        assert_eq!(shell.editor_scroll_fraction(-1.0), Outcome::Done);
+        assert_eq!(shell.editor_window_top(), 0);
+        assert_eq!(shell.editor().expect("открыт").cursor(), caret);
     }
 
     #[test]
@@ -3230,6 +3494,7 @@ mod tests {
     /// имя обходила бит. Теперь атрибут читается при открытии, и все правящие двери отвечают
     /// `read-only`, как после явного `editor readonly on`.
     #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_read_only_file_opens_in_read_only_mode() {
         let dir = work_dir("editor-readonly-attribute");
@@ -3252,7 +3517,8 @@ mod tests {
         // Явное решение человека — снять режим и записать: атрибут при этом остаётся на месте.
         assert_eq!(shell.editor_set_read_only(false), Outcome::Done);
         assert_eq!(shell.editor_type("Q"), Outcome::Done);
-        assert_eq!(shell.editor_save(), Outcome::Done);
+        let outcome = shell.editor_save();
+        expect_clean_save(&mut shell, outcome);
         assert_eq!(std::fs::read_to_string(&file).expect("текст"), "Qone\n");
         let mode = {
             use std::os::unix::fs::PermissionsExt;

@@ -18,3 +18,16 @@ md-5.workspace = true
 sha2.workspace = true
 serde_json.workspace = true
 image.workspace = true
+
+# Переименование без замены: безопасная обёртка системного renameat2/renameatx_np.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "1.1.6", features = ["fs", "process"] }
+
+[features]
+experimental-linux-delete = []
+
+# Переименование без замены на Windows (`FM-93`): безопасная обёртка над `MoveFileExW` без
+# `REPLACE_EXISTING` и без `COPY_ALLOWED`. Своей `unsafe`-обёртки не заводим — в проекте
+# `unsafe_code = "deny"`. Согласована человеком в карточке FM-93.
+[target.'cfg(windows)'.dependencies]
+atomicwrites = "=0.4.4"

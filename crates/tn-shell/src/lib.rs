@@ -398,6 +398,7 @@ struct PendingRest {
     sources: Vec<PathBuf>,
     confirmed: Option<Vec<tn_fs::Confirmed>>,
     destination: PathBuf,
+    policy: ConflictPolicy,
 }
 
 /// Открытое меню: какой раздел и какой пункт подсвечен.
@@ -549,6 +550,8 @@ pub enum TextKind {
 #[derive(Clone, Debug, Default)]
 struct MassRenameInput {
     sources: Vec<tn_fs::massrename::RenameSource>,
+    /// Идентичность показанных записей; план не даёт права переименовывать подмены.
+    snapshots: Vec<tn_fs::ops::Snapshot>,
     /// Имена соседей в нижнем регистре, включая сами выбранные элементы.
     existing: std::collections::HashSet<String>,
 }
@@ -586,6 +589,8 @@ pub struct Shell {
     /// Итог последней операции: агент читает его в `state`, человек — в статусе.
     last_op: Option<LastOp>,
     clipboard: Option<Clipboard>,
+    /// Снимки исходников на момент копирования/вырезания, а не на момент вставки.
+    clipboard_confirmed: Option<Vec<tn_fs::Confirmed>>,
     /// Системный буфер обмена: шов `SystemClipboard`. По умолчанию — отказ
     /// (`NullClipboard`), окно подставляет настоящий, тест — `MemoryClipboard`.
     system_clipboard: Box<dyn SystemClipboard>,
@@ -594,6 +599,8 @@ pub struct Shell {
     /// Кого касается открытое окно свойств: все отмеченные или файл под курсором. В
     /// `Dialog::context` один путь (язык протокола), а писать надо в каждый — список целей здесь.
     properties_targets: Vec<PathBuf>,
+    /// Снимки объектов, показанных в открытом окне; не обновляются по пути перед записью.
+    properties_snapshots: Vec<tn_fs::ops::Snapshot>,
     /// Каким терминалом открыли окно (имя программы) — для `state`.
     terminal_program: Option<String>,
     /// Быстрый просмотр (`Ctrl+Q`): включён, для какого файла и что показать.
@@ -667,6 +674,12 @@ pub struct Shell {
     /// Снимок берётся при открытии: превью пересчитывается по нему и не читает
     /// диск из отрисовки — то же правило, что у панели.
     mass_rename: Option<MassRenameInput>,
+    /// Запись, для которой открыта форма одиночного переименования.
+    rename_target: Option<tn_fs::ops::Snapshot>,
+    /// Исходник, показанный в форме разбиения.
+    split_target: Option<tn_fs::ops::Snapshot>,
+    /// Исходник, показанный в форме атрибутов.
+    attributes_target: Option<tn_fs::ops::Snapshot>,
     /// Начало прерванной конфликтом операции: её отчёт ещё не полон, но план
     /// отмены уже копится, чтобы отмена не потеряла первую половину.
     /// Операция, которую отменить нельзя, и причина — чтобы `Ctrl+Z` не молчал.
@@ -746,12 +759,17 @@ pub struct Shell {
     saved_selection: Vec<PathBuf>,
     /// Журнал операций на диске: отчёт после падения (`FM-62`). Не обещание отмены.
     journal: journal::Journal,
-    /// Номер последней записи журнала: свой счётчик, чтобы не путаться с номерами задач.
-    journal_seq: u64,
+    /// Корень корзины: `None` — из окружения (`trashbin::Roots`). Тест и протокол подставляют
+    /// свой, потому что прогон не имеет права выбрасывать файлы в настоящую корзину человека.
+    trash_root: Option<PathBuf>,
+    /// Ошибка записи в текущей сессии: отсутствие записи нельзя выдавать за чистый журнал.
+    journal_warning: Option<String>,
     /// Связь «задача очереди → запись журнала»: итог закрывает намерение.
-    journal_of_job: HashMap<u64, u64>,
+    journal_of_job: HashMap<u64, journal::Key>,
     /// Остатки, показанные в вопросе об удалении: ответ «да» удаляет ровно их.
-    recovery_pending_parts: Vec<PathBuf>,
+    recovery_pending_parts: Vec<tn_fs::Confirmed>,
+    /// Показанное в вопросе намерение, повторно сверяется перед скрытием.
+    recovery_pending_dismiss: Option<(journal::Intent, String)>,
     /// Проверка копии после записи (`FM-60`): опция, а не гарантия. `Off` — как было.
     verify: tn_fs::ops::VerifyMode,
     /// Последний отчёт об одинаковых файлах (`FM-61`): группы, пропуски и цена чтения.
@@ -840,6 +858,18 @@ impl FreeSpaceProbe {
 }
 
 impl Shell {
+    /// Свой корень корзины: тест и протокол подставляют его, чтобы не трогать настоящую.
+    pub fn set_trash_root(&mut self, dir: impl Into<PathBuf>) {
+        self.trash_root = Some(dir.into());
+    }
+
+    /// Какая корзина используется: подставленная или из окружения.
+    pub(crate) fn trash_roots(&self) -> Result<tn_fs::trashbin::Roots, FsError> {
+        match &self.trash_root {
+            Some(dir) => Ok(tn_fs::trashbin::Roots::at(dir.clone())),
+            None => tn_fs::trashbin::Roots::from_env(),
+        }
+    }
 }
 
 /// Наименьшая ширина рамы: уже — и подпись свойства не влезает, и «уехавшую»
@@ -1066,11 +1096,12 @@ fn dialog_kind_id(kind: DialogKind) -> &'static str {
         DialogKind::Confirm(ConfirmAction::LowSpace) => "confirm-low-space",
         DialogKind::Confirm(ConfirmAction::EditorMixedEol) => "confirm-editor-mixed-eol",
         DialogKind::Confirm(ConfirmAction::RecoveryClean) => "confirm-recovery-clean",
+        DialogKind::Confirm(ConfirmAction::RecoveryDismiss) => "confirm-recovery-dismiss",
         DialogKind::Conflict => "conflict",
         DialogKind::Filter => "filter",
         DialogKind::Properties => "properties",
         DialogKind::ColorReplace => "color-replace",
-        DialogKind::Report => "report",
+        DialogKind::Report | DialogKind::EditorSaveWarning => "report",
         DialogKind::Split => "split",
         DialogKind::Pick => "pick",
         DialogKind::Path => "path",

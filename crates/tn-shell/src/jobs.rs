@@ -122,9 +122,9 @@ pub enum ReportWork {
     /// «Проверить CRC-суммы…»: файл-список `.sfv`.
     Verify(PathBuf),
     /// «Разбить файл…»: путь и размер части в байтах (строка поля уже разобрана).
-    Split { path: PathBuf, part: u64 },
+    Split { shot: tn_fs::ops::Snapshot, part: u64 },
     /// «Собрать файлы…»: часть под курсором, с неё и идём.
-    Join(PathBuf),
+    Join(tn_fs::ops::Snapshot),
     /// «Сравнить каталоги»: две панели; рекурсия и скрытие одинаковых — отдельные пункты.
     CompareDirs {
         left: PathBuf,
@@ -356,11 +356,12 @@ fn real_runner(work: &Work) -> Result<OpReport, FsError> {
     // `element-changed`, ничего не перенесено (`FM-89`).
     let report = if let Some(confirmed) = work.confirmed.as_ref() {
         if work.moving {
-            ops::move_confirmed_with(
+            ops::move_confirmed_seen_with(
                 confirmed,
                 &work.destination,
                 work.policy,
                 control,
+                seen,
                 work.verify,
             )?
         } else {
@@ -718,9 +719,9 @@ fn run_report_task(report: &ReportWork, control: &dyn Control) -> Result<ReportD
                 report: None,
             })
         }
-        ReportWork::Split { path, part } => {
+        ReportWork::Split { shot, part } => {
             // Ошибка не уносит сделанного: отчёт назовёт готовые части и остаток (`FM-84`).
-            let report = tn_fs::split::split_file_with(path, *part, control);
+            let report = tn_fs::split::split_file_confirmed_with(shot, *part, control);
             Ok(ReportDone {
                 title: String::new(),
                 body: String::new(),
@@ -731,8 +732,8 @@ fn run_report_task(report: &ReportWork, control: &dyn Control) -> Result<ReportD
                 report: Some(report),
             })
         }
-        ReportWork::Join(first) => {
-            let report = tn_fs::split::join_parts_with(first, control);
+        ReportWork::Join(shot) => {
+            let report = tn_fs::split::join_parts_confirmed_with(shot, control);
             Ok(ReportDone {
                 title: String::new(),
                 body: String::new(),
@@ -966,6 +967,21 @@ impl Jobs {
         policy: ConflictPolicy,
         ignore_space: bool,
     ) -> u64 {
+        self.enqueue_transfer_confirmed_seen(kind, moving, confirmed, destination, policy, ignore_space, None)
+    }
+
+    /// Переносит снимки выбора вместе со снимком назначения из вопроса о конфликте.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_transfer_confirmed_seen(
+        &mut self,
+        kind: &'static str,
+        moving: bool,
+        confirmed: Vec<tn_fs::Confirmed>,
+        destination: PathBuf,
+        policy: ConflictPolicy,
+        ignore_space: bool,
+        seen: Option<tn_fs::ops::Snapshot>,
+    ) -> u64 {
         self.next_id += 1;
         let sources: Vec<PathBuf> = confirmed.iter().map(|given| given.path.clone()).collect();
         let work = Work {
@@ -975,7 +991,7 @@ impl Jobs {
             sources,
             destination,
             policy,
-            seen: None,
+            seen,
             ignore_space,
             trash: false,
             exact: None,

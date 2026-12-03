@@ -271,16 +271,25 @@ impl Shell {
 
     /// Записать запрос: заменить по имени или добавить, затем файл — целиком.
     pub(crate) fn store_query(&mut self, saved: SavedQuery) -> Outcome {
+        let previous = self.saved_queries.clone();
         match self.saved_queries.iter().position(|item| item.name == saved.name) {
             Some(index) => self.saved_queries[index] = saved.clone(),
             None => self.saved_queries.push(saved.clone()),
         }
-        if let Err(error) = tn_fs::search::save_queries(&self.queries_path, &self.saved_queries) {
-            return Outcome::Error(error.wire());
+        if let Err(error) = self.persist_queries() {
+            self.saved_queries = previous;
+            return Outcome::Error(error);
         }
-        self.queries_note = None;
         self.search.note = Some(format!("запрос сохранён: {}", saved.name));
         Outcome::Done
+    }
+
+    /// Предупреждения о резерве не должны пропадать за успешным `Outcome::Done`.
+    fn persist_queries(&mut self) -> Result<(), String> {
+        let warnings = tn_fs::search::save_queries(&self.queries_path, &self.saved_queries)
+            .map_err(|error| error.wire())?;
+        self.queries_note = (!warnings.is_empty()).then(|| warnings.join("; "));
+        Ok(())
     }
 
     /// Список сохранённых запросов: `Enter` — запуск, `Delete` — удалить, `Shift+F6` — имя.
@@ -413,8 +422,9 @@ impl Shell {
             return Outcome::Error(format!("saved-query-unknown: {name}"));
         };
         let removed = self.saved_queries.remove(index);
-        if let Err(error) = tn_fs::search::save_queries(&self.queries_path, &self.saved_queries) {
-            return Outcome::Error(error.wire());
+        if let Err(error) = self.persist_queries() {
+            self.saved_queries.insert(index, removed);
+            return Outcome::Error(error);
         }
         self.search.note = Some(format!("запрос удалён: {}", removed.name));
         // Список на экране обновляется молча: дверь отвечает `ok`, а не «открыт диалог».
@@ -479,9 +489,10 @@ impl Shell {
         let Some(query) = self.saved_queries.get_mut(index) else {
             return Outcome::Error("saved-query-unknown".to_string());
         };
-        query.name = name.to_string();
-        if let Err(error) = tn_fs::search::save_queries(&self.queries_path, &self.saved_queries) {
-            return Outcome::Error(error.wire());
+        let old_name = std::mem::replace(&mut query.name, name.to_string());
+        if let Err(error) = self.persist_queries() {
+            self.saved_queries[index].name = old_name;
+            return Outcome::Error(error);
         }
         self.search.note = Some(format!("запрос переименован: {name}"));
         self.refresh_query_list();

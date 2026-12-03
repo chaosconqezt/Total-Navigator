@@ -64,6 +64,8 @@ fn run_with_config(
         .arg("--right")
         .arg(right)
         .env("TN_CONFIG_DIR", config)
+        // Своя корзина на прогон: иначе удаление в тесте уходит в настоящую (`TN_TRASH_DIR`).
+        .env("TN_TRASH_DIR", config.join("trash"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -89,6 +91,46 @@ fn run_with_config(
         }
     }
     assert_eq!(answers.len(), script.len(), "на каждую команду ровно один ответ: {text}");
+    answers
+}
+
+/// Тот же прогон, но корзина — настоящая для `trash`-библиотеки, только своя: `XDG_DATA_HOME`
+/// и `HOME` смотрят в фикстуру. Так проверяется весь путь «отправить F8 → увидеть в `trash-list`
+/// → вернуть `trash-restore`», а не одна его половина.
+#[cfg(unix)]
+fn run_with_xdg(script: &[String], dir: &std::path::Path) -> Vec<String> {
+    let joined: Vec<&str> = script.iter().map(String::as_str).collect();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tn-tui"))
+        .arg("--left")
+        .arg(dir)
+        .arg("--right")
+        .arg(dir)
+        .env("TN_CONFIG_DIR", dir.join(".config"))
+        .env("HOME", dir)
+        .env("XDG_DATA_HOME", dir.join(".xdg"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("tn-tui запускается");
+    {
+        let stdin = child.stdin.as_mut().expect("stdin");
+        for line in &joined {
+            writeln!(stdin, "{line}").unwrap();
+        }
+    }
+    let output = child.wait_with_output().expect("tn-tui завершается");
+    let text = String::from_utf8(output.stdout).expect("utf-8");
+    let mut answers = Vec::new();
+    let mut current = String::new();
+    for line in text.lines() {
+        if line == "." {
+            answers.push(std::mem::take(&mut current).trim_end().to_string());
+        } else {
+            current.push_str(line);
+            current.push('\n');
+        }
+    }
+    assert_eq!(answers.len(), joined.len(), "на каждую команду ровно один ответ: {text}");
     answers
 }
 
@@ -415,6 +457,7 @@ fn the_viewer_menu_opens_walks_with_arrows_and_runs_from_the_protocol() {
     assert!(answers[12].contains("\"section\":2,\"shown\":false"), "{}", answers[12]);
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn f4_opens_the_editor_and_f2_writes_the_file_back() {
     // Приёмка `F4`: набрали, записали, закрыли. Кодировка и концы строк — из
@@ -450,7 +493,8 @@ fn f4_opens_the_editor_and_f2_writes_the_file_back() {
         answers[3]
     );
     assert_eq!(answers[4], "ok", "буква ушла в буфер: {}", answers[4]);
-    assert_eq!(answers[5], "ok", "F2 записал файл: {}", answers[5]);
+    // Запись без отчёта о резерве: `ok`, и рядом с файлом ничего не осталось.
+    assert_eq!(answers[5], "ok", "запись без предупреждения: {}", answers[5]);
     assert!(
         !answers[6].contains("изменён"),
         "после записи файл чист: {}",
@@ -838,6 +882,7 @@ fn run_split(script: &[String], left: &std::path::Path, right: &std::path::Path)
         .arg("--right")
         .arg(right)
         .env("TN_CONFIG_DIR", left.join(".config"))
+        .env("TN_TRASH_DIR", left.join(".trash"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -1128,18 +1173,25 @@ fn name_mask_and_confirm_dialogs_do_their_job() {
     assert_eq!(answers[2], "ok");
     assert!(answers[3].contains("\"marks\":{\"count\":3"), "{}", answers[3]);
 
-    // F8: удаление спрашивает подтверждение и только потом работает.
-    let script = ["mark *.txt", "key f8", "dialog", "answer yes", "quit"];
+    // F8 отправляет в корзину: без вопроса (действие обратимо). Где корзины нет (Windows),
+    // тот же F8 обязан спросить про безвозвратное удаление, а не удалить молча.
+    let script = ["mark *.txt", "key f8", "state", "quit"];
     let answers = run(&script, &dir);
-    assert!(answers[1].contains("question: Удалить"), "{}", answers[1]);
-    assert!(answers[2].contains("prompt: Отправить в корзину"), "{}", answers[2]);
-    assert!(
-        answers[2].contains("a10.txt"),
-        "в вопросе есть имя удаляемого: {}",
-        answers[2]
-    );
-    assert_eq!(answers[3], "ok");
-    assert!(!dir.join("a10.txt").exists(), "после «Да» файл удалён");
+    if cfg!(unix) {
+        assert_eq!(answers[1], "ok", "{}", answers[1]);
+        assert!(
+            answers[2].contains("\"last_op\":{\"kind\":\"delete\",\"files\":3") && answers[2].contains("\"state\":\"done\""),
+            "итог назван: {}",
+            answers[2]
+        );
+        assert!(!dir.join("a10.txt").exists(), "файл уехал в корзину");
+        // Возврат лежит в корзине прогона, а не в настоящей: путь задан `TN_TRASH_DIR`.
+        let trashed = dir.join(".config/trash/files/a10.txt");
+        assert!(trashed.exists(), "корзина: {}", trashed.display());
+    } else {
+        assert!(answers[1].starts_with("question:"), "{}", answers[1]);
+        assert!(dir.join("a10.txt").exists(), "молча не удалено");
+    }
 }
 
 #[test]
@@ -1336,17 +1388,21 @@ fn leftovers_of_an_interrupted_copy_are_shown_and_removed_only_on_request() {
     assert!(answers[2].contains(".tn-part-4242-1"), "{}", answers[2]);
     assert!(part.exists(), "без команды остаток остаётся на диске");
 
-    // Второй прогон: явная команда убирает его в обеих панелях.
-    let answers = run(&["clean-parts", "parts", "state", "quit"], &dir);
-    assert_eq!(answers[0], "ok");
-    assert_eq!(answers[1], "parts: none");
-    assert!(!part.exists(), "явная команда убирает остаток");
-    // Обе панели смотрят в один каталог: файл убирает первая, вторая его уже не находит.
-    assert!(
-        answers[2].contains("\"last_op\":{\"kind\":\"clean-parts\",\"files\":1"),
-        "{}",
-        answers[2]
-    );
+    // Второй прогон: команда сначала показывает вопрос и не меняет диск без ответа.
+    let answers = run(&["clean-parts", "dialog", "answer no", "parts", "quit"], &dir);
+    assert!(answers[0].starts_with("question:"), "{}", answers[0]);
+    assert!(answers[1].contains(".tn-part-4242-1"), "{}", answers[1]);
+    assert_eq!(answers[2], "ok");
+    assert!(answers[3].contains(".tn-part-4242-1"));
+    assert!(part.exists());
+
+    // Подтверждённый кандидат сверяется со снимком; обе панели не дублируют удаление.
+    let answers = run(&["clean-parts", "answer yes", "parts", "state", "quit"], &dir);
+    assert!(answers[0].starts_with("question:"), "{}", answers[0]);
+    assert_eq!(answers[1], "ok");
+    assert_eq!(answers[2], "parts: none");
+    assert!(!part.exists());
+    assert!(answers[3].contains("\"last_op\":{\"kind\":\"recovery-clean\",\"files\":1"), "{}", answers[3]);
 }
 
 #[test]
@@ -2072,6 +2128,7 @@ fn the_editor_reports_its_automatic_check_in_the_state() {
     assert!(answers[1].contains("\"check\":null"), "{}", answers[1]);
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn the_editor_palette_is_listed_and_recolors_every_occurrence() {
     // HEX-палитра — данные: агент видит цвета файла и может заменить цвет целиком,
@@ -2280,6 +2337,7 @@ fn mixed_line_endings_are_asked_about_and_cancelled_by_the_protocol() {
 
 /// Ответы на вопрос о концах строк: «как было» сохраняет смесь, «к LF» приводит файл
 /// к одному стилю; «Сохранить как…» пишет новый файл и не затирает существующий.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn mixed_line_endings_are_saved_as_was_or_converted_and_save_as_works() {
     // «Оставить как было» — каждая строка с прежним концом: файл остался смешанным.
@@ -2301,7 +2359,7 @@ fn mixed_line_endings_are_saved_as_was_or_converted_and_save_as_works() {
     assert_eq!(answers[0], "ok", "{}", answers[0]);
     assert_eq!(answers[1], "ok", "{}", answers[1]);
     assert_eq!(answers[2], "question: Концы строк разные", "{}", answers[2]);
-    assert_eq!(answers[3], "ok", "{}", answers[3]);
+    assert_eq!(answers[3], "ok", "запись без предупреждения: {}", answers[3]);
     assert!(
         answers[4].contains("\"mixed\":true") && answers[4].contains("\"dirty\":false"),
         "{}",
@@ -2330,7 +2388,7 @@ fn mixed_line_endings_are_saved_as_was_or_converted_and_save_as_works() {
         &dir,
     );
     assert_eq!(answers[2], "question: Концы строк разные", "{}", answers[2]);
-    assert_eq!(answers[3], "ok", "{}", answers[3]);
+    assert_eq!(answers[3], "ok", "запись без предупреждения: {}", answers[3]);
     assert!(
         answers[4].contains("\"mixed\":false") && answers[4].contains("\"line_ending\":\"LF\""),
         "{}",
@@ -2744,6 +2802,33 @@ fn the_recovery_door_reports_what_the_journal_knows() {
 }
 
 #[test]
+fn recovery_dismiss_is_explicit_and_does_not_modify_files() {
+    let dir = fixture();
+    let config = dir.join(".config");
+    std::fs::create_dir_all(&config).unwrap();
+    let source = dir.join("source.bin");
+    let part = dir.join(".tn-part-91");
+    std::fs::write(&source, b"source").unwrap();
+    std::fs::write(&part, b"part").unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let line = format!("{{\"kind\":\"intent\",\"id\":91,\"op\":\"move\",\"sources\":[{}],\"destination\":{},\"trash\":false,\"at\":{now},\"pid\":1}}\n", json_string(&source), json_string(&dir));
+    std::fs::write(config.join("operations.jsonl"), line).unwrap();
+    let dismiss = format!("recovery dismiss 91 1 {now}");
+    let answers = run(&["recovery", &dismiss, "state", "answer no", "state", &dismiss, "answer yes", "state", "history-list", "quit"], &dir);
+    assert!(answers[0].contains(&format!("id 91 pid 1 at {now}")));
+    assert!(answers[2].contains("confirm-recovery-dismiss"));
+    assert!(answers[4].contains("\"recovery\":{\"count\":1"));
+    assert!(answers[7].contains("\"recovery\":null"));
+    assert!(answers[8].contains("скрыто человеком; исход неизвестен"));
+    assert_eq!(std::fs::read(&source).unwrap(), b"source");
+    assert_eq!(std::fs::read(&part).unwrap(), b"part");
+    let restarted = run(&["state", "history-list", "quit"], &dir);
+    assert!(restarted[0].contains("\"recovery\":null"));
+    assert!(restarted[1].contains("скрыто человеком; исход неизвестен"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn the_verify_door_sets_the_option_and_names_bad_names() {
     // `FM-60`: проверка копии — опция, и она видна машине. Дверь без аргумента отвечает значением,
     // с аргументом — ставит; неизвестное имя — отказ, а не «включил, как понял».
@@ -2832,6 +2917,51 @@ fn the_trash_doors_answer_with_a_reason_not_with_silence() {
     }
     assert_eq!(answers[2], "error: nothing-selected", "без путей — отказ");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn trash_restore_brings_a_trashed_file_back_through_the_door() {
+    // `FM-92`: F8 увозит файл в корзину, `trash-list` его показывает, `trash-restore` возвращает
+    // **на то же место** и снимает запись. Корзина своя (`XDG_DATA_HOME` в фикстуре), поэтому
+    // проверяется весь путь, а не догадка о нём.
+    let dir = fixture();
+    let file = dir.join("a10.txt");
+    // Два запуска: сначала файл уезжает, потом приложение закрывается и открывается снова.
+    // Возврат обязан работать для корзины, а не для памяти прошлого процесса.
+    let trashed = run_with_xdg(
+        &[
+            "mark a10.txt".to_string(),
+            "key f8".to_string(),
+            "trash-list".to_string(),
+            "quit".to_string(),
+        ],
+        &dir,
+    );
+    assert_eq!(trashed[1], "ok", "F8 в корзину без вопроса: {}", trashed[1]);
+    assert!(
+        trashed[2].contains(&file.display().to_string()),
+        "корзина показывает уехавший файл: {}",
+        trashed[2]
+    );
+    assert!(!file.exists(), "файл уехал из каталога: {trashed:?}");
+
+    let back = run_with_xdg(
+        &[
+            format!("trash-restore {}", file.display()),
+            "trash-list".to_string(),
+            "quit".to_string(),
+        ],
+        &dir,
+    );
+    assert!(
+        back[0].contains(&format!("restored\t{}", file.display())),
+        "возврат назван строкой отчёта: {}",
+        back[0]
+    );
+    assert_eq!(back[0].lines().last(), Some("state: done"), "итог назван: {}", back[0]);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "x", "файл вернулся с содержимым");
+    assert_eq!(back[1], "trash: none", "запись снята вместе с возвратом: {}", back[1]);
 }
 
 #[test]

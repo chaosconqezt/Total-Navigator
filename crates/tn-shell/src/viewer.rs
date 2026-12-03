@@ -2034,7 +2034,7 @@ impl Shell {
         }
         let source = viewer.path().to_path_buf();
         let result = if viewer.binary() {
-            tn_fs::copy_file_as(&source, target).map(|_| ())
+            tn_fs::copy_file_as(&source, target)
         } else {
             // Как и «Сохранить как…» в правке: новый файл, а не замена появившегося
             // (аудит к `FM-73`).
@@ -2044,12 +2044,15 @@ impl Shell {
                 viewer.encoding(),
                 viewer.line_ending(),
             )
-            .map(|_| ())
+            .map(|written| written.warnings)
         };
         match result {
-            Ok(()) => {
+            Ok(warnings) => {
                 // Каталог под окном мог смениться — панели перечитываются, как после любой записи.
                 self.refresh_both();
+                if let Some(dialog) = crate::editor::save_warning_dialog(&warnings, false) {
+                    return self.dialog_open(dialog);
+                }
                 Outcome::Done
             }
             Err(error) => {
@@ -2165,6 +2168,20 @@ impl Shell {
             }
             None => Outcome::Error("no-viewer".to_string()),
         }
+    }
+
+    /// Положение ползунка: доля его хода от нуля до единицы.
+    pub fn viewer_scroll_fraction(&mut self, fraction: f64) -> Outcome {
+        let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Viewer);
+        let Some(viewer) = self.viewer.as_mut() else {
+            return Outcome::Error("no-viewer".to_string());
+        };
+        let Some(top) = tn_core::textwin::scroll_for_fraction(viewer.line_count(), visible, fraction)
+        else {
+            return Outcome::Error("invalid-scroll-fraction".to_string());
+        };
+        viewer.window.set_scroll(top);
+        Outcome::Done
     }
 
     /// `Alt+←`/`Alt+→`: сдвиг окна просмотра по горизонтали.
@@ -2514,6 +2531,28 @@ mod tests {
         let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
         assert!(matches!(shell.open_view_path(&path), Outcome::Done));
         (shell, path)
+    }
+
+    #[test]
+    fn track_fraction_uses_viewer_height_and_rejects_invalid_coordinates() {
+        let text = (0..40)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (mut shell, _) = shell_with_viewer("viewer-track", text.as_bytes());
+        shell.set_viewer_rows(Some(10));
+        shell.set_text_rows(tn_core::winmenu::WindowKind::Editor, Some(3));
+        assert_eq!(shell.viewer_scroll_fraction(0.5), Outcome::Done);
+        assert_eq!(shell.viewer().expect("открыт").scroll(), 15);
+        assert_eq!(
+            shell.viewer_scroll_fraction(f64::NAN),
+            Outcome::Error("invalid-scroll-fraction".to_string())
+        );
+        assert_eq!(shell.viewer().expect("открыт").scroll(), 15);
+        assert_eq!(shell.viewer_scroll_fraction(2.0), Outcome::Done);
+        assert_eq!(shell.viewer().expect("открыт").scroll(), 30);
+        assert_eq!(shell.viewer_scroll_fraction(-1.0), Outcome::Done);
+        assert_eq!(shell.viewer().expect("открыт").scroll(), 0);
     }
 
     /// Соседи по каталогу: `Ctrl+N`/`Ctrl+P` листают файлы, а не панель.

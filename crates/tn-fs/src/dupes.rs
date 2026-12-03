@@ -127,6 +127,9 @@ pub struct Skip {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DupeReport {
     pub groups: Vec<DupeGroup>,
+    /// Снимки участников на момент поиска. Это не гарантия актуальности: перед удалением
+    /// выбранные и оставляемые копии нужно заново сверить, в том числе по байтам.
+    pub snapshots: HashMap<PathBuf, Snapshot>,
     pub skipped: Vec<Skip>,
     /// Сколько файлов реально прочитано (жёсткие ссылки на одну запись читаются один раз).
     pub read_files: usize,
@@ -465,6 +468,15 @@ pub fn find(
             kept = confirm_bytes(kept, control, &mut report);
             if kept.iter().filter(|member| !member.same_link).count() < 2 {
                 continue;
+            }
+        }
+        // Запоминаем именно исходные снимки участников готовой группы, не переснимая путь:
+        // позже он мог указывать на чужой файл. Для отброшенных кандидатов снимки не нужны.
+        let kept_paths: std::collections::HashSet<&Path> = kept.iter().map(|member| member.path.as_path()).collect();
+        for index in &members {
+            let (path, shot) = &candidates[*index];
+            if kept_paths.contains(path.as_path()) {
+                report.snapshots.insert(path.clone(), shot.clone());
             }
         }
         report.groups.push(DupeGroup {

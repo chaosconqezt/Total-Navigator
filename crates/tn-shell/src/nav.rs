@@ -229,39 +229,23 @@ impl Shell {
 
     // ---- Остатки операций ----------------------------------------------
 
-    /// Остатки прерванных операций (`.tn-part-*`) в панели — то, что не должно
-    /// исчезать молча: файл наш, но данные в нём неполные (`FS-SAFETY.md` §1.5).
+    /// Имена-кандидаты `.tn-part-*` в панели; принадлежность операции и содержимое не доказаны
+    /// (`FS-SAFETY.md` §1.5).
     pub fn leftover_parts(&self, side: Side) -> Vec<PathBuf> {
         ops::leftover_parts(self.pane(side).location())
     }
 
-    /// Убрать остатки в обеих панелях. Только по явной команде человека:
-    /// приложение само не решает, что чужой `.tn-part-*` ему больше не нужен.
+    /// Показать кандидатов на уборку в обеих панелях; префикс не доказывает их происхождение.
+    /// Окончательное удаление начинается только после отдельного подтверждения списка.
     pub fn clean_parts(&mut self) -> Outcome {
-        let mut removed = Vec::new();
-        for side in [Side::Left, Side::Right] {
-            for path in self.leftover_parts(side) {
-                match std::fs::remove_file(&path) {
-                    Ok(()) => removed.push(path),
-                    Err(error) => {
-                        self.stats.errors += 1;
-                        return Outcome::Error(format!("{}: {}", path.display(), error));
-                    }
-                }
-            }
+        if self.dialog.is_some() {
+            return Outcome::Error("dialog-already-open".to_string());
         }
-        self.last_op = Some(LastOp {
-            kind: "clean-parts",
-            report: OpReport {
-                files: removed.len(),
-                ..OpReport::default()
-            },
-        });
-        if removed.is_empty() {
-            Outcome::Error("parts-none".to_string())
-        } else {
-            Outcome::Done
-        }
+        let mut parts: Vec<PathBuf> = [Side::Left, Side::Right].into_iter()
+            .flat_map(|side| self.leftover_parts(side)).collect();
+        parts.sort();
+        parts.dedup();
+        self.ask_clean_parts(parts, "parts-none")
     }
 
     // ---- Операции ------------------------------------------------------

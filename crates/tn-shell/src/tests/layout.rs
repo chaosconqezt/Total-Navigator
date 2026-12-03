@@ -334,6 +334,9 @@ fn history_favorites_and_chains_are_lists_you_can_pick_from() {
             ),
         "{chains:?}"
     );
+    // Вопрос закрывается ответом: открытый список цепочек держит следующий вопрос в очереди
+    // (`FM-89`, №2), а не выбрасывает его.
+    assert_eq!(shell.dialog_cancel(), Outcome::Done);
 
     // Избранное: первая строка добавляет текущий каталог.
     assert!(matches!(

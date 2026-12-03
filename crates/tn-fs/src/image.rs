@@ -35,9 +35,8 @@ pub fn probe_image(path: impl AsRef<Path>) -> bool {
 
 /// Узнать формат и размеры картинки. `None` — это не изображение.
 pub fn image_info(path: impl AsRef<Path>) -> Option<ImageInfo> {
-    // `open` на FIFO блокировал бы вызывающий поток (в т.ч. поток окна): обычные файлы только.
-    crate::ops::regular_file(path.as_ref()).ok()?;
-    let file = std::fs::File::open(path).ok()?;
+    // На Linux открываем проверенный дескриптор: подменённый FIFO не заблокирует окно.
+    let file = crate::ops::open_regular_for_copy(path.as_ref()).ok()?;
     let mut header = Vec::with_capacity(IMAGE_HEADER as usize);
     std::io::Read::take(file, IMAGE_HEADER)
         .read_to_end(&mut header)

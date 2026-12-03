@@ -331,7 +331,14 @@ fn a_saved_query_is_written_atomically_and_a_duplicate_asks_first() {
         .flatten()
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(left, vec!["queries.json".to_string()], "временных имён не осталось");
+    // Недописанных копий (`.tn-part-*`) не остаётся: публикация атомарна. Старая версия файла
+    // при перезаписи сохраняется под узнаваемым `.tn-backup-*` — это чужие данные, и убирать их
+    // молча нельзя; их накопление — отдельный вопрос к движку (`docs/GAPS.md`).
+    assert!(
+        !left.iter().any(|name| name.starts_with(".tn-part-")),
+        "недописанных копий нет: {left:?}"
+    );
+    assert!(left.contains(&"queries.json".to_string()), "{left:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

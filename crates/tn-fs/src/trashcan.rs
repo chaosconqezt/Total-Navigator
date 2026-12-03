@@ -1,13 +1,9 @@
-//! Корзина: что в ней лежит и как взять обратно (`FM-77`).
+//! Системная корзина: список и возврат (`FM-77`, `FM-92`).
 //!
-//! Отправка в корзину была (`DeleteMode::Trash`), возврата не было вовсе: пока файловую отмену
-//! выпиливали (`FM-76`), корзина осталась дверью в одну сторону. Здесь — вторая половина, и только
-//! она: **список** и **возврат**. Ни истории операций, ни «вернуть всё», ни выбора «заменить»:
-//! чужие данные не перезаписываются никогда (`FS-SAFETY.md` §3, §7).
-//!
-//! Порядок один и тот же на все случаи: сначала читаем корзину (недоступна — отказ с причиной, а не
-//! пустой список), потом сверяем каждый путь, и только потом отдаём команду системе. Отмена на любом
-//! шаге называет и то, что уже вернулось, и то, до чего не дошли.
+//! Список читается через `trash`, а возврат сделан свой (`trashbin::restore_one`): перенос между
+//! закреплёнными каталогами корзины и назначения, отказ при занятом имени, сверка `.trashinfo` с
+//! тем путём, куда возвращаем. Платформенный `trash::restore` не используется: он создаёт
+//! заглушку и заменяет её обычным `rename`, а конкурент может подставить на её место чужой файл.
 
 use std::path::PathBuf;
 
@@ -49,7 +45,9 @@ pub enum RestoreProblem {
     Missing,
     /// С этим путём в корзине **две** записи: какую вернуть — не догадываемся.
     Twice,
-    /// Система отказала: текст отказа передаётся как есть, без пересказа.
+    /// Возврат на этой платформе ещё не сделан (не-Unix).
+    Unavailable,
+    /// Не удалось проверить путь: текст причины передаётся как есть.
     Refused(String),
 }
 
@@ -59,6 +57,7 @@ impl RestoreProblem {
             RestoreProblem::Occupied => "occupied",
             RestoreProblem::Missing => "missing",
             RestoreProblem::Twice => "twice",
+            RestoreProblem::Unavailable => "unavailable",
             RestoreProblem::Refused(_) => "refused",
         }
     }
@@ -68,7 +67,8 @@ impl RestoreProblem {
             RestoreProblem::Occupied => "на исходном месте уже есть файл — не заменяю".to_string(),
             RestoreProblem::Missing => "в корзине такой записи нет".to_string(),
             RestoreProblem::Twice => "с этим путём в корзине две записи — скажи, какая".to_string(),
-            RestoreProblem::Refused(detail) => format!("корзина отказала: {detail}"),
+            RestoreProblem::Unavailable => "возврат пока только на Unix: на Windows своя корзина ещё не сделана".to_string(),
+            RestoreProblem::Refused(detail) => format!("проверка не удалась: {detail}"),
         }
     }
 }
@@ -140,13 +140,15 @@ pub fn list() -> Result<Vec<TrashedItem>, FsError> {
     Ok(found)
 }
 
-/// Вернуть записи корзины на их исходные места.
-///
-/// Один путь — одна запись. Путь занят, записи нет, записей две, система отказала — это строки
-/// отчёта, а не повод заменить чужой файл или «взять хоть что-нибудь». Отмена останавливает работу
-/// и называет, что уже вернулось и до чего не дошли.
+/// Проверить запрос на возврат. Реальный возврат временно отключён на всех платформах:
+/// защиту от замены в платформенных реализациях не доказали. Записи корзины не изменяются.
+/// Отчёт по-прежнему различает отсутствие записи, неоднозначность и занятое имя.
 pub fn restore(targets: &[PathBuf], control: &dyn Control) -> Result<RestoreReport, FsError> {
     let items = raw_list()?;
+    Ok(restore_using(targets, control, &items))
+}
+
+fn restore_using(targets: &[PathBuf], control: &dyn Control, items: &[trash::TrashItem]) -> RestoreReport {
     let mut report = RestoreReport::default();
     for (index, target) in targets.iter().enumerate() {
         if control.is_cancelled() {
@@ -159,33 +161,48 @@ pub fn restore(targets: &[PathBuf], control: &dyn Control) -> Result<RestoreRepo
             .filter(|item| item.original_path() == *target)
             .collect();
         matches.sort_by_key(|item| std::cmp::Reverse(item.time_deleted));
-        let failure = match matches.len() {
-            0 => Some(RestoreProblem::Missing),
-            _ if matches.len() > 1 => Some(RestoreProblem::Twice),
-            // Сверка до вызова корзины: там та же проверка есть, но её отказ пришёл бы текстом
-            // системы, а человеку нужно слово «занято».
-            _ if target.exists() => Some(RestoreProblem::Occupied),
-            _ => {
-                // Самая свежая запись с этим путём: остальных быть не может (проверено выше).
-                match trash::os_limited::restore_all([matches[0].clone()]) {
-                    Ok(()) => {
-                        report.restored.push(target.clone());
-                        None
-                    }
-                    Err(trash::Error::RestoreCollision { .. }) => Some(RestoreProblem::Occupied),
-                    Err(trash::Error::RestoreTwins { .. }) => Some(RestoreProblem::Twice),
-                    Err(error) => Some(RestoreProblem::Refused(error.to_string())),
-                }
-            }
+        let outcome = match matches.len() {
+            0 => Err(RestoreProblem::Missing),
+            _ if matches.len() > 1 => Err(RestoreProblem::Twice),
+            // `exists()` следует по ссылке и считает висящую ссылку свободным именем.
+            _ => match occupied(target) {
+                Ok(true) => Err(RestoreProblem::Occupied),
+                Err(error) => Err(RestoreProblem::Refused(format!(
+                    "не удалось проверить назначение: {error}"
+                ))),
+                Ok(false) => restore_item(&matches[0], target),
+            },
         };
-        if let Some(problem) = failure {
-            report.failed.push(RestoreFailure {
+        match outcome {
+            Ok(()) => report.restored.push(target.clone()),
+            Err(problem) => report.failed.push(RestoreFailure {
                 path: target.clone(),
                 problem,
-            });
+            }),
         }
     }
-    Ok(report)
+    report
+}
+
+/// Вернуть одну запись: на Unix — своим переносом по закреплённым каталогам.
+fn restore_item(item: &trash::TrashItem, target: &std::path::Path) -> Result<(), RestoreProblem> {
+    #[cfg(unix)]
+    {
+        crate::trashbin::restore_one(std::path::Path::new(&item.id), target)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (item, target);
+        Err(RestoreProblem::Unavailable)
+    }
+}
+
+fn occupied(path: &std::path::Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// Сырые записи системы: одно место, где `trash` знает про платформу, и один перевод отказа.
@@ -199,20 +216,64 @@ fn raw_list() -> Result<Vec<trash::TrashItem>, FsError> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_occupies_a_restore_destination() {
+        let dir = std::env::temp_dir().join(format!("tn-trash-dangling-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("каталог");
+        let target = dir.join("target");
+        std::os::unix::fs::symlink(dir.join("missing"), &target).expect("висящая ссылка");
+        assert!(!target.exists(), "обычная exists не видит ссылку");
+        assert!(occupied(&target).expect("проверка"), "имя занято самой ссылкой");
+        assert!(std::fs::symlink_metadata(&target).expect("ссылка на месте").file_type().is_symlink());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Занятое место, две записи и отсутствие — три разных слова, а не одно «ошибка».
     #[test]
     fn three_problems_are_three_words() {
         assert_eq!(RestoreProblem::Occupied.id(), "occupied");
         assert_eq!(RestoreProblem::Missing.id(), "missing");
         assert_eq!(RestoreProblem::Twice.id(), "twice");
+        assert_eq!(RestoreProblem::Unavailable.id(), "unavailable");
         for problem in [
             RestoreProblem::Occupied,
             RestoreProblem::Missing,
             RestoreProblem::Twice,
+            RestoreProblem::Unavailable,
             RestoreProblem::Refused("нет прав".to_string()),
         ] {
             assert!(!problem.text().is_empty(), "у причины есть текст: {problem:?}");
         }
+    }
+
+    /// Запись без настоящей `.trashinfo` ничего не возвращает: сверять путь не с чем.
+    #[test]
+    fn an_entry_without_a_real_record_changes_nothing() {
+        let dir = std::env::temp_dir().join(format!("tn-trash-refuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let target = dir.join("original");
+        let item = trash::TrashItem { id: "record.trashinfo".into(), name: "original".into(),
+            original_parent: dir.clone(), time_deleted: 1 };
+        let report = restore_using(&[target.clone()], &crate::ops::CancelToken::new(), &[item.clone()]);
+        assert!(report.restored.is_empty());
+        #[cfg(unix)]
+        assert!(
+            matches!(report.failed[0].problem, RestoreProblem::Refused(_)),
+            "причина названа: {:?}",
+            report.failed[0].problem
+        );
+        #[cfg(not(unix))]
+        assert_eq!(report.failed[0].problem, RestoreProblem::Unavailable);
+        assert_eq!(report.state(), OpState::Failed);
+        assert!(!target.exists(), "даже заглушка не создана");
+        std::fs::write(&target, b"foreign").unwrap();
+        let report = restore_using(&[target.clone()], &crate::ops::CancelToken::new(), &[item]);
+        assert_eq!(report.failed[0].problem, RestoreProblem::Occupied);
+        assert_eq!(std::fs::read(&target).unwrap(), b"foreign");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Итог возврата считается здесь, а не каждой дверью по-своему.

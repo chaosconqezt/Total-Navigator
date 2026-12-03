@@ -48,3 +48,14 @@ fn a_byte_range_is_read_without_lines_at_all() {
     );
     let _ = fs::remove_file(&path);
 }
+
+/// Старый размер нельзя молча считать текущим после изменения файла.
+#[test]
+fn changed_size_is_reported_instead_of_a_stale_page() {
+    let path = temp_file("changed", "before\n");
+    let file = PagedFile::new(&path, 7, TextEncoding::Utf8);
+    fs::write(&path, "changed size\n").unwrap();
+    assert!(matches!(file.read_lines(0, 1), Err(tn_fs::FsError::ElementChanged { .. })));
+    assert!(matches!(file.read_bytes(0, 1), Err(tn_fs::FsError::ElementChanged { .. })));
+    let _ = fs::remove_file(path);
+}

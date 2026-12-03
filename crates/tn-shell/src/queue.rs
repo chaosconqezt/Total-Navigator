@@ -30,7 +30,7 @@ impl Shell {
 
     /// Единая постановка подтверждённой передачи: журнал до запуска, оба снимка — в задачу.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn run_transfer_confirmed(
+    fn run_transfer_confirmed(
         &mut self,
         kind: &'static str,
         moving: bool,
@@ -271,15 +271,6 @@ impl Shell {
         // перезапуске исход оставшейся работы неизвестен (`FM-62`).
         let state = if finished.low_space.is_some() {
             "pending"
-        } else if let Some(report) = &finished.report {
-            match report {
-                Ok(done) => match &done.report {
-                    Some(report) => crate::props::state_word(report.state()),
-                    None => "failed", // у журналируемой операции обязан быть итог движка
-                },
-                Err(FsError::Canceled) => "canceled",
-                Err(_) => "failed",
-            }
         } else {
             crate::props::journal_result_state(&finished.result)
         };

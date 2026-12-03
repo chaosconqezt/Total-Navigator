@@ -7271,7 +7271,7 @@ dependencies = [
  "encoding_rs",
  "image",
  "md-5",
- "rustix 1.1.6",
+ "rustix",
  "serde_json",
  "sha2 0.10.9",
  "tn-core",

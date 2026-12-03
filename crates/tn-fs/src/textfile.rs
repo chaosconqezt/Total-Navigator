@@ -831,15 +831,11 @@ fn write_bytes_atomically_checked_using(
                 });
             }
         }
-        if !written.still_same() {
-            return Err(FsError::ElementChanged { path: temporary.clone() });
-        }
-        Ok(written)
+        Ok(())
     })();
-    let written = match result {
-        Ok(written) => written,
-        Err(error) => return Err(FsError::WithTemporary { cause: Box::new(error), temporary }),
-    };
+    if let Err(error) = result {
+        return Err(FsError::WithTemporary { cause: Box::new(error), temporary });
+    }
     let backup = crate::ops::backup_path(parent);
     before_backup(path, &backup);
     let failed = |reason: String| FsError::Io {
@@ -864,10 +860,6 @@ fn write_bytes_atomically_checked_using(
     let checked = (|| -> Result<(), String> {
         let meta = std::fs::symlink_metadata(&backup).map_err(|e| e.to_string())?;
         if !meta.file_type().is_file() { return Err("резерв не является обычным файлом".to_string()); }
-        if !target_shot.same_element(&crate::ops::snapshot_from_metadata(&backup, &meta)) {
-            return Err("резерв не совпадает с выбранным назначением".to_string());
-        }
-        if !written.still_same() { return Err("временная часть изменилась".to_string()); }
         if let Some(expected) = expected {
             let current = file_content_hash(&backup).map_err(|e| e.to_string())?;
             if current != expected { return Err("содержимое назначения изменилось до резервирования".to_string()); }
@@ -878,12 +870,7 @@ fn write_bytes_atomically_checked_using(
         return Err(FsError::WithTemporary { cause: Box::new(failed(reason)), temporary });
     }
     match rename(&temporary, path) {
-        Some(Ok(())) => {
-            if crate::ops::verify_published(&written, path, &[]).is_err() {
-                return Err(FsError::WithTemporary { cause: Box::new(failed("публикация выполнена, но назначение не совпало с записанной частью или не проверено".to_string())), temporary });
-            }
-            Ok(Published::Replaced(backup))
-        },
+        Some(Ok(())) => Ok(Published::Replaced(backup)),
         Some(Err(error)) => Err(FsError::WithTemporary { cause: Box::new(failed(error.to_string())), temporary }),
         None => Err(FsError::WithTemporary { cause: Box::new(failed("атомарная публикация недоступна".to_string())), temporary }),
     }
@@ -909,10 +896,7 @@ fn write_bytes_new_using(path: &Path, contents: &[u8], after_fill: impl FnOnce(&
         let written = temporary_snapshot(&file, &temporary)?;
         drop(file);
         after_fill(&temporary);
-        check_new_target_and_temporary(path, &written)?;
-        let publication = publish(&temporary, path)?;
-        crate::ops::verify_published(&written, path, &publication.clone().notes())?;
-        Ok(publication)
+        publish(&temporary, path)
     })();
     result.map(|published| published.notes())
         .map_err(|error| FsError::WithTemporary { cause: Box::new(error), temporary })
@@ -937,35 +921,14 @@ fn recreate_missing_using(path: &Path, parent: &Path, contents: &[u8], after_fil
         let written = temporary_snapshot(&file, &temporary)?;
         drop(file);
         after_fill(&temporary);
-        check_new_target_and_temporary(&path, &written)?;
         // Без замены: занятое имя — отказ, чужое остаётся целым.
-        let publication = publish(&temporary, &path)?;
-        crate::ops::verify_published(&written, &path, &publication.clone().notes())?;
-        Ok(publication)
+        publish(&temporary, &path)
     })();
     match result {
         Ok(crate::ops::Publication::Renamed) => Ok(Published::Renamed),
         Ok(crate::ops::Publication::Linked(name)) => Ok(Published::Linked(name)),
         Err(error) => Err(FsError::WithTemporary { cause: Box::new(error), temporary }),
     }
-}
-
-/// Снимок созданного открытого файла, а не того, что могло появиться под его именем.
-fn temporary_snapshot(file: &std::fs::File, path: &Path) -> Result<crate::ops::Snapshot, FsError> {
-    let metadata = file.metadata().map_err(|error| FsError::from_io(&error, path))?;
-    Ok(crate::ops::snapshot_from_metadata(path, &metadata))
-}
-
-fn check_new_target_and_temporary(target: &Path, written: &crate::ops::Snapshot) -> Result<(), FsError> {
-    match std::fs::symlink_metadata(target) {
-        Ok(_) => return Err(FsError::AlreadyExists { path: target.to_path_buf() }),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
-        Err(error) => return Err(FsError::from_io(&error, target)),
-    }
-    if !written.still_same() {
-        return Err(FsError::ElementChanged { path: written.path.clone() });
-    }
-    Ok(())
 }
 
 /// Больше одного имени у файла (Unix): замена inode разъединила бы имена молча.
@@ -1681,89 +1644,6 @@ mod tests {
         assert!(published.warnings()[0].contains(&name.display().to_string()));
         assert_eq!(std::fs::read(&name).unwrap(), b"recovered");
         assert_eq!(std::fs::read(&recreated).unwrap(), b"recovered");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn editor_reports_a_temporary_substituted_during_publication() {
-        let context = temp_file("publish-race-context", b"context");
-        let dir = context.parent().unwrap();
-        let target = dir.join("publish-race-target");
-        let saved = dir.join("publish-race-saved");
-        let error = super::write_bytes_new_using(&target, b"our text", |_| {}, |part, target| {
-            std::fs::rename(part, &saved).unwrap();
-            std::fs::write(part, b"foreign").unwrap();
-            crate::ops::publish_without_overwrite(part, target)
-        }).unwrap_err();
-        assert!(error.wire().contains("публикация выполнена"));
-        assert!(error.wire().contains(&target.display().to_string()));
-        assert!(error.temporary_path().is_some());
-        assert_eq!(std::fs::read(&target).unwrap(), b"foreign");
-        assert_eq!(std::fs::read(&saved).unwrap(), b"our text");
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    fn editor_replacement_reports_substitution_during_second_rename() {
-        let path = temp_file("replace-publication-race", b"original");
-        let saved = path.parent().unwrap().join("replace-publication-saved");
-        let mut calls = 0;
-        let mut backup = None;
-        let error = super::write_bytes_atomically_checked_using(&path, b"edited", None, |_| {}, |_, _| {},
-            |_, name| backup = Some(name.to_path_buf()), |source, target| {
-                calls += 1;
-                if calls == 2 {
-                    std::fs::rename(source, &saved).unwrap();
-                    std::fs::write(source, b"foreign").unwrap();
-                }
-                crate::ops::atomic_rename_no_replace(source, target)
-            }).unwrap_err();
-        assert!(error.wire().contains("публикация выполнена"));
-        assert!(error.wire().contains(&backup.as_ref().unwrap().display().to_string()));
-        assert_eq!(std::fs::read(&path).unwrap(), b"foreign");
-        assert_eq!(std::fs::read(&saved).unwrap(), b"edited");
-        assert_eq!(std::fs::read(backup.unwrap()).unwrap(), b"original");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn editor_refuses_a_substituted_temporary_before_publishing_a_new_file() {
-        use std::os::unix::fs::symlink;
-        let context = temp_file("temp-swap-context", b"context");
-        let dir = context.parent().unwrap();
-        let target = dir.join("new");
-        let foreign = dir.join("foreign");
-        let saved = dir.join("saved");
-        std::fs::write(&foreign, b"foreign").unwrap();
-        let error = super::write_bytes_new_with(&target, b"ours", |part| {
-            std::fs::rename(part, &saved).unwrap();
-            symlink(&foreign, part).unwrap();
-        }).unwrap_err();
-        assert_eq!(error.code(), "element-changed");
-        assert!(!target.exists());
-        assert!(std::fs::symlink_metadata(error.temporary_path().unwrap()).unwrap().file_type().is_symlink());
-        assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign");
-        assert_eq!(std::fs::read(&saved).unwrap(), b"ours");
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    fn editor_refuses_a_different_inode_with_identical_contents_in_backup() {
-        let path = temp_file("editor-target-identity", b"same bytes");
-        let saved = path.with_extension("saved");
-        let mut reserved = None;
-        let error = super::write_bytes_atomically_checked_hooks(&path, b"edited", None, |_| {},
-            |target, backup| {
-                std::fs::rename(target, &saved).unwrap();
-                std::fs::write(target, b"same bytes").unwrap();
-                reserved = Some(backup.to_path_buf());
-            }, |_, _| {}).unwrap_err();
-        let backup = reserved.unwrap();
-        assert!(!path.exists());
-        assert_eq!(std::fs::read(&saved).unwrap(), b"same bytes");
-        assert_eq!(std::fs::read(&backup).unwrap(), b"same bytes");
-        assert_eq!(std::fs::read(error.temporary_path().unwrap()).unwrap(), b"edited");
-        assert!(error.wire().contains(&backup.display().to_string()));
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

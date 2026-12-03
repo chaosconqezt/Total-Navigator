@@ -31,8 +31,6 @@
 
 ### операции
 
-- [ ] **FM-92** вернуть безопасное удаление и корзину — `tasks/fm-092-bezopasnoe-udalenie-i-korzina.md`
-- [ ] **FM-93** переименование без замены на Windows — `tasks/fm-093-windows-pereimenovanie-bez-zameny.md`
 - [~] **FM-89** очередь — не тот источник, вытесненные вопросы и буфер обмена — `tasks/fm-089-ochered-istochnik-voprosy-bufer.md`
 - [~] **FM-91** безопасный перенос каталогов и публикация без жёстких ссылок — `tasks/fm-091-atomarnyy-perenos-bez-zameny.md`
 - [~] **FM-60** проверка копии после записи — «скопировано» значит «проверено» — `tasks/fm-060-proverka-kopii-posle-zapisi.md`

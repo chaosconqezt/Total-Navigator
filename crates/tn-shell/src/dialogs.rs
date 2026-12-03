@@ -257,11 +257,6 @@ impl Shell {
         self.editor_intent = None;
         // И вопросы об удалении: снимки относятся к ответу, которого не будет.
         self.pending_delete = None;
-        self.rename_target = None;
-        self.split_target = None;
-        self.attributes_target = None;
-        self.properties_targets.clear();
-        self.properties_snapshots.clear();
         self.recovery_pending_parts.clear();
         self.recovery_pending_dismiss = None;
         // Форма массового переименования закрыта — её снимок тоже.

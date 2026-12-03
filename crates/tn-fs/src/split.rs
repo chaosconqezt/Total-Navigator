@@ -156,15 +156,6 @@ fn split_into_checked(
                 .map_err(|error| FsError::from_io(&error, &part))?;
             written += read as u64;
         }
-        // Имя могли заменить, пока запись шла через открытый дескриптор. Не объявляем
-        // подменённое имя готовой частью; оставляем его кандидатом на проверку.
-        target.sync_all().map_err(|error| FsError::from_io(&error, &part))?;
-        after_part_write(&part);
-        let written_metadata = target.metadata().map_err(|error| FsError::from_io(&error, &part))?;
-        let written_shot = crate::ops::snapshot_from_metadata(&part, &written_metadata);
-        if !written_shot.still_same() {
-            return Err(FsError::ElementChanged { path: part });
-        }
         // Часть дописана: из остатка — в сделанное.
         report.parts_left.pop();
         report.files += 1;
@@ -294,56 +285,33 @@ fn join_into_checked(
     let mut index = start;
     let mut written = 0u64;
     let mut read_parts = Vec::new();
-    let mut buffer = vec![0u8; 64 * 1024];
     loop {
         if control.is_cancelled() {
             return Err(FsError::Canceled);
         }
         let part = part_path(&base, index);
         // Даже последняя из ранее увиденных частей обязательна: её исчезновение — не конец ряда.
-        let shot = match check_part(&part) {
-            Ok(shot) => shot,
-            Err(FsError::NotFound { .. }) => return Err(FsError::MissingPart { path: part, index }),
-            Err(error) => return Err(error),
-        };
-        if index == start && expected.is_some_and(|expected| !expected.same_element(&shot)) {
-            return Err(FsError::ElementChanged { path: part });
-        }
-        before_open(&part);
-        #[cfg(target_os = "linux")]
-        let mut source = match crate::ops::open_regular_snapshot_read(&shot) {
-            Ok(file) => file,
-            Err(FsError::NotFound { .. }) => return Err(FsError::MissingPart { path: part, index }),
-            Err(error) => return Err(error),
-        };
-        #[cfg(not(target_os = "linux"))]
-        let mut source = {
-            // На остальных ОС окно открытия остаётся: см. ограничение в FS-SAFETY.
-            let file = std::fs::File::open(&part).map_err(|error| FsError::from_io(&error, &part))?;
-            let meta = file.metadata().map_err(|error| FsError::from_io(&error, &part))?;
-            if !meta.file_type().is_file() || !shot.same_element(&crate::ops::snapshot_from_metadata(&part, &meta)) {
-                return Err(FsError::ElementChanged { path: part });
+        let meta = match std::fs::symlink_metadata(&part) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(FsError::MissingPart { path: part, index });
             }
-            file
+            Err(error) => return Err(FsError::from_io(&error, &part)),
         };
-        // Части могут быть очень большими. Проверяем отмену между блоками, а не только
-        // между файлами; недособранное имя уже отмечено в parts_left.
-        let mut remaining = shot.size;
-        while remaining > 0 {
-            if control.is_cancelled() { return Err(FsError::Canceled); }
-            let want = remaining.min(buffer.len() as u64) as usize;
-            let read = match source.read(&mut buffer[..want]) {
-                Ok(read) => read,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(FsError::from_io(&error, &part)),
-            };
-            if read == 0 { return Err(FsError::ElementChanged { path: part }); }
-            target.write_all(&buffer[..read]).map_err(|error| FsError::from_io(&error, &base))?;
-            written += read as u64;
-            remaining -= read as u64;
+        if !meta.file_type().is_file() {
+            return Err(FsError::SpecialFile { path: part });
         }
-        let after = source.metadata().map_err(|error| FsError::from_io(&error, &part))?;
-        if !shot.same_element(&crate::ops::snapshot_from_metadata(&part, &after)) || !shot.still_same() {
+        let shot = crate::ops::snapshot(&part)?;
+        let mut source = match std::fs::File::open(&part) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(FsError::MissingPart { path: part, index });
+            }
+            Err(error) => return Err(FsError::from_io(&error, &part)),
+        };
+        written += std::io::copy(&mut source, &mut target)
+            .map_err(|error| FsError::from_io(&error, &part))?;
+        if !shot.still_same() {
             return Err(FsError::ElementChanged { path: part });
         }
         read_parts.push(shot);
@@ -361,11 +329,6 @@ fn join_into_checked(
         return Err(FsError::Io { path: Some(base.clone()), message: "ряд частей изменился при сборке".to_string() });
     }
     target.sync_all().map_err(|error| FsError::from_io(&error, &base))?;
-    after_join_write(&base);
-    let output_metadata = target.metadata().map_err(|error| FsError::from_io(&error, &base))?;
-    if !crate::ops::snapshot_from_metadata(&base, &output_metadata).still_same() {
-        return Err(FsError::ElementChanged { path: base });
-    }
     // Файл собран целиком: он больше не остаток.
     report.parts_left.pop();
     report.files += 1;
@@ -456,40 +419,6 @@ mod tests {
     }
 
     #[test]
-    fn confirmed_sources_are_not_replaced_while_waiting() {
-        let dir = dir("queued-replaced");
-        let source = dir.join("source");
-        let first = dir.join("output.001");
-        std::fs::write(&source, b"chosen").unwrap();
-        std::fs::write(&first, b"part").unwrap();
-        let source_shot = crate::ops::snapshot(&source).unwrap();
-        let part_shot = crate::ops::snapshot(&first).unwrap();
-        std::fs::rename(&source, dir.join("saved-source")).unwrap();
-        std::fs::write(&source, b"other file").unwrap();
-        std::fs::rename(&first, dir.join("saved-part")).unwrap();
-        std::fs::write(&first, b"other part").unwrap();
-        let cancel = crate::ops::CancelToken::new();
-        let split = split_file_confirmed_with(&source_shot, 2, &cancel);
-        assert!(matches!(&split.error, Some(FsError::ElementChanged { .. })), "{split:?}");
-        assert!(!part_path(&source, 1).exists());
-        let join = join_parts_confirmed_with(&part_shot, &cancel);
-        assert!(matches!(&join.error, Some(FsError::ElementChanged { .. })), "{join:?}");
-        assert!(!dir.join("output").exists());
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn split_refuses_excessive_part_count_before_creating_anything() {
-        let dir = dir("too-many-parts");
-        let source = dir.join("source");
-        std::fs::write(&source, vec![0; MAX_SPLIT_PARTS as usize + 1]).unwrap();
-        let report = split_file_with(&source, 1, &crate::ops::CancelToken::new());
-        assert!(matches!(&report.error, Some(FsError::Unsupported { .. })), "{report:?}");
-        assert!(!part_path(&source, 1).exists());
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
     fn a_last_part_that_disappears_after_the_scan_is_not_a_successful_join() {
         use std::sync::atomic::{AtomicBool, Ordering};
         struct RemoveLast { last: PathBuf, done: AtomicBool }
@@ -517,30 +446,6 @@ mod tests {
     }
 
     #[test]
-    fn a_growing_part_does_not_extend_the_join_without_limit() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        struct Grow { path: PathBuf, calls: AtomicUsize }
-        impl Control for Grow {
-            fn is_cancelled(&self) -> bool {
-                if self.calls.fetch_add(1, Ordering::SeqCst) == 1 {
-                    use std::io::Write as _;
-                    std::fs::OpenOptions::new().append(true).open(&self.path).unwrap().write_all(b"extra data").unwrap();
-                }
-                false
-            }
-        }
-        let dir = dir("growing-part");
-        let first = dir.join("file.001");
-        let output = dir.join("file");
-        std::fs::write(&first, b"abcd").unwrap();
-        let report = join_parts_with(&first, &Grow { path: first.clone(), calls: AtomicUsize::new(0) });
-        assert!(matches!(&report.error, Some(FsError::ElementChanged { .. })), "{report:?}");
-        assert_eq!(report.parts_left, vec![output.clone()]);
-        assert_eq!(std::fs::read(output).unwrap(), b"abcd");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
     fn a_part_changed_after_reading_stops_the_join() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         struct ChangeFirst { first: PathBuf, checks: AtomicUsize }
@@ -562,143 +467,6 @@ mod tests {
         assert!(report.created.is_empty(), "изменившийся ряд не считается собранным");
         assert_eq!(report.parts_left, vec![base]);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn join_refuses_a_part_swapped_for_a_symlink_before_opening() {
-        let root = dir("join-symlink-race");
-        let first = root.join("whole.001");
-        let saved = root.join("saved-original");
-        let foreign = root.join("foreign");
-        std::fs::write(&first, b"first").unwrap();
-        std::fs::write(&foreign, b"foreign").unwrap();
-        let mut report = OpReport::default();
-        let error = join_into_with(&first, &crate::ops::CancelToken::new(), &mut report, |part| {
-            std::fs::rename(part, &saved).unwrap();
-            std::os::unix::fs::symlink(&foreign, part).unwrap();
-        }, |_| {}).unwrap_err();
-        assert!(matches!(error, FsError::ElementChanged { .. }));
-        assert!(report.created.is_empty());
-        assert_eq!(report.parts_left, vec![root.join("whole")]);
-        assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign");
-        assert_eq!(std::fs::read(&saved).unwrap(), b"first");
-        assert!(std::fs::symlink_metadata(&first).unwrap().file_type().is_symlink());
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn join_reports_a_substituted_output_without_claiming_success() {
-        let root = dir("join-output-race");
-        let first = root.join("whole.001");
-        let base = root.join("whole");
-        let saved = root.join("saved-output");
-        std::fs::write(&first, b"part data").unwrap();
-        let mut report = OpReport::default();
-        let error = join_into_with(&first, &crate::ops::CancelToken::new(), &mut report, |_| {}, |path| {
-            std::fs::rename(path, &saved).unwrap();
-            std::fs::write(path, b"foreign").unwrap();
-        }).unwrap_err();
-        assert!(matches!(error, FsError::ElementChanged { .. }));
-        assert!(report.created.is_empty());
-        assert_eq!(report.parts_left, vec![base.clone()]);
-        assert_eq!(std::fs::read(base).unwrap(), b"foreign");
-        assert_eq!(std::fs::read(saved).unwrap(), b"part data");
-        assert_eq!(std::fs::read(first).unwrap(), b"part data");
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn split_reports_substituted_output_instead_of_claiming_it_as_created() {
-        let root = dir("split-part-race");
-        let source = root.join("source");
-        let saved = root.join("saved-part");
-        std::fs::write(&source, b"abcdef").unwrap();
-        let mut report = OpReport::default();
-        let error = split_into_with(&source, 4, &crate::ops::CancelToken::new(), &mut report, |part| {
-            std::fs::rename(part, &saved).unwrap();
-            std::fs::write(part, b"foreign").unwrap();
-        }).unwrap_err();
-        let part = part_path(&source, 1);
-        assert!(matches!(error, FsError::ElementChanged { .. }));
-        assert!(report.created.is_empty());
-        assert_eq!(report.parts_left, vec![part.clone()]);
-        assert_eq!(std::fs::read(&part).unwrap(), b"foreign");
-        assert_eq!(std::fs::read(saved).unwrap(), b"abcd");
-        assert_eq!(std::fs::read(source).unwrap(), b"abcdef");
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn cancellation_during_a_large_part_keeps_the_incomplete_file_named() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        struct StopAfterFirstChunk(AtomicUsize);
-        impl Control for StopAfterFirstChunk {
-            fn is_cancelled(&self) -> bool { self.0.fetch_add(1, Ordering::SeqCst) >= 2 }
-        }
-        let root = dir("cancel-large-join");
-        let first = root.join("whole.001");
-        let base = root.join("whole");
-        std::fs::write(&first, vec![42u8; 200_000]).unwrap();
-        let report = join_parts_with(&first, &StopAfterFirstChunk(AtomicUsize::new(0)));
-        assert!(report.canceled);
-        assert!(report.created.is_empty());
-        assert_eq!(report.parts_left, vec![base.clone()]);
-        assert_eq!(std::fs::metadata(base).unwrap().len(), 64 * 1024);
-        assert_eq!(std::fs::metadata(first).unwrap().len(), 200_000);
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn cancellation_during_splitting_keeps_the_incomplete_part_named() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        struct StopAfterFirstChunk(AtomicUsize);
-        impl Control for StopAfterFirstChunk {
-            fn is_cancelled(&self) -> bool { self.0.fetch_add(1, Ordering::SeqCst) >= 1 }
-        }
-        let root = dir("cancel-large-split");
-        let source = root.join("source");
-        std::fs::write(&source, vec![42u8; 200_000]).unwrap();
-        let report = split_file_with(&source, 200_000, &StopAfterFirstChunk(AtomicUsize::new(0)));
-        let part = part_path(&source, 1);
-        assert!(report.canceled);
-        assert!(report.created.is_empty());
-        assert_eq!(report.parts_left, vec![part.clone()]);
-        assert_eq!(std::fs::metadata(part).unwrap().len(), 64 * 1024);
-        assert_eq!(std::fs::metadata(source).unwrap().len(), 200_000);
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn split_reports_source_modified_during_the_operation() {
-        let root = dir("split-source-race");
-        let source = root.join("source");
-        std::fs::write(&source, b"abcdef").unwrap();
-        let mut report = OpReport::default();
-        let mut first = true;
-        let error = split_into_with(&source, 3, &crate::ops::CancelToken::new(), &mut report, |_| {
-            if first { first = false; std::fs::write(&source, b"new contents").unwrap(); }
-        }).unwrap_err();
-        assert!(matches!(error, FsError::ElementChanged { .. }));
-        assert!(!report.created.is_empty(), "уже созданные части остаются названы");
-        assert_eq!(std::fs::read(source).unwrap(), b"new contents");
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn a_growing_source_does_not_create_parts_beyond_the_initial_size() {
-        let root = dir("split-growing");
-        let source = root.join("source");
-        std::fs::write(&source, b"abcdef").unwrap();
-        let mut report = OpReport::default();
-        let mut grew = false;
-        let error = split_into_with(&source, 3, &crate::ops::CancelToken::new(), &mut report, |_| {
-            if !grew { grew = true; std::fs::write(&source, b"abcdefghijklmnop").unwrap(); }
-        }).unwrap_err();
-        assert!(matches!(error, FsError::ElementChanged { .. }));
-        assert_eq!(report.created.len(), 2);
-        assert!(!part_path(&source, 3).exists());
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

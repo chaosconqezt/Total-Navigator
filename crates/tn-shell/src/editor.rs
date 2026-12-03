@@ -745,6 +745,21 @@ impl Shell {
         Outcome::Done
     }
 
+    /// Положение ползунка: окно движется, каретка остаётся на месте.
+    pub fn editor_scroll_fraction(&mut self, fraction: f64) -> Outcome {
+        let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Editor);
+        let Some(editor) = self.editor.as_mut() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        let Some(top) =
+            tn_core::textwin::scroll_for_fraction(editor.buffer.line_count(), visible, fraction)
+        else {
+            return Outcome::Error("invalid-scroll-fraction".to_string());
+        };
+        editor.window.set_scroll(top);
+        Outcome::Done
+    }
+
     /// Клик мышью в тексте: каретка на строку и колонку (обе с нуля).
     /// Колонку окно считает по ширине моноширинного знака, модель подрезает
     /// её по длине строки — так клик за концом строки ставит каретку в конец.
@@ -3135,6 +3150,31 @@ mod tests {
             b"xone\n",
             "правка записана"
         );
+    }
+
+    #[test]
+    fn track_fraction_uses_editor_height_and_preserves_the_caret() {
+        let text = (0..40)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (mut shell, _) = shell_with_editor("editor-track", text.as_bytes());
+        shell.set_text_rows(tn_core::winmenu::WindowKind::Editor, Some(5));
+        shell.set_viewer_rows(Some(30));
+        let caret = shell.editor().expect("открыт").cursor();
+        assert_eq!(shell.editor_scroll_fraction(0.5), Outcome::Done);
+        assert_eq!(shell.editor_window_top(), 18);
+        assert_eq!(shell.editor().expect("открыт").cursor(), caret);
+        assert_eq!(
+            shell.editor_scroll_fraction(f64::INFINITY),
+            Outcome::Error("invalid-scroll-fraction".to_string())
+        );
+        assert_eq!(shell.editor_window_top(), 18);
+        assert_eq!(shell.editor_scroll_fraction(2.0), Outcome::Done);
+        assert_eq!(shell.editor_window_top(), 35);
+        assert_eq!(shell.editor_scroll_fraction(-1.0), Outcome::Done);
+        assert_eq!(shell.editor_window_top(), 0);
+        assert_eq!(shell.editor().expect("открыт").cursor(), caret);
     }
 
     #[test]

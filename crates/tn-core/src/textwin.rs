@@ -76,6 +76,20 @@ pub fn clamp_scroll(current: usize, delta: isize, last: usize) -> usize {
     next.clamp(0, last as isize) as usize
 }
 
+/// Верх окна по доле хода ползунка. Координаты вне полосы прижимаются к краям;
+/// NaN и бесконечность не являются координатой мыши и не меняют положение.
+pub fn scroll_for_fraction(total: usize, visible: usize, fraction: f64) -> Option<usize> {
+    if !fraction.is_finite() {
+        return None;
+    }
+    let last = total.saturating_sub(visible.max(1));
+    let fraction = fraction.clamp(0.0, 1.0);
+    if fraction == 1.0 {
+        return Some(last);
+    }
+    Some(((last as f64 * fraction).round() as usize).min(last))
+}
+
 /// Верх окна, при котором строка `line` (с единицы) стоит посередине. Сверху и снизу остаётся
 /// контекст: найденное посреди экрана читается, а найденное в последней строке — нет.
 pub fn centered_scroll(line: usize, visible: usize, last: usize) -> usize {
@@ -121,6 +135,20 @@ mod tests {
             None,
             "совпадений нет — шагать некуда"
         );
+    }
+
+    #[test]
+    fn track_fraction_places_the_window_inside_the_bounds() {
+        assert_eq!(scroll_for_fraction(100, 10, 0.0), Some(0));
+        assert_eq!(scroll_for_fraction(100, 10, 0.5), Some(45));
+        assert_eq!(scroll_for_fraction(100, 10, 1.0), Some(90));
+        assert_eq!(scroll_for_fraction(100, 10, -2.0), Some(0));
+        assert_eq!(scroll_for_fraction(100, 10, 4.0), Some(90));
+        assert_eq!(scroll_for_fraction(4, 10, 0.5), Some(0));
+        assert_eq!(scroll_for_fraction(0, 0, 0.5), Some(0));
+        assert_eq!(scroll_for_fraction(usize::MAX, 1, 1.0), Some(usize::MAX - 1));
+        assert_eq!(scroll_for_fraction(100, 10, f64::NAN), None);
+        assert_eq!(scroll_for_fraction(100, 10, f64::INFINITY), None);
     }
 
     #[test]

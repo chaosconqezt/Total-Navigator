@@ -321,6 +321,8 @@ impl Shell {
                 // Итог одним словом и оговорка (например, «полнота ряда не подтверждена»):
                 // считает их движок, а не каждая дверь по-своему (`FM-84`, `FM-72`, №5).
                 "state": super::props::state_word(last.report.state()),
+                "possibly_changed": last.report.possibly_changed.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
+                "summary": last.report.summary(),
                 "note": match last.report.notes.first() {
                     Some(note) => Value::String(note.clone()),
                     None => Value::Null,

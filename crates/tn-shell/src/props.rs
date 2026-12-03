@@ -23,6 +23,16 @@ pub(crate) fn report_outcome(kind: &str, report: &OpReport, planned: usize) -> O
     )
 }
 
+/// Журнал и `last_op` используют одно состояние отчёта, а не угадывают по `Outcome::Error`.
+pub(crate) fn journal_result_state(result: &Result<OpReport, FsError>) -> &'static str {
+    match result {
+        Err(FsError::Canceled) => "canceled",
+        Err(_) => "failed",
+        Ok(report) if report.pending.is_some() => "pending",
+        Ok(report) => state_word(report.state()),
+    }
+}
+
 /// Слово состояния для протокола и строки статуса: одно и то же во всех дверях.
 /// Итог операции словом — одно место на `state`, отчёт и протокол (`FM-84`).
 pub fn state_word(state: tn_fs::OpState) -> &'static str {

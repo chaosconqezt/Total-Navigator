@@ -25,15 +25,26 @@ impl Shell {
                 return Outcome::Error(error.wire());
             }
         };
-        let id = self.jobs.enqueue_transfer_confirmed(
-            kind,
-            moving,
-            confirmed,
-            destination.to_path_buf(),
-            policy,
-            false,
+        self.run_transfer_confirmed(kind, moving, confirmed, destination.to_path_buf(), policy, false, None)
+    }
+
+    /// Единая постановка подтверждённой передачи: журнал до запуска, оба снимка — в задачу.
+    #[allow(clippy::too_many_arguments)]
+    fn run_transfer_confirmed(
+        &mut self,
+        kind: &'static str,
+        moving: bool,
+        confirmed: Vec<tn_fs::Confirmed>,
+        destination: PathBuf,
+        policy: ConflictPolicy,
+        ignore_space: bool,
+        seen: Option<tn_fs::ops::Snapshot>,
+    ) -> Outcome {
+        let sources: Vec<PathBuf> = confirmed.iter().map(|given| given.path.clone()).collect();
+        let entry = self.journal_intent(kind, &sources, Some(&destination), false);
+        let id = self.jobs.enqueue_transfer_confirmed_seen(
+            kind, moving, confirmed, destination, policy, ignore_space, seen,
         );
-        let entry = self.journal_intent(kind, sources, Some(destination), false);
         self.link_journal(id, entry);
         Outcome::Queued(id)
     }
@@ -67,6 +78,8 @@ impl Shell {
         ignore_space: bool,
         seen: Option<tn_fs::ops::Snapshot>,
     ) -> Outcome {
+        // Запись намерения предшествует запуску рабочего потока (`FM-62`).
+        let entry = self.journal_intent(kind, sources, Some(destination), false);
         let id = self.jobs.enqueue_transfer_seen(
             kind,
             moving,
@@ -76,9 +89,6 @@ impl Shell {
             ignore_space,
             seen,
         );
-        // Намерение пишется здесь, до очереди: упавшая посреди копии машина оставит после себя
-        // запись, по которой видно и пути, и назначение (`FM-62`).
-        let entry = self.journal_intent(kind, sources, Some(destination), false);
         self.link_journal(id, entry);
         self.stats.scans += 0;
         Outcome::Queued(id)
@@ -257,16 +267,24 @@ impl Shell {
     /// (`drain_jobs` — разбирает всё до конца) и кадр окна (`tick_budgeted` — сколько успевает за
     /// бюджет). Правила применения у них обязаны быть одни, иначе `wait` и окно покажут разное.
     pub(crate) fn take_job_result(&mut self, mut finished: jobs::Finished) -> Option<Outcome> {
-        // Итог задачи закрывает её запись в журнале: намерение без итога после перезапуска
-        // читалось бы как «операция прервалась», хотя она закончилась (`FM-62`).
-        let state = if finished.result.is_ok() { "done" } else { "failed" };
+        // Окончательный итог закрывает намерение; ожидание вопроса его не закрывает: при
+        // перезапуске исход оставшейся работы неизвестен (`FM-62`).
+        let state = if finished.low_space.is_some() {
+            "pending"
+        } else {
+            crate::props::journal_result_state(&finished.result)
+        };
         self.close_journal_of_job(finished.id, state);
         // Прежде чем разбирать итог — решается судьба остатка, который ждал именно его.
         self.continue_after_first_step(&mut finished);
         // Один вопрос за раз: если этот итог хочет диалог, а диалог уже открыт, итог ждёт своей
         // очереди. Иначе второй вопрос заменял первый вместе с его `pending_op` — человек терял
         // вопрос, на который собирался ответить (аудит к `FM-89`, №2).
-        if self.dialog.is_some() && result_wants_a_dialog(&finished) {
+        // Обычный поиск тоже открывает отчёт или список; только обновление уже открытой панели
+        // результатов применяется без диалога и не должно ждать ответа на другой вопрос.
+        let search_dialog = finished.search.is_some()
+            && !self.search_panel.iter().flatten().any(|panel| panel.job == Some(finished.id));
+        if self.dialog.is_some() && (search_dialog || result_wants_a_dialog(&finished)) {
             self.held_results.push_back(finished);
             return None;
         }
@@ -492,22 +510,23 @@ impl Shell {
         if went_well {
             match rest.confirmed {
                 Some(confirmed) => {
-                    self.jobs.enqueue_transfer_confirmed(
+                    let _ = self.run_transfer_confirmed(
                         rest.kind,
                         rest.moving,
                         confirmed,
                         rest.destination,
-                        ConflictPolicy::Ask,
+                        rest.policy,
                         true,
+                        None,
                     );
                 }
                 None => {
-                    self.jobs.enqueue_transfer_seen(
+                    let _ = self.run_transfer_seen(
                         rest.kind,
+                        &rest.sources,
+                        &rest.destination,
+                        rest.policy,
                         rest.moving,
-                        rest.sources,
-                        rest.destination,
-                        ConflictPolicy::Ask,
                         true,
                         None,
                     );
@@ -583,20 +602,9 @@ impl Shell {
         };
 
         let seen = pending.seen.clone();
-        if apply_all {
-            let remaining = pending.remaining.clone();
-            return self.run_transfer_seen(
-                pending.kind,
-                &remaining,
-                &pending.destination,
-                policy,
-                pending.moving,
-                true,
-                None, // «заменить всё» — согласие на каждый элемент, сверять нечего
-            );
-        }
-
-        // Ответ касается одного элемента: он идёт своей задачей, а остаток — **после его итога**.
+        // Даже «для всех» сперва применяет ответ к увиденному назначению; только после успеха
+        // остальным передаётся общая политика. Снимки выбранных источников сохраняются.
+        // Первый элемент идёт своей задачей, а остаток — **после его итога**.
         // Прежде остаток ставился в очередь сразу, двумя независимыми задачами: отказ первого файла
         // не мешал продолжению, и «не сделано» превращалось в «расставили половину»
         // (аудит к `FM-89`, №3).
@@ -613,17 +621,15 @@ impl Shell {
             .and_then(|all| all.get(1..).map(<[tn_fs::Confirmed]>::to_vec))
             .filter(|slice| !slice.is_empty());
         let first = match head_confirmed {
-            Some(one) => {
-                let id = self.jobs.enqueue_transfer_confirmed(
-                    pending.kind,
-                    pending.moving,
-                    vec![one],
-                    pending.destination.clone(),
-                    policy,
-                    true,
-                );
-                Outcome::Queued(id)
-            }
+            Some(one) => self.run_transfer_confirmed(
+                pending.kind,
+                pending.moving,
+                vec![one],
+                pending.destination.clone(),
+                policy,
+                true,
+                seen,
+            ),
             None => self.run_transfer_seen(
                 pending.kind,
                 &[head],
@@ -647,6 +653,7 @@ impl Shell {
                 sources: rest,
                 confirmed: rest_confirmed,
                 destination: pending.destination.clone(),
+                policy: if apply_all { policy } else { ConflictPolicy::Ask },
             });
         }
         first
@@ -663,15 +670,15 @@ impl Shell {
         // `ignore_space` при этом не теряется: человек уже согласился продолжать, а снапшоты
         // проверяются отдельно от него.
         if let Some(confirmed) = pending.confirmed.clone() {
-            let id = self.jobs.enqueue_transfer_confirmed(
+            return self.run_transfer_confirmed(
                 pending.kind,
                 pending.moving,
                 confirmed,
                 pending.destination.clone(),
                 pending.policy,
                 true,
+                None,
             );
-            return Outcome::Queued(id);
         }
         self.run_transfer_opts(
             pending.kind,

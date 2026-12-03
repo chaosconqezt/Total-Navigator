@@ -552,6 +552,9 @@ impl Shell {
         if sources.is_empty() {
             return Outcome::Error("nothing-selected".to_string());
         }
+        if mode == DeleteMode::Trash {
+            return Outcome::Error(tn_fs::ops::trash_removal_unavailable().wire());
+        }
         match confirm_all(&sources) {
             Ok(targets) => self.delete_exact(targets, mode),
             Err(error) => {
@@ -586,11 +589,8 @@ impl Shell {
         self.dupes.as_ref()
     }
 
-    /// Удалить выбранные элементы отчёта — **только в корзину** и только те, что в отчёте есть.
-    ///
-    /// Никакого «удалить все дубли»: пути называет человек. Отказ `last-copy` — когда после
-    /// удаления в группе не осталось бы ни одной копии: это была бы потеря единственного файла,
-    /// а не уборка.
+    /// Удаление по отчёту временно остановлено: старый отчёт не подтверждает наличие и содержимое
+    /// оставляемой копии. Возобновление требует фоновой перепроверки (`FM-61`).
     pub fn remove_duplicates(&mut self, targets: &[PathBuf]) -> Outcome {
         if targets.is_empty() {
             return Outcome::Error("nothing-selected".to_string());
@@ -624,29 +624,10 @@ impl Shell {
                 return Outcome::Error(format!("last-copy: {}", target.display()));
             }
         }
-        let outcome = self.delete_exact(
-            targets
-                .iter()
-                .filter_map(|path| {
-                    tn_fs::ops::snapshot(path)
-                        .ok()
-                        .map(|shot| tn_fs::Confirmed {
-                            path: path.clone(),
-                            shot,
-                            tree: None,
-                        })
-                })
-                .collect(),
-            DeleteMode::Trash,
-        );
-        // Убранное из отчёта тоже убирается: отчёт показывает диск, а не историю.
-        if let Some(report) = self.dupes.as_mut() {
-            for group in report.groups.iter_mut() {
-                group.members.retain(|member| !targets.contains(&member.path));
-            }
-            report.groups.retain(|group| group.members.len() > 1);
-        }
-        outcome
+        // Пути и снимки из старого отчёта не доказывают, что другая копия ещё существует и
+        // содержит те же байты. Перепроверка больших файлов нужна в рабочем потоке, а не здесь.
+        // До её появления отказываем, не изменяя ни файлы, ни отчёт.
+        Outcome::Error("dupes-removal-unavailable: требуется фоновая перепроверка копий".to_string())
     }
 
     /// Что лежит в системной корзине (`FM-77`). Недоступная корзина — отказ с причиной, а не
@@ -655,8 +636,8 @@ impl Shell {
         tn_fs::trashcan::list()
     }
 
-    /// Вернуть записи корзины на их места. Замены не бывает: место занято — строка отчёта,
-    /// а не перезапись чужого файла (`FS-SAFETY.md` §3, §7).
+    /// Проверить запрос на возврат из корзины: сам возврат временно отключён, чтобы не
+    /// перезаписать подставленное назначение (`FS-SAFETY.md` §7).
     pub fn trash_restore(
         &mut self,
         targets: &[PathBuf],
@@ -681,13 +662,10 @@ impl Shell {
         // будет видно, что удаление начиналось (`FM-62`). Запись не отменяет удаление.
         let paths: Vec<PathBuf> = targets.iter().map(|seen| seen.path.clone()).collect();
         let entry = self.journal_intent("delete", &paths, None, mode == DeleteMode::Trash);
-        let outcome = self.finish_planned("delete", planned, |cancel| {
-            ops::remove_exact(&targets, mode, cancel)
-        });
-        match &outcome {
-            Outcome::Error(_) => self.journal_result(entry, "failed"),
-            _ => self.journal_result(entry, "done"),
-        }
+        let result = ops::remove_exact(&targets, mode, &tn_fs::ops::CancelToken::new());
+        let state = crate::props::journal_result_state(&result);
+        let outcome = self.finish_planned("delete", planned, |_| result);
+        self.journal_result(entry, state);
         outcome
     }
 

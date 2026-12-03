@@ -334,11 +334,13 @@ fn compare_level(
     for key in keys {
         // Имя берём у той стороны, где запись есть: путь строится от `OsString`, а не от
         // строки с заменителем.
-        let name = left_names
-            .get(key)
-            .or_else(|| right_names.get(key))
-            .map(|named| named.name.clone())
-            .expect("ключ есть хотя бы с одной стороны");
+        let Some(named) = left_names.get(key).or_else(|| right_names.get(key)) else {
+            return Err(FsError::Io {
+                path: Some(prefix.to_path_buf()),
+                message: "не удалось сопоставить имя при сравнении каталогов".to_string(),
+            });
+        };
+        let name = named.name.clone();
         let relative = prefix.join(&name);
         let shown = relative.to_string_lossy().into_owned();
         let left_is_dir = left_names.get(key).map(|named| named.is_dir);

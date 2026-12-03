@@ -47,6 +47,13 @@ pub(crate) fn shell_with_editor(name: &str, contents: &[u8]) -> (Shell, PathBuf)
     (shell, path)
 }
 
+/// Подтверждает отчёт о резерве после успешной записи существующего файла.
+pub(crate) fn acknowledge_editor_backup(shell: &mut Shell, outcome: Outcome) {
+    assert_eq!(outcome, Outcome::Question("Сохранено с предупреждением".to_string()));
+    assert!(shell.dialog().expect("отчёт").prompt.contains(".tn-backup-"));
+    assert_eq!(shell.dialog_accept(), Outcome::Done);
+}
+
 // ---- Перенос возможностей просмотра из первой версии (F3) -------------
 
 /// Курсор на файл по имени — так тесты не зависят от порядка строк.

@@ -38,9 +38,10 @@ impl Shell {
             scan_failed: [None, None],
             saved_selection: Vec::new(),
             journal,
-            journal_seq: 0,
+            journal_warning: None,
             journal_of_job: HashMap::new(),
             recovery_pending_parts: Vec::new(),
+            recovery_pending_dismiss: None,
             verify: tn_fs::ops::VerifyMode::Off,
             dupes: None,
             dupe_cache: tn_fs::dupes::HashCache::new(),
@@ -425,6 +426,11 @@ impl Shell {
 
     pub fn has_quit(&self) -> bool {
         self.quit
+    }
+
+    /// Забрать запрос выхода один раз: окно может отказать и показать причину, не закрываясь позже.
+    pub fn take_quit(&mut self) -> bool {
+        std::mem::take(&mut self.quit)
     }
 
     pub fn navigate(&mut self, side: Side, path: &Path) -> Outcome {

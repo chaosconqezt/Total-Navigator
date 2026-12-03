@@ -246,8 +246,10 @@ impl Shell {
         self.pending_op = None;
         // Вопрос о правке закрыт без ответа — намерение тоже.
         self.editor_intent = None;
-        // И вопрос об удалении: снимки относятся к ответу, которого не будет.
+        // И вопросы об удалении: снимки относятся к ответу, которого не будет.
         self.pending_delete = None;
+        self.recovery_pending_parts.clear();
+        self.recovery_pending_dismiss = None;
         // Форма массового переименования закрыта — её снимок тоже.
         self.mass_rename = None;
         if was_filter {
@@ -291,6 +293,8 @@ impl Shell {
             // «Нет» — такой же отказ, как `Esc`: подтверждение относится к ответу, которого не будет,
             // и оставленный снимок однажды удалил бы старый выбор (`FM-85`, уточнено аудитом).
             self.pending_delete = None;
+            self.recovery_pending_parts.clear();
+            self.recovery_pending_dismiss = None;
             // Форма массового переименования отменена: её снимок больше не нужен.
             self.mass_rename = None;
             if dialog.is_filter() {
@@ -356,6 +360,10 @@ impl Shell {
                     Choice::Yes => self.recovery_clean_now(),
                     _ => Outcome::Done,
                 },
+                ConfirmAction::RecoveryDismiss => match choice {
+                    Choice::Yes => self.recovery_dismiss_now(),
+                    _ => Outcome::Done,
+                },
                 // Смешанные концы строк: «Привести к LF» меняет буфер, затем запись;
                 // «Оставить как было» пишет файл как есть; «Отмена» не пишет ничего.
                 ConfirmAction::EditorMixedEol => match choice {
@@ -364,12 +372,18 @@ impl Shell {
                         if let Outcome::Error(code) = saved {
                             return Outcome::Error(code);
                         }
+                        if let Some(question) = self.dialog() {
+                            return Outcome::Question(question.title.clone());
+                        }
                         self.resume_editor_intent()
                     }
                     Choice::KeepAsIs => {
                         let saved = self.editor_save_as_was();
                         if let Outcome::Error(code) = saved {
                             return Outcome::Error(code);
+                        }
+                        if let Some(question) = self.dialog() {
+                            return Outcome::Question(question.title.clone());
                         }
                         self.resume_editor_intent()
                     }
@@ -415,7 +429,11 @@ impl Shell {
                         }
                         self.resume_editor_intent()
                     }
-                    _ => Outcome::Done,
+                    _ => {
+                        // Отказ от замены отменяет и отложенное закрытие/открытие.
+                        self.editor_intent = None;
+                        Outcome::Done
+                    }
                 },
                 // «Перечитать» — это `F5` с силой: буфер заменяется тем, что на диске.
                 ConfirmAction::EditorReload => match choice {
@@ -464,6 +482,7 @@ impl Shell {
                 self.navigate(self.active, &path)
             }
             DialogKind::Properties => self.apply_properties(&dialog),
+            DialogKind::EditorSaveWarning => self.resume_editor_intent(),
             DialogKind::Report => Outcome::Done,
             // Массовое переименование: план уже посчитан, остаётся выполнить пары.
             // Поля приходят аргументом — диалог к этому моменту уже закрыт.

@@ -137,17 +137,18 @@ fn move_on_one_volume_is_rename_not_copy() {
 /// Нужны два тома: на Windows в CI один, поэтому проверка только на Unix.
 #[cfg(unix)]
 #[test]
-fn move_across_devices_copies_verifies_and_removes_the_source() {
+fn move_across_devices_keeps_the_source_and_reports_a_partial_copy() {
     let temp = TempDir::new("exdev-src");
     let source_dir = temp.join("src");
     fs::create_dir_all(&source_dir).unwrap();
     let source = source_dir.join("note.txt");
     fs::write(&source, "across volumes").unwrap();
 
-    // Каталог на другом устройстве, если оно есть: /home/user и /tmp — разные ФС.
-    let other = PathBuf::from("/home/user/.tn-exdev-test");
-    let _ = fs::remove_dir_all(&other);
-    if fs::create_dir_all(&other).is_err() {
+    // На Linux /dev/shm обычно на другом устройстве. Имя занимаем эксклюзивно.
+    let base = if cfg!(target_os = "linux") { "/dev/shm" } else { "/home/user" };
+    let other = PathBuf::from(base).join(format!(".tn-exdev-test-{}", std::process::id()));
+    if fs::create_dir(&other).is_err() {
+        eprintln!("SKIP: второй том или уникальное тестовое имя недоступно");
         return;
     }
     if device(&other) == device(&source_dir) {
@@ -159,7 +160,11 @@ fn move_across_devices_copies_verifies_and_removes_the_source() {
         .unwrap();
     let target = other.join("note.txt");
     assert_eq!(report.files, 1);
-    assert!(!source.exists(), "источник снят только после копии");
+    assert_eq!(report.state(), ops::OpState::Partial);
+    assert!(report.summary().unwrap().contains("источник не удалён"));
+    assert!(report.created.contains(&target));
+    assert!(report.moved.is_empty());
+    assert_eq!(fs::read_to_string(&source).unwrap(), "across volumes");
     assert_eq!(fs::read_to_string(&target).unwrap(), "across volumes");
     let _ = fs::remove_dir_all(&other);
 }
@@ -168,21 +173,16 @@ fn move_across_devices_copies_verifies_and_removes_the_source() {
 fn rename_changes_only_case_without_touching_content() {
     let temp = TempDir::new("case");
     let path = temp.file("README", "text");
-    let renamed = ops::rename_in_place(&path, "readme").unwrap();
-    assert_eq!(renamed, temp.join("readme"));
-    assert_eq!(fs::read_to_string(&renamed).unwrap(), "text");
-    // На регистронезависимой ФС `README` по-прежнему «существует» — проверяем
-    // фактическое имя записи, а не отсутствие старого написания.
-    #[cfg(unix)]
-    assert!(!temp.join("README").exists());
-    #[cfg(windows)]
-    {
-        let names: Vec<String> = fs::read_dir(&temp.path)
-            .unwrap()
-            .flatten()
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(names, vec!["readme".to_string()], "регистр имени сменён");
+    let target = temp.join("readme");
+    if target.exists() {
+        // На регистронезависимой ФС безопасное изменение регистра пока недоступно.
+        assert!(matches!(ops::rename_in_place(&path, "readme"), Err(FsError::AlreadyExists { .. })));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "text");
+    } else {
+        let renamed = ops::rename_in_place(&path, "readme").unwrap();
+        assert_eq!(renamed, target);
+        assert_eq!(fs::read_to_string(&renamed).unwrap(), "text");
+        assert!(!path.exists());
     }
 }
 
@@ -252,15 +252,19 @@ fn directory_into_itself_is_refused() {
 }
 
 #[test]
-fn permanent_delete_removes_tree_and_trash_mode_is_available() {
+fn permanent_delete_refuses_a_nonempty_tree_but_removes_an_empty_directory() {
     let temp = TempDir::new("delete");
     let dir = temp.join("doomed");
     fs::create_dir_all(dir.join("nested")).unwrap();
     fs::write(dir.join("nested/file.txt"), "x").unwrap();
-
-    let report = ops::remove(std::slice::from_ref(&dir), DeleteMode::Permanent, &cancel_fresh()).unwrap();
+    let error = ops::remove(std::slice::from_ref(&dir), DeleteMode::Permanent, &cancel_fresh()).unwrap_err();
+    assert!(error.wire().contains("рекурсивное удаление временно отключено"));
+    assert_eq!(fs::read(dir.join("nested/file.txt")).unwrap(), b"x");
+    let empty = temp.join("empty");
+    fs::create_dir(&empty).unwrap();
+    let report = ops::remove(std::slice::from_ref(&empty), DeleteMode::Permanent, &cancel_fresh()).unwrap();
     assert_eq!(report.dirs, 1);
-    assert!(!dir.exists());
+    assert!(!empty.exists());
 }
 
 /// Копия не должна терять содержимое: сверяем байты, а не только наличие файла.
@@ -309,7 +313,7 @@ fn device(path: &Path) -> u64 {
 
 #[cfg(unix)]
 #[test]
-fn a_read_only_tree_is_copied_whole_and_stays_read_only() {
+fn a_read_only_tree_is_copied_whole_with_private_directory_permissions() {
     // Каталог 0555 — это диск, чужой архив, корень из чужой системы. Копия
     // получала права источника **до** копирования детей и не могла записать в
     // себя ни одного: F5 падал `permission-denied` на ровном месте.
@@ -332,12 +336,12 @@ fn a_read_only_tree_is_copied_whole_and_stays_read_only() {
     // Вернуть права до проверок: без них не убрать каталог за собой.
     fs::set_permissions(&source, fs::Permissions::from_mode(0o755)).expect("права обратно");
     let copy = target.join("src");
-    // Права копии — как у источника (0555): вернём запись, иначе не убрать за собой.
-    if let Ok(meta) = fs::symlink_metadata(&copy) {
-        let mode = meta.permissions().mode() & 0o777;
-        let _ = fs::set_permissions(&copy, fs::Permissions::from_mode(mode | 0o700));
-    }
     let report = report.expect("копия read-only дерева обязана получиться");
+    assert!(report.error.is_none(), "копирование не должно завершаться ошибкой: {report:?}");
+    assert_eq!(fs::symlink_metadata(&copy).unwrap().permissions().mode() & 0o077, 0,
+        "каталог не должен открывать содержимое другим пользователям");
+    assert!(report.notes.iter().any(|note| note.contains(&copy.display().to_string()) && note.contains("права")),
+        "новые права нужно явно назвать: {report:?}");
     assert_eq!(report.files, 2, "оба файла на месте");
     assert_eq!(report.dirs, 2, "оба каталога на месте");
     assert!(copy.join("note.txt").is_file());

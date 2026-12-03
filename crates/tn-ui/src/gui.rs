@@ -10,6 +10,7 @@
 use std::time::Instant;
 
 use gpui_kit::component::button::ButtonVariants as _;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Disableable as _, Icon, IconName, Selectable as _};
 use gpui_kit::prelude::*;
 use gpui_kit::{Hsla, IntoElement, Keystroke, ObjectFit, SharedString, Window, div, img, px};
@@ -20,7 +21,7 @@ use tn_shell::{Outcome, Shell, Side};
 use crate::dialog::{
     DialogAction, dialog_layer, keys_layer, palette_layer, theme_flex_button, theme_icon_button,
 };
-use crate::dropdown::{dropdown, menu_bar};
+use crate::dropdown::{dropdown, dropdown_layer, menu_bar};
 use crate::input::{Press, chord_text};
 use crate::roles::{Background, DIM_OPACITY, NameColor};
 use crate::view::{Pane, Row, pane_of};
@@ -228,6 +229,9 @@ fn row_element(
     row_div = row_div.child(
         div()
             .flex_1()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .whitespace_nowrap()
             .pl_1()
             .text_color(text)
             .child(row.name.clone()),
@@ -239,12 +243,20 @@ fn row_element(
             .child(
                 div()
                     .w(px(96.))
+                    .flex_shrink_0()
+                    .flex()
+                    .justify_end()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
                     .text_color(palette.text_muted)
                     .child(row.size.clone()),
             )
             .child(
                 div()
                     .w(px(132.))
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
                     .text_color(palette.text_muted)
                     .child(row.date.clone()),
             );
@@ -271,7 +283,14 @@ fn pane_header(pane: &Pane, palette: Palette, summary: &str) -> impl IntoElement
         // Активная — мягкий тент акцента под текстом, пассивная — без заливки
         // и без подчёркивания: высота одинакова, ничего не скачет при `Tab`.
         .when(pane.active, |this| this.bg(fade(palette.accent, PANE_HEADER_TINT)))
-        .child(pane.path.clone())
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(pane.path.clone()),
+        )
         // Сводка модели длиннее прежней своей подписи: в узкой панели она
         // обрезается, а не выпихивает путь за край.
         .child(
@@ -367,6 +386,7 @@ fn window_title(shell: &tn_shell::Shell) -> String {
 pub struct NavigatorRoot {
     shell: Shell,
     focus: gpui_kit::FocusHandle,
+    focus_initialized: bool,
     status: String,
     /// Последний выставленный заголовок: `set_window_title` зовётся только при
     /// изменении, чтобы не дёргать окно каждый кадр.
@@ -414,6 +434,7 @@ fn menu_panel(
     &self,
     palette: Palette,
     viewport_width: f32,
+    viewport_height: f32,
     cx: &mut Context<Self>,
 ) -> Option<gpui_kit::Div> {
     self.shell.menu()?;
@@ -429,7 +450,7 @@ fn menu_panel(
     let anchor = measured
         .unwrap_or(self.menu_anchor)
         .min((viewport_width - MENU_MIN_WIDTH).max(0.0));
-    Some(dropdown(
+    let content = dropdown(
         lines,
         anchor,
         MENU_BAR_HEIGHT,
@@ -450,7 +471,15 @@ fn menu_panel(
             this.status = status_text(&outcome);
             cx.notify();
         },
-    ))
+    )
+    // Раздел «Файлы» длинный: без прокрутки «Выход» может оказаться за краем окна.
+    .max_h(px((viewport_height - MENU_BAR_HEIGHT).max(0.0)))
+    .overflow_y_scrollbar();
+    Some(dropdown_layer(MENU_BAR_HEIGHT, content, cx, |this, cx| {
+        let outcome = this.shell.menu_close();
+        this.status = status_text(&outcome);
+        cx.notify();
+    }))
 }
     pub fn new(shell: Shell, cx: &mut Context<Self>) -> Self {
         // `Tab` перехватывается **до привязок**, а не в `on_key_down`.
@@ -459,7 +488,7 @@ fn menu_panel(
         // (там привязок `Root` нет) его видел. Перехват идёт раньше привязок и гасит событие; что значит
         // `Tab`, по-прежнему решает `tn_shell::press`.
         let weak = cx.weak_entity();
-        let tab_interceptor = cx.intercept_keystrokes(move |event, _window, cx| {
+        let tab_interceptor = cx.intercept_keystrokes(move |event, window, cx| {
             let modifiers = event.keystroke.modifiers;
             if !crate::input::is_pane_switch(
                 &event.keystroke.key,
@@ -472,6 +501,10 @@ fn menu_panel(
             }
             let handled = weak
                 .update(cx, |this: &mut Self, cx| {
+                    // Перехват относится только к окну панелей, а не к F3/F4 или кнопке.
+                    if !this.focus.is_focused(window) {
+                        return false;
+                    }
                     if debug_input() {
                         eprintln!("tn: клавиша tab (перехват)");
                     }
@@ -479,8 +512,9 @@ fn menu_panel(
                     let outcome = this.shell.press("tab");
                     this.status = status_text(&outcome);
                     cx.notify();
+                    true
                 })
-                .is_ok();
+                .unwrap_or(false);
             if handled {
                 cx.stop_propagation();
             }
@@ -488,6 +522,7 @@ fn menu_panel(
         Self {
             shell,
             focus: cx.focus_handle(),
+            focus_initialized: false,
             status: String::new(),
             title: String::new(),
             list_top: [
@@ -966,6 +1001,12 @@ fn menu_panel(
         self.status = status_text(&outcome);
     }
 
+    /// Позиция ползунка правки переводится в верх окна в модели.
+    pub(crate) fn editor_scroll_fraction(&mut self, fraction: f64) {
+        let outcome = self.shell.editor_scroll_fraction(fraction);
+        self.status = status_text(&outcome);
+    }
+
     /// Клик по тексту — каретка на строку и колонку, обе с нуля — теперь идёт
     /// дверью `editor_pointer_click`: клик ставит и якорь, иначе мышью не выделить.
     /// Число кликов (один, два, три) решает модель: каретка, слово или строка (`F4-11`).
@@ -1073,6 +1114,12 @@ fn menu_panel(
         self.status = status_text(&outcome);
     }
 
+    /// Позиция ползунка просмотра переводится в верх окна в модели.
+    pub(crate) fn viewer_scroll_fraction(&mut self, fraction: f64) {
+        let outcome = self.shell.viewer_scroll_fraction(fraction);
+        self.status = status_text(&outcome);
+    }
+
     /// Отдельное окно сообщает, сколько строк текста помещается: прокрутка
     /// считает по нему, а не по высоте главного окна.
     pub(crate) fn set_viewer_rows(&mut self, rows: usize) {
@@ -1155,7 +1202,13 @@ fn menu_panel(
             modifiers.shift,
         ))
         .or_else(|| {
-            if self.shell.dialog().is_some() && !modifiers.control && !modifiers.alt {
+            if (self.shell.dialog().is_some()
+                || self.shell.palette().is_some()
+                || self.shell.keys_screen().is_some())
+                && !modifiers.control
+                && !modifiers.alt
+                && !modifiers.platform
+            {
                 crate::input::typed_char(&keystroke.key, modifiers.shift)
                     .map(|ch| ch.to_string())
             } else {
@@ -1243,13 +1296,43 @@ fn apply_windows(
 
 impl Render for NavigatorRoot {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.shell.has_quit() {
+            // Команда меню и клавиатуры оставляет запрос в модели. Выполняем его вне render и
+            // вне обновления корня: закрытие приложения может закрыть и дочерние окна.
+            let root = cx.entity();
+            cx.defer(move |cx| {
+                let quit = root.update(cx, |this, cx| {
+                    if !this.shell.take_quit() {
+                        return false;
+                    }
+                    let reason = crate::input::quit_block_reason(
+                        this.shell.dialog().is_some(),
+                        this.shell.editor().is_some_and(|editor| editor.is_dirty()),
+                        this.shell.open_jobs(),
+                    );
+                    if let Some(reason) = reason {
+                        this.status = format!("выход: {reason}");
+                        cx.notify();
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if quit {
+                    cx.quit();
+                }
+            });
+        }
 
-        // Фокус просим не «один раз при первом кадре», а всякий раз, когда его
-        // нет: окно могло открыться ещё не активным, и тогда первый запрос
-        // пропадал — клавиатура молчала, хотя мышь работала.
-        if !self.focus.is_focused(window) {
+        // Первый фокус можно повторить при открытии окна. Когда он уже был получен,
+        // кнопка модального слоя не должна терять его на каждом кадре.
+        let modal_open = self.shell.dialog().is_some()
+            || self.shell.palette().is_some()
+            || self.shell.keys_screen().is_some();
+        if crate::input::should_focus_root(self.focus.is_focused(window), self.focus_initialized, modal_open) {
             window.focus(&self.focus, cx);
         }
+        self.focus_initialized |= self.focus.is_focused(window);
         // Очередь, чтение каталогов и высоту окна двигает **не** кадр: `render` ничего не меняет в модели
         // (`AGENTS.md` §5.3, I16), иначе одна и та же перерисовка делала бы разное. Тик ставится всегда —
         // ровно один на кадр — но выполняется после кадра, отложенным эффектом; бюджет остаётся, остаток
@@ -1369,9 +1452,16 @@ impl Render for NavigatorRoot {
                     .whitespace_nowrap()
                     .child(summary_text(&self.shell, Side::Right)),
             );
-        let menu_open = self.menu_panel(palette, viewport, cx);
-        let palette_open = palette_layer(&self.shell, palette, cx);
-        let keys_open = keys_layer(&self.shell, palette, cx);
+        let menu_open = self.menu_panel(palette, viewport, f32::from(window.viewport_size().height), cx);
+        let palette_open = palette_layer(&self.shell, palette, cx, |this, cx| {
+            this.send_key("escape");
+            cx.notify();
+        });
+        let keys_open = keys_layer(&self.shell, palette, cx, |this, cx| {
+            let outcome = this.shell.keys_close();
+            this.status = status_text(&outcome);
+            cx.notify();
+        });
         let dialog_open = self.dialog_panel(palette, cx);
 
         div()

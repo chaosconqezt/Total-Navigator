@@ -10,17 +10,21 @@
 use super::*;
 
 impl Shell {
-    /// Записи истории, свежее сверху. Ошибка журнала — пустая история и оговорка в тексте:
-    /// «нечего показать» и «не смог прочитать» — разные вещи.
-    pub(crate) fn history_entries(&self) -> Vec<journal::HistoryEntry> {
+    pub(crate) fn history_entries(&self) -> std::io::Result<Vec<journal::HistoryEntry>> {
         self.journal.history()
     }
 
     /// Текст истории: незавершённое отдельной группой сверху, затем всё остальное.
-    /// Печатается строками, как `recovery`: это читают глазами, а не разбирают как итог.
+    /// Ошибку чтения нельзя подменять пустой историей.
     pub fn history_text(&self) -> String {
-        let entries = self.history_entries();
+        let entries = match self.history_entries() {
+            Ok(entries) => entries,
+            Err(error) => return self.journal_read_error(&error),
+        };
         let mut lines = vec![format!("журнал: {}", self.journal.path().display())];
+        if let Some(warning) = &self.journal_warning {
+            lines.push(warning.clone());
+        }
         if entries.is_empty() {
             lines.push("история пуста: операций в журнале нет".to_string());
             lines.push("история ничего не меняет: это отчёт, а не отмена".to_string());
@@ -29,7 +33,11 @@ impl Shell {
         let interrupted: Vec<&journal::HistoryEntry> =
             entries.iter().filter(|entry| entry.interrupted()).collect();
         if interrupted.is_empty() {
-            lines.push("незавершённых операций нет".to_string());
+            if entries.iter().any(|entry| entry.state.as_deref() == Some("dismissed")) {
+                lines.push("нет видимых незавершённых записей; скрытые записи остаются ниже".to_string());
+            } else {
+                lines.push("незавершённых операций нет".to_string());
+            }
         } else {
             lines.push(format!("незавершённое — могло остаться ({}):", interrupted.len()));
             for entry in &interrupted {
@@ -64,7 +72,12 @@ fn describe(entry: &journal::HistoryEntry) -> String {
     };
     let mut line = format!("{what} — {at} · {}", entry.mark());
     if line.len() > 200 {
-        line.truncate(200);
+        // Журнал — внешний ввод; 200-й байт может оказаться внутри UTF-8 символа.
+        let mut end = 200;
+        while !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        line.truncate(end);
     }
     line
 }

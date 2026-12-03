@@ -245,6 +245,7 @@ fn the_header_click_walks_the_encoding_list_and_respects_a_dirty_buffer() {
     assert!(replies[5].contains("\"encoding\":\"UTF-16 LE\""), "{}", replies[5]);
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn line_endings_toggle_marks_dirty_and_is_written_on_save() {
     let f = Fixture::new();
@@ -255,7 +256,7 @@ fn line_endings_toggle_marks_dirty_and_is_written_on_save() {
     assert_eq!(replies[2], "ok");
     assert!(replies[3].contains("\"dirty\":true"), "{}", replies[3]);
     assert!(replies[3].contains("\"line_ending\":\"CRLF\""), "{}", replies[3]);
-    assert_eq!(replies[4], "ok");
+    assert_eq!(replies[4], "question: Сохранено с предупреждением");
     assert_eq!(f.read("left/file.txt"), b"one\r\ntwo\r\n");
 }
 
@@ -289,6 +290,7 @@ fn reload_refuses_a_draft_and_force_takes_the_disk_version() {
     assert!(replies[5].contains("\"dirty\":false"), "{}", replies[5]);
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_file_changed_from_outside_is_not_overwritten_without_consent() {
     let f = Fixture::new();
@@ -306,7 +308,9 @@ fn a_file_changed_from_outside_is_not_overwritten_without_consent() {
     assert!(session.send("state").contains("\"kind\":\"confirm-editor-overwrite\""));
     assert_eq!(session.send("answer cancel").trim(), "ok", "решаем сами");
     assert_eq!(f.read("left/file.txt"), b"theirs\n", "чужое не затёрто");
-    assert_eq!(session.send("editor overwrite").trim(), "ok");
+    assert_eq!(session.send("editor overwrite").trim(), "question: Сохранено с предупреждением");
+    assert!(session.send("dialog").contains(".tn-backup-"));
+    assert_eq!(session.send("answer ok").trim(), "ok");
     assert_eq!(f.read("left/file.txt"), b"!mine\n");
     session.send("quit");
 }
@@ -345,6 +349,7 @@ fn ignore_change_hides_the_banner_and_command_ids_reach_the_same_doors() {
 /// Проверка та же, что у человека за окном: `Ctrl+A` выделяет, `Ctrl+C` кладёт
 /// текст в буфер, `Ctrl+V` вставляет его обратно. Буфер — тот же шов
 /// `SystemClipboard`, поэтому проверяется поведение, а не реализация.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn copy_and_paste_move_text_through_the_protocol() {
     let f = Fixture::new();
@@ -375,12 +380,16 @@ fn copy_and_paste_move_text_through_the_protocol() {
 
     assert_eq!(session.send("key ctrl-home").trim(), "ok");
     assert_eq!(session.send("editor paste").trim(), "ok");
-    assert_eq!(session.send("editor save").trim(), "ok");
+    assert_eq!(session.send("editor save").trim(), "question: Сохранено с предупреждением");
+    assert!(session.send("dialog").contains(".tn-backup-"));
+    assert_eq!(session.send("answer ok").trim(), "ok");
     assert_eq!(f.read("left/file.txt"), b"one\ntwo\none\ntwo\n");
 
     // Одна отмена — и вставки нет.
     assert_eq!(session.send("key ctrl-z").trim(), "ok");
-    assert_eq!(session.send("editor save").trim(), "ok");
+    assert_eq!(session.send("editor save").trim(), "question: Сохранено с предупреждением");
+    assert!(session.send("dialog").contains(".tn-backup-"));
+    assert_eq!(session.send("answer ok").trim(), "ok");
     assert_eq!(f.read("left/file.txt"), b"one\ntwo\n");
     session.send("quit");
 }
@@ -397,6 +406,7 @@ fn pasting_an_empty_clipboard_says_so() {
 }
 
 /// Закрытие изменённой правки — вопрос с тремя кнопками, а не отказ `unsaved`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn closing_a_dirty_editor_asks_and_answers_through_the_protocol() {
     let f = Fixture::new();
@@ -426,7 +436,9 @@ fn closing_a_dirty_editor_asks_and_answers_through_the_protocol() {
     }
     assert_eq!(session.send("type X").trim(), "ok");
     assert!(session.send("key escape").starts_with("question: Сохранить изменения?"));
-    assert_eq!(session.send("answer save").trim(), "ok");
+    assert_eq!(session.send("answer save").trim(), "question: Сохранено с предупреждением");
+    assert!(session.send("dialog").contains(".tn-backup-"));
+    assert_eq!(session.send("answer ok").trim(), "ok");
     assert!(session.send("state").contains("\"editor\":null"));
     assert_eq!(f.read("left/file.txt"), b"Xone\n", "правка на диске");
 

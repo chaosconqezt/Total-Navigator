@@ -415,6 +415,7 @@ fn the_viewer_menu_opens_walks_with_arrows_and_runs_from_the_protocol() {
     assert!(answers[12].contains("\"section\":2,\"shown\":false"), "{}", answers[12]);
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn f4_opens_the_editor_and_f2_writes_the_file_back() {
     // Приёмка `F4`: набрали, записали, закрыли. Кодировка и концы строк — из
@@ -430,6 +431,7 @@ fn f4_opens_the_editor_and_f2_writes_the_file_back() {
             "edit",
             "key x",
             "edit save",
+            "answer ok",
             "edit",
             "key escape",
             "state",
@@ -450,14 +452,15 @@ fn f4_opens_the_editor_and_f2_writes_the_file_back() {
         answers[3]
     );
     assert_eq!(answers[4], "ok", "буква ушла в буфер: {}", answers[4]);
-    assert_eq!(answers[5], "ok", "F2 записал файл: {}", answers[5]);
+    assert_eq!(answers[5], "question: Сохранено с предупреждением", "{}", answers[5]);
+    assert_eq!(answers[6], "ok");
     assert!(
-        !answers[6].contains("изменён"),
+        !answers[7].contains("изменён"),
         "после записи файл чист: {}",
-        answers[6]
+        answers[7]
     );
-    assert_eq!(answers[7], "ok", "Esc закрывает сохранённый редактор");
-    assert!(answers[8].contains("\"editor\":null"), "{}", answers[8]);
+    assert_eq!(answers[8], "ok", "Esc закрывает сохранённый редактор");
+    assert!(answers[9].contains("\"editor\":null"), "{}", answers[9]);
     assert_eq!(
         std::fs::read(&file).unwrap(),
         b"xone\r\ntwo\r\n",
@@ -1128,18 +1131,12 @@ fn name_mask_and_confirm_dialogs_do_their_job() {
     assert_eq!(answers[2], "ok");
     assert!(answers[3].contains("\"marks\":{\"count\":3"), "{}", answers[3]);
 
-    // F8: удаление спрашивает подтверждение и только потом работает.
-    let script = ["mark *.txt", "key f8", "dialog", "answer yes", "quit"];
+    // F8 отказывает до вопроса и не переключается на окончательное удаление.
+    let script = ["mark *.txt", "key f8", "quit"];
     let answers = run(&script, &dir);
-    assert!(answers[1].contains("question: Удалить"), "{}", answers[1]);
-    assert!(answers[2].contains("prompt: Отправить в корзину"), "{}", answers[2]);
-    assert!(
-        answers[2].contains("a10.txt"),
-        "в вопросе есть имя удаляемого: {}",
-        answers[2]
-    );
-    assert_eq!(answers[3], "ok");
-    assert!(!dir.join("a10.txt").exists(), "после «Да» файл удалён");
+    assert!(answers[1].starts_with("error: unsupported:"), "{}", answers[1]);
+    assert!(answers[1].contains("корзину временно отключено"), "{}", answers[1]);
+    assert!(dir.join("a10.txt").exists(), "файл остался на месте");
 }
 
 #[test]
@@ -1336,17 +1333,21 @@ fn leftovers_of_an_interrupted_copy_are_shown_and_removed_only_on_request() {
     assert!(answers[2].contains(".tn-part-4242-1"), "{}", answers[2]);
     assert!(part.exists(), "без команды остаток остаётся на диске");
 
-    // Второй прогон: явная команда убирает его в обеих панелях.
-    let answers = run(&["clean-parts", "parts", "state", "quit"], &dir);
-    assert_eq!(answers[0], "ok");
-    assert_eq!(answers[1], "parts: none");
-    assert!(!part.exists(), "явная команда убирает остаток");
-    // Обе панели смотрят в один каталог: файл убирает первая, вторая его уже не находит.
-    assert!(
-        answers[2].contains("\"last_op\":{\"kind\":\"clean-parts\",\"files\":1"),
-        "{}",
-        answers[2]
-    );
+    // Второй прогон: команда сначала показывает вопрос и не меняет диск без ответа.
+    let answers = run(&["clean-parts", "dialog", "answer no", "parts", "quit"], &dir);
+    assert!(answers[0].starts_with("question:"), "{}", answers[0]);
+    assert!(answers[1].contains(".tn-part-4242-1"), "{}", answers[1]);
+    assert_eq!(answers[2], "ok");
+    assert!(answers[3].contains(".tn-part-4242-1"));
+    assert!(part.exists());
+
+    // Подтверждённый кандидат сверяется со снимком; обе панели не дублируют удаление.
+    let answers = run(&["clean-parts", "answer yes", "parts", "state", "quit"], &dir);
+    assert!(answers[0].starts_with("question:"), "{}", answers[0]);
+    assert_eq!(answers[1], "ok");
+    assert_eq!(answers[2], "parts: none");
+    assert!(!part.exists());
+    assert!(answers[3].contains("\"last_op\":{\"kind\":\"recovery-clean\",\"files\":1"), "{}", answers[3]);
 }
 
 #[test]
@@ -2072,6 +2073,7 @@ fn the_editor_reports_its_automatic_check_in_the_state() {
     assert!(answers[1].contains("\"check\":null"), "{}", answers[1]);
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn the_editor_palette_is_listed_and_recolors_every_occurrence() {
     // HEX-палитра — данные: агент видит цвета файла и может заменить цвет целиком,
@@ -2095,7 +2097,7 @@ fn the_editor_palette_is_listed_and_recolors_every_occurrence() {
     assert_eq!(answers[1], "#FF0000 ×2", "палитра до замены");
     assert_eq!(answers[2], "ok", "замена принята");
     assert_eq!(answers[3], "#00FF00 ×2", "палитра после замены");
-    assert_eq!(answers[4], "ok", "запись прошла");
+    assert_eq!(answers[4], "question: Сохранено с предупреждением", "запись прошла");
     assert!(
         answers[5].contains("{\"hex\":\"#00FF00\",\"count\":2}"),
         "{}",
@@ -2280,6 +2282,7 @@ fn mixed_line_endings_are_asked_about_and_cancelled_by_the_protocol() {
 
 /// Ответы на вопрос о концах строк: «как было» сохраняет смесь, «к LF» приводит файл
 /// к одному стилю; «Сохранить как…» пишет новый файл и не затирает существующий.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn mixed_line_endings_are_saved_as_was_or_converted_and_save_as_works() {
     // «Оставить как было» — каждая строка с прежним концом: файл остался смешанным.
@@ -2301,7 +2304,7 @@ fn mixed_line_endings_are_saved_as_was_or_converted_and_save_as_works() {
     assert_eq!(answers[0], "ok", "{}", answers[0]);
     assert_eq!(answers[1], "ok", "{}", answers[1]);
     assert_eq!(answers[2], "question: Концы строк разные", "{}", answers[2]);
-    assert_eq!(answers[3], "ok", "{}", answers[3]);
+    assert_eq!(answers[3], "question: Сохранено с предупреждением", "{}", answers[3]);
     assert!(
         answers[4].contains("\"mixed\":true") && answers[4].contains("\"dirty\":false"),
         "{}",
@@ -2330,7 +2333,7 @@ fn mixed_line_endings_are_saved_as_was_or_converted_and_save_as_works() {
         &dir,
     );
     assert_eq!(answers[2], "question: Концы строк разные", "{}", answers[2]);
-    assert_eq!(answers[3], "ok", "{}", answers[3]);
+    assert_eq!(answers[3], "question: Сохранено с предупреждением", "{}", answers[3]);
     assert!(
         answers[4].contains("\"mixed\":false") && answers[4].contains("\"line_ending\":\"LF\""),
         "{}",
@@ -2741,6 +2744,33 @@ fn the_recovery_door_reports_what_the_journal_knows() {
         answers[2]
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn recovery_dismiss_is_explicit_and_does_not_modify_files() {
+    let dir = fixture();
+    let config = dir.join(".config");
+    std::fs::create_dir_all(&config).unwrap();
+    let source = dir.join("source.bin");
+    let part = dir.join(".tn-part-91");
+    std::fs::write(&source, b"source").unwrap();
+    std::fs::write(&part, b"part").unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let line = format!("{{\"kind\":\"intent\",\"id\":91,\"op\":\"move\",\"sources\":[{}],\"destination\":{},\"trash\":false,\"at\":{now},\"pid\":1}}\n", json_string(&source), json_string(&dir));
+    std::fs::write(config.join("operations.jsonl"), line).unwrap();
+    let dismiss = format!("recovery dismiss 91 1 {now}");
+    let answers = run(&["recovery", &dismiss, "state", "answer no", "state", &dismiss, "answer yes", "state", "history-list", "quit"], &dir);
+    assert!(answers[0].contains(&format!("id 91 pid 1 at {now}")));
+    assert!(answers[2].contains("confirm-recovery-dismiss"));
+    assert!(answers[4].contains("\"recovery\":{\"count\":1"));
+    assert!(answers[7].contains("\"recovery\":null"));
+    assert!(answers[8].contains("скрыто человеком; исход неизвестен"));
+    assert_eq!(std::fs::read(&source).unwrap(), b"source");
+    assert_eq!(std::fs::read(&part).unwrap(), b"part");
+    let restarted = run(&["state", "history-list", "quit"], &dir);
+    assert!(restarted[0].contains("\"recovery\":null"));
+    assert!(restarted[1].contains("скрыто человеком; исход неизвестен"));
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

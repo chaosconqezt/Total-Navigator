@@ -96,6 +96,39 @@ pub(crate) fn menu_bar<V: 'static>(
         .children(children)
 }
 
+/// Подложка раскрытого меню перехватывает указатель ниже полосы разделов. Клик снаружи
+/// закрывает меню и не передаёт нажатие списку; сама полоса разделов остаётся доступна.
+pub(crate) fn dropdown_layer<V: 'static>(
+    top: f32,
+    content: gpui_kit::Div,
+    cx: &mut Context<V>,
+    on_close: impl Fn(&mut V, &mut Context<V>) + 'static,
+) -> gpui_kit::Div {
+    div()
+        .absolute()
+        .inset_0()
+        .child(
+            div()
+                .id("menu-backdrop")
+                .absolute()
+                .inset_0()
+                .top(px(top))
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this: &mut V, _: &gpui_kit::MouseDownEvent, _window, cx| {
+                        on_close(this, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                // В текстовых окнах колесо слушает корень; подложка не должна листать файл.
+                .on_scroll(cx.listener(|_this: &mut V, _: &gpui_kit::ScrollEvent, _window, cx| {
+                    cx.stop_propagation();
+                })),
+        )
+        .child(content)
+}
+
 /// Выпадающее меню из строк `lines`: левый край на `anchor` пикселей от края окна, верх на `top`,
 /// ширина не уже `MENU_MIN_WIDTH` (дальше — по самой длинной строке). `on_hover` — мышь наведена на
 /// выбираемую строку `item` (вызывающий ставит на неё курсор), `on_run` — клик по строке.
@@ -123,6 +156,9 @@ pub(crate) fn dropdown<V: 'static>(
         .flex()
         .flex_col()
         .bg(palette.panel)
+        // Разделители и недоступные пункты тоже перекрывают список под меню.
+        .occlude()
+        .border_t_1()
         .border_l_1()
         .border_r_1()
         .border_b_1()

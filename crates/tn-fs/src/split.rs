@@ -105,11 +105,6 @@ fn split_into(
                 .map_err(|error| FsError::from_io(&error, &part))?;
             written += read as u64;
         }
-        if written == 0 {
-            // Пустой хвост не остаётся файлом: часть без байтов — мусор.
-            let _ = std::fs::remove_file(&part);
-            break;
-        }
         // Часть дописана: из остатка — в сделанное.
         report.parts_left.pop();
         report.files += 1;
@@ -188,50 +183,58 @@ fn join_into(first: &Path, control: &dyn Control, report: &mut OpReport) -> Resu
     // Ряд проверяется **до** создания результата: дыра в нумерации — отказ, а не файл с
     // дыркой посередине. Проверка идёт по каталогу, а не по ходу склейки: иначе отказ
     // случался бы, когда половина уже записана под финальным именем.
-    if let Some(gap) = missing_part(&base, start)? {
-        return Err(FsError::MissingPart { path: part_path(&base, gap), index: gap });
-    }
+    let last = last_part(&base, start)?;
     let mut target = std::fs::OpenOptions::new().write(true).create_new(true)
         .open(&base).map_err(|error| FsError::from_io(&error, &base))?;
     // Под финальным именем пока недособранное: если работа встанет, отчёт обязан это назвать.
     report.parts_left.push(base.clone());
     let mut index = start;
     let mut written = 0u64;
+    let mut read_parts = Vec::new();
     loop {
         if control.is_cancelled() {
             return Err(FsError::Canceled);
         }
         let part = part_path(&base, index);
-        // Специальный файл под именем части — отказ до `open` (FIFO блокирует поток навсегда);
-        // «нет такой части» — не ошибка, а конец ряда, его разбирает `open` ниже.
-        if let Ok(kind) = std::fs::symlink_metadata(&part)
-            && !kind.is_file()
-            && !kind.is_dir()
-        {
+        // Даже последняя из ранее увиденных частей обязательна: её исчезновение — не конец ряда.
+        let meta = match std::fs::symlink_metadata(&part) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(FsError::MissingPart { path: part, index });
+            }
+            Err(error) => return Err(FsError::from_io(&error, &part)),
+        };
+        if !meta.file_type().is_file() {
             return Err(FsError::SpecialFile { path: part });
         }
+        let shot = crate::ops::snapshot(&part)?;
         let mut source = match std::fs::File::open(&part) {
             Ok(file) => file,
-            Err(error) => {
-                if index == part_index(first).unwrap_or(1) || error.kind() != std::io::ErrorKind::NotFound {
-                    return Err(FsError::from_io(&error, &part));
-                }
-                // Часть исчезла **после** проверки ряда. «Нет файла» — это конец ряда только
-                // тогда, когда за ним ничего нет: иначе ряд порван, и половина файла под финальным
-                // именем выглядела бы собранной (`FM-72`, №2).
-                if has_part_after(&base, index)? {
-                    return Err(FsError::MissingPart { path: part, index });
-                }
-                break;
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(FsError::MissingPart { path: part, index });
             }
+            Err(error) => return Err(FsError::from_io(&error, &part)),
         };
         written += std::io::copy(&mut source, &mut target)
             .map_err(|error| FsError::from_io(&error, &part))?;
+        if !shot.still_same() {
+            return Err(FsError::ElementChanged { path: part });
+        }
+        read_parts.push(shot);
+        if index == last {
+            break;
+        }
         index += 1;
     }
-    if index == part_index(first).unwrap_or(1) {
-        return Err(FsError::Io { path: None, message: "частей не нашлось".to_string() });
+    for shot in &read_parts {
+        if !shot.still_same() {
+            return Err(FsError::ElementChanged { path: shot.path.clone() });
+        }
     }
+    if has_part_after(&base, last)? {
+        return Err(FsError::Io { path: Some(base.clone()), message: "ряд частей изменился при сборке".to_string() });
+    }
+    target.sync_all().map_err(|error| FsError::from_io(&error, &base))?;
     // Файл собран целиком: он больше не остаток.
     report.parts_left.pop();
     report.files += 1;
@@ -242,7 +245,7 @@ fn join_into(first: &Path, control: &dyn Control, report: &mut OpReport) -> Resu
     // сколько частей вошло, и что полнота не подтверждена (`FM-72`, №5).
     report.notes.push(format!(
         "частей: {}; полнота ряда не подтверждена — длина файла неизвестна",
-        index - start
+        read_parts.len()
     ));
     Ok(())
 }
@@ -280,12 +283,8 @@ fn has_part_after(base: &Path, index: usize) -> Result<bool, FsError> {
     Ok(false)
 }
 
-/// Номер первой дыры в ряду частей: `Some(n)`, если часть с номером выше есть, а `n` нет.
-///
-/// Склейка шла от выбранной части до первой пропавшей, и «пропавшая» означала «ряд кончился»:
-/// хвост после дыры молча терялся, а файл выглядел собранным. Различить «конец» и «дыру» можно
-/// только по каталогу: если выше есть ещё части, ряд порван, и собирать половину нельзя.
-fn missing_part(base: &Path, start: usize) -> Result<Option<usize>, FsError> {
+/// Последний увиденный номер; пропуск в ряду — отказ до создания результата.
+fn last_part(base: &Path, start: usize) -> Result<usize, FsError> {
     let dir = base.parent().unwrap_or(Path::new(".")).to_path_buf();
     let mut present = std::collections::BTreeSet::new();
     let read = std::fs::read_dir(&dir).map_err(|error| FsError::from_io(&error, &dir))?;
@@ -302,8 +301,16 @@ fn missing_part(base: &Path, start: usize) -> Result<Option<usize>, FsError> {
             present.insert(index);
         }
     }
-    let last = present.last().copied().unwrap_or(start);
-    Ok((start..=last).find(|index| !present.contains(index)))
+    let mut expected = start;
+    for &index in &present {
+        if index != expected {
+            return Err(FsError::MissingPart { path: part_path(base, expected), index: expected });
+        }
+        if let Some(next) = expected.checked_add(1) {
+            expected = next;
+        }
+    }
+    Ok(present.last().copied().unwrap_or(start))
 }
 
 #[cfg(test)]
@@ -315,6 +322,57 @@ mod tests {
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).expect("каталог");
         path
+    }
+
+    #[test]
+    fn a_last_part_that_disappears_after_the_scan_is_not_a_successful_join() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct RemoveLast { last: PathBuf, done: AtomicBool }
+        impl Control for RemoveLast {
+            fn is_cancelled(&self) -> bool {
+                if !self.done.swap(true, Ordering::SeqCst) {
+                    std::fs::remove_file(&self.last).expect("последняя часть исчезла");
+                }
+                false
+            }
+        }
+        let dir = dir("last-disappears");
+        let base = dir.join("data.bin");
+        let first = part_path(&base, 1);
+        let last = part_path(&base, 2);
+        std::fs::write(&first, b"first").expect("первая часть");
+        std::fs::write(&last, b"last").expect("последняя часть");
+        let report = join_parts_with(&first, &RemoveLast { last: last.clone(), done: AtomicBool::new(false) });
+        assert!(matches!(&report.error, Some(FsError::MissingPart { path, index: 2 }) if path == &last), "{report:?}");
+        assert_eq!(report.parts_left, vec![base.clone()], "недособранный файл назван");
+        assert!(report.created.is_empty(), "результат не объявлен собранным");
+        assert_eq!(std::fs::read(&base).expect("частичный результат"), b"first");
+        assert_eq!(std::fs::read(&first).expect("исходная часть"), b"first");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_part_changed_after_reading_stops_the_join() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct ChangeFirst { first: PathBuf, checks: AtomicUsize }
+        impl Control for ChangeFirst {
+            fn is_cancelled(&self) -> bool {
+                if self.checks.fetch_add(1, Ordering::SeqCst) == 1 {
+                    std::fs::write(&self.first, b"different").expect("часть изменилась");
+                }
+                false
+            }
+        }
+        let dir = dir("changed-after-read");
+        let base = dir.join("data.bin");
+        let first = part_path(&base, 1);
+        std::fs::write(&first, b"first").expect("первая часть");
+        std::fs::write(part_path(&base, 2), b"last").expect("вторая часть");
+        let report = join_parts_with(&first, &ChangeFirst { first: first.clone(), checks: AtomicUsize::new(0) });
+        assert!(matches!(&report.error, Some(FsError::ElementChanged { path }) if path == &first), "{report:?}");
+        assert!(report.created.is_empty(), "изменившийся ряд не считается собранным");
+        assert_eq!(report.parts_left, vec![base]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

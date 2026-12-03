@@ -33,6 +33,22 @@ fn walk(root: &Path) -> Vec<(PathBuf, Option<u64>)> {
 }
 
 #[test]
+fn a_long_unicode_operation_in_the_journal_cannot_crash_history() {
+    let dir = work_dir("history-unicode");
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    journal_at(&mut shell, &dir);
+    // Первый байт 100-го символа — 199-й: позиция 200 внутри буквы.
+    assert!(shell.journal.intent(&journal::Intent {
+        id: 1, op: format!("x{}", "я".repeat(120)), sources: Vec::new(),
+        destination: None, trash: false, at: journal::now(), pid: 1, token: journal::Token::Legacy,
+    }));
+    let text = shell.history_text();
+    assert!(text.contains("незавершённое"), "{text}");
+    assert!(text.contains(&"я".repeat(20)), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn what_was_done_is_visible_after_a_restart() {
     // «Перезапуск» — новая оболочка на том же журнале: история живёт в файле, а не в памяти.
     let dir = work_dir("history-restart");
@@ -83,7 +99,7 @@ fn an_interrupted_operation_goes_first_and_is_not_called_a_success() {
         destination: Some(dir.join("to")),
         trash: false,
         at: journal::now(),
-        pid: 1,
+        pid: 1, token: journal::Token::Legacy,
     });
     journal.result(1, "done");
     journal.intent(&journal::Intent {
@@ -93,7 +109,7 @@ fn an_interrupted_operation_goes_first_and_is_not_called_a_success() {
         destination: Some(dir.join("right")),
         trash: false,
         at: journal::now(),
-        pid: 1,
+        pid: 1, token: journal::Token::Legacy,
     });
 
     let text = shell.history_text();
@@ -132,7 +148,7 @@ fn the_history_command_changes_nothing_on_disk() {
         destination: Some(dir.join("sub")),
         trash: false,
         at: journal::now(),
-        pid: 1,
+        pid: 1, token: journal::Token::Legacy,
     });
     let before = walk(&dir);
     let journal_before = std::fs::read(&journal).expect("журнал");
@@ -145,6 +161,33 @@ fn the_history_command_changes_nothing_on_disk() {
         std::fs::read(&journal).expect("журнал"),
         "журнал не переписан"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn canceling_a_queued_copy_is_not_recorded_as_done() {
+    let dir = work_dir("history-canceled-copy");
+    let left = dir.join("left");
+    let right = dir.join("right");
+    std::fs::create_dir_all(&left).expect("источник");
+    std::fs::create_dir_all(&right).expect("назначение");
+    let source = left.join("file.txt");
+    std::fs::write(&source, b"original").expect("файл");
+    let mut shell = Shell::with_scans(&left, &right, ScanPool::default()).expect("оболочка");
+    journal_at(&mut shell, &dir);
+    shell.settle_scans();
+    shell.pause_jobs();
+    let Outcome::Queued(id) = shell.transfer(
+        "copy", &[source.clone()], &right, tn_fs::ops::ConflictPolicy::Ask, false,
+    ) else {
+        panic!("ожидали задачу");
+    };
+    let _ = shell.cancel_job(id);
+    let history = shell.history_text();
+    assert!(history.contains("отменено"), "{history}");
+    assert!(!history.contains("сделано"), "{history}");
+    assert!(source.exists());
+    assert!(!right.join("file.txt").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

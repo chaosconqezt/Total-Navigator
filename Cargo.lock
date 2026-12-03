@@ -7240,6 +7240,7 @@ dependencies = [
  "encoding_rs",
  "image",
  "md-5",
+ "rustix",
  "serde_json",
  "sha2 0.10.9",
  "tn-core",
@@ -7269,6 +7270,7 @@ dependencies = [
 name = "tn-shell"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.3.4",
  "image",
  "serde_json",
  "tn-core",

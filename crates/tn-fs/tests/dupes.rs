@@ -354,3 +354,17 @@ fn walk(root: &Path) -> Vec<(PathBuf, u64, Vec<u8>)> {
     found.sort_by(|left, right| left.0.cmp(&right.0));
     found
 }
+
+#[test]
+fn report_keeps_original_snapshots_only_for_group_members() {
+    let temp = TempDir::new("snapshots");
+    let a = temp.file("a", b"same");
+    let b = temp.file("b", b"same");
+    let other = temp.file("other", b"different");
+    let report = find(&[a.clone(), b.clone(), other.clone()], Confirm::Bytes);
+    assert_eq!(report.snapshots.len(), 2);
+    assert!(report.snapshots[&a].still_same());
+    assert!(!report.snapshots.contains_key(&other));
+    fs::write(&a, b"new content").unwrap();
+    assert!(!report.snapshots[&a].still_same(), "отчёт сохраняет исходный, а не новый снимок");
+}

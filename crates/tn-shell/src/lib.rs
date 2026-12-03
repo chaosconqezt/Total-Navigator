@@ -398,6 +398,7 @@ struct PendingRest {
     sources: Vec<PathBuf>,
     confirmed: Option<Vec<tn_fs::Confirmed>>,
     destination: PathBuf,
+    policy: ConflictPolicy,
 }
 
 /// Открытое меню: какой раздел и какой пункт подсвечен.
@@ -746,12 +747,14 @@ pub struct Shell {
     saved_selection: Vec<PathBuf>,
     /// Журнал операций на диске: отчёт после падения (`FM-62`). Не обещание отмены.
     journal: journal::Journal,
-    /// Номер последней записи журнала: свой счётчик, чтобы не путаться с номерами задач.
-    journal_seq: u64,
+    /// Ошибка записи в текущей сессии: отсутствие записи нельзя выдавать за чистый журнал.
+    journal_warning: Option<String>,
     /// Связь «задача очереди → запись журнала»: итог закрывает намерение.
-    journal_of_job: HashMap<u64, u64>,
+    journal_of_job: HashMap<u64, journal::Key>,
     /// Остатки, показанные в вопросе об удалении: ответ «да» удаляет ровно их.
-    recovery_pending_parts: Vec<PathBuf>,
+    recovery_pending_parts: Vec<tn_fs::Confirmed>,
+    /// Показанное в вопросе намерение, повторно сверяется перед скрытием.
+    recovery_pending_dismiss: Option<(journal::Intent, String)>,
     /// Проверка копии после записи (`FM-60`): опция, а не гарантия. `Off` — как было.
     verify: tn_fs::ops::VerifyMode,
     /// Последний отчёт об одинаковых файлах (`FM-61`): группы, пропуски и цена чтения.
@@ -1066,11 +1069,12 @@ fn dialog_kind_id(kind: DialogKind) -> &'static str {
         DialogKind::Confirm(ConfirmAction::LowSpace) => "confirm-low-space",
         DialogKind::Confirm(ConfirmAction::EditorMixedEol) => "confirm-editor-mixed-eol",
         DialogKind::Confirm(ConfirmAction::RecoveryClean) => "confirm-recovery-clean",
+        DialogKind::Confirm(ConfirmAction::RecoveryDismiss) => "confirm-recovery-dismiss",
         DialogKind::Conflict => "conflict",
         DialogKind::Filter => "filter",
         DialogKind::Properties => "properties",
         DialogKind::ColorReplace => "color-replace",
-        DialogKind::Report => "report",
+        DialogKind::Report | DialogKind::EditorSaveWarning => "report",
         DialogKind::Split => "split",
         DialogKind::Pick => "pick",
         DialogKind::Path => "path",

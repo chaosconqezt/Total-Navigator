@@ -470,11 +470,11 @@ fn dialogs_controls_and_buttons_come_strictly_from_gpui_kit_and_theme() {
         // Разрешённые `.on_mouse_down(` — только строки списков и холст текста (даже F1..F10 — `Button`).
         let allowed_mouse_downs = match name.as_str() {
             "dialog.rs" => 3,   // фокус поля формы, строка Pick/Outline, фокус поля даты
-            "dropdown.rs" => 2, // раздел полосы меню и строка выпадающего списка
+            "dropdown.rs" => 3, // раздел, строка меню и подложка закрытия по клику вне
             "gui.rs" => 1,      // только список файлов панели (нижняя полоса F1..F10 — штатный Button)
             // Холсты текста: строки редактора, строки просмотра (выделение мышью 1x/2x/3x
-            // в `F3`, заход 59) и строка палитры HEX-цветов.
-            "windows.rs" => 3,
+            // в `F3`, заход 59), строка палитры HEX-цветов и общий трек F3/F4.
+            "windows.rs" => 4,
             _ => 0,
         };
         if mouse_downs > allowed_mouse_downs {
@@ -694,6 +694,9 @@ fn all_buttons_have_strict_fixed_equal_width_centered_label_and_never_expand() {
                 // Цепочка билдера кнопки заканчивается `;` либо концом родительского `.child(...)`.
                 let tail = &source[pos..];
                 let end = tail.find(';').unwrap_or(tail.len().min(600)).min(600);
+                // Граница окна — в байтах, но срез строки не должен разрезать UTF-8.
+                let mut end = end;
+                while !tail.is_char_boundary(end) { end -= 1; }
                 let snippet = &tail[..end];
                 for bad in WIDTH_OR_ALIGN_OVERRIDES {
                     assert!(
@@ -854,4 +857,33 @@ fn text_and_markdown_share_one_line_component_with_caret_and_selection() {
         !windows.contains("cursor_pointer"),
         "курсор в окнах — стрелка: рука обещает ссылку, которой нет (`UI.md` §7а)"
     );
+}
+
+/// Подложка меню — не кнопка: она закрывает меню и не пропускает клик/колесо к содержимому.
+#[test]
+fn dropdown_backdrop_blocks_input_and_closes_the_menu() {
+    let source = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/dropdown.rs")).unwrap();
+    let layer = source.split("pub(crate) fn dropdown_layer").nth(1).unwrap()
+        .split("pub(crate) fn dropdown<").next().unwrap();
+    assert!(layer.contains(".occlude()"));
+    assert!(layer.contains(".on_mouse_down("));
+    assert!(layer.contains("on_close(this, cx)"));
+    assert!(layer.contains(".on_scroll("));
+    assert!(layer.matches("cx.stop_propagation()").count() >= 2);
+    assert!(layer.contains(".child(content)"));
+}
+
+/// Трек общий для F3/F4; границы берутся после раскладки, а не из высоты строки.
+/// Это проверка подключения по исходнику, а не доказательство доставки событий в окне.
+#[test]
+fn text_scrollbars_use_measured_tracks_and_separate_window_drags() {
+    let windows = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/windows.rs"))
+        .expect("windows.rs читается");
+    assert!(windows.contains(".on_children_prepainted("));
+    assert!(windows.contains("ScrollTrack::new("));
+    assert!(windows.contains("viewer-scrollbar") && windows.contains("editor-scrollbar"));
+    assert!(windows.contains("root.viewer_scroll_fraction(fraction)"));
+    assert!(windows.contains("root.editor_scroll_fraction(fraction)"));
+    assert_eq!(windows.matches("scroll_pointer_move(this, event,").count(), 2);
+    assert_eq!(windows.matches("this.scroll_pointer.grab.get().is_none()").count(), 2);
 }

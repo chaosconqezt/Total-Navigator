@@ -356,11 +356,12 @@ fn real_runner(work: &Work) -> Result<OpReport, FsError> {
     // `element-changed`, ничего не перенесено (`FM-89`).
     let report = if let Some(confirmed) = work.confirmed.as_ref() {
         if work.moving {
-            ops::move_confirmed_with(
+            ops::move_confirmed_seen_with(
                 confirmed,
                 &work.destination,
                 work.policy,
                 control,
+                seen,
                 work.verify,
             )?
         } else {
@@ -966,6 +967,21 @@ impl Jobs {
         policy: ConflictPolicy,
         ignore_space: bool,
     ) -> u64 {
+        self.enqueue_transfer_confirmed_seen(kind, moving, confirmed, destination, policy, ignore_space, None)
+    }
+
+    /// Переносит снимки выбора вместе со снимком назначения из вопроса о конфликте.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_transfer_confirmed_seen(
+        &mut self,
+        kind: &'static str,
+        moving: bool,
+        confirmed: Vec<tn_fs::Confirmed>,
+        destination: PathBuf,
+        policy: ConflictPolicy,
+        ignore_space: bool,
+        seen: Option<tn_fs::ops::Snapshot>,
+    ) -> u64 {
         self.next_id += 1;
         let sources: Vec<PathBuf> = confirmed.iter().map(|given| given.path.clone()).collect();
         let work = Work {
@@ -975,7 +991,7 @@ impl Jobs {
             sources,
             destination,
             policy,
-            seen: None,
+            seen,
             ignore_space,
             trash: false,
             exact: None,

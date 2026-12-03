@@ -274,6 +274,28 @@ fn the_menu_highlight_follows_the_item_that_enter_runs() {
 }
 
 #[test]
+fn exit_from_files_menu_produces_a_consumable_quit_request() {
+    let dir = work_dir("menu-quit");
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    shell.settle_scans();
+    assert_eq!(shell.menu_open_section("files"), Outcome::Done);
+    let count = shell.menu_view().len();
+    for _ in 0..count {
+        if shell.menu_selected_command().is_some_and(|item| item.command() == Command::Quit) {
+            break;
+        }
+        shell.menu_move(1);
+    }
+    assert!(shell.menu_selected_command().is_some_and(|item| item.command() == Command::Quit));
+    assert_eq!(shell.menu_run(), Outcome::Quit);
+    assert!(shell.has_quit());
+    assert!(shell.take_quit());
+    assert!(!shell.has_quit());
+    assert!(!shell.take_quit(), "запрос нельзя выполнить повторно");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_rename_dialog_replaces_the_name_instead_of_appending_to_it() {
     // Поле переименования открывается с готовым именем и выделением, поэтому
     // набор заменяет имя. Раньше `insert` дописывал, и `renamed` давало
@@ -662,6 +684,24 @@ fn a_canceled_delete_question_forgets_the_snapshots() {
 }
 
 #[test]
+fn f8_refuses_unavailable_trash_without_deleting_or_opening_a_question() {
+    let dir = work_dir("trash-disabled-dialog");
+    let path = dir.join("keep.txt");
+    std::fs::write(&path, b"keep").unwrap();
+    let mut shell = Shell::new(&dir).unwrap();
+    shell.settle_scans();
+    shell.pane_mut(Side::Left).set_cursor_to_path(&path);
+    let outcome = shell.dispatch(Command::Delete);
+    assert!(matches!(outcome, Outcome::Error(ref error) if error.contains("корзину временно отключено")));
+    assert!(shell.dialog().is_none());
+    assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+    assert!(matches!(shell.dispatch(Command::DeletePermanent), Outcome::Question(_)));
+    assert_eq!(shell.dialog_cancel(), Outcome::Done);
+    assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn delete_question_shows_the_names_of_the_selected_items() {
     let dir = work_dir("delete-names");
     for index in 1..=6 {
@@ -674,7 +714,7 @@ fn delete_question_shows_the_names_of_the_selected_items() {
     shell
         .pane_mut(Side::Left)
         .set_cursor_to_path(&dir.join("file-1.txt"));
-    assert!(matches!(shell.dispatch(Command::Delete), Outcome::Question(_)));
+    assert!(matches!(shell.dispatch(Command::DeletePermanent), Outcome::Question(_)));
     let prompt = shell.dialog().expect("вопрос удаления").prompt.clone();
     assert!(prompt.contains("file-1.txt"), "{prompt}");
     assert!(!prompt.contains("1 шт."), "{prompt}");
@@ -769,7 +809,7 @@ fn a_refused_delete_question_leaves_no_confirmation_behind() {
     shell
         .pane_mut(Side::Left)
         .set_cursor_to_path(&dir.join("one.txt"));
-    assert!(matches!(shell.dispatch(Command::Delete), Outcome::Question(_)));
+    assert!(matches!(shell.dispatch(Command::DeletePermanent), Outcome::Question(_)));
     assert!(shell.pending_delete.is_some(), "подтверждение ждёт ответа");
     assert!(matches!(shell.dialog_choose(Choice::No), Outcome::Done));
     assert!(

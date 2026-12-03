@@ -11,6 +11,8 @@ pub mod busy;
 pub mod drives;
 pub mod digest;
 pub mod dupes;
+// Готовит план и выполняет перепроверку; дверь оболочки пока закрыта до интеграционных тестов.
+pub mod dupes_verify;
 pub mod error;
 pub mod image;
 pub mod link;

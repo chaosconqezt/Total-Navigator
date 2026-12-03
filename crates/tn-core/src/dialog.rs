@@ -53,6 +53,8 @@ pub enum ConfirmAction {
     /// Убрать временные файлы прерванной операции (`FM-62`): список показан заранее, удаление —
     /// только по явному «да».
     RecoveryClean,
+    /// Скрыть запись отчёта, не утверждая, что операция завершилась.
+    RecoveryDismiss,
     /// Заменить сохранённый запрос с тем же именем (`FM-65`, вилка C): «тихо перезаписал» — нет.
     QueryReplace,
 }
@@ -74,6 +76,8 @@ pub enum DialogKind {
     ColorReplace,
     /// Отчёт: суммы, итог сравнения, проверка — только чтение, одна кнопка «Ок».
     Report,
+    /// Отчёт об успешной записи редактора: после «Ок» продолжить отложенное намерение.
+    EditorSaveWarning,
     /// Разбиение файла: одно поле — размер части.
     Split,
     /// Права доступа: одно поле — `rwxr-xr-x` или `755`.
@@ -508,6 +512,7 @@ impl Dialog {
                 | DialogKind::Conflict
                 | DialogKind::Properties
                 | DialogKind::Report
+                | DialogKind::EditorSaveWarning
                 | DialogKind::Pick
                 | DialogKind::Outline
                 | DialogKind::MassRename => {}
@@ -603,7 +608,11 @@ impl Dialog {
             // Уборка после аварии: название говорит, что будет, список — что именно.
             ConfirmAction::RecoveryClean => (
                 "Временные файлы",
-                Self::confirm_prompt("Убрать временные файлы", items),
+                format!("Удалить безвозвратно перечисленные имена? Их принадлежность операции не доказана; они могут содержать нужные данные.\n{}", items.join("\n")),
+            ),
+            ConfirmAction::RecoveryDismiss => (
+                "Скрыть запись восстановления?",
+                format!("{}\nСкрытие не завершает операцию и не меняет файлы. Другой процесс может ещё работать; проверьте это перед подтверждением.", items.join("\n")),
             ),
             ConfirmAction::LowSpace => ("Мало места на диске", String::new()),
             // Дубль имени запроса: спрашиваем, а не затираем молча.
@@ -613,7 +622,7 @@ impl Dialog {
             ),
             ConfirmAction::EditorMixedEol => ("Концы строк разные", String::new()),
         };
-        Self::build(
+        let mut dialog = Self::build(
             DialogKind::Confirm(action),
             title,
             prompt,
@@ -623,7 +632,11 @@ impl Dialog {
             // «не да/нет, а ещё и отмена»).
             vec![Choice::Yes, Choice::No, Choice::Cancel],
             None,
-        )
+        );
+        if matches!(action, ConfirmAction::RecoveryDismiss | ConfirmAction::RecoveryClean) {
+            dialog.selected = dialog.choices.iter().position(|choice| *choice == Choice::Cancel).unwrap_or(0);
+        }
+        dialog
     }
 
     /// Предупреждение перед копированием/переносом, когда на целевом томе свободно меньше байт,
@@ -716,14 +729,19 @@ impl Dialog {
     /// «Заменить?» — запись поверх файла, который изменили снаружи. Молчаливого
     /// `changed-on-disk` мало: человек уже нажал `F2`, а «моя правка важнее чужой» решает он.
     pub fn editor_overwrite(name: &str) -> Self {
-        Self::build(
+        let mut dialog = Self::build(
             DialogKind::Confirm(ConfirmAction::EditorOverwrite),
             "Файл изменён снаружи",
             format!("Заменить на диске: {name}?"),
             String::new(),
             vec![Choice::Overwrite, Choice::Cancel],
             Some(name.to_string()),
-        )
+        );
+        // Обычный Enter не должен затереть внешнюю правку: замену выбирают явно.
+        if let Some(index) = dialog.choices.iter().position(|choice| *choice == Choice::Cancel) {
+            dialog.selected = index;
+        }
+        dialog
     }
 
     /// «Перечитать с диска?» — `F5` в правке с несохранёнными изменениями. По умолчанию выбран
@@ -1368,6 +1386,30 @@ impl Dialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_overwrite_defaults_to_cancel() {
+        let dialog = Dialog::editor_overwrite("note.txt");
+        assert_eq!(dialog.selected_choice(), Some(Choice::Cancel));
+        assert!(dialog.choices.contains(&Choice::Overwrite));
+    }
+
+    #[test]
+    fn cleanup_defaults_to_cancel_and_names_every_candidate() {
+        let names: Vec<String> = (0..5).map(|n| format!("/dir/.tn-part-{n}")).collect();
+        let dialog = Dialog::confirm(ConfirmAction::RecoveryClean, &names);
+        assert_eq!(dialog.selected_choice(), Some(Choice::Cancel));
+        assert!(dialog.prompt.contains("принадлежность операции не доказана"));
+        for name in names { assert!(dialog.prompt.contains(&name)); }
+    }
+
+    #[test]
+    fn recovery_dismiss_defaults_to_cancel_and_explains_the_limit() {
+        let dialog = Dialog::confirm(ConfirmAction::RecoveryDismiss, &["copy · id 1".to_string()]);
+        assert_eq!(dialog.selected_choice(), Some(Choice::Cancel));
+        assert!(dialog.prompt.contains("не завершает операцию"));
+        assert!(dialog.prompt.contains("Другой процесс может ещё работать"));
+    }
 
     #[test]
     fn conflict_offers_merge_only_for_two_directories() {

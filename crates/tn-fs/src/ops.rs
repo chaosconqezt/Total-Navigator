@@ -1555,7 +1555,7 @@ fn copy_tree(
         let published = if allow_overwrite && std::fs::symlink_metadata(target).is_ok() {
             publish(&part, target)
         } else {
-            publish_without_overwrite(&part, target).map(|()| Vec::new())
+            publish_without_overwrite(&part, target).map(Publication::notes)
         };
         match published {
             Ok(notes) => report.notes.extend(notes),
@@ -1649,6 +1649,20 @@ fn copy_file(
     seen: Option<&Snapshot>,
     verify: VerifyMode,
 ) -> Result<bool, FsError> {
+    copy_file_with_publisher(source, target, control, report, allow_overwrite, seen, verify, publish_without_overwrite)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_file_with_publisher(
+    source: &Path,
+    target: &Path,
+    control: &dyn Control,
+    report: &mut OpReport,
+    allow_overwrite: bool,
+    seen: Option<&Snapshot>,
+    verify: VerifyMode,
+    publish_new: impl FnOnce(&Path, &Path) -> Result<Publication, FsError>,
+) -> Result<bool, FsError> {
     let parent = target.parent().ok_or_else(|| FsError::Io {
         path: Some(target.to_path_buf()),
         message: "у назначения нет каталога".to_string(),
@@ -1697,7 +1711,7 @@ fn copy_file(
     let published = if allow_overwrite {
         publish(&part, target)
     } else {
-        publish_without_overwrite(&part, target).map(|()| Vec::new())
+        publish_new(&part, target).map(Publication::notes)
     };
     match published {
         Ok(notes) => report.notes.extend(notes),
@@ -1722,20 +1736,24 @@ fn copy_file(
 
 /// Копия одного файла под новым именем, без права перезаписи: «Сохранить как…» в просмотре.
 /// Тот же путь, что у копирования панелей (`.tn-part-*`, `sync_all`, публикация без затирания,
-/// сброс каталога), только без отчёта и без отмены.
-pub fn copy_file_as(source: &Path, target: &Path) -> Result<(), FsError> {
+/// сброс каталога), без отмены. Успех возвращает предупреждения о сохранённых именах.
+pub fn copy_file_as(source: &Path, target: &Path) -> Result<Vec<String>, FsError> {
     copy_file_as_with(source, target, &CancelToken::new())
 }
 
-fn copy_file_as_with(source: &Path, target: &Path, control: &dyn Control) -> Result<(), FsError> {
+fn copy_file_as_with(source: &Path, target: &Path, control: &dyn Control) -> Result<Vec<String>, FsError> {
+    copy_file_as_using(source, target, control, publish_without_overwrite)
+}
+
+fn copy_file_as_using(source: &Path, target: &Path, control: &dyn Control, publish: impl FnOnce(&Path, &Path) -> Result<Publication, FsError>) -> Result<Vec<String>, FsError> {
     let mut report = OpReport::default();
-    let result = copy_file(source, target, control, &mut report, false, None, VerifyMode::Off);
+    let result = copy_file_with_publisher(source, target, control, &mut report, false, None, VerifyMode::Off, publish);
     match result {
         Err(error) if !report.parts_left.is_empty() => Err(FsError::WithTemporary {
             cause: Box::new(error), temporary: report.parts_left[0].clone(),
         }),
         Err(error) => Err(error),
-        Ok(true) => Ok(()),
+        Ok(true) => Ok(report.notes),
         Ok(false) if !report.parts_left.is_empty() => Err(FsError::WithTemporary {
             cause: Box::new(FsError::Canceled), temporary: report.parts_left[0].clone(),
         }),
@@ -1751,11 +1769,32 @@ fn sync_dir(dir: &Path) {
     }
 }
 
+/// Результат публикации: после hard link временное имя не удаляется по потенциально
+/// подменённому пути и должно быть названо в отчёте об успехе.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Publication {
+    Renamed,
+    Linked(PathBuf),
+}
+
+pub(crate) fn retained_temporary_note(path: &Path) -> String {
+    format!("файл опубликован; проверьте временное имя {} (оно могло быть подменено и содержать данные)", path.display())
+}
+
+impl Publication {
+    pub(crate) fn notes(self) -> Vec<String> {
+        match self {
+            Self::Renamed => Vec::new(),
+            Self::Linked(path) => vec![retained_temporary_note(&path)],
+        }
+    }
+}
+
 /// Публикация без перезаписи: сначала атомарное переименование, где оно поддержано,
 /// затем hard link. Ни один путь не заменяет чужое имя и не показывает неполную часть.
-pub(crate) fn publish_without_overwrite(part: &Path, target: &Path) -> Result<(), FsError> {
+pub(crate) fn publish_without_overwrite(part: &Path, target: &Path) -> Result<Publication, FsError> {
     if let Some(result) = atomic_rename_no_replace(part, target) {
-        return result.map_err(|error| {
+        return result.map(|()| Publication::Renamed).map_err(|error| {
             if error.kind() == std::io::ErrorKind::AlreadyExists {
                 FsError::AlreadyExists { path: target.to_path_buf() }
             } else {
@@ -1769,12 +1808,14 @@ pub(crate) fn publish_without_overwrite(part: &Path, target: &Path) -> Result<()
     publish_without_overwrite_with(part, target, |part, target| std::fs::hard_link(part, target))
 }
 
-fn publish_without_overwrite_with<F>(part: &Path, target: &Path, link: F) -> Result<(), FsError>
+fn publish_without_overwrite_with<F>(part: &Path, target: &Path, link: F) -> Result<Publication, FsError>
 where
     F: FnOnce(&Path, &Path) -> std::io::Result<()>,
 {
     match link(part, target) {
-        Ok(()) => std::fs::remove_file(part).map_err(|e| FsError::from_io(&e, part)),
+        // Имя могли заменить после создания ссылки. Результат уже опубликован;
+        // не удаляем потенциально чужую запись и не выдаём успех за ошибку.
+        Ok(()) => Ok(Publication::Linked(part.to_path_buf())),
         // Конфликт ничего не говорит о том, что теперь лежит по временному имени.
         // Убирать его по пути нельзя: за время копирования запись могли подменить.
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -1967,7 +2008,7 @@ where
     match std::fs::symlink_metadata(target) {
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return publish_without_overwrite(part, target).map(|()| Vec::new());
+            return publish_without_overwrite(part, target).map(Publication::notes);
         }
         Err(error) => return Err(FsError::from_io(&error, target)),
     }
@@ -2781,6 +2822,29 @@ mod tests {
     }
 
     #[test]
+    fn copy_and_viewer_save_as_report_successful_link_publication() {
+        let dir = temp_dir("link-success-report");
+        let source = dir.join("source");
+        let target = dir.join("target");
+        std::fs::write(&source, b"payload").unwrap();
+        let mut report = OpReport::default();
+        assert!(copy_file_with_publisher(&source, &target, &CancelToken::new(), &mut report, false, None, VerifyMode::Off,
+            |part, target| publish_without_overwrite_with(part, target, |a, b| std::fs::hard_link(a, b))).unwrap());
+        assert_eq!(report.state(), OpState::Done, "файл опубликован, это успех");
+        assert!(report.parts_left.is_empty(), "сохранённое имя — не недописанная часть");
+        assert_eq!(report.notes.len(), 1);
+        assert!(report.summary().unwrap().contains(".tn-part-"));
+        assert_eq!(std::fs::read(&target).unwrap(), b"payload");
+        let target2 = dir.join("viewer-copy");
+        let warnings = copy_file_as_using(&source, &target2, &CancelToken::new(),
+            |part, target| publish_without_overwrite_with(part, target, |a, b| std::fs::hard_link(a, b))).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains(".tn-part-"));
+        assert_eq!(std::fs::read(&target2).unwrap(), b"payload");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn save_as_reports_the_candidate_temporary_path_on_conflict() {
         struct Occupy { target: PathBuf, done: AtomicBool }
         impl Control for Occupy {
@@ -2917,11 +2981,39 @@ mod tests {
         let target = dir.join("copy.bin");
         std::fs::write(&part, b"payload").expect("временное имя");
 
-        publish_without_overwrite_with(&part, &target, |part, target| std::fs::hard_link(part, target))
+        let published = publish_without_overwrite_with(&part, &target, |part, target| std::fs::hard_link(part, target))
             .expect("опубликовано");
 
         assert_eq!(std::fs::read(&target).expect("байты"), b"payload");
-        assert!(!part.exists(), "временное имя снято");
+        assert_eq!(std::fs::read(&part).unwrap(), b"payload", "путь оставлен на проверку");
+        assert_eq!(published, Publication::Linked(part.clone()));
+        assert!(published.notes()[0].contains(&part.display().to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn successful_hard_link_never_removes_a_substituted_temporary_name() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_dir("link-success-swapped");
+        let part = dir.join("part");
+        let target = dir.join("target");
+        let saved = dir.join("saved");
+        let foreign = dir.join("foreign");
+        std::fs::write(&part, b"ours").unwrap();
+        std::fs::write(&foreign, b"foreign").unwrap();
+        let published = publish_without_overwrite_with(&part, &target, |part, target| {
+            std::fs::hard_link(part, target)?;
+            std::fs::rename(part, &saved)?;
+            symlink(&foreign, part)?;
+            Ok(())
+        }).unwrap();
+        assert_eq!(published, Publication::Linked(part.clone()));
+        assert!(published.notes()[0].contains(&part.display().to_string()));
+        assert_eq!(std::fs::read_link(&part).unwrap(), foreign);
+        assert_eq!(std::fs::read(&target).unwrap(), b"ours");
+        assert_eq!(std::fs::read(&saved).unwrap(), b"ours");
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

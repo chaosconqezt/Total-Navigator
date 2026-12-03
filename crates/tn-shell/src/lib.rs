@@ -1074,7 +1074,7 @@ fn dialog_kind_id(kind: DialogKind) -> &'static str {
         DialogKind::Filter => "filter",
         DialogKind::Properties => "properties",
         DialogKind::ColorReplace => "color-replace",
-        DialogKind::Report => "report",
+        DialogKind::Report | DialogKind::EditorSaveWarning => "report",
         DialogKind::Split => "split",
         DialogKind::Pick => "pick",
         DialogKind::Path => "path",

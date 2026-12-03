@@ -372,12 +372,18 @@ impl Shell {
                         if let Outcome::Error(code) = saved {
                             return Outcome::Error(code);
                         }
+                        if let Some(question) = self.dialog() {
+                            return Outcome::Question(question.title.clone());
+                        }
                         self.resume_editor_intent()
                     }
                     Choice::KeepAsIs => {
                         let saved = self.editor_save_as_was();
                         if let Outcome::Error(code) = saved {
                             return Outcome::Error(code);
+                        }
+                        if let Some(question) = self.dialog() {
+                            return Outcome::Question(question.title.clone());
                         }
                         self.resume_editor_intent()
                     }
@@ -476,6 +482,7 @@ impl Shell {
                 self.navigate(self.active, &path)
             }
             DialogKind::Properties => self.apply_properties(&dialog),
+            DialogKind::EditorSaveWarning => self.resume_editor_intent(),
             DialogKind::Report => Outcome::Done,
             // Массовое переименование: план уже посчитан, остаётся выполнить пары.
             // Поля приходят аргументом — диалог к этому моменту уже закрыт.

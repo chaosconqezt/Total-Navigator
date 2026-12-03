@@ -76,6 +76,8 @@ pub enum DialogKind {
     ColorReplace,
     /// Отчёт: суммы, итог сравнения, проверка — только чтение, одна кнопка «Ок».
     Report,
+    /// Отчёт об успешной записи редактора: после «Ок» продолжить отложенное намерение.
+    EditorSaveWarning,
     /// Разбиение файла: одно поле — размер части.
     Split,
     /// Права доступа: одно поле — `rwxr-xr-x` или `755`.
@@ -510,6 +512,7 @@ impl Dialog {
                 | DialogKind::Conflict
                 | DialogKind::Properties
                 | DialogKind::Report
+                | DialogKind::EditorSaveWarning
                 | DialogKind::Pick
                 | DialogKind::Outline
                 | DialogKind::MassRename => {}

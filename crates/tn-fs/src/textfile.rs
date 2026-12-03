@@ -192,6 +192,8 @@ pub struct WrittenText {
     pub eols: Vec<LineEnding>,
     /// В записанном файле концы строк разные.
     pub mixed: bool,
+    /// Предупреждения об успешной публикации, в том числе сохранённые временные имена.
+    pub warnings: Vec<String>,
 }
 
 /// Предел текста для всех, кто читает файл целиком: показ `F3`, буфер правки `F4` и
@@ -358,19 +360,30 @@ pub fn write_text_file_new(
     encoding: TextEncoding,
     line_ending: LineEnding,
 ) -> Result<WrittenText, FsError> {
+    write_text_file_new_with(path, text, encoding, line_ending, crate::ops::publish_without_overwrite)
+}
+
+fn write_text_file_new_with(
+    path: impl AsRef<Path>,
+    text: &str,
+    encoding: TextEncoding,
+    line_ending: LineEnding,
+    publish: impl FnOnce(&Path, &Path) -> Result<crate::ops::Publication, FsError>,
+) -> Result<WrittenText, FsError> {
     let bytes = encode_text(text, encoding, line_ending).ok_or_else(|| FsError::Io {
         path: None,
         message: format!("cannot encode text as {}", encoding.label()),
     })?;
     let eols = line_endings(&line_ending.apply(text));
     let path = path.as_ref().to_path_buf();
-    write_bytes_new(&path, &bytes)?;
-    let stamp = file_stamp(&path)?;
+    let warnings = write_bytes_new_using(&path, &bytes, |_| {}, publish)?;
+    let stamp = file_stamp(&path).map_err(|error| after_publication_error(error, &path, &warnings))?;
     Ok(WrittenText {
         stamp,
         bytes,
         eols,
         mixed: false,
+        warnings,
     })
 }
 
@@ -406,19 +419,31 @@ pub fn write_text_file_new_keeping_eols(
     eols: &[LineEnding],
     fallback: LineEnding,
 ) -> Result<WrittenText, FsError> {
+    write_text_file_new_keeping_eols_with(path, text, encoding, eols, fallback, crate::ops::publish_without_overwrite)
+}
+
+fn write_text_file_new_keeping_eols_with(
+    path: impl AsRef<Path>,
+    text: &str,
+    encoding: TextEncoding,
+    eols: &[LineEnding],
+    fallback: LineEnding,
+    publish: impl FnOnce(&Path, &Path) -> Result<crate::ops::Publication, FsError>,
+) -> Result<WrittenText, FsError> {
     let (ended, written_eols) = end_lines(text, eols, fallback);
     let bytes = encode_raw(&ended, encoding).ok_or_else(|| FsError::Io {
         path: None,
         message: format!("cannot encode text as {}", encoding.label()),
     })?;
     let path = path.as_ref().to_path_buf();
-    write_bytes_new(&path, &bytes)?;
-    let metadata = std::fs::metadata(&path).map_err(|error| FsError::from_io(&error, &path))?;
+    let warnings = write_bytes_new_using(&path, &bytes, |_| {}, publish)?;
+    let metadata = std::fs::metadata(&path).map_err(|error| after_publication_error(FsError::from_io(&error, &path), &path, &warnings))?;
     Ok(WrittenText {
         stamp: stamp_of(&metadata),
         mixed: written_eols.windows(2).any(|pair| pair[0] != pair[1]),
         eols: written_eols,
         bytes,
+        warnings,
     })
 }
 
@@ -450,14 +475,24 @@ fn publish_text(
     expected: Option<u64>,
 ) -> Result<WrittenText, FsError> {
     let path = path.as_ref().to_path_buf();
-    write_bytes_atomically_checked(&path, &bytes, expected)?;
-    let metadata = std::fs::metadata(&path).map_err(|error| FsError::from_io(&error, &path))?;
+    let warnings = write_bytes_atomically_checked(&path, &bytes, expected)?.warnings();
+    let metadata = std::fs::metadata(&path).map_err(|error| after_publication_error(FsError::from_io(&error, &path), &path, &warnings))?;
     Ok(WrittenText {
         stamp: stamp_of(&metadata),
         bytes,
         mixed: eols.windows(2).any(|pair| pair[0] != pair[1]),
         eols,
+        warnings,
     })
+}
+
+/// После успешной публикации отказ чтения метаданных не означает, что файла не появилось.
+fn after_publication_error(error: FsError, path: &Path, warnings: &[String]) -> FsError {
+    FsError::Io {
+        path: Some(path.to_path_buf()),
+        message: format!("публикация выполнена, но проверить результат не удалось ({error}); проверьте назначение {}{}",
+            path.display(), if warnings.is_empty() { String::new() } else { format!("; {}", warnings.join("; ")) }),
+    }
 }
 
 /// Отпечаток содержимого: FNV-1a 64 по байтам. Метки файла мало: правка с тем же размером и той
@@ -661,14 +696,26 @@ fn encode_raw(text: &str, encoding: TextEncoding) -> Option<Vec<u8>> {
 }
 
 /// Чем кончилась запись файла правки: чем именно опубликованы байты.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Published {
     /// Временное имя → `rename`: читатель видит либо старый файл целиком, либо новый. Цена — новый
     /// inode: жёсткие ссылки, xattr, владелец (и ADS на Windows) остаются на старом.
     Renamed,
     /// Запись через тот же inode: жёсткие ссылки, xattr и владелец на месте. Не атомарна: сбой посреди
     /// записи оставляет файл недописанным, поэтому выбирается только там, где замена имени хуже.
-    InPlace,
+    InPlace(PathBuf),
+    /// Опубликовано через жёсткую ссылку; временное имя осталось и могло быть подменено.
+    Linked(PathBuf),
+}
+
+impl Published {
+    fn warnings(self) -> Vec<String> {
+        match self {
+            Self::Linked(path) => vec![crate::ops::retained_temporary_note(&path)],
+            Self::InPlace(path) => vec![format!("файл записан; проверьте резервное имя {} (оно могло быть подменено и содержать прежние данные)", path.display())],
+            Self::Renamed => Vec::new(),
+        }
+    }
 }
 
 /// Атомарная запись: `.tn-part-*` в том же каталоге, затем `rename` (так же публикуются копии в `ops`):
@@ -753,28 +800,27 @@ fn write_bytes_atomically_checked_with(
 
 /// Публикация **нового** файла: `.tn-part-*` → сброс → `rename` без замены. Имя, занятое кем-то за
 /// время записи, даёт `already-exists`, а не тихую подмену.
-fn write_bytes_new(path: &Path, contents: &[u8]) -> Result<(), FsError> {
-    write_bytes_new_with(path, contents, |_| {})
+#[cfg(test)]
+fn write_bytes_new_with(path: &Path, contents: &[u8], after_fill: impl FnOnce(&Path)) -> Result<Vec<String>, FsError> {
+    write_bytes_new_using(path, contents, after_fill, crate::ops::publish_without_overwrite)
 }
 
-fn write_bytes_new_with(path: &Path, contents: &[u8], after_fill: impl FnOnce(&Path)) -> Result<(), FsError> {
+fn write_bytes_new_using(path: &Path, contents: &[u8], after_fill: impl FnOnce(&Path), publish: impl FnOnce(&Path, &Path) -> Result<crate::ops::Publication, FsError>) -> Result<Vec<String>, FsError> {
     let parent = path.parent().ok_or_else(|| FsError::Io {
         path: Some(path.to_path_buf()),
         message: "у файла нет каталога".to_string(),
     })?;
     std::fs::create_dir_all(parent).map_err(|error| FsError::from_io(&error, parent))?;
     let (temporary, mut file) = create_temporary(parent, path)?;
-    let result = (|| -> Result<(), FsError> {
+    let result = (|| {
         // Прав у нового файла взять неоткуда: `create_temporary` ставит 0600 — закрытый по умолчанию.
         fill_temporary(&mut file, contents, None, path)?;
         drop(file);
         after_fill(&temporary);
-        crate::ops::publish_without_overwrite(&temporary, path)
+        publish(&temporary, path)
     })();
-    if let Err(error) = result {
-        return Err(FsError::WithTemporary { cause: Box::new(error), temporary });
-    }
-    Ok(())
+    result.map(|published| published.notes())
+        .map_err(|error| FsError::WithTemporary { cause: Box::new(error), temporary })
 }
 
 /// Файл удалили снаружи, человек сказал «Заменить на диске»: тот же путь — временно, затем `rename`.
@@ -785,21 +831,24 @@ fn recreate_missing(path: &Path, parent: &Path, contents: &[u8]) -> Result<Publi
 }
 
 fn recreate_missing_with(path: &Path, parent: &Path, contents: &[u8], after_fill: impl FnOnce(&Path)) -> Result<Published, FsError> {
+    recreate_missing_using(path, parent, contents, after_fill, crate::ops::publish_without_overwrite)
+}
+
+fn recreate_missing_using(path: &Path, parent: &Path, contents: &[u8], after_fill: impl FnOnce(&Path), publish: impl FnOnce(&Path, &Path) -> Result<crate::ops::Publication, FsError>) -> Result<Published, FsError> {
     let path = path.to_path_buf();
     let (temporary, mut file) = create_temporary(parent, &path)?;
-    let result = (|| -> Result<(), FsError> {
+    let result = (|| {
         fill_temporary(&mut file, contents, None, &path)?;
         drop(file);
         after_fill(&temporary);
-        // Между проверкой «файла нет» и этой строкой имя мог занять чужой файл: `rename`
-        // на Unix заменил бы его молча, а это данные, которых мы не читали (`FM-73`).
-        // Публикация без замены: занятое имя — отказ, чужое остаётся целым.
-        crate::ops::publish_without_overwrite(&temporary, &path)
+        // Без замены: занятое имя — отказ, чужое остаётся целым.
+        publish(&temporary, &path)
     })();
-    if let Err(error) = result {
-        return Err(FsError::WithTemporary { cause: Box::new(error), temporary });
+    match result {
+        Ok(crate::ops::Publication::Renamed) => Ok(Published::Renamed),
+        Ok(crate::ops::Publication::Linked(name)) => Ok(Published::Linked(name)),
+        Err(error) => Err(FsError::WithTemporary { cause: Box::new(error), temporary }),
     }
-    Ok(Published::Renamed)
 }
 
 /// Больше одного имени у файла (Unix): замена inode разъединила бы имена молча.
@@ -888,12 +937,9 @@ where
             "запись на месте не удалась ({error}); файл и все его жёсткие ссылки могли измениться, старая копия: {}", backup.display()
         ) });
     }
-    if let Err(error) = std::fs::remove_file(&backup) {
-        return Err(FsError::Io { path: Some(backup.clone()), message: format!(
-            "файл записан, но резерв {} не убран: {error}", backup.display()
-        ) });
-    }
-    Ok(Published::InPlace)
+    // После записи имя резерва могло быть подменено. Не удаляем чужую запись;
+    // резерв может содержать конфиденциальные прежние данные, поэтому называем его.
+    Ok(Published::InPlace(backup))
 }
 
 /// Временное имя рядом с целью. Только эксклюзивно (`create_new`): чужое имя с таким же
@@ -1209,7 +1255,9 @@ mod tests {
         std::fs::hard_link(&first, &second).expect("жёсткая ссылка");
         let inode_before = std::fs::metadata(&first).expect("метаданные").ino();
 
-        write_text_file(&first, "brave\n", TextEncoding::Utf8, LineEnding::Lf).expect("записано");
+        let written = write_text_file(&first, "brave\n", TextEncoding::Utf8, LineEnding::Lf).expect("записано");
+        assert_eq!(written.warnings.len(), 1);
+        assert!(written.warnings[0].contains(".tn-backup-"));
 
         assert_eq!(std::fs::read(&first).expect("байты"), b"brave\n");
         assert_eq!(
@@ -1222,7 +1270,7 @@ mod tests {
     }
 
     /// `FM-78`: путь «на месте» не заменяет inode. Резерв создаётся отдельно и после успеха
-    /// удаляется; сбой посередине всё ещё может оставить исходные имена недописанными.
+    /// остаётся и называется; сбой посередине всё ещё может оставить исходные имена недописанными.
     #[cfg(unix)]
     #[test]
     fn an_in_place_save_of_a_hard_linked_file_publishes_nothing_so_a_crash_could_leave_half() {
@@ -1234,7 +1282,9 @@ mod tests {
         let published =
             write_bytes_atomically_checked(&first, b"brave new world\n", None).expect("записано");
 
-        assert_eq!(published, Published::InPlace, "файл с двумя именами пишется на месте");
+        let Published::InPlace(ref backup) = published else { panic!("ожидалась запись на месте") };
+        assert_eq!(std::fs::read(backup).unwrap(), b"hello\n");
+        assert!(published.clone().warnings()[0].contains(&backup.display().to_string()));
         let leftovers: Vec<String> = std::fs::read_dir(&dir)
             .expect("каталог")
             .flatten()
@@ -1247,6 +1297,37 @@ mod tests {
         );
         use std::os::unix::fs::MetadataExt;
         assert_eq!(std::fs::metadata(&second).expect("метаданные").nlink(), 2, "оба имени на месте");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_successful_in_place_write_does_not_remove_a_substituted_backup() {
+        use std::io::Write;
+        use std::os::unix::fs::symlink;
+        let first = temp_file("in-place-substitution.txt", b"old");
+        let dir = first.parent().unwrap().to_path_buf();
+        let second = dir.join("other-link");
+        let foreign = dir.join("foreign");
+        std::fs::hard_link(&first, &second).unwrap();
+        std::fs::write(&foreign, b"foreign").unwrap();
+        let mut substituted = None;
+        let published = write_in_place_with(&first, b"new", None, |file, bytes| {
+            file.write_all(bytes)?;
+            file.set_len(bytes.len() as u64)?;
+            let backup = std::fs::read_dir(&dir)?.map(|e| e.unwrap().path())
+                .find(|p| p.file_name().unwrap().to_string_lossy().starts_with(".tn-backup-")).unwrap();
+            std::fs::rename(&backup, dir.join("old-backup"))?;
+            symlink(&foreign, &backup)?;
+            substituted = Some(backup);
+            Ok(())
+        }).unwrap();
+        let backup = substituted.unwrap();
+        assert_eq!(published, Published::InPlace(backup.clone()));
+        assert!(std::fs::symlink_metadata(&backup).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign");
+        assert_eq!(std::fs::read(dir.join("old-backup")).unwrap(), b"old");
+        assert_eq!(std::fs::read(&second).unwrap(), b"new");
+        assert!(published.warnings()[0].contains(&backup.display().to_string()));
     }
 
     #[cfg(unix)]
@@ -1291,6 +1372,52 @@ mod tests {
             "чужая правка затёрта: {result:?}"
         );
         assert_eq!(std::fs::read(&first).expect("байты"), b"someone else\n");
+    }
+
+    #[test]
+    fn failed_metadata_after_publication_reports_both_destination_and_warning() {
+        let target = std::path::Path::new("/tmp/published-target");
+        let error = FsError::NotFound { path: target.to_path_buf() };
+        let warnings = vec!["проверьте /tmp/.tn-part-1".to_string()];
+        let error = super::after_publication_error(error, target, &warnings);
+        assert!(error.wire().contains("публикация выполнена"));
+        assert!(error.wire().contains("/tmp/published-target"));
+        assert!(error.wire().contains("/tmp/.tn-part-1"));
+    }
+
+    #[test]
+    fn successful_link_save_as_and_recreate_report_the_retained_name() {
+        let context = temp_file("link-context.txt", b"context");
+        let dir = context.parent().unwrap();
+        let target = dir.join("copy.txt");
+        let published = super::write_text_file_new_with(&target, "edited", TextEncoding::Utf8, LineEnding::Lf,
+            |part, target| std::fs::hard_link(part, target)
+                .map(|()| crate::ops::Publication::Linked(part.to_path_buf()))
+                .map_err(|error| FsError::from_io(&error, target))).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"edited");
+        assert_eq!(published.warnings.len(), 1);
+        let retained = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path())
+            .find(|p| p.file_name().unwrap().to_string_lossy().starts_with(".tn-part-")).unwrap();
+        assert!(published.warnings[0].contains(&retained.display().to_string()));
+        assert_eq!(std::fs::read(&retained).unwrap(), b"edited");
+        let mixed = dir.join("mixed.txt");
+        let mixed_written = super::write_text_file_new_keeping_eols_with(&mixed, "one\ntwo\n", TextEncoding::Utf8,
+            &[LineEnding::Crlf, LineEnding::Lf], LineEnding::Lf,
+            |part, target| std::fs::hard_link(part, target)
+                .map(|()| crate::ops::Publication::Linked(part.to_path_buf()))
+                .map_err(|error| FsError::from_io(&error, target))).unwrap();
+        assert_eq!(std::fs::read(&mixed).unwrap(), b"one\r\ntwo\n");
+        assert_eq!(mixed_written.warnings.len(), 1);
+        assert!(mixed_written.warnings[0].contains(".tn-part-"));
+        let recreated = dir.join("recreated.txt");
+        let published = super::recreate_missing_using(&recreated, dir, b"recovered", |_| {},
+            |part, target| std::fs::hard_link(part, target)
+                .map(|()| crate::ops::Publication::Linked(part.to_path_buf()))
+                .map_err(|error| FsError::from_io(&error, target))).unwrap();
+        let super::Published::Linked(name) = published.clone() else { panic!("ожидалось оставленное имя") };
+        assert!(published.warnings()[0].contains(&name.display().to_string()));
+        assert_eq!(std::fs::read(&name).unwrap(), b"recovered");
+        assert_eq!(std::fs::read(&recreated).unwrap(), b"recovered");
     }
 
     #[cfg(unix)]

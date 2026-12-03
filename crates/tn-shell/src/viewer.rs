@@ -2034,7 +2034,7 @@ impl Shell {
         }
         let source = viewer.path().to_path_buf();
         let result = if viewer.binary() {
-            tn_fs::copy_file_as(&source, target).map(|_| ())
+            tn_fs::copy_file_as(&source, target)
         } else {
             // Как и «Сохранить как…» в правке: новый файл, а не замена появившегося
             // (аудит к `FM-73`).
@@ -2044,12 +2044,15 @@ impl Shell {
                 viewer.encoding(),
                 viewer.line_ending(),
             )
-            .map(|_| ())
+            .map(|written| written.warnings)
         };
         match result {
-            Ok(()) => {
+            Ok(warnings) => {
                 // Каталог под окном мог смениться — панели перечитываются, как после любой записи.
                 self.refresh_both();
+                if let Some(dialog) = crate::editor::save_warning_dialog(&warnings, false) {
+                    return self.dialog_open(dialog);
+                }
                 Outcome::Done
             }
             Err(error) => {

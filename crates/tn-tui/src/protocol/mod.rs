@@ -131,7 +131,7 @@ pub(super) fn dialog_title_id(dialog: &tn_core::dialog::Dialog) -> &'static str 
         DialogKind::Properties => "properties",
         DialogKind::MassRename => "mass-rename",
         DialogKind::ColorReplace => "color-replace",
-        DialogKind::Report => "report",
+        DialogKind::Report | DialogKind::EditorSaveWarning => "report",
         DialogKind::Split => "split",
         DialogKind::Pick => "pick",
         DialogKind::Outline => "outline",

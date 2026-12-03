@@ -21,6 +21,14 @@ fn editor_overwrite_question(name: &str, error: &tn_fs::FsError) -> Dialog {
     question
 }
 
+/// Отдельный тип отчёта редактора продолжает его отложенное намерение после «Ок».
+pub(crate) fn save_warning_dialog(warnings: &[String], editor: bool) -> Option<Dialog> {
+    if warnings.is_empty() { return None; }
+    let mut dialog = Dialog::report("Сохранено с предупреждением", warnings.join("\n"), None);
+    if editor { dialog.kind = DialogKind::EditorSaveWarning; }
+    Some(dialog)
+}
+
 /// Открытый редактор (`F4`).
 /// Текст правит `tn_core::edit::Buffer`, файл — `tn_fs::textfile` (та же кодировка и те
 /// же концы строк, что были в файле, атомарная запись). Окно и протокол видят одно
@@ -936,6 +944,9 @@ impl Shell {
         self.refresh_both();
         self.refresh_editor_check();
         self.refresh_editor_colors();
+        if let Some(dialog) = save_warning_dialog(&written.warnings, true) {
+            return self.dialog_open(dialog);
+        }
         Outcome::Done
     }
 
@@ -1013,6 +1024,9 @@ impl Shell {
                 self.refresh_both();
                 // Запись — тоже повод проверить: файл мог быть поправлен целиком.
                 self.refresh_editor_check();
+                if let Some(dialog) = save_warning_dialog(&written.warnings, true) {
+                    return self.dialog_open(dialog);
+                }
                 Outcome::Done
             }
             // Чужую правку не затираем молча — даже если баннер ещё не успел
@@ -2878,6 +2892,76 @@ mod tests {
             b"!one\r\ntwo\r\n",
             "концы строк сохранены"
         );
+    }
+
+    #[test]
+    fn successful_save_warning_names_the_candidate_and_marks_editor_continuation() {
+        let warnings = vec!["файл опубликован; проверьте временное имя /tmp/.tn-part-1".to_string()];
+        let dialog = save_warning_dialog(&warnings, true).unwrap();
+        assert_eq!(dialog.title, "Сохранено с предупреждением");
+        assert!(dialog.prompt.contains("/tmp/.tn-part-1"));
+        assert_eq!(dialog.kind, DialogKind::EditorSaveWarning);
+        assert_eq!(dialog.selected_choice(), Some(Choice::Ok));
+        assert!(save_warning_dialog(&[], true).is_none());
+        assert_eq!(save_warning_dialog(&warnings, false).unwrap().kind, DialogKind::Report);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_linked_editor_save_waits_for_the_backup_warning_before_closing() {
+        let dir = work_dir("editor-linked-save-warning");
+        let file = dir.join("note.txt");
+        let second = dir.join("second.txt");
+        std::fs::write(&file, b"one\n").unwrap();
+        std::fs::hard_link(&file, &second).unwrap();
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).unwrap();
+        shell.settle_scans();
+        assert_eq!(shell.open_edit_path(&file), Outcome::Done);
+        assert_eq!(shell.editor_type("edited "), Outcome::Done);
+        assert!(matches!(shell.editor_close(), Outcome::Question(_)));
+        assert_eq!(shell.dialog_choose(Choice::Save), Outcome::Question("Сохранено с предупреждением".to_string()));
+        assert!(shell.editor().is_some());
+        assert!(!shell.editor().unwrap().is_dirty());
+        assert!(shell.dialog().unwrap().prompt.contains(".tn-backup-"));
+        assert!(std::fs::read_to_string(&second).unwrap().contains("edited "));
+        assert_eq!(shell.dialog_accept(), Outcome::Done);
+        assert!(shell.editor().is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn warning_acknowledgement_resumes_only_the_pending_editor_intent() {
+        let dir = work_dir("editor-save-warning");
+        let file = dir.join("note.txt");
+        std::fs::write(&file, b"one").unwrap();
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).unwrap();
+        shell.settle_scans();
+        assert_eq!(shell.open_edit_path(&file), Outcome::Done);
+        shell.editor_intent = Some(EditorIntent::Close);
+        let warnings = vec!["временное имя /tmp/.tn-part-1".to_string()];
+        assert!(matches!(shell.dialog_open(save_warning_dialog(&warnings, true).unwrap()), Outcome::Question(_)));
+        assert_eq!(shell.dialog_accept(), Outcome::Done);
+        assert!(shell.editor().is_none(), "после подтверждения отложенное закрытие выполнено");
+        assert_eq!(shell.open_edit_path(&file), Outcome::Done);
+        assert!(matches!(shell.dialog_open(save_warning_dialog(&warnings, true).unwrap()), Outcome::Question(_)));
+        assert_eq!(shell.dialog_accept(), Outcome::Done);
+        assert!(shell.editor().is_some(), "простое F2 не закрывает редактор");
+        let next = dir.join("next.txt");
+        std::fs::write(&next, b"next").unwrap();
+        shell.editor_intent = Some(EditorIntent::Open(next.clone()));
+        assert!(matches!(shell.dialog_open(save_warning_dialog(&warnings, true).unwrap()), Outcome::Question(_)));
+        assert_eq!(shell.dialog_accept(), Outcome::Done);
+        assert_eq!(shell.editor().unwrap().path(), next.as_path(), "отложенное открытие возобновилось");
+        shell.editor_intent = Some(EditorIntent::Close);
+        assert!(matches!(shell.dialog_open(Dialog::report("другой отчёт", String::new(), None)), Outcome::Question(_)));
+        assert_eq!(shell.dialog_accept(), Outcome::Done);
+        assert!(shell.editor().is_some(), "чужой отчёт не продолжает закрытие");
+        assert!(shell.editor_intent.is_some());
+        assert!(matches!(shell.dialog_open(save_warning_dialog(&warnings, true).unwrap()), Outcome::Question(_)));
+        assert_eq!(shell.dialog_cancel(), Outcome::Done);
+        assert!(shell.editor().is_some());
+        assert!(shell.editor_intent.is_none(), "отказ отменил намерение");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

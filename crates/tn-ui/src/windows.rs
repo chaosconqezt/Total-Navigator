@@ -611,6 +611,7 @@ fn open_options(
 pub struct ViewerWindow {
     root: gpui_kit::Entity<NavigatorRoot>,
     focus: FocusHandle,
+    focus_initialized: bool,
     /// Смена модели (поиск, прокрутка из другого окна, вотчер) обязана дойти до
     /// этого окна: чтение `Entity` в `render` само подписки не создаёт.
     _root_changes: gpui_kit::Subscription,
@@ -649,6 +650,7 @@ impl ViewerWindow {
         Self {
             root,
             focus,
+            focus_initialized: false,
             _root_changes: root_changes,
             search: None,
             section_x: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
@@ -787,9 +789,11 @@ impl ViewerWindow {
 
 impl Render for ViewerWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.focus.is_focused(window) {
+        let modal_open = self.root.read(cx).shell().dialog().is_some();
+        if crate::input::should_focus_root(self.focus.is_focused(window), self.focus_initialized, modal_open) {
             window.focus(&self.focus, cx);
         }
+        self.focus_initialized |= self.focus.is_focused(window);
         let palette = gpui_kit_theme::active_palette(cx);
         // Моноширинный шрифт — требование пользователя: имена строк и текст
         // столбиком, как в первой версии. Размер шапки не наследуется от текста.
@@ -1449,9 +1453,12 @@ menu_host!(
 pub struct EditorWindow {
     root: gpui_kit::Entity<NavigatorRoot>,
     focus: FocusHandle,
+    focus_initialized: bool,
     /// Проверка, внешняя правка и курсор меняются в модели — окно обязано
     /// услышать это, а не ждать следующего нажатия.
     _root_changes: gpui_kit::Subscription,
+    /// `Root` забирает Tab до `on_key_down`; подписка живёт вместе с окном.
+    _tab_interceptor: gpui_kit::Subscription,
     /// Где отрисованы названия разделов меню — якорь раскрывашки (как у просмотра).
     section_x: std::rc::Rc<std::cell::RefCell<Vec<(usize, f32)>>>,
 }
@@ -1464,6 +1471,36 @@ impl EditorWindow {
     ) -> Self {
         let focus = cx.focus_handle().tab_stop(true);
         let root_changes = cx.observe(&root, |_, _, cx| cx.notify());
+        // Не перехватываем клавиши другого окна или сфокусированной кнопки.
+        let weak = cx.weak_entity();
+        let editor_focus = focus.clone();
+        let tab_interceptor = cx.intercept_keystrokes(move |event, window, cx| {
+            let modifiers = event.keystroke.modifiers;
+            let Some(key) = crate::input::editor_tab_key(
+                &event.keystroke.key,
+                modifiers.control,
+                modifiers.alt,
+                modifiers.shift,
+                modifiers.platform,
+            ) else {
+                return;
+            };
+            if !editor_focus.is_focused(window) {
+                return;
+            }
+            let handled = weak
+                .update(cx, |this: &mut Self, cx| {
+                    this.root.update(cx, |root, cx| {
+                        root.send_key_in(tn_core::winmenu::WindowKind::Editor, key);
+                        cx.notify();
+                    });
+                    cx.notify();
+                })
+                .is_ok();
+            if handled {
+                cx.stop_propagation();
+            }
+        });
         // Крестик окна не должен молча терять несохранённые правки: грязный
         // буфер — вето на закрытие, чистый закрывается сразу.
         let closing = root.clone();
@@ -1497,7 +1534,9 @@ impl EditorWindow {
         Self {
             root,
             focus,
+            focus_initialized: false,
             _root_changes: root_changes,
+            _tab_interceptor: tab_interceptor,
             section_x: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
         }
     }
@@ -1587,9 +1626,11 @@ impl EditorWindow {
 
 impl Render for EditorWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.focus.is_focused(window) {
+        let modal_open = self.root.read(cx).shell().dialog().is_some();
+        if crate::input::should_focus_root(self.focus.is_focused(window), self.focus_initialized, modal_open) {
             window.focus(&self.focus, cx);
         }
+        self.focus_initialized |= self.focus.is_focused(window);
         let palette = gpui_kit_theme::active_palette(cx);
         let (mono, base) = mono_font(cx);
         // Баннер — третья полоса, как в просмотре: строки считаются без него,

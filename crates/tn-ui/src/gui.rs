@@ -386,6 +386,7 @@ fn window_title(shell: &tn_shell::Shell) -> String {
 pub struct NavigatorRoot {
     shell: Shell,
     focus: gpui_kit::FocusHandle,
+    focus_initialized: bool,
     status: String,
     /// Последний выставленный заголовок: `set_window_title` зовётся только при
     /// изменении, чтобы не дёргать окно каждый кадр.
@@ -482,7 +483,7 @@ fn menu_panel(
         // (там привязок `Root` нет) его видел. Перехват идёт раньше привязок и гасит событие; что значит
         // `Tab`, по-прежнему решает `tn_shell::press`.
         let weak = cx.weak_entity();
-        let tab_interceptor = cx.intercept_keystrokes(move |event, _window, cx| {
+        let tab_interceptor = cx.intercept_keystrokes(move |event, window, cx| {
             let modifiers = event.keystroke.modifiers;
             if !crate::input::is_pane_switch(
                 &event.keystroke.key,
@@ -495,6 +496,10 @@ fn menu_panel(
             }
             let handled = weak
                 .update(cx, |this: &mut Self, cx| {
+                    // Перехват относится только к окну панелей, а не к F3/F4 или кнопке.
+                    if !this.focus.is_focused(window) {
+                        return false;
+                    }
                     if debug_input() {
                         eprintln!("tn: клавиша tab (перехват)");
                     }
@@ -502,8 +507,9 @@ fn menu_panel(
                     let outcome = this.shell.press("tab");
                     this.status = status_text(&outcome);
                     cx.notify();
+                    true
                 })
-                .is_ok();
+                .unwrap_or(false);
             if handled {
                 cx.stop_propagation();
             }
@@ -511,6 +517,7 @@ fn menu_panel(
         Self {
             shell,
             focus: cx.focus_handle(),
+            focus_initialized: false,
             status: String::new(),
             title: String::new(),
             list_top: [
@@ -1300,12 +1307,15 @@ impl Render for NavigatorRoot {
             });
         }
 
-        // Фокус просим не «один раз при первом кадре», а всякий раз, когда его
-        // нет: окно могло открыться ещё не активным, и тогда первый запрос
-        // пропадал — клавиатура молчала, хотя мышь работала.
-        if !self.focus.is_focused(window) {
+        // Первый фокус можно повторить при открытии окна. Когда он уже был получен,
+        // кнопка модального слоя не должна терять его на каждом кадре.
+        let modal_open = self.shell.dialog().is_some()
+            || self.shell.palette().is_some()
+            || self.shell.keys_screen().is_some();
+        if crate::input::should_focus_root(self.focus.is_focused(window), self.focus_initialized, modal_open) {
             window.focus(&self.focus, cx);
         }
+        self.focus_initialized |= self.focus.is_focused(window);
         // Очередь, чтение каталогов и высоту окна двигает **не** кадр: `render` ничего не меняет в модели
         // (`AGENTS.md` §5.3, I16), иначе одна и та же перерисовка делала бы разное. Тик ставится всегда —
         // ровно один на кадр — но выполняется после кадра, отложенным эффектом; бюджет остаётся, остаток

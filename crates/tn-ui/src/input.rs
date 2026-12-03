@@ -129,6 +129,12 @@ pub fn editor_key_text(press: Press<'_>, platform: bool) -> Option<String> {
     })
 }
 
+/// Первоначальный фокус можно запросить повторно; после его получения модальный слой
+/// удерживает фокус своих кнопок. Это не заменяет полноценное восстановление фокуса.
+pub fn should_focus_root(root_focused: bool, root_was_focused: bool, modal_open: bool) -> bool {
+    !root_focused && (!root_was_focused || !modal_open)
+}
+
 /// Почему окно пока не должно завершать приложение по запросу модели.
 /// Выход не отменяет незавершённую работу и не выбрасывает текст без решения человека.
 pub fn quit_block_reason(dialog_open: bool, editor_dirty: bool, open_jobs: usize) -> Option<&'static str> {
@@ -153,6 +159,18 @@ pub const DOUBLE_CLICK_MS: u64 = 400;
 /// наша» должно быть видно и проверяться без окна.
 pub fn is_pane_switch(key: &str, control: bool, alt: bool, shift: bool, platform: bool) -> bool {
     key == "tab" && !control && !alt && !shift && !platform
+}
+
+/// `Tab` в редакторе и `Shift+Tab` идут в модель как отступ/обратный отступ.
+/// Управляющие сочетания остаются привязкам и системе.
+pub fn editor_tab_key(key: &str, control: bool, alt: bool, shift: bool, platform: bool) -> Option<&'static str> {
+    if key != "tab" || control || alt || platform {
+        None
+    } else if shift {
+        Some("shift-tab")
+    } else {
+        Some("tab")
+    }
 }
 
 /// Второй ли это клик по той же строке: тогда строка открывается, как по `Enter`. `previous_row` —
@@ -203,6 +221,16 @@ mod tests {
     }
 
     #[test]
+    fn editor_intercepts_only_tab_and_shift_tab_without_other_modifiers() {
+        assert_eq!(editor_tab_key("tab", false, false, false, false), Some("tab"));
+        assert_eq!(editor_tab_key("tab", false, false, true, false), Some("shift-tab"));
+        assert_eq!(editor_tab_key("tab", true, false, false, false), None);
+        assert_eq!(editor_tab_key("tab", false, true, true, false), None);
+        assert_eq!(editor_tab_key("tab", false, false, false, true), None);
+        assert_eq!(editor_tab_key("enter", false, false, false, false), None);
+    }
+
+    #[test]
     fn a_typed_key_gives_a_character_and_not_a_binding_name() {
         // Поле поиска в окне просмотра печатает символ, а не имя клавиши:
         // `shift-a` — это `A` для поля и привязка для карты клавиш.
@@ -220,6 +248,14 @@ mod tests {
         assert_eq!(typed_char("f3", false), None);
         assert_eq!(typed_char("escape", false), None);
         assert_eq!(typed_char("", false), None);
+    }
+
+    #[test]
+    fn modal_controls_keep_focus_after_initial_window_focus() {
+        assert!(should_focus_root(false, false, true), "первоначальный фокус");
+        assert!(!should_focus_root(true, true, true));
+        assert!(!should_focus_root(false, true, true), "кнопка диалога не теряет фокус");
+        assert!(should_focus_root(false, true, false), "после закрытия возврат в окно");
     }
 
     #[test]

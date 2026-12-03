@@ -9,6 +9,18 @@
 
 use super::*;
 
+/// Вопрос сохраняет исходную причину и называет возможный остаток после отказа записи.
+fn editor_overwrite_question(name: &str, error: &tn_fs::FsError) -> Dialog {
+    let mut question = Dialog::editor_overwrite(name);
+    if let Some(temporary) = error.temporary_path() {
+        question.prompt.push_str(&format!(
+            "\nПроверьте временное имя: {} (оно могло быть подменено).",
+            temporary.display()
+        ));
+    }
+    question
+}
+
 /// Открытый редактор (`F4`).
 /// Текст правит `tn_core::edit::Buffer`, файл — `tn_fs::textfile` (та же кодировка и те
 /// же концы строк, что были в файле, атомарная запись). Окно и протокол видят одно
@@ -1006,8 +1018,8 @@ impl Shell {
             // Чужую правку не затираем молча — даже если баннер ещё не успел
             // появиться: вопрос задаётся по факту отказа записи, а не по
             // показанному предупреждению. `force` сюда не попадает.
-            Err(tn_fs::FsError::ChangedOnDisk { .. }) if !force => {
-                let question = Dialog::editor_overwrite(&self.editor_file_name());
+            Err(error) if error.code() == "changed-on-disk" && !force => {
+                let question = editor_overwrite_question(&self.editor_file_name(), &error);
                 self.dialog_open(question)
             }
             Err(error) => Outcome::Error(error.wire()),
@@ -2866,6 +2878,40 @@ mod tests {
             b"!one\r\ntwo\r\n",
             "концы строк сохранены"
         );
+    }
+
+    #[test]
+    fn overwrite_question_names_the_uncertain_temporary_file() {
+        let error = tn_fs::FsError::WithTemporary {
+            cause: Box::new(tn_fs::FsError::ChangedOnDisk { path: PathBuf::from("/file") }),
+            temporary: PathBuf::from("/dir/.tn-part-1-edit-2"),
+        };
+        let question = editor_overwrite_question("file", &error);
+        assert!(question.prompt.contains("/dir/.tn-part-1-edit-2"));
+        assert!(question.prompt.contains("подменено"));
+        assert_eq!(question.choices, vec![Choice::Overwrite, Choice::Cancel]);
+        assert_eq!(question.selected_choice(), Some(Choice::Cancel));
+        assert_eq!(error.code(), "changed-on-disk");
+    }
+
+    #[test]
+    fn enter_on_overwrite_question_cancels_and_forgets_pending_close() {
+        let dir = work_dir("editor-overwrite-default-cancel");
+        let file = dir.join("note.txt");
+        std::fs::write(&file, b"one").unwrap();
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).unwrap();
+        shell.settle_scans();
+        assert_eq!(shell.open_edit_path(&file), Outcome::Done);
+        assert_eq!(shell.editor_type("mine"), Outcome::Done);
+        std::fs::write(&file, b"theirs").unwrap();
+        assert!(matches!(shell.editor_close(), Outcome::Question(_)));
+        assert_eq!(shell.dialog_choose(Choice::Save), Outcome::Question("Файл изменён снаружи".to_string()));
+        assert_eq!(shell.dialog().and_then(|dialog| dialog.selected_choice()), Some(Choice::Cancel));
+        assert_eq!(shell.dialog_accept(), Outcome::Done);
+        assert_eq!(std::fs::read(&file).unwrap(), b"theirs");
+        assert!(shell.editor().is_some_and(|editor| editor.is_dirty()));
+        assert!(shell.editor_intent.is_none(), "отложенное закрытие забыто");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

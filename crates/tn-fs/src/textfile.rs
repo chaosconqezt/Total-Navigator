@@ -687,6 +687,16 @@ fn write_bytes_atomically_checked(
     contents: &[u8],
     expected: Option<u64>,
 ) -> Result<Published, FsError> {
+    write_bytes_atomically_checked_with(path, contents, expected, |_| {})
+}
+
+// Тестовый шов: изменение после записи части, но до проверки назначения.
+fn write_bytes_atomically_checked_with(
+    path: &Path,
+    contents: &[u8],
+    expected: Option<u64>,
+    after_fill: impl FnOnce(&Path),
+) -> Result<Published, FsError> {
     let given_parent = path.parent().ok_or_else(|| FsError::Io {
         path: Some(path.to_path_buf()),
         message: "у файла нет каталога".to_string(),
@@ -723,6 +733,7 @@ fn write_bytes_atomically_checked(
     let result = (|| -> Result<(), FsError> {
         fill_temporary(&mut file, contents, Some(&metadata.permissions()), path)?;
         drop(file);
+        after_fill(&temporary);
         if let Some(expected) = expected {
             // Свёртку считаем по диску, а не по прочитанным ранее байтам:
             // вопрос ровно в том, что лежит там сейчас.
@@ -735,8 +746,7 @@ fn write_bytes_atomically_checked(
         std::fs::rename(&temporary, path).map_err(|error| FsError::from_io(&error, path))
     })();
     if let Err(error) = result {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(error);
+        return Err(FsError::WithTemporary { cause: Box::new(error), temporary });
     }
     Ok(Published::Renamed)
 }
@@ -744,6 +754,10 @@ fn write_bytes_atomically_checked(
 /// Публикация **нового** файла: `.tn-part-*` → сброс → `rename` без замены. Имя, занятое кем-то за
 /// время записи, даёт `already-exists`, а не тихую подмену.
 fn write_bytes_new(path: &Path, contents: &[u8]) -> Result<(), FsError> {
+    write_bytes_new_with(path, contents, |_| {})
+}
+
+fn write_bytes_new_with(path: &Path, contents: &[u8], after_fill: impl FnOnce(&Path)) -> Result<(), FsError> {
     let parent = path.parent().ok_or_else(|| FsError::Io {
         path: Some(path.to_path_buf()),
         message: "у файла нет каталога".to_string(),
@@ -754,11 +768,11 @@ fn write_bytes_new(path: &Path, contents: &[u8]) -> Result<(), FsError> {
         // Прав у нового файла взять неоткуда: `create_temporary` ставит 0600 — закрытый по умолчанию.
         fill_temporary(&mut file, contents, None, path)?;
         drop(file);
+        after_fill(&temporary);
         crate::ops::publish_without_overwrite(&temporary, path)
     })();
     if let Err(error) = result {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(error);
+        return Err(FsError::WithTemporary { cause: Box::new(error), temporary });
     }
     Ok(())
 }
@@ -767,19 +781,23 @@ fn write_bytes_new(path: &Path, contents: &[u8]) -> Result<(), FsError> {
 /// Права взять неоткуда (файла нет), поэтому новый файл получает 0600 — закрытый, пока человек сам
 /// не откроет его: это лучше, чем оставить сохранённый текст доступным всем.
 fn recreate_missing(path: &Path, parent: &Path, contents: &[u8]) -> Result<Published, FsError> {
+    recreate_missing_with(path, parent, contents, |_| {})
+}
+
+fn recreate_missing_with(path: &Path, parent: &Path, contents: &[u8], after_fill: impl FnOnce(&Path)) -> Result<Published, FsError> {
     let path = path.to_path_buf();
     let (temporary, mut file) = create_temporary(parent, &path)?;
     let result = (|| -> Result<(), FsError> {
         fill_temporary(&mut file, contents, None, &path)?;
         drop(file);
+        after_fill(&temporary);
         // Между проверкой «файла нет» и этой строкой имя мог занять чужой файл: `rename`
         // на Unix заменил бы его молча, а это данные, которых мы не читали (`FM-73`).
         // Публикация без замены: занятое имя — отказ, чужое остаётся целым.
         crate::ops::publish_without_overwrite(&temporary, &path)
     })();
     if let Err(error) = result {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(error);
+        return Err(FsError::WithTemporary { cause: Box::new(error), temporary });
     }
     Ok(Published::Renamed)
 }
@@ -1273,6 +1291,78 @@ mod tests {
             "чужая правка затёрта: {result:?}"
         );
         assert_eq!(std::fs::read(&first).expect("байты"), b"someone else\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn changed_editor_destination_does_not_remove_a_replaced_temporary_name() {
+        use std::os::unix::fs::symlink;
+        let path = temp_file("changed-temp.txt", b"original");
+        let dir = path.parent().unwrap();
+        let foreign = dir.join("foreign");
+        let saved = dir.join("saved");
+        std::fs::write(&foreign, b"foreign").unwrap();
+        let expected = file_content_hash(&path).unwrap();
+        let result = super::write_bytes_atomically_checked_with(&path, b"my edit", Some(expected), |temp| {
+            std::fs::rename(temp, &saved).unwrap();
+            symlink(&foreign, temp).unwrap();
+            std::fs::write(&path, b"changed outside").unwrap();
+        });
+        let error = result.unwrap_err();
+        assert_eq!(error.code(), "changed-on-disk");
+        assert_eq!(error.path(), Some(path.as_path()));
+        let temp = error.temporary_path().expect("временное имя названо");
+        assert_eq!(std::fs::read_link(temp).unwrap(), foreign);
+        assert!(error.wire().contains(&temp.display().to_string()));
+        assert_eq!(std::fs::read(&saved).unwrap(), b"my edit");
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign");
+        assert_eq!(std::fs::read(&path).unwrap(), b"changed outside");
+    }
+
+    #[test]
+    fn editor_disappearing_destination_reports_not_found_and_temporary() {
+        let path = temp_file("vanished-after-fill.txt", b"original");
+        let expected = file_content_hash(&path).unwrap();
+        let error = super::write_bytes_atomically_checked_with(&path, b"edit", Some(expected), |_| {
+            std::fs::remove_file(&path).unwrap();
+        }).unwrap_err();
+        assert_eq!(error.code(), "not-found");
+        assert_eq!(error.path(), Some(path.as_path()));
+        let temporary = error.temporary_path().expect("временное имя названо");
+        assert_eq!(std::fs::read(temporary).unwrap(), b"edit");
+        assert!(error.wire().contains(&temporary.display().to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn editor_new_file_failures_preserve_replaced_temporary_names() {
+        use std::os::unix::fs::symlink;
+        let existing = temp_file("context.txt", b"context");
+        let dir = existing.parent().unwrap();
+        for recreate in [false, true] {
+            let target = dir.join(if recreate { "recreate" } else { "new" });
+            let foreign = dir.join(if recreate { "foreign-recreate" } else { "foreign-new" });
+            let saved = dir.join(if recreate { "saved-recreate" } else { "saved-new" });
+            std::fs::write(&foreign, b"foreign").unwrap();
+            let replace = |temp: &std::path::Path| {
+                std::fs::rename(temp, &saved).unwrap();
+                symlink(&foreign, temp).unwrap();
+                std::fs::write(&target, b"occupied").unwrap();
+            };
+            let error = if recreate {
+                super::recreate_missing_with(&target, dir, b"edit", replace).unwrap_err()
+            } else {
+                super::write_bytes_new_with(&target, b"edit", replace).unwrap_err()
+            };
+            assert_eq!(error.code(), "already-exists");
+            assert_eq!(error.path(), Some(target.as_path()));
+            let temp = error.temporary_path().expect("временное имя названо");
+            assert_eq!(std::fs::read_link(temp).unwrap(), foreign);
+            assert!(error.wire().contains(&temp.display().to_string()));
+            assert_eq!(std::fs::read(&saved).unwrap(), b"edit");
+            assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign");
+            assert_eq!(std::fs::read(&target).unwrap(), b"occupied");
+        }
     }
 
     /// Аудит 011, A2: файл удалили снаружи, человек ответил «Заменить на диске» — раньше отказ

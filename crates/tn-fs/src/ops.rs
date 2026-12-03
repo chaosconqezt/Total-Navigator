@@ -1707,17 +1707,23 @@ fn copy_file(
 /// Тот же путь, что у копирования панелей (`.tn-part-*`, `sync_all`, публикация без затирания,
 /// сброс каталога), только без отчёта и без отмены.
 pub fn copy_file_as(source: &Path, target: &Path) -> Result<(), FsError> {
+    copy_file_as_with(source, target, &CancelToken::new())
+}
+
+fn copy_file_as_with(source: &Path, target: &Path, control: &dyn Control) -> Result<(), FsError> {
     let mut report = OpReport::default();
-    copy_file(
-        source,
-        target,
-        &CancelToken::new(),
-        &mut report,
-        false,
-        None,
-        VerifyMode::Off,
-    )
-    .map(|_| ())
+    let result = copy_file(source, target, control, &mut report, false, None, VerifyMode::Off);
+    match result {
+        Err(error) if !report.parts_left.is_empty() => Err(FsError::WithTemporary {
+            cause: Box::new(error), temporary: report.parts_left[0].clone(),
+        }),
+        Err(error) => Err(error),
+        Ok(true) => Ok(()),
+        Ok(false) if !report.parts_left.is_empty() => Err(FsError::WithTemporary {
+            cause: Box::new(FsError::Canceled), temporary: report.parts_left[0].clone(),
+        }),
+        Ok(false) => Err(FsError::Canceled),
+    }
 }
 
 /// Сброс каталога после `rename`/`create` внутри него. Ошибки не важны: не каждая
@@ -2757,6 +2763,52 @@ mod tests {
         assert!(matches!(&result, Err(FsError::Io { message, .. }) if message.contains(&part.display().to_string())), "{result:?}");
         assert_eq!(std::fs::read(&target).expect("чужой файл"), b"foreign");
         assert_eq!(std::fs::read(&part).expect("готовая часть"), b"payload");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_as_reports_the_candidate_temporary_path_on_conflict() {
+        struct Occupy { target: PathBuf, done: AtomicBool }
+        impl Control for Occupy {
+            fn is_cancelled(&self) -> bool { false }
+            fn add_bytes(&self, _: u64) {
+                if !self.done.swap(true, Ordering::SeqCst) {
+                    std::fs::write(&self.target, b"foreign").unwrap();
+                }
+            }
+        }
+        let dir = temp_dir("save-as-candidate");
+        let source = dir.join("source");
+        let target = dir.join("target");
+        std::fs::write(&source, b"ours").unwrap();
+        let control = Occupy { target: target.clone(), done: AtomicBool::new(false) };
+        let error = copy_file_as_with(&source, &target, &control).unwrap_err();
+        assert_eq!(error.code(), "already-exists");
+        assert_eq!(error.path(), Some(target.as_path()));
+        let part = error.temporary_path().expect("путь кандидата в ошибке");
+        assert!(error.wire().contains(&part.display().to_string()));
+        assert_eq!(std::fs::read(part).unwrap(), b"ours");
+        assert_eq!(std::fs::read(&target).unwrap(), b"foreign");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_as_cancellation_names_the_incomplete_part() {
+        struct CancelAfterBytes(AtomicBool);
+        impl Control for CancelAfterBytes {
+            fn is_cancelled(&self) -> bool { self.0.load(Ordering::SeqCst) }
+            fn add_bytes(&self, _: u64) { self.0.store(true, Ordering::SeqCst); }
+        }
+        let dir = temp_dir("save-as-canceled");
+        let source = dir.join("source");
+        let target = dir.join("target");
+        std::fs::write(&source, b"ours").unwrap();
+        let error = copy_file_as_with(&source, &target, &CancelAfterBytes(AtomicBool::new(false))).unwrap_err();
+        assert_eq!(error.code(), "canceled");
+        let part = error.temporary_path().expect("путь кандидата в ошибке");
+        assert!(error.wire().contains(&part.display().to_string()));
+        assert_eq!(std::fs::read(part).unwrap(), b"ours");
+        assert!(!target.exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 

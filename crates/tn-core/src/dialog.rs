@@ -726,14 +726,19 @@ impl Dialog {
     /// «Заменить?» — запись поверх файла, который изменили снаружи. Молчаливого
     /// `changed-on-disk` мало: человек уже нажал `F2`, а «моя правка важнее чужой» решает он.
     pub fn editor_overwrite(name: &str) -> Self {
-        Self::build(
+        let mut dialog = Self::build(
             DialogKind::Confirm(ConfirmAction::EditorOverwrite),
             "Файл изменён снаружи",
             format!("Заменить на диске: {name}?"),
             String::new(),
             vec![Choice::Overwrite, Choice::Cancel],
             Some(name.to_string()),
-        )
+        );
+        // Обычный Enter не должен затереть внешнюю правку: замену выбирают явно.
+        if let Some(index) = dialog.choices.iter().position(|choice| *choice == Choice::Cancel) {
+            dialog.selected = index;
+        }
+        dialog
     }
 
     /// «Перечитать с диска?» — `F5` в правке с несохранёнными изменениями. По умолчанию выбран
@@ -1378,6 +1383,13 @@ impl Dialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_overwrite_defaults_to_cancel() {
+        let dialog = Dialog::editor_overwrite("note.txt");
+        assert_eq!(dialog.selected_choice(), Some(Choice::Cancel));
+        assert!(dialog.choices.contains(&Choice::Overwrite));
+    }
 
     #[test]
     fn recovery_dismiss_defaults_to_cancel_and_explains_the_limit() {

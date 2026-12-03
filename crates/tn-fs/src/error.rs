@@ -53,6 +53,9 @@ pub enum FsError {
     /// Отдельный отказ, а не пустой список: «вернуть нельзя» и «там ничего нет» — разные факты,
     /// и человеку нужно знать, какой именно (`FM-77`, `FS-SAFETY.md` §7).
     TrashUnavailable { message: String },
+    /// Запись не закончилась, и временное имя оставлено для проверки: оно могло быть подменено.
+    /// Код и исходный путь ошибки остаются прежними; тип несёт также имя кандидата на остаток.
+    WithTemporary { cause: Box<FsError>, temporary: PathBuf },
     Io { path: Option<PathBuf>, message: String },
 }
 
@@ -81,6 +84,14 @@ impl FsError {
         }
     }
 
+    /// Временное имя, которое после ошибки нужно проверить вручную. Принадлежность не доказана.
+    pub fn temporary_path(&self) -> Option<&Path> {
+        match self {
+            FsError::WithTemporary { temporary, .. } => Some(temporary),
+            _ => None,
+        }
+    }
+
     /// Код для протокола и логов; текст для человека живёт во вьюхе.
     pub fn code(&self) -> &'static str {
         match self {
@@ -101,6 +112,7 @@ impl FsError {
             FsError::SymlinkAttributes { .. } => "symlink-attributes",
             FsError::VerifyFailed { .. } => "verify-failed",
             FsError::TrashUnavailable { .. } => "trash-unavailable",
+            FsError::WithTemporary { cause, .. } => cause.code(),
             FsError::Io { .. } => "io",
         }
     }
@@ -120,6 +132,7 @@ impl FsError {
             | FsError::SymlinkAttributes { path } => Some(path),
             // Отказ проверки относится к тому, что не опубликовано: назначение и есть его путь.
             FsError::VerifyFailed { target, .. } => Some(target),
+            FsError::WithTemporary { cause, .. } => cause.path(),
             FsError::Io { path, .. } => path.as_deref(),
             FsError::BadName { .. }
             | FsError::Unsupported { .. }
@@ -182,6 +195,9 @@ impl fmt::Display for FsError {
                 "копия не совпала с прочитанным ({}) — не опубликована: {}",
                 what.text(),
                 target.display()
+            ),
+            FsError::WithTemporary { cause, temporary } => write!(
+                f, "{cause}; проверьте временное имя: {} (оно могло быть подменено)", temporary.display()
             ),
             FsError::Io { path, message } => match path {
                 Some(path) => write!(f, "{}: {message}", path.display()),

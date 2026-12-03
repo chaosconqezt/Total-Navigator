@@ -423,7 +423,11 @@ impl Shell {
                         }
                         self.resume_editor_intent()
                     }
-                    _ => Outcome::Done,
+                    _ => {
+                        // Отказ от замены отменяет и отложенное закрытие/открытие.
+                        self.editor_intent = None;
+                        Outcome::Done
+                    }
                 },
                 // «Перечитать» — это `F5` с силой: буфер заменяется тем, что на диске.
                 ConfirmAction::EditorReload => match choice {

@@ -398,6 +398,7 @@ struct PendingRest {
     sources: Vec<PathBuf>,
     confirmed: Option<Vec<tn_fs::Confirmed>>,
     destination: PathBuf,
+    policy: ConflictPolicy,
 }
 
 /// Открытое меню: какой раздел и какой пункт подсвечен.
@@ -751,7 +752,7 @@ pub struct Shell {
     /// Связь «задача очереди → запись журнала»: итог закрывает намерение.
     journal_of_job: HashMap<u64, u64>,
     /// Остатки, показанные в вопросе об удалении: ответ «да» удаляет ровно их.
-    recovery_pending_parts: Vec<PathBuf>,
+    recovery_pending_parts: Vec<tn_fs::Confirmed>,
     /// Проверка копии после записи (`FM-60`): опция, а не гарантия. `Off` — как было.
     verify: tn_fs::ops::VerifyMode,
     /// Последний отчёт об одинаковых файлах (`FM-61`): группы, пропуски и цена чтения.

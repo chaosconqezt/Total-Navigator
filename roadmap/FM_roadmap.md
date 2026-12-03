@@ -31,6 +31,9 @@
 
 ### операции
 
+- [~] **FM-89** очередь — не тот источник, вытесненные вопросы и буфер обмена — `tasks/fm-089-ochered-istochnik-voprosy-bufer.md`
+- [~] **FM-60** проверка копии после записи — «скопировано» значит «проверено» — `tasks/fm-060-proverka-kopii-posle-zapisi.md`
+- [~] **FM-62** восстановление после аварийного завершения — отчёт и явные действия — `tasks/fm-062-vosstanovlenie-posle-avarii.md`
 - [ ] **FM-64** план операции — что произойдёт, до первого байта — `tasks/fm-064-plan-operacii-bez-zapisi.md` · ждёт FM-43
 - [ ] **FM-68** менеджер очереди операций — экран, повтор, перестановка — `tasks/fm-068-menedzher-ocheredi.md` · ждёт FM-43
 - [ ] **FM-81** хранилище восстановления — безопасное удаление и возврат с просмотром — `tasks/fm-081-hranilishche-vosstanovleniya.md`
@@ -43,6 +46,7 @@
 
 ### поиск
 
+- [~] **FM-61** поиск одинаковых файлов по содержимому — отчёт, а не удаление — `tasks/fm-061-poisk-odinakovyh-failov.md`
 - [ ] **FM-67** регулярные выражения в поиске и замене — с числом до замены — `tasks/fm-067-regex-v-poiske-i-zamene.md`
 - [ ] **FM-70** замена текста сразу в нескольких файлах — `tasks/fm-070-zamena-v-neskolkih-failah.md` · ждёт FM-64, FM-67
 - [ ] **FM-71** снимок каталога и сравнение со временем — `tasks/fm-071-snimok-kataloga-so-vremenem.md`

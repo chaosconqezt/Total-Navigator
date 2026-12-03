@@ -604,6 +604,18 @@ pub fn move_confirmed_with(
     )
 }
 
+/// Перенос с подтверждением и источника, и назначения после вопроса о конфликте.
+pub fn move_confirmed_seen_with(
+    confirmed: &[Confirmed],
+    destination: &Path,
+    policy: ConflictPolicy,
+    control: &dyn Control,
+    seen: Option<&Snapshot>,
+    verify: VerifyMode,
+) -> Result<OpReport, FsError> {
+    run_copy_confirmed(confirmed, destination, policy, control, true, seen, verify)
+}
+
 /// Копия подтверждённых элементов: тот же договор, что у `move_confirmed`.
 pub fn copy_confirmed(
     confirmed: &[Confirmed],
@@ -913,6 +925,19 @@ fn one_entry_hooked(
         return Err(FsError::Io {
             path: Some(target),
             message: "каталог нельзя копировать или переносить внутрь себя".to_string(),
+        });
+    }
+
+    // Даже если увиденное назначение исчезло, ответ «заменить» не разрешает молча
+    // продолжить перенос по изменившемуся пути через быстрый rename.
+    if policy == ConflictPolicy::Overwrite
+        && let Some(seen) = seen
+        && seen.path == target
+        && !seen.still_same()
+    {
+        return Err(FsError::Io {
+            path: Some(target),
+            message: "назначение изменилось после подтверждения; ничего не заменено".to_string(),
         });
     }
 
@@ -1460,10 +1485,7 @@ fn copy_file(
     };
     let (part, complete) = write_part(source, part_path(parent), control, report, verify)?;
     if let Some(before) = before
-        && let Ok(after) = snapshot(source)
-        && (!after.same_element(&before)
-            || after.size != before.size
-            || after.modified != before.modified)
+        && !snapshot(source).is_ok_and(|after| after.same_element(&before))
     {
         report.notes.push(format!(
             "копия могла быть снята с изменяемого файла: {}",
@@ -1675,7 +1697,14 @@ fn write_part(
             .iter()
             .map(|byte| format!("{byte:02X}"))
             .collect::<String>();
-        let stored = crate::digest::checksums_with(&part, control)?;
+        let stored = match crate::digest::checksums_with(&part, control) {
+            Ok(stored) => stored,
+            // Отмена на втором чтении — такая же отмена, как во время записи: вызывающий
+            // назовёт остаток в `parts_left`, а не потеряет его вместе с голой ошибкой.
+            Err(FsError::Canceled) => return Ok((part, false)),
+            // Ошибка чтения проверки тоже оставляет часть на диске: она обязана попасть в отчёт.
+            Err(error) => leftover!(error),
+        };
         let mismatch = if stored.size != written_bytes {
             Some(VerifyWhat::Size {
                 written: written_bytes,
@@ -2345,6 +2374,75 @@ mod tests {
         fn add_file(&self) {
             self.files.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    #[test]
+    fn cancel_during_verification_names_the_unpublished_part() {
+        // После единственного блока разрешаем проверку конца источника, затем отменяем уже
+        // внутри повторного чтения части. Так тест не путает отмену записи с отменой проверки.
+        struct CancelOnVerify(AtomicU32);
+        impl Control for CancelOnVerify {
+            fn is_cancelled(&self) -> bool {
+                if self.0.load(Ordering::SeqCst) == 0 {
+                    return false;
+                }
+                self.0.fetch_add(1, Ordering::SeqCst) >= 2
+            }
+            fn add_bytes(&self, _: u64) {
+                self.0.store(1, Ordering::SeqCst);
+            }
+        }
+
+        let dir = temp_dir("cancel-verification");
+        let source = dir.join("source.txt");
+        let destination = dir.join("destination");
+        std::fs::create_dir(&destination).expect("каталог назначения");
+        std::fs::write(&source, b"original").expect("источник");
+        let control = CancelOnVerify(AtomicU32::new(0));
+        let report = copy_with(
+            std::slice::from_ref(&source),
+            &destination,
+            ConflictPolicy::Ask,
+            &control,
+            VerifyMode::SizeSha256,
+        )
+        .expect("отмена с отчётом, не голая ошибка");
+
+        assert!(report.canceled, "отмена названа");
+        assert_eq!(report.parts_left.len(), 1, "остаток назван: {report:?}");
+        assert_eq!(std::fs::read(&report.parts_left[0]).expect("часть"), b"original");
+        assert!(!destination.join("source.txt").exists(), "копия не опубликована");
+        assert_eq!(std::fs::read(&source).expect("источник"), b"original");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_source_after_reading_is_not_silently_called_unchanged() {
+        struct RemoveSource {
+            path: PathBuf,
+            done: std::sync::atomic::AtomicBool,
+        }
+        impl Control for RemoveSource {
+            fn is_cancelled(&self) -> bool { false }
+            fn add_bytes(&self, _: u64) {
+                if !self.done.swap(true, Ordering::SeqCst) {
+                    std::fs::remove_file(&self.path).expect("источник исчезает во время чтения");
+                }
+            }
+        }
+        let dir = temp_dir("source-vanished-during-verify");
+        let source = dir.join("source.txt");
+        let destination = dir.join("destination");
+        std::fs::create_dir(&destination).expect("каталог назначения");
+        std::fs::write(&source, b"original").expect("источник");
+        let control = RemoveSource { path: source.clone(), done: std::sync::atomic::AtomicBool::new(false) };
+        let report = copy_with(
+            std::slice::from_ref(&source), &destination, ConflictPolicy::Ask, &control, VerifyMode::SizeSha256,
+        ).expect("отчёт копии");
+        assert!(report.notes.iter().any(|note| note.contains("изменяемого файла")), "{report:?}");
+        assert_eq!(std::fs::read(destination.join("source.txt")).expect("копия"), b"original");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

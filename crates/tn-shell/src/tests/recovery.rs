@@ -175,11 +175,38 @@ fn cleaning_parts_asks_first_and_removes_only_after_yes() {
     let done = shell.dialog_choose(Choice::Yes);
     assert_eq!(done, Outcome::Done, "{done:?}");
     assert!(!part.exists(), "временный файл убран по «да»");
-    // Намерение закрыто: разбирать больше нечего.
-    assert!(shell.recovery_items().is_empty());
+    // Уборка остатка не доказывает, что исходная операция завершилась.
+    assert_eq!(shell.recovery_items().len(), 1);
     let entries = lines(&path);
-    let last = entries.last().expect("запись есть");
-    assert_eq!(last["state"], "cleaned");
+    assert_eq!(entries.len(), 1, "не выдумываем итог прерванной операции");
+}
+
+#[test]
+fn recovery_cleanup_refuses_a_part_replaced_after_the_question() {
+    let dir = work_dir("recovery-part-replaced");
+    let part = dir.join(".tn-part-77");
+    let old = dir.join("old-part");
+    std::fs::write(&part, b"old").expect("остаток");
+    let path = dir.join("operations.jsonl");
+    journal::Journal::at(path.clone()).intent(&journal::Intent {
+        id: 9,
+        op: "copy".to_string(),
+        sources: vec![dir.join("source")],
+        destination: Some(dir.clone()),
+        trash: false,
+        at: journal::now(),
+        pid: 1,
+    });
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    shell.journal = journal::Journal::at(path);
+    assert!(matches!(shell.recovery_clean(), Outcome::Question(_)));
+    std::fs::rename(&part, &old).expect("прежний остаток");
+    std::fs::write(&part, b"new").expect("другой файл");
+    let answer = shell.dialog_choose(Choice::Yes);
+    assert!(matches!(answer, Outcome::Error(ref message) if message.contains("element-changed")), "{answer:?}");
+    assert_eq!(std::fs::read(&part).expect("новый файл"), b"new");
+    assert_eq!(shell.recovery_items().len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

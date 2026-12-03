@@ -586,11 +586,8 @@ impl Shell {
         self.dupes.as_ref()
     }
 
-    /// Удалить выбранные элементы отчёта — **только в корзину** и только те, что в отчёте есть.
-    ///
-    /// Никакого «удалить все дубли»: пути называет человек. Отказ `last-copy` — когда после
-    /// удаления в группе не осталось бы ни одной копии: это была бы потеря единственного файла,
-    /// а не уборка.
+    /// Удаление по отчёту временно остановлено: старый отчёт не подтверждает наличие и содержимое
+    /// оставляемой копии. Возобновление требует фоновой перепроверки (`FM-61`).
     pub fn remove_duplicates(&mut self, targets: &[PathBuf]) -> Outcome {
         if targets.is_empty() {
             return Outcome::Error("nothing-selected".to_string());
@@ -624,29 +621,10 @@ impl Shell {
                 return Outcome::Error(format!("last-copy: {}", target.display()));
             }
         }
-        let outcome = self.delete_exact(
-            targets
-                .iter()
-                .filter_map(|path| {
-                    tn_fs::ops::snapshot(path)
-                        .ok()
-                        .map(|shot| tn_fs::Confirmed {
-                            path: path.clone(),
-                            shot,
-                            tree: None,
-                        })
-                })
-                .collect(),
-            DeleteMode::Trash,
-        );
-        // Убранное из отчёта тоже убирается: отчёт показывает диск, а не историю.
-        if let Some(report) = self.dupes.as_mut() {
-            for group in report.groups.iter_mut() {
-                group.members.retain(|member| !targets.contains(&member.path));
-            }
-            report.groups.retain(|group| group.members.len() > 1);
-        }
-        outcome
+        // Пути и снимки из старого отчёта не доказывают, что другая копия ещё существует и
+        // содержит те же байты. Перепроверка больших файлов нужна в рабочем потоке, а не здесь.
+        // До её появления отказываем, не изменяя ни файлы, ни отчёт.
+        Outcome::Error("dupes-removal-unavailable: требуется фоновая перепроверка копий".to_string())
     }
 
     /// Что лежит в системной корзине (`FM-77`). Недоступная корзина — отказ с причиной, а не

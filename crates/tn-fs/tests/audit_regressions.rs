@@ -145,7 +145,15 @@ fn ask_publication_does_not_overwrite_a_file_created_during_copy() {
         contents: b"foreign",
         done: AtomicUsize::new(0),
     };
-    assert!(ops::copy(&[src], &f.path("right"), ConflictPolicy::Ask, &control).is_err());
+    let result = ops::copy(&[src], &f.path("right"), ConflictPolicy::Ask, &control);
+    match result {
+        Err(error) => assert!(matches!(error, tn_fs::FsError::AlreadyExists { .. })),
+        Ok(report) => {
+            assert!(matches!(report.error, Some(tn_fs::FsError::AlreadyExists { .. })));
+            assert_eq!(report.parts_left.len(), 1, "готовая часть названа в отчёте");
+            assert_eq!(fs::read(&report.parts_left[0]).unwrap(), b"source");
+        }
+    }
     assert_eq!(fs::read(target).unwrap(), b"foreign");
 }
 

@@ -32,6 +32,7 @@
 ### операции
 
 - [~] **FM-89** очередь — не тот источник, вытесненные вопросы и буфер обмена — `tasks/fm-089-ochered-istochnik-voprosy-bufer.md`
+- [~] **FM-91** безопасный перенос каталогов и публикация без жёстких ссылок — `tasks/fm-091-atomarnyy-perenos-bez-zameny.md`
 - [~] **FM-60** проверка копии после записи — «скопировано» значит «проверено» — `tasks/fm-060-proverka-kopii-posle-zapisi.md`
 - [~] **FM-62** восстановление после аварийного завершения — отчёт и явные действия — `tasks/fm-062-vosstanovlenie-posle-avarii.md`
 - [ ] **FM-64** план операции — что произойдёт, до первого байта — `tasks/fm-064-plan-operacii-bez-zapisi.md` · ждёт FM-43

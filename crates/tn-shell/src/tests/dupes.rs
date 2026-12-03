@@ -1,7 +1,7 @@
 //! Одинаковые файлы (`FM-61`): поиск — отчёт, удаление — по выбору человека и в корзину.
 //!
-//! Главное, что здесь проверяется: отчёт даёт группы, ничего не меняя на диске; удаление из отчёта
-//! идёт обычной дверью (в корзину) и **никогда** не оставляет группу без единой копии.
+//! Отчёт даёт группы, ничего не меняя на диске. Удаление из отчёта временно закрыто до
+//! повторной проверки оставляемой копии: устаревший отчёт не доказывает, что она существует.
 
 use super::*;
 
@@ -72,7 +72,7 @@ fn the_search_changes_nothing_on_disk() {
 }
 
 #[test]
-fn removing_a_duplicate_goes_through_the_usual_door_and_the_last_copy_is_refused() {
+fn removing_a_duplicate_is_refused_until_fresh_copies_can_be_verified() {
     let dir = dir_with_duplicates("dupes-remove");
     let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
     shell.settle_scans();
@@ -94,46 +94,13 @@ fn removing_a_duplicate_goes_through_the_usual_door_and_the_last_copy_is_refused
     );
     assert!(first.exists() && second.exists(), "после отказа не тронуто ничего");
 
+    // Пока нет фоновой повторной проверки, даже обычная уборка безопасно отказывается.
+    // Подмена или исчезновение второй копии также не должны приводить к удалению первой.
+    std::fs::remove_file(&second).expect("оставляемая копия исчезла");
     let outcome = shell.remove_duplicates(&[first.clone()]);
-    if let Outcome::Error(ref error) = outcome
-        && error.contains("trash")
-    {
-        eprintln!("корзина недоступна в песочнице: {error}");
-        let _ = std::fs::remove_dir_all(&dir);
-        return;
-    }
-    assert_eq!(outcome, Outcome::Done, "{outcome:?}");
-    assert!(!first.exists(), "удалённый ушёл из каталога");
-
-    // Файловой отмены в приложении нет (`FM-76`), поэтому возврат — корзина (`FM-77`):
-    // удаление из отчёта не одноходовка.
-    if let Ok(back) = tn_fs::trashcan::restore(
-        std::slice::from_ref(&first),
-        &tn_fs::ops::CancelToken::new(),
-    ) {
-        assert_eq!(back.restored, vec![first.clone()], "{back:?}");
-        assert_eq!(
-            std::fs::read(&first).expect("вернувшийся файл"),
-            b"same bytes",
-            "из корзины вернулось то же содержимое"
-        );
-    }
-
-    // Отчёт показывает диск, а не историю: группа из одной копии — уже не группа, и второй путь
-    // из неё удалить нельзя — так последняя копия и остаётся целой.
-    assert!(
-        shell
-            .duplicate_report()
-            .expect("отчёт")
-            .groups
-            .is_empty(),
-        "группа перестала быть группой"
-    );
-    assert_eq!(
-        shell.remove_duplicates(&[second.clone()]),
-        Outcome::Error(format!("not-in-report: {}", second.display()))
-    );
-    assert!(second.exists(), "последняя копия на месте");
+    assert!(matches!(outcome, Outcome::Error(ref error) if error.starts_with("dupes-removal-unavailable")), "{outcome:?}");
+    assert_eq!(std::fs::read(&first).expect("первая копия цела"), b"same bytes");
+    assert_eq!(shell.duplicate_report().expect("отчёт").groups, report.groups, "отказ не меняет отчёт");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

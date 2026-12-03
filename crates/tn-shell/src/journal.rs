@@ -108,6 +108,8 @@ impl HistoryEntry {
             Some("failed") => "остановлено",
             Some("cleaned") => "остатки убраны",
             Some("canceled") => "отменено",
+            Some("partial") => "частично",
+            Some("pending") => "ждёт решения",
             Some(_) => "итог записан",
         }
     }
@@ -185,7 +187,6 @@ impl Journal {
             return Vec::new();
         };
         let mut open: Vec<Intent> = Vec::new();
-        let mut finished: Vec<u64> = Vec::new();
         for line in text.lines() {
             let Ok(value) = serde_json::from_str::<Value>(line) else {
                 // Битый хвост — это как раз то, что оставляет падение посреди записи. Молча
@@ -224,16 +225,21 @@ impl Journal {
                 }
                 Some("result") => {
                     if let Some(id) = value["id"].as_u64() {
-                        finished.push(id);
+                        // ID повторяются после перезапуска. Итог закрывает только ранее открытое
+                        // намерение; если одновременно открыто несколько с тем же ID, нельзя
+                        // угадать, к какому он относится, — оставляем оба на разбор.
+                        let candidates: Vec<usize> = open.iter().enumerate()
+                            .filter_map(|(index, intent)| (intent.id == id).then_some(index))
+                            .collect();
+                        if candidates.len() == 1 {
+                            open.remove(candidates[0]);
+                        }
                     }
                 }
                 _ => {}
             }
         }
-        open.into_iter()
-            .filter(|intent| !finished.contains(&intent.id))
-            .map(|intent| Interrupted { intent })
-            .collect()
+        open.into_iter().map(|intent| Interrupted { intent }).collect()
     }
 
     /// История операций — **только чтение** (`FM-82`): ни одной записи, ни одного изменения на диске.
@@ -243,7 +249,6 @@ impl Journal {
             return Vec::new();
         };
         let mut entries: Vec<HistoryEntry> = Vec::new();
-        let mut at: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
         for line in text.lines() {
             let Ok(value) = serde_json::from_str::<Value>(line) else {
                 continue;
@@ -257,7 +262,6 @@ impl Journal {
                     if age > JOURNAL_AGE {
                         continue;
                     }
-                    at.insert(id, entries.len());
                     entries.push(HistoryEntry {
                         id,
                         op: value["op"].as_str().unwrap_or("?").to_string(),
@@ -278,8 +282,13 @@ impl Journal {
                     });
                 }
                 Some("result") => {
-                    if let Some(index) = at.get(&id) {
-                        entries[*index].state =
+                    let candidates: Vec<usize> = entries.iter().enumerate()
+                        .filter_map(|(index, entry)| {
+                            (entry.id == id && entry.state.is_none()).then_some(index)
+                        })
+                        .collect();
+                    if candidates.len() == 1 {
+                        entries[candidates[0]].state =
                             value["state"].as_str().map(|state| state.to_string());
                     }
                 }
@@ -406,6 +415,34 @@ mod tests {
         assert_eq!(open[0].intent.id, 2);
         assert_eq!(open[0].intent.op, "copy");
         assert_eq!(dir.join("b"), open[0].intent.sources[0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_old_result_does_not_close_a_later_intent_with_the_same_id() {
+        let dir = dir("reused-id");
+        let journal = Journal::at(dir.join(JOURNAL_NAME));
+        assert!(journal.intent(&intent(1, vec![dir.join("old")])));
+        assert!(journal.result(1, "done"));
+        assert!(journal.intent(&intent(1, vec![dir.join("new")])));
+        let open = journal.interrupted();
+        assert_eq!(open.len(), 1, "новое намерение осталось без итога: {open:?}");
+        assert_eq!(open[0].intent.sources, vec![dir.join("new")]);
+        let history = journal.history();
+        assert!(history.iter().any(|entry| entry.sources == vec![dir.join("new")] && entry.state.is_none()));
+        assert!(history.iter().any(|entry| entry.sources == vec![dir.join("old")] && entry.state.as_deref() == Some("done")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overlapping_intents_with_the_same_id_are_not_guessed() {
+        let dir = dir("ambiguous-id");
+        let journal = Journal::at(dir.join(JOURNAL_NAME));
+        assert!(journal.intent(&intent(1, vec![dir.join("first")])));
+        assert!(journal.intent(&intent(1, vec![dir.join("second")])));
+        assert!(journal.result(1, "done"));
+        assert_eq!(journal.interrupted().len(), 2, "неизвестно, к какому намерению относится итог");
+        assert!(journal.history().iter().all(|entry| entry.state.is_none()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

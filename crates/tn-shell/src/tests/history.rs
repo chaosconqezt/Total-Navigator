@@ -149,6 +149,33 @@ fn the_history_command_changes_nothing_on_disk() {
 }
 
 #[test]
+fn canceling_a_queued_copy_is_not_recorded_as_done() {
+    let dir = work_dir("history-canceled-copy");
+    let left = dir.join("left");
+    let right = dir.join("right");
+    std::fs::create_dir_all(&left).expect("источник");
+    std::fs::create_dir_all(&right).expect("назначение");
+    let source = left.join("file.txt");
+    std::fs::write(&source, b"original").expect("файл");
+    let mut shell = Shell::with_scans(&left, &right, ScanPool::default()).expect("оболочка");
+    journal_at(&mut shell, &dir);
+    shell.settle_scans();
+    shell.pause_jobs();
+    let Outcome::Queued(id) = shell.transfer(
+        "copy", &[source.clone()], &right, tn_fs::ops::ConflictPolicy::Ask, false,
+    ) else {
+        panic!("ожидали задачу");
+    };
+    let _ = shell.cancel_job(id);
+    let history = shell.history_text();
+    assert!(history.contains("отменено"), "{history}");
+    assert!(!history.contains("сделано"), "{history}");
+    assert!(source.exists());
+    assert!(!right.join("file.txt").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn an_empty_or_unreadable_journal_says_so_instead_of_inventing_history() {
     let dir = work_dir("history-empty");
     let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");

@@ -246,8 +246,9 @@ impl Shell {
         self.pending_op = None;
         // Вопрос о правке закрыт без ответа — намерение тоже.
         self.editor_intent = None;
-        // И вопрос об удалении: снимки относятся к ответу, которого не будет.
+        // И вопросы об удалении: снимки относятся к ответу, которого не будет.
         self.pending_delete = None;
+        self.recovery_pending_parts.clear();
         // Форма массового переименования закрыта — её снимок тоже.
         self.mass_rename = None;
         if was_filter {
@@ -291,6 +292,7 @@ impl Shell {
             // «Нет» — такой же отказ, как `Esc`: подтверждение относится к ответу, которого не будет,
             // и оставленный снимок однажды удалил бы старый выбор (`FM-85`, уточнено аудитом).
             self.pending_delete = None;
+            self.recovery_pending_parts.clear();
             // Форма массового переименования отменена: её снимок больше не нужен.
             self.mass_rename = None;
             if dialog.is_filter() {

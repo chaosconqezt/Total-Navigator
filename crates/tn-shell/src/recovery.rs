@@ -97,16 +97,30 @@ impl Shell {
     /// «Убрать временные файлы»: сначала вопрос со списком, потом удаление. Молча не удаляется
     /// ничего — это правило `FS-SAFETY.md` §1.5.
     pub fn recovery_clean(&mut self) -> Outcome {
-        let parts: Vec<PathBuf> = self
+        let mut parts: Vec<PathBuf> = self
             .recovery_items()
             .into_iter()
             .flat_map(|(_, known)| known.parts)
             .collect();
+        parts.sort();
+        parts.dedup();
         if parts.is_empty() {
             return Outcome::Error("recovery-nothing-to-clean".to_string());
         }
+        let mut confirmed = Vec::with_capacity(parts.len());
+        for path in &parts {
+            let shot = match tn_fs::ops::snapshot(path) {
+                Ok(shot) if !shot.is_dir && !shot.is_symlink => shot,
+                Ok(_) => return Outcome::Error(format!("recovery-not-a-file: {}", path.display())),
+                Err(error) => return Outcome::Error(error.wire()),
+            };
+            if let Err(error) = tn_fs::ops::regular_file(path) {
+                return Outcome::Error(error.wire());
+            }
+            confirmed.push(tn_fs::Confirmed { path: path.clone(), shot, tree: None });
+        }
         let names: Vec<String> = parts.iter().map(|path| path.display().to_string()).collect();
-        self.recovery_pending_parts = parts;
+        self.recovery_pending_parts = confirmed;
         self.dialog_open(Dialog::confirm(ConfirmAction::RecoveryClean, &names))
     }
 
@@ -116,39 +130,11 @@ impl Shell {
         if parts.is_empty() {
             return Outcome::Error("recovery-nothing-to-clean".to_string());
         }
-        let cancel = CancelToken::new();
-        let mut removed = 0usize;
-        for part in &parts {
-            if tn_fs::ops::remove(std::slice::from_ref(part), DeleteMode::Permanent, &cancel).is_ok() {
-                removed += 1;
-            }
-        }
-        // Записи, у которых остатков больше нет, закрываются итогом: разбирать нечего.
-        for item in self.journal.interrupted() {
-            if item
-                .known()
-                .parts
-                .iter()
-                .all(|part| !part.exists() && parts.contains(part))
-            {
-                self.journal.result(item.intent.id, "cleaned");
-            }
-        }
-        // Итог называет число: «убрано» без числа — догадка, а не отчёт. Место итога то же, что у
-        // `clean-parts`: `last_op` в `state` и строка статуса.
-        self.last_op = Some(LastOp {
-            kind: "recovery-clean",
-            report: OpReport {
-                files: removed,
-                ..OpReport::default()
-            },
-        });
-        self.refresh_both();
-        if removed == 0 {
-            Outcome::Error("recovery-nothing-cleaned".to_string())
-        } else {
-            Outcome::Done
-        }
+        // Уборка не доказывает, что прерванная операция завершилась: её запись в журнале остаётся.
+        // Само удаление сверяет снимки из вопроса и сохраняет частичный отчёт при ошибке.
+        self.finish_planned("recovery-clean", parts.len(), |cancel| {
+            tn_fs::ops::remove_exact(&parts, DeleteMode::Permanent, cancel)
+        })
     }
 
     /// «Восстановить, где безопасно»: после отказа от файловой отмены (заход 77) возвращать нечего —

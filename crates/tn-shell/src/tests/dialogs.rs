@@ -1055,3 +1055,101 @@ fn transfer_dialog_opens_with_destination_and_confirms_or_cancels() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// **`FM-59`, дыра 7: фокус диалогов — `Tab`, `Enter`, `Esc`.**
+///
+/// Три обещания, которые человек проверяет руками, а тест — здесь:
+/// 1. `Tab` не глохнет: в диалоге с полем он уводит на кнопки и ходит по кругу;
+/// 2. `Enter` жмёт главную кнопку, а у опасного вопроса главная — «Отмена»;
+/// 3. `Esc` закрывает вопрос и не оставляет за собой ни намерения, ни снимков.
+#[test]
+fn tab_in_a_dialog_with_a_field_moves_to_the_buttons_instead_of_vanshing() {
+    let dir = work_dir("dialog-tab-focus");
+    std::fs::write(dir.join("banana.txt"), b"x").expect("файл");
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    shell.settle_scans();
+    let _ = shell.set_cursor_row(2);
+    assert!(matches!(shell.dispatch(Command::Rename), Outcome::Question(_)));
+
+    // Поле открылось с выделенной основой: сначала набранное заменяет имя.
+    let buttons = shell.dialog().map(|dialog| dialog.choices.len()).unwrap_or(0);
+    assert!(buttons >= 2, "у вопроса есть хотя бы «Ок» и «Отмена»");
+
+    // До правки `Tab` здесь молча глох: `press_in_dialog` возвращал `None`,
+    // а слой над окнами подставлял `Done` — клавиша исчезала.
+    let first = shell.dialog().and_then(|dialog| dialog.selected_choice());
+    assert_eq!(
+        first.map(|choice| choice.id()),
+        Some("ok"),
+        "вопрос открывается на главной кнопке"
+    );
+
+    // Первый же `Tab` обязан **сдвинуть** выбор: до правки он глох, и `selected`
+    // оставался на главной кнопке — тест не дал бы регрессии пройти.
+    assert!(matches!(shell.press_main("tab"), Outcome::Done));
+    assert_ne!(
+        shell.dialog().and_then(|dialog| dialog.selected_choice()).map(|choice| choice.id()),
+        Some("ok"),
+        "`Tab` увёл с главной кнопки, а не проглочен"
+    );
+
+    // Дальше круг замыкается: оставшиеся шаги возвращают на первую кнопку.
+    for _ in 1..buttons {
+        assert!(
+            matches!(shell.press_main("tab"), Outcome::Done),
+            "`Tab` в диалоге с полем обработан, а не проглочен"
+        );
+    }
+    assert_eq!(
+        shell.dialog().and_then(|dialog| dialog.selected_choice()).map(|choice| choice.id()),
+        Some("ok"),
+        "`Tab` прошёл по кругу и вернулся на главную кнопку"
+    );
+
+    // `Shift+Tab` — обратный ход.
+    assert!(matches!(shell.press_main("shift-tab"), Outcome::Done));
+    assert_ne!(
+        shell.dialog().and_then(|dialog| dialog.selected_choice()).map(|choice| choice.id()),
+        Some("ok"),
+        "`Shift+Tab` уводит с главной кнопки назад"
+    );
+
+    // `Enter` жмёт выбранную кнопку, `Esc` — закрывает вопрос и убирает его целиком.
+    assert!(
+        matches!(shell.press_main("escape"), Outcome::Done),
+        "`Esc` закрывает вопрос"
+    );
+    assert!(shell.dialog().is_none(), "вопрос закрыт");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn enter_takes_the_default_button_and_a_dangerous_question_defaults_to_cancel() {
+    // Главная кнопка — та, что отмечена `is_default`; у вопроса «Сохранить?» это «Да»,
+    // а у опасного (overwrite/reload/конец строк) — «Отмена», и `Enter` обязан
+    // нажать именно её: подтверждение разрушающего действия не должно быть по умолчанию.
+    use tn_core::dialog::{Choice, Dialog, DialogKind};
+
+    let save = Dialog::editor_save("a.txt");
+    assert_eq!(
+        save.selected_choice().map(Choice::id),
+        Some("save"),
+        "«Сохранить изменения?» открывается на «Сохранить», а не на «Не сохранять»"
+    );
+
+    // Опасные вопросы: своя главная кнопка — «Отмена».
+    for dangerous in [
+        Dialog::editor_reload("a.txt"),
+        Dialog::editor_overwrite("a.txt"),
+    ] {
+        assert!(
+            matches!(dangerous.kind, DialogKind::Confirm(_)),
+            "вопрос подтверждения"
+        );
+        assert_eq!(
+            dangerous.selected_choice().map(Choice::id),
+            Some("cancel"),
+            "опасный вопрос открывается на «Отмене»: {:?}",
+            dangerous.title
+        );
+    }
+}

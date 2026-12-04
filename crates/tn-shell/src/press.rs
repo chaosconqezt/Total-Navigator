@@ -167,6 +167,11 @@ impl Shell {
             "shift-tab" | "up" if is_form => Some(self.dialog_step_field(-1)),
             "down" if is_form => Some(self.dialog_step_field(1)),
             "tab" | "down" if !has_input => Some(self.dialog_move_choice(1)),
+            // Диалог с полем (`переименование`, `фильтр`, `путь`) — не форма и не карточка:
+            // раньше `Tab` здесь молча глох (`None` → `Outcome::Done`), и человек не мог
+            // уйти с поля на кнопки, не отпуская мышь (`FM-59`, дыра 7). Круг: поле → «Ок» →
+            // «Отмена» → поле. У формы свой `Tab` выше, у карточки свой.
+            "tab" | "shift-tab" if has_input => Some(self.dialog_move_choice(if text == "tab" { 1 } else { -1 })),
             "up" if !has_input => Some(self.dialog_move_choice(-1)),
             "right" if !has_input && !is_pick && !is_properties => Some(self.dialog_move_choice(1)),
             "left" if !has_input && !is_pick && !is_properties => Some(self.dialog_move_choice(-1)),

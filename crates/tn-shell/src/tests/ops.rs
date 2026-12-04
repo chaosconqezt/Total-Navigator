@@ -612,6 +612,62 @@ fn counting_every_folder_queues_one_job_per_folder() {
 }
 
 #[test]
+fn a_cancelled_size_job_leaves_no_number_at_all() {
+    // Отмена счёта — не «ноль файлов» (`FM-64D`): ноль читался бы как «каталог пуст».
+    // Тест жмёт отмену на уже поставленной задаче и проверяет, что числа не появилось.
+    let dir = work_dir("size-cancelled");
+    std::fs::create_dir_all(dir.join("folder")).expect("каталог");
+    std::fs::write(dir.join("folder/f.bin"), vec![0u8; 64]).expect("файл");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    cursor_to(&mut shell, "folder");
+
+    let outcome = shell.dispatch(Command::DirSize);
+    let Outcome::Queued(id) = outcome else {
+        panic!("счёт ставится в очередь: {outcome:?}");
+    };
+    // Отменяем до того, как рабочий поток дошёл до счёта; порядок «отмена раньше старта»
+    // и есть тот случай, который раньше давал молчаливый ноль файлов.
+    let _ = shell.jobs.cancel(id);
+    shell.wait_jobs(std::time::Duration::from_secs(30));
+
+    let path = dir.join("folder");
+    assert_eq!(
+        shell.measured_size(&path),
+        None,
+        "у отменённого счёта нет числа: ни правды, ни нуля"
+    );
+    assert_eq!(
+        shell.measured_complete(&path),
+        None,
+        "и «полон ли он» тоже нет — итога не было"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_full_size_job_says_its_number_is_the_whole_truth() {
+    // Обратная сторона: без отмены счёт честный, и `measured_complete` это подтверждает.
+    let dir = work_dir("size-complete");
+    std::fs::create_dir_all(dir.join("folder")).expect("каталог");
+    std::fs::write(dir.join("folder/f.bin"), vec![0u8; 64]).expect("файл");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    cursor_to(&mut shell, "folder");
+
+    let _ = shell.dispatch(Command::DirSize);
+    shell.wait_jobs(std::time::Duration::from_secs(30));
+    let path = dir.join("folder");
+    assert_eq!(shell.measured_size(&path), Some(64));
+    assert_eq!(
+        shell.measured_complete(&path),
+        Some(true),
+        "ничего не оборвалось — число целое"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn low_disk_space_warns_before_copy_and_respects_cancel_or_yes() {
     let dir = work_dir("low-space-copy");
     let left = dir.join("left");

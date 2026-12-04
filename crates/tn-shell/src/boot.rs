@@ -144,6 +144,7 @@ impl Shell {
             window_menu_shown: [false, false],
             window_menu_item: [None, None],
             measured: HashMap::new(),
+            measured_partial: std::collections::HashSet::new(),
             measuring: None,
             watch: None,
             probe: WatchProbe::spawn(),

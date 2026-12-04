@@ -6,7 +6,7 @@
 // способ сказать «нет». Поэтому запрет снимается только для тестов.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -860,6 +860,10 @@ pub struct Shell {
     /// Посчитанные размеры каталогов: `space` на каталоге кладёт сюда сумму.
     /// Живёт до перечитывания каталога — размер мог измениться.
     measured: HashMap<PathBuf, u64>,
+    /// Каталоги, чей размер посчитан не целиком: отменили или часть дерева не читается
+    /// (`FM-64D`). Число в `measured` при этом есть, но выдавать его за итог нельзя —
+    /// эта пометка и есть разница между «посчитано» и «посчитано, сколько успели».
+    measured_partial: HashSet<PathBuf>,
     /// Что сейчас считается: пока задача идёт, статус говорит об этом словами.
     measuring: Option<PathBuf>,
     /// Вид, запомненный по папке (доктрина `ARCHITECTURE.md` §4a): только отличия

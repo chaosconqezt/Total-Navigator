@@ -724,9 +724,15 @@ impl Shell {
         }
         let path = entry.path().to_path_buf();
         if !entry.is_dir() {
+            // У файла размер известен сразу и он полон: снимаем возможную старую
+            // пометку «посчитан не целиком» от прошлого счёта каталога (`FM-64D`).
+            self.measured_partial.remove(&path);
             self.measured.insert(path, entry.size());
             return Outcome::Done;
         }
+        // Новый счёт начинается с чистого листа: старая пометка «неполон» относится к
+        // прошлому числу, и оставлять её на новом значило бы пугать без причины.
+        self.measured_partial.remove(&path);
         self.measuring = Some(path.clone());
         let id = self.jobs.enqueue_measure(path);
         Outcome::Queued(id)

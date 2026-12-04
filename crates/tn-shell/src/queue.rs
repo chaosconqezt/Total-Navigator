@@ -434,6 +434,14 @@ impl Shell {
                 if self.measuring.as_deref() == Some(size.path.as_path()) {
                     self.measuring = None;
                 }
+                // Счёт неполон (`FM-64D`): число в строке есть, но оно занижено, и
+                // `state.panel` отдаёт это вместе с ним — «размер посчитан» не обещается
+                // молча. Отдельного вопроса отмена не задаёт: человек сам её нажал.
+                if !size.complete {
+                    self.measured_partial.insert(size.path.clone());
+                } else {
+                    self.measured_partial.remove(&size.path);
+                }
                 return Some(Outcome::Done);
             }
             // Отмена — тоже задача очереди, но её отчёт говорит не о данных, а о

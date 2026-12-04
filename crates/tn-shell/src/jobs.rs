@@ -359,6 +359,9 @@ pub struct SizeReport {
     pub path: PathBuf,
     pub files: usize,
     pub bytes: u64,
+    /// Посчитано всё, что было на пути. `false` — отменили или часть дерева не читается;
+    /// число тогда видно, но выдавать его за итог нельзя (`FM-64D`).
+    pub complete: bool,
 }
 
 /// Что сделать с задачей при отмене.
@@ -396,12 +399,20 @@ pub type Runner =
 fn real_runner(work: &Work) -> Result<OpReport, FsError> {
     let control: &dyn Control = work.progress.as_ref();
     if let Some(path) = &work.measure {
-        let (files, bytes) = ops::measure(std::slice::from_ref(path));
-        let report = OpReport {
-            files,
-            bytes,
+        let measured = ops::measure_with(std::slice::from_ref(path), control);
+        let mut report = OpReport {
+            files: measured.files,
+            bytes: measured.bytes,
             ..OpReport::default()
         };
+        // Отменили — итога нет вовсе: отдаём отмену, а не «0 файлов» (ноль читался бы как
+        // «пусто»). Нечитаемое дерево — другое дело: там число есть, но оно занижено.
+        if measured.cancelled {
+            return Err(FsError::Canceled);
+        }
+        if !measured.complete {
+            report.notes.push(ops::MEASURE_INCOMPLETE_NOTE.to_string());
+        }
         return Ok(report);
     }
     // Удаление — по снимкам из задачи (`FM-80`): по выбранному пути могло оказаться другое,
@@ -577,17 +588,34 @@ fn run_work(
 ) -> bool {
     // Оценка объёма — здесь же, в рабочем потоке: обход дерева
     // в потоке интерфейса был бы вводом-выводом не на своём месте (I24).
-    let (files, bytes) = tn_fs::measure(&work.sources);
+    // Счёт читает отмену (`FM-64D`): обход большого дерева — работа, которую человек
+    // вправе остановить, не дожидаясь её конца.
+    let progress: &dyn Control = work.progress.as_ref();
+    let measured = tn_fs::measure_with(&work.sources, progress);
+    let bytes = measured.bytes;
     if results
         .send(Event::Measured {
             id: work.id,
-            files,
+            files: measured.files,
             bytes,
         })
         .is_err()
     {
         return false;
     }
+    // Счёт отменили или часть дерева не прочиталась: запускать перенос по заниженному
+    // объёму нельзя — «мало места» и прогресс считались бы от вранья.
+    if measured.cancelled {
+        return results.send(Event::Done(Box::new(Finished::from_work(
+            &work,
+            Err(FsError::Canceled),
+        ))))
+        .is_ok();
+    }
+    // Дерево не прочиталось: продолжаем, но заниженный объём назван оговоркой и не
+    // выдаётся за итог (`FM-64D`); проверка места ниже увидит меньше, чем нужно, и это
+    // ложный «проходит» — потому оговорка идёт в отчёт каждой ветки.
+    let incomplete = !measured.complete;
     // «Маленькие» работы: каждая сама собирает `Finished` и уходит.
     if let Some(path) = work.quick.as_ref() {
         let finished = run_quick(&work, path);
@@ -621,13 +649,32 @@ fn run_work(
     }
     // Суммы — отдельная работа: файлы уже известны, и передавать их движку незачем.
     let (result, digest) = run_engine(&work, runner);
-    let measure = work.measure.clone().map(|path| {
-        let (files, bytes) = match &result {
-            Ok(report) => (report.files, report.bytes),
-            Err(_) => (0, 0),
-        };
-        SizeReport { path, files, bytes }
-    });
+    // Объём посчитан не целиком — это не ошибка операции, но и не «готово» без оговорки:
+    // отчёт обязан сказать, что проверка места и прогресс считались по неполному числу.
+    let result = match result {
+        Ok(mut report) if incomplete => {
+            report.notes.push(ops::MEASURE_INCOMPLETE_NOTE.to_string());
+            Ok(report)
+        }
+        other => other,
+    };
+    let measure = match (work.measure.clone(), &result) {
+        // Счёт не удался (отменили) — итога нет: строка панели останется `<dir>`,
+        // а не «≥0», которое читалось бы как «пусто» (FM-64D).
+        (Some(_), Err(_)) => None,
+        (None, _) => None,
+        (Some(path), Ok(report)) => Some(SizeReport {
+            path,
+            files: report.files,
+            bytes: report.bytes,
+            // Оговорка «счёт неполон» из `OpReport` переезжает в `SizeReport.complete`:
+            // у счёта размера нет своего отчёта, а слово «неполон» терять нельзя.
+            complete: !report
+                .notes
+                .iter()
+                .any(|note| note == ops::MEASURE_INCOMPLETE_NOTE),
+        }),
+    };
     let mut finished = Finished::from_work(&work, result);
     finished.measure = measure;
     finished.digest = digest;

@@ -124,7 +124,10 @@ fn text_line(
         if end > len {
             chunk.push(' ');
         }
-        let mut cell = div().flex_none().child(chunk);
+        let mut cell = div()
+            .when(wrap, |this| this.min_w(px(0.)))
+            .when(!wrap, |this| this.flex_none())
+            .child(chunk);
         // Мягкая подсветка — под выделением и кареткой: они всегда главнее.
         if let Some(mark) = mark_at(index) {
             cell = cell.bg(marks[mark].color);
@@ -172,7 +175,7 @@ fn search_bar(
     matches: usize,
     current: Option<usize>,
 ) -> gpui_kit::Div {
-    let counter = if query.trim().is_empty() {
+    let counter = if query.is_empty() {
         "введите запрос".to_string()
     } else if matches == 0 {
         "ничего не найдено".to_string()
@@ -226,7 +229,7 @@ fn search_bar(
         .child(
             div()
                 .flex_none()
-                .text_color(if matches == 0 && !query.trim().is_empty() {
+                .text_color(if matches == 0 && !query.is_empty() {
                     palette.mark
                 } else {
                     palette.text_muted
@@ -258,6 +261,43 @@ fn ansi_line(palette: Palette, text: &str, wrap: bool) -> gpui_kit::Div {
         };
         if let Some(color) = span.style.color {
             part = part.text_color(ansi_color(palette, color));
+        }
+        line = line.child(part);
+    }
+    line
+}
+
+/// Разметка Markdown уже разобрана моделью: сохраняем границы run-ов и отличаем
+/// акцентированные фрагменты без повторного разбора маркеров в UI.
+fn markdown_line(
+    palette: Palette,
+    runs: &[tn_core::markdown::Run],
+    wrap: bool,
+) -> gpui_kit::Div {
+    let mut line = div().flex().flex_row().when(wrap, |this| this.flex_wrap());
+    for run in runs {
+        let mut part = div()
+            .when(wrap, |this| this.min_w(px(0.)))
+            .when(!wrap, |this| this.flex_shrink_0())
+            .child(run.text.clone());
+        match run.style {
+            tn_core::markdown::RunStyle::Text => {}
+            tn_core::markdown::RunStyle::Strong => {
+                part = part.text_color(palette.accent);
+            }
+            tn_core::markdown::RunStyle::Emphasis => {
+                part = part.text_color(palette.folder);
+            }
+            tn_core::markdown::RunStyle::Code => {
+                part = part
+                    .px_1()
+                    .rounded(px(RADIUS_CONTROL))
+                    .bg(palette.panel)
+                    .text_color(palette.mark);
+            }
+            tn_core::markdown::RunStyle::Link => {
+                part = part.text_color(palette.accent);
+            }
         }
         line = line.child(part);
     }
@@ -724,9 +764,13 @@ fn window_menu<V: MenuHost>(
     section_x: std::rc::Rc<std::cell::RefCell<Vec<(usize, f32)>>>,
     cx: &mut Context<V>,
 ) -> (gpui_kit::Div, Option<gpui_kit::Div>) {
-    let viewport_width = f32::from(window.viewport_size().width);
+    let viewport = window.viewport_size();
+    let viewport_width = f32::from(viewport.width);
+    let viewport_height = f32::from(viewport.height);
     let bar_top = chrome_bar_px(window);
     let bar_h = row_px(window);
+    let dropdown_top = bar_top + bar_h;
+    let dropdown_max_h = (viewport_height - dropdown_top).max(0.0);
     let WindowMenuState {
         sections,
         open,
@@ -766,14 +810,16 @@ fn window_menu<V: MenuHost>(
             lines.clone(),
             anchor,
             // Под полосой меню: шапка окна (с иконочными кнопками) + сама полоса.
-            bar_top + bar_h,
+            dropdown_top,
             palette,
             cx,
             |this: &mut V, item: usize, cx: &mut Context<V>| this.menu_hover_item(item, cx),
             |this: &mut V, item: usize, window: &mut Window, cx: &mut Context<V>| {
                 this.menu_run_item(item, window, cx);
             },
-        );
+        )
+        .max_h(px(dropdown_max_h))
+        .overflow_y_scrollbar();
         dropdown_layer(bar_top, bar_h, content, cx, |this: &mut V, cx| {
             this.menu_close(cx);
         })
@@ -967,7 +1013,7 @@ impl ViewerWindow {
             let section = root.shell().window_menu_section(kind);
             matches!(
                 tn_core::winmenu::menus(kind)[section].entries.get(item),
-                Some(tn_core::winmenu::WindowEntry::Key { chord: "ctrl-f", .. })
+                Some(tn_core::winmenu::WindowEntry::Key { label: "Поиск…" | "Найти…", .. })
             )
         };
         if !is_search {

@@ -59,3 +59,24 @@ fn tree_scan_results_never_replace_the_file_list() {
     assert!(rendered.contains("folder"));
     assert!(!rendered.contains("visible.txt"), "дерево заменяет файловый список только в отображении");
 }
+
+#[test]
+fn the_tree_scrollbar_fraction_selects_the_middle_of_its_target_page() {
+    let root = work_dir("tree-scroll-fraction");
+    for index in 0..30 {
+        std::fs::create_dir(root.join(format!("dir-{index:02}"))).expect("child directory");
+    }
+    let mut shell = Shell::with_scans(&root, &root, ScanPool::default()).expect("shell");
+    shell.settle_scans();
+    shell.toggle_directory_tree(Side::Left);
+    shell.settle_scans();
+    assert_eq!(shell.tree_toggle_node(Side::Left, &root), Outcome::Done);
+    shell.settle_scans();
+    shell.set_window_rows(8);
+
+    assert_eq!(shell.panel_scroll_fraction_with_rows(Side::Left, 0.5, 4), Outcome::Done);
+    let rows = shell.pane(Side::Left).directory_tree().visible_rows();
+    let selected = rows.iter().position(|row| row.selected).expect("выбранный узел");
+    let expected_first = tn_core::textwin::scroll_for_fraction(rows.len(), 4, 0.5).expect("доля");
+    assert_eq!(selected.saturating_sub(2), expected_first, "видимое окно начинается в позиции ползунка");
+}

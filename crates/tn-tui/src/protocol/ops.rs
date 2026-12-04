@@ -19,7 +19,6 @@ pub(super) fn handle(
                 Ok(policy) => policy,
                 Err(message) => {
                     let _ = writeln!(out, "error: {message}");
-                    let _ = writeln!(out, ".");
                     let _ = out.flush();
                     return Some(Control::Continue);
                 }
@@ -37,7 +36,6 @@ pub(super) fn handle(
                 "permanent" => DeleteMode::Permanent,
                 other => {
                     let _ = writeln!(out, "error: unknown-delete-mode: {other}");
-                    let _ = writeln!(out, ".");
                     let _ = out.flush();
                     return Some(Control::Continue);
                 }
@@ -70,7 +68,6 @@ pub(super) fn handle(
                 Ok(policy) => policy,
                 Err(message) => {
                     let _ = writeln!(out, "error: {message}");
-                    let _ = writeln!(out, ".");
                     let _ = out.flush();
                     return Some(Control::Continue);
                 }

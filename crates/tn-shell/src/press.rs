@@ -56,20 +56,14 @@ impl Shell {
             return Some(self.press_in_dialog(text).unwrap_or_else(||
                 Outcome::Error("dialog-open".to_string())));
         }
-        if self.keys.is_some()
-            && let Some(outcome) = self.press_in_keys(text)
-        {
-            return Some(outcome);
+        if self.keys.is_some() {
+            return Some(self.press_in_keys(text).unwrap_or(Outcome::Done));
         }
-        if self.menu.is_some()
-            && let Some(outcome) = self.press_in_menu(text, main)
-        {
-            return Some(outcome);
+        if self.menu.is_some() {
+            return Some(self.press_in_menu(text, main).unwrap_or(Outcome::Done));
         }
-        if self.palette.is_some()
-            && let Some(outcome) = self.press_in_palette(text)
-        {
-            return Some(outcome);
+        if self.palette.is_some() {
+            return Some(self.press_in_palette(text).unwrap_or(Outcome::Done));
         }
         None
     }

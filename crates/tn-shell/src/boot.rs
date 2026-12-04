@@ -41,6 +41,7 @@ impl Shell {
         });
         let mut shell = Self {
             branch: [false; 2],
+            branch_jobs: [None, None],
             branch_failed: [Vec::new(), Vec::new()],
             scan_failed: [None, None],
             saved_selection: Vec::new(),
@@ -199,6 +200,18 @@ impl Shell {
     /// Попросить прочитать каталог под новым поколением панели. Ответ придёт
     /// в `apply_scans`; никто не обязан его ждать — обновление панелей после
     /// операции как раз этого не делает.
+    /// Загрузить фоновую вкладку при первом выборе. Повторные переключения ничего не запускают.
+    pub(crate) fn scan_active_tab_if_needed(&mut self, side: Side) {
+        if !self.pane(side).needs_initial_scan() {
+            return;
+        }
+        if self.search_panel[side.index()].is_some() {
+            let _ = self.search_panel_off(side, "переключена вкладка");
+        }
+        let path = self.pane(side).location().to_path_buf();
+        self.request_scan(side, &path, false, false);
+    }
+
     pub(crate) fn request_scan(
         &mut self,
         side: Side,
@@ -397,6 +410,7 @@ impl Shell {
                         // обязан быть полным к тому моменту, как пропадёт «читаю».
                         self.flush_staged();
                         self.pane_mut(side).prune_missing_marks();
+                        self.pane_mut(side).finish_cursor_focus();
                     }
                 }
                 if batch.last {
@@ -420,6 +434,7 @@ impl Shell {
                     if applied {
                         self.scan_failed[side.index()] = Some(error.to_string());
                     }
+                    self.pane_mut(side).finish_cursor_focus();
                 }
                 self.pending_scans.remove(index);
             }

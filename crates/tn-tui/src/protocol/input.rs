@@ -63,10 +63,10 @@ pub(super) fn handle(
             }
         },
         "type" => {
-            if shell.editor().is_some() {
-                report(&mut out, shell.editor_type(rest));
-            } else if shell.dialog().is_some() {
+            if shell.dialog().is_some() {
                 report(&mut out, shell.dialog_type(rest));
+            } else if shell.editor().is_some() {
+                report(&mut out, shell.editor_type(rest));
             } else if shell.keys_screen().is_some() {
                 report(&mut out, shell.keys_set_filter(rest));
             } else if shell.palette().is_some() {
@@ -92,7 +92,6 @@ pub(super) fn handle(
                 "down" => count,
                 _ => {
                     let _ = writeln!(out, "error: usage: wheel up|down [строк]");
-                    let _ = writeln!(out, ".");
                     let _ = out.flush();
                     return Some(Control::Continue);
                 }

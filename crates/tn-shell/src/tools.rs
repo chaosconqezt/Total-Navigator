@@ -794,27 +794,10 @@ impl Shell {
     /// Расхождение — отказ `element-changed`, ничего не удалено. У каталога сверяется всё дерево:
     /// файл, появившийся внутри после вопроса, тоже не должен исчезнуть без спроса.
     pub fn delete_exact(&mut self, targets: Vec<tn_fs::Confirmed>, mode: DeleteMode) -> Outcome {
-        if self.dialog.is_some() { return Outcome::Error("dialog-open".to_string()); }
-        if targets.is_empty() {
-            return Outcome::Error("nothing-selected".to_string());
+        if self.dialog.is_some() {
+            return Outcome::Error("dialog-open".to_string());
         }
-        let planned = targets.len();
-        // Намерение в журнал — до работы: если процесс упадёт посередине, после перезапуска
-        // будет видно, что удаление начиналось (`FM-62`). Запись не отменяет удаление.
-        let paths: Vec<PathBuf> = targets.iter().map(|seen| seen.path.clone()).collect();
-        let entry = self.journal_intent("delete", &paths, None, mode == DeleteMode::Trash);
-        let result = match mode {
-            // Корзина — свой путь: перенос в неё сверяется со снимком и не копирует файл.
-            DeleteMode::Trash => match self.trash_roots() {
-                Ok(roots) => tn_fs::trashbin::put_exact_in(&roots, &targets, &tn_fs::ops::CancelToken::new()),
-                Err(error) => Err(error),
-            },
-            DeleteMode::Permanent => ops::remove_exact(&targets, mode, &tn_fs::ops::CancelToken::new()),
-        };
-        let state = crate::props::journal_result_state(&result);
-        let outcome = self.finish_planned("delete", planned, |_| result);
-        self.journal_result(entry, state);
-        outcome
+        self.run_delete_confirmed(targets, mode)
     }
 
     pub fn create_dir_here(&mut self, name: &str) -> Outcome {
@@ -858,11 +841,17 @@ impl Shell {
         let Some(shot) = self.rename_target.clone() else {
             return Outcome::Error("rename-selection-unavailable".to_string());
         };
+        let is_dir = shot.is_dir;
         let result = ops::rename_in_place_os_checked(&shot, std::ffi::OsStr::new(new_name));
         if result.is_err() { self.refresh_both(); }
         let from = shot.path;
         let outcome = self.after_change("rename", result.map(|path| {
-            let report = OpReport { files: 1, moved: vec![(from, path.clone())], ..OpReport::default() };
+            let report = OpReport {
+                files: usize::from(!is_dir),
+                dirs: usize::from(is_dir),
+                moved: vec![(from, path.clone())],
+                ..OpReport::default()
+            };
             (path, report)
         }));
         if !matches!(outcome, Outcome::Error(_)) { self.rename_target = None; }
@@ -882,6 +871,7 @@ impl Shell {
         let Some(path) = self.pane(side).cursor_path().map(Path::to_path_buf) else {
             return Outcome::Error("empty-pane".to_string());
         };
+        let is_dir = self.pane(side).cursor_entry().is_some_and(|entry| entry.is_dir());
         let result = ops::rename_in_place(&path, new_name);
         // Даже ошибка после системного переименования может означать частичный эффект.
         if result.is_err() {
@@ -892,7 +882,8 @@ impl Shell {
             "rename",
             result.map(|path| {
                 let report = OpReport {
-                    files: 1,
+                    files: usize::from(!is_dir),
+                    dirs: usize::from(is_dir),
                     moved: vec![(from.clone(), path.clone())],
                     ..OpReport::default()
                 };

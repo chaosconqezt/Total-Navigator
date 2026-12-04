@@ -40,6 +40,7 @@ pub(super) fn handle(
             let key = match name {
                 "name" => Some(SortKey::Name),
                 "ext" => Some(SortKey::Extension),
+                "type" => Some(SortKey::Type),
                 "size" => Some(SortKey::Size),
                 "mtime" => Some(SortKey::Modified),
                 "ctime" => Some(SortKey::Created),
@@ -53,7 +54,6 @@ pub(super) fn handle(
                         Some("desc") => false,
                         Some(other) => {
                             let _ = writeln!(out, "error: unknown-direction: {other}");
-                            let _ = writeln!(out, ".");
                             let _ = out.flush();
                             return Some(Control::Continue);
                         }
@@ -143,6 +143,7 @@ pub(super) fn handle(
             let key = match parts.next() {
                 Some("name") => Some(SortKey::Name),
                 Some("ext") => Some(SortKey::Extension),
+                Some("type") => Some(SortKey::Type),
                 Some("size") => Some(SortKey::Size),
                 Some("mtime") => Some(SortKey::Modified),
                 Some("ctime") => Some(SortKey::Created),
@@ -157,7 +158,7 @@ pub(super) fn handle(
                 _ => {
                     let _ = writeln!(
                         out,
-                        "error: usage: sort-column name|ext|size|mtime|ctime [left|right]"
+                        "error: usage: sort-column name|ext|type|size|mtime|ctime [left|right]"
                     );
                 }
             }

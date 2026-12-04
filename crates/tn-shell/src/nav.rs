@@ -328,13 +328,28 @@ impl Shell {
     /// `textwin::scroll_for_fraction`, что и полоса окон `F3`/`F4`: две полосы одного окна
     /// не могут двигать по-разному (I16). Курсор модель подтягивает в окно сама.
     pub fn panel_scroll_fraction(&mut self, side: Side, fraction: f64) -> Outcome {
-        let visible = self.window_rows.max(1);
+        self.panel_scroll_fraction_with_rows(side, fraction, self.window_rows)
+    }
+
+    /// Ползунок с вместимостью именно текущей раскладки (в stacked-панели получают половину строк).
+    pub fn panel_scroll_fraction_with_rows(
+        &mut self,
+        side: Side,
+        fraction: f64,
+        visible_rows: usize,
+    ) -> Outcome {
+        let visible = visible_rows.max(1);
         if self.pane(side).tree_mode() {
             let rows = self.pane(side).directory_tree().visible_rows();
-            let Some(index) = tn_core::textwin::scroll_for_fraction(rows.len(), visible, fraction) else {
+            let Some(first) = tn_core::textwin::scroll_for_fraction(rows.len(), visible, fraction) else {
                 return Outcome::Error("invalid-scroll-fraction".to_string());
             };
-            if let Some(row) = rows.get(index) {
+            // Метрика дерева строит окно вокруг выделенного узла; чтобы доля полосы
+            // задавала именно верх окна, выбираем узел в середине целевой страницы.
+            let selected = first
+                .saturating_add(visible / 2)
+                .min(rows.len().saturating_sub(1));
+            if let Some(row) = rows.get(selected) {
                 self.pane_mut(side).directory_tree_mut().select(&row.path);
             }
         } else {
@@ -373,6 +388,7 @@ impl Shell {
     /// Клик по вкладке: номер с нуля, отказ — номера нет.
     pub fn tab_select(&mut self, side: Side, index: usize) -> Outcome {
         if self.tabs_mut(side).select_index(index) {
+            self.scan_active_tab_if_needed(side);
             Outcome::Done
         } else {
             Outcome::Error(format!("no-tab: {index}"))

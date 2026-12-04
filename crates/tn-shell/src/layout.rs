@@ -367,7 +367,7 @@ impl Shell {
             .pane(side)
             .rows()
             .iter()
-            .filter(|entry| entry.is_dir())
+            .filter(|entry| entry.is_dir() && !entry.is_parent())
             .map(|entry| entry.path().to_path_buf())
             .collect();
         if dirs.is_empty() {
@@ -389,6 +389,7 @@ impl Shell {
     /// человека, а не обход диска.
     pub fn set_branch_selected(&mut self, side: Side, on: bool) -> Outcome {
         if !on {
+            self.branch_jobs[side.index()] = None;
             self.branch[side.index()] = false;
             self.branch_failed[side.index()].clear();
             let path = self.pane(side).location().to_path_buf();
@@ -403,28 +404,27 @@ impl Shell {
             .map(|entry| entry.path().to_path_buf())
             .collect();
         if roots.is_empty() {
+            self.branch_jobs[side.index()] = None;
             self.branch_selected = false;
             return Outcome::Error("nothing-marked".to_string());
         }
-        let mut files: Vec<tn_core::entry::FileEntry> = Vec::new();
-        let mut failed: Vec<(PathBuf, String)> = Vec::new();
-        for root in roots {
-            match tn_fs::scan_branch(&root) {
-                Ok(scan) => {
-                    files.extend(scan.entries);
-                    failed.extend(scan.failed);
-                }
-                Err(error) => return Outcome::Error(error.wire()),
-            }
-        }
-        if files.is_empty() {
-            self.branch_selected = false;
-            return Outcome::Error("branch-empty".to_string());
-        }
-        self.pane_mut(side).set_entries(files);
-        self.branch[side.index()] = true;
-        self.branch_failed[side.index()] = failed;
-        Outcome::Done
+        self.branch_selected = true;
+        self.branch[side.index()] = false;
+        self.branch_failed[side.index()].clear();
+        let tab_index = self.tabs(side).active_index();
+        let location = self.pane(side).location().to_path_buf();
+        let id = self.jobs.enqueue_report(
+            "branch-selected",
+            roots.clone(),
+            crate::jobs::ReportWork::BranchSelected {
+                side,
+                tab_index,
+                location,
+                roots,
+            },
+        );
+        self.branch_jobs[side.index()] = Some(id);
+        Outcome::Queued(id)
     }
 
     // ---- Сравнение каталогов, выделение в файл, командная строка ----------

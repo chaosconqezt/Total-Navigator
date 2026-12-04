@@ -55,7 +55,8 @@ fn the_selection_survives_a_round_trip_through_the_file() {
     // Отмечено два из трёх: третий обязан остаться неотмеченным.
     assert!(matches!(shell.mark_mask("a.txt"), Outcome::Done));
     assert!(matches!(shell.mark_mask("c.txt"), Outcome::Done));
-    assert!(matches!(shell.save_selection_file(false), Outcome::Done));
+    assert!(matches!(shell.save_selection_file(false), Outcome::Queued(_)));
+    assert_eq!(shell.wait_jobs(std::time::Duration::from_secs(30)), Outcome::Done);
     let saved = std::fs::read_to_string(dir.join(SELECTION_FILE)).expect("файл выделения");
     assert!(
         saved.contains("a.txt") && saved.contains("c.txt"),
@@ -73,13 +74,15 @@ fn the_selection_survives_a_round_trip_through_the_file() {
     );
 
     // ANSI-вариант: ASCII-безопасные пути и `\\r\\n` — и то же содержимое.
-    assert!(matches!(shell.save_selection_file(true), Outcome::Error(_)));
+    assert!(matches!(shell.save_selection_file(true), Outcome::Queued(_)));
+    assert!(matches!(shell.wait_jobs(std::time::Duration::from_secs(30)), Outcome::Error(_)));
     assert_eq!(
         std::fs::read_to_string(dir.join(SELECTION_FILE)).expect("unchanged"),
         saved
     );
     std::fs::remove_file(dir.join(SELECTION_FILE)).expect("explicitly remove old selection");
-    assert!(matches!(shell.save_selection_file(true), Outcome::Done));
+    assert!(matches!(shell.save_selection_file(true), Outcome::Queued(_)));
+    assert_eq!(shell.wait_jobs(std::time::Duration::from_secs(30)), Outcome::Done);
     let ansi = std::fs::read(dir.join(SELECTION_FILE)).expect("файл выделения");
     assert!(
         ansi.windows(2).any(|pair| pair == b"\r\n"),
@@ -253,6 +256,16 @@ fn the_panel_scrollbar_fraction_moves_the_window_and_pulls_the_cursor_inside() {
     let pane = shell.pane(Side::Left);
     assert_eq!(pane.scroll(), 26, "половина хода: (61 − 10) / 2 с округлением");
     assert_eq!(pane.cursor(), 26, "курсор подтянут в окно, а не остался за экраном");
+
+    // Stacked-режим даёт панели пять строк: верх окна должен считаться по ним,
+    // а не по полной высоте основного окна (10 строк).
+    assert_eq!(
+        shell.panel_scroll_fraction_with_rows(Side::Left, 0.5, 5),
+        Outcome::Done
+    );
+    let pane = shell.pane(Side::Left);
+    assert_eq!(pane.scroll(), 28, "половина хода при 5 строках: (61 − 5) / 2");
+    assert!(pane.cursor() >= 28 && pane.cursor() < 33);
 
     // Край полосы — нижняя страница; курсор тоже внутри окна.
     assert_eq!(shell.panel_scroll_fraction(Side::Left, 1.0), Outcome::Done);

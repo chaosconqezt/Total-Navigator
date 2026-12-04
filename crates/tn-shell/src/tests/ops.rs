@@ -530,7 +530,8 @@ fn the_branch_of_the_selection_shows_only_the_chosen_folders() {
     );
     cursor_to(&mut shell, "keep");
     shell.press("insert");
-    assert_eq!(shell.dispatch(Command::BranchSelected), Outcome::Done);
+    assert!(matches!(shell.dispatch(Command::BranchSelected), Outcome::Queued(_)));
+    assert_eq!(shell.wait_jobs(std::time::Duration::from_secs(30)), Outcome::Done);
     let names: Vec<String> = shell
         .pane(Side::Left)
         .rows()
@@ -545,6 +546,48 @@ fn the_branch_of_the_selection_shows_only_the_chosen_folders() {
         !names.iter().any(|name| name.contains("other.txt")),
         "{names:?}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_branch_scan_does_not_replace_a_panel_after_navigation() {
+    let dir = work_dir("branch-stale");
+    std::fs::create_dir_all(dir.join("keep")).expect("каталог");
+    std::fs::create_dir_all(dir.join("elsewhere")).expect("каталог");
+    std::fs::write(dir.join("keep/inner.txt"), b"x").expect("файл");
+    std::fs::write(dir.join("elsewhere/current.txt"), b"y").expect("файл");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    cursor_to(&mut shell, "keep");
+    shell.press("insert");
+    assert!(matches!(shell.dispatch(Command::BranchSelected), Outcome::Queued(_)));
+    assert_eq!(shell.navigate(Side::Left, &dir.join("elsewhere")), Outcome::Done);
+    shell.wait_jobs(std::time::Duration::from_secs(30));
+
+    let names: Vec<String> = shell
+        .pane(Side::Left)
+        .rows()
+        .iter()
+        .map(|entry| entry.display().to_string())
+        .collect();
+    assert!(names.iter().any(|name| name.contains("current.txt")), "{names:?}");
+    assert!(!names.iter().any(|name| name.contains("inner.txt")), "{names:?}");
+    assert!(!shell.branch_selected(), "устаревший результат не оставляет режим ветки включённым");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn renaming_a_directory_reports_it_as_a_directory_not_a_file() {
+    let dir = work_dir("rename-directory-count");
+    std::fs::create_dir_all(dir.join("folder/child")).expect("каталоги");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    cursor_to(&mut shell, "folder");
+
+    assert_eq!(shell.rename_cursor("renamed"), Outcome::Done);
+    let report = &shell.last_op().expect("итог переименования").report;
+    assert_eq!(report.files, 0);
+    assert_eq!(report.dirs, 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

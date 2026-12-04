@@ -49,12 +49,47 @@ use super::*;
     }
 
     #[test]
+    fn trackpad_pixel_deltas_accumulate_until_a_whole_row() {
+        let row = 20.0;
+        let mut remainder = 0.0;
+        let quarter_row = scroll_event(gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
+            gpui_kit::px(0.),
+            gpui_kit::px(-5.),
+        )));
+        assert_eq!(wheel_rows_accumulated(&quarter_row, row, &mut remainder), 0);
+        assert_eq!(wheel_rows_accumulated(&quarter_row, row, &mut remainder), 0);
+        assert_eq!(wheel_rows_accumulated(&quarter_row, row, &mut remainder), 0);
+        assert_eq!(wheel_rows_accumulated(&quarter_row, row, &mut remainder), 1);
+        assert!(remainder.abs() < f32::EPSILON);
+
+        let quarter_up = scroll_event(gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
+            gpui_kit::px(0.),
+            gpui_kit::px(5.),
+        )));
+        assert_eq!(wheel_rows_accumulated(&quarter_up, row, &mut remainder), 0);
+        assert_eq!(wheel_rows_accumulated(&quarter_up, row, &mut remainder), 0);
+        assert_eq!(wheel_rows_accumulated(&quarter_up, row, &mut remainder), 0);
+        assert_eq!(wheel_rows_accumulated(&quarter_up, row, &mut remainder), -1);
+    }
+
+    #[test]
     fn progress_is_a_percentage_and_never_a_division_by_zero() {
         assert_eq!(percent_of(0, 0), None, "нечего измерять");
         assert_eq!(percent_of(2, 5), Some(40));
         assert_eq!(percent_of(5, 5), Some(100));
         assert_eq!(percent_of(7, 5), Some(100), "больше ста не бывает");
         assert_eq!(percent_of(u64::MAX, 3), Some(100), "переполнение не паникует");
+    }
+
+    #[test]
+    fn conditional_filter_and_status_rows_reduce_the_visible_row_budget() {
+        let row = 20.0;
+        let bar = 32.0;
+        let base = visible_rows_for_reserved(1000.0, row, bar, 0.0);
+        let status = visible_rows_for_reserved(1000.0, row, bar, 22.0);
+        let two_filters = visible_rows_for_reserved(1000.0, row, bar, row * 2.0);
+        assert!(status < base, "строка статуса должна уменьшать бюджет: {status} < {base}");
+        assert!(two_filters < base, "фильтры обеих панелей должны уменьшать бюджет: {two_filters} < {base}");
     }
 
     #[test]
@@ -66,9 +101,9 @@ use super::*;
         assert_eq!(visible_rows_for(200.0, row, bar), 1, "низкое окно всё равно что-то показывает");
         let small = visible_rows_for(600.0, row, bar);
         let large = visible_rows_for(1000.0, row, bar);
-        assert!(small >= 20, "{small}");
+        assert!(small >= 19, "{small}");
         assert!(large > small, "высокое окно вмещает больше: {large} > {small}");
-        let chrome = row * 5.0 + bar * 3.0;
+        let chrome = row * 5.0 + bar * 3.0 + 8.0;
         assert_eq!(
             large,
             ((1000.0 - chrome) / row).floor() as usize,

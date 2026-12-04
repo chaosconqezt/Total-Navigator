@@ -573,7 +573,8 @@ pub fn decode_file_bytes_strict(bytes: &[u8], encoding: TextEncoding) -> Result<
         TextEncoding::Utf8Bom => {
             std::str::from_utf8(bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)).is_ok()
         }
-        TextEncoding::Utf16Le | TextEncoding::Utf16Be => utf16_has_no_lone_surrogates(bytes),
+        TextEncoding::Utf16Le => utf16_has_no_lone_surrogates(bytes, true),
+        TextEncoding::Utf16Be => utf16_has_no_lone_surrogates(bytes, false),
         other => other
             .codec()
             .map(|codec| !codec.decode_without_bom_handling(bytes).1)
@@ -588,15 +589,23 @@ pub fn decode_file_bytes_strict(bytes: &[u8], encoding: TextEncoding) -> Result<
     Ok(normalize_newlines(&decode_bytes(bytes, encoding)))
 }
 
-/// Нечётная длина или одиночный суррогат — байты не UTF-16.
-fn utf16_has_no_lone_surrogates(bytes: &[u8]) -> bool {
+/// Нечётная длина или одиночный суррогат — байты не UTF-16 в указанном порядке.
+fn utf16_has_no_lone_surrogates(bytes: &[u8], little_endian: bool) -> bool {
     let (chunks, rest) = bytes.as_chunks::<2>();
     if !rest.is_empty() {
         return false;
     }
-    let units: Vec<u16> = chunks.iter().map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]])).collect();
-    let big: Vec<u16> = chunks.iter().map(|chunk| u16::from_be_bytes([chunk[0], chunk[1]])).collect();
-    String::from_utf16(&units).is_ok() || String::from_utf16(&big).is_ok()
+    let units: Vec<u16> = chunks
+        .iter()
+        .map(|chunk| {
+            if little_endian {
+                u16::from_le_bytes([chunk[0], chunk[1]])
+            } else {
+                u16::from_be_bytes([chunk[0], chunk[1]])
+            }
+        })
+        .collect();
+    String::from_utf16(&units).is_ok()
 }
 
 /// Определяет кодировку по BOM, валидному UTF-8 или статистике.

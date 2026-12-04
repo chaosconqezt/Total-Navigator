@@ -98,6 +98,32 @@ fn a_bad_hex_is_refused_and_an_empty_palette_answers_honestly() {
 }
 
 #[test]
+fn keyboard_layers_swallow_unhandled_keys_instead_of_reaching_file_commands() {
+    let dir = work_dir("modal-layer-keys");
+    std::fs::write(dir.join("keep.txt"), b"safe").expect("файл");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+
+    assert_eq!(shell.palette_open(), Outcome::Done);
+    assert_eq!(shell.press_main("f8"), Outcome::Done);
+    assert!(shell.palette().is_some(), "неизвестная клавиша поглощена палитрой");
+    assert!(dir.join("keep.txt").exists(), "F8 не удалил файл под слоем");
+
+    assert_eq!(shell.press_main("escape"), Outcome::Done);
+    assert_eq!(shell.menu_open(), Outcome::Done);
+    assert_eq!(shell.press_main("f8"), Outcome::Done);
+    assert!(shell.menu().is_some(), "неизвестная клавиша поглощена меню");
+    assert!(dir.join("keep.txt").exists(), "F8 не удалил файл под меню");
+
+    assert_eq!(shell.menu_close(), Outcome::Done);
+    assert_eq!(shell.keys_open(), Outcome::Done);
+    assert_eq!(shell.press_main("f8"), Outcome::Done);
+    assert!(shell.keys_screen().is_some(), "неизвестная клавиша поглощена экраном клавиш");
+    assert!(dir.join("keep.txt").exists(), "F8 не удалил файл под экраном клавиш");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn modal_pick_blocks_file_commands_including_direct_dispatch() {
     let dir = work_dir("modal-blocks-files");
     let file = dir.join("chosen.txt");
@@ -763,9 +789,11 @@ fn delete_question_removes_the_element_it_asked_about() {
     std::fs::remove_file(&chosen).expect("убрали свой");
     std::fs::write(&chosen, b"someone else, longer").expect("чужой");
 
-    let outcome = shell.dialog_accept();
+    let queued = shell.dialog_accept();
+    assert!(matches!(queued, Outcome::Queued(_)), "{queued:?}");
+    let outcome = shell.wait_jobs(std::time::Duration::from_secs(30));
     let Outcome::Error(text) = outcome else {
-        panic!("ожидали отказ, получили {outcome:?}");
+        panic!("ожидали отказ после сверки снимка, получили {outcome:?}");
     };
     assert!(text.starts_with("element-changed"), "{text}");
     assert_eq!(
@@ -801,7 +829,8 @@ fn a_canceled_delete_question_forgets_the_snapshots() {
         shell.dispatch(Command::DeletePermanent),
         Outcome::Question(_)
     ));
-    assert!(matches!(shell.dialog_accept(), Outcome::Done));
+    assert!(matches!(shell.dialog_accept(), Outcome::Queued(_)));
+    assert_eq!(shell.wait_jobs(std::time::Duration::from_secs(30)), Outcome::Done);
     assert!(!chosen.exists(), "видимый файл удалён");
 }
 
@@ -817,8 +846,9 @@ fn f8_sends_the_selection_to_the_trash_without_a_question() {
     shell.settle_scans();
     shell.pane_mut(Side::Left).set_cursor_to_path(&path);
 
-    assert_eq!(shell.dispatch(Command::Delete), Outcome::Done);
+    assert!(matches!(shell.dispatch(Command::Delete), Outcome::Queued(_)));
     assert!(shell.dialog().is_none(), "вопрос не открывается: действие обратимо");
+    assert_eq!(shell.wait_jobs(std::time::Duration::from_secs(30)), Outcome::Done);
     assert!(!path.exists(), "файл уехал в корзину");
     let trash = shell.trash_root.clone().expect("в тестах корзина своя");
     assert_eq!(std::fs::read(trash.join("files/keep.txt")).unwrap(), b"keep");
@@ -854,7 +884,8 @@ fn f8_asks_before_permanent_delete_when_the_volume_has_no_trash() {
 
     // Согласие — окончательное удаление, и оно названо в итоге.
     assert!(matches!(shell.dispatch(Command::Delete), Outcome::Question(_)));
-    assert_eq!(shell.dialog_choose(Choice::Yes), Outcome::Done, "{}", "");
+    assert!(matches!(shell.dialog_choose(Choice::Yes), Outcome::Queued(_)));
+    assert_eq!(shell.wait_jobs(std::time::Duration::from_secs(30)), Outcome::Done);
     assert!(!path.exists(), "согласие удалило файл безвозвратно");
     std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o700)).unwrap();
     let _ = std::fs::remove_dir_all(dir);

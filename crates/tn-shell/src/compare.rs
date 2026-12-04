@@ -324,36 +324,18 @@ impl Shell {
             text.push_str(&line);
             text.push_str(if ansi { "\r\n" } else { "\n" });
         }
-        // Файл не затирается: контракт тот же, что у файла выделения.
-        let saved = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&target)
-            .and_then(|mut file| {
-                use std::io::Write;
-                file.write_all(text.as_bytes())?;
-                file.sync_all()
-            });
-        match saved {
-            Ok(()) => {
-                self.last_op = Some(LastOp {
-                    kind: if ansi {
-                        "columns-save-ansi"
-                    } else {
-                        "columns-save"
-                    },
-                    report: OpReport {
-                        files: entries.len(),
-                        ..OpReport::default()
-                    },
-                });
-                Outcome::Done
-            }
-            Err(error) => Outcome::Error(format!(
-                "{}: {error}",
-                tn_fs::FsError::from_io(&error, &target).code()
-            )),
-        }
+        let kind = if ansi { "columns-save-ansi" } else { "columns-save" };
+        let id = self.jobs.enqueue_report(
+            kind,
+            vec![target.clone()],
+            jobs::ReportWork::WriteFile {
+                target,
+                text,
+                kind,
+                items: entries.len(),
+            },
+        );
+        Outcome::Queued(id)
     }
 
     /// «Открыть терминал здесь»: pty не делаем — просим систему открыть её
@@ -409,31 +391,18 @@ impl Shell {
             text.push_str(&line);
             text.push_str(if ansi { "\r\n" } else { "\n" });
         }
-        let saved = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&target)
-            .and_then(|mut file| {
-                use std::io::Write;
-                file.write_all(text.as_bytes())?;
-                file.sync_all()
-            });
-        match saved {
-            Ok(()) => {
-                self.last_op = Some(LastOp {
-                    kind: "save-selection",
-                    report: OpReport {
-                        files: paths.len(),
-                        ..OpReport::default()
-                    },
-                });
-                Outcome::Done
-            }
-            Err(error) => Outcome::Error(format!(
-                "{}: {error}",
-                tn_fs::FsError::from_io(&error, &target).code()
-            )),
-        }
+        let kind = "save-selection";
+        let id = self.jobs.enqueue_report(
+            kind,
+            vec![target.clone()],
+            jobs::ReportWork::WriteFile {
+                target,
+                text,
+                kind,
+                items: paths.len(),
+            },
+        );
+        Outcome::Queued(id)
     }
 
     /// «Загрузить выделение из файла»: отметить те пути, что ещё на месте.

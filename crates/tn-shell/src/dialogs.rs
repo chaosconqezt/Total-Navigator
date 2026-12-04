@@ -319,6 +319,7 @@ impl Shell {
         // И вопросы об удалении: снимки относятся к ответу, которого не будет.
         self.pending_delete = None;
         self.pending_transfer = None;
+        self.query_edit = None;
         self.rename_target = None;
         self.split_target = None;
         self.attributes_target = None;
@@ -382,6 +383,7 @@ impl Shell {
             }
             self.pending_op = None;
             self.editor_intent = None;
+            self.query_edit = None;
             // «Нет» — такой же отказ, как `Esc`: подтверждение относится к ответу, которого не будет,
             // и оставленный снимок однажды удалил бы старый выбор (`FM-85`, уточнено аудитом).
             self.pending_delete = None;
@@ -413,12 +415,26 @@ impl Shell {
             DialogKind::Name(NameAction::Rename) => self.rename_from_dialog(&dialog.text),
             // Имя сохранённого запроса (`FM-65`): файлов не касается, только вход поиска.
             DialogKind::Name(NameAction::QuerySave) => self.apply_query_save_now(&dialog.text),
-            DialogKind::Name(NameAction::QueryRename) => match self.query_edit.take() {
-                Some(crate::QueryEdit::Rename(index)) => self.apply_query_rename(index, &dialog.text),
+            DialogKind::Name(NameAction::QueryRename) => match self.query_edit {
+                Some(crate::QueryEdit::Rename(index)) => {
+                    let outcome = self.apply_query_rename(index, &dialog.text);
+                    if matches!(outcome, Outcome::Done) {
+                        self.query_edit = None;
+                    }
+                    outcome
+                }
                 _ => Outcome::Error("no-query-edit".to_string()),
             },
-            // «Сохранить как…» у правки: пустой путь и существующий файл оставляют поле.
-            DialogKind::SaveEditorAs => self.editor_save_as(Path::new(dialog.text.trim())),
+            // «Сохранить как…» у правки: если это сохраняло безымянный файл при закрытии
+            // или открытии другого, после успешной записи продолжаем отложенное намерение.
+            DialogKind::SaveEditorAs => {
+                let saved = self.editor_save_as(Path::new(dialog.text.trim()));
+                if matches!(saved, Outcome::Done) {
+                    self.resume_editor_intent()
+                } else {
+                    saved
+                }
+            },
             DialogKind::OpenEditorPath => self.open_edit_path_from_dialog(Path::new(dialog.text.trim())),
             DialogKind::Transfer { moving } => {
                 let target = dialog.text.trim();

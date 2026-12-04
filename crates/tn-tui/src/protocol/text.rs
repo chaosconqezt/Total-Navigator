@@ -224,7 +224,7 @@ pub(super) fn handle(
                 "toolbar" => {
                     if arg.is_empty() {
                         let _ = write!(out, "{}", shell.render_editor_toolbar());
-                        return None;
+                        return Some(Control::Continue);
                     }
                     if let Some(id) = arg.strip_prefix("press ") {
                         shell.editor_toolbar_press(id.trim())

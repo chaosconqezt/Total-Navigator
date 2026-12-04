@@ -328,13 +328,13 @@ impl TabbedPane {
         if self.tabs.len() <= 1 {
             return false;
         }
+        if self.active_lock() == 2 {
+            // Частичная блокировка: отказ не должен менять ни вкладку, ни историю закрытий.
+            return false;
+        }
         self.closed.push(self.tabs[self.active].location().to_path_buf());
         while self.closed.len() > REOPEN_DEPTH {
             self.closed.remove(0);
-        }
-        if self.active_lock() == 2 {
-            // Частичная блокировка: вкладку не закрываем.
-            return false;
         }
         self.tabs.remove(self.active);
         if self.active < self.locks.len() {
@@ -838,6 +838,8 @@ pub struct Shell {
     watch_in_flight: bool,
     /// Ветка на панель: плоский список файлов вложенных каталогов (`Ctrl+B`).
     branch: [bool; 2],
+    /// Номер фонового скана отмеченной ветки; устаревший ответ не перезаписывает другую вкладку.
+    branch_jobs: [Option<u64>; 2],
     /// Каталоги, которые не прочитались при обходе ветки (путь от корня и причина).
     /// Пусто — ветка прочитана целиком; счёт уходит в `state` и в строку подсказки.
     branch_failed: [Vec<(PathBuf, String)>; 2],

@@ -77,6 +77,8 @@ pub struct Viewer {
     caret: (usize, usize),
     /// Якорь выделения: `Shift` ставит его при первом движении и держит, пока не отпустят.
     anchor: Option<(usize, usize)>,
+    /// Исходный диапазон клика для обратной протяжки целыми словами/строками.
+    pointer_origin: Option<((usize, usize), (usize, usize))>,
     /// Слово под выделением и его вхождения в файл (`FM-49`): футеру — счётчик, тексту —
     /// мягкая подсветка. Пересчитываются при смене слова, а не в каждом кадре.
     word: Option<String>,
@@ -300,6 +302,7 @@ impl ViewerData {
             cursor: false,
             caret: (0, 0),
             anchor: None,
+            pointer_origin: None,
             builtin: None,
             stats,
             headings,
@@ -343,6 +346,7 @@ impl Viewer {
             cursor: false,
             caret: (0, 0),
             anchor: None,
+            pointer_origin: None,
             builtin: None,
             stats: tn_core::stats::TextStats::default(),
             headings: Vec::new(),
@@ -523,7 +527,7 @@ impl Viewer {
                 .get(row)
                 .map(tn_core::markdown::render)
                 .map_or_else(String::new, |line| line.text),
-            None if self.ansi => line.clone(),
+            None if self.ansi => tn_core::highlight::strip_ansi(line),
             None => tn_core::highlight::strip_ansi(line),
         })
     }
@@ -725,6 +729,7 @@ impl Viewer {
                 };
             }
         }
+        self.pointer_origin = Some((self.anchor.unwrap_or(self.caret), self.caret));
         self.refresh_word_matches();
         self.has_selection()
     }
@@ -743,22 +748,36 @@ impl Viewer {
             tn_core::edit::Granularity::Word => {
                 let line = self.shown_line(row).unwrap_or_default();
                 let (start, end) = tn_core::edit::word_bounds(&line, col);
-                let anchor = self.anchor.unwrap_or(self.caret);
-                self.caret = if (row, start) < anchor {
-                    (row, start)
+                let (origin_start, origin_end) = self
+                    .pointer_origin
+                    .unwrap_or((self.anchor.unwrap_or(self.caret), self.caret));
+                if (row, start) < origin_start {
+                    // При движении назад правую границу исходного слова включаем в выделение.
+                    self.anchor = Some(origin_end);
+                    self.caret = (row, start);
                 } else {
-                    (row, end)
-                };
+                    self.anchor = Some(origin_start);
+                    self.caret = (row, end);
+                }
             }
             tn_core::edit::Granularity::Line => {
-                let anchor = self.anchor.unwrap_or(self.caret);
-                self.caret = if (row, 0) < anchor {
-                    (row, 0)
-                } else if row + 1 < self.line_count() {
+                let (origin_start, origin_end) = self
+                    .pointer_origin
+                    .unwrap_or((self.anchor.unwrap_or(self.caret), self.caret));
+                let target_start = (row, 0);
+                let target_end = if row + 1 < self.line_count() {
                     (row + 1, 0)
                 } else {
                     (row, self.line_width(row))
                 };
+                if target_start < origin_start {
+                    // Конец выделенной строки — начало следующей строки (или EOF).
+                    self.anchor = Some(origin_end);
+                    self.caret = target_start;
+                } else {
+                    self.anchor = Some(origin_start);
+                    self.caret = target_end;
+                }
             }
         }
         self.refresh_word_matches();
@@ -1122,6 +1141,13 @@ impl Viewer {
         }
     }
 
+    /// Снять запрос и старые подсветки, когда строка поиска очищена или открыта заново.
+    pub fn clear_search(&mut self) {
+        self.window.set_query("");
+        self.matches.clear();
+        self.current = None;
+    }
+
     /// Ищет все совпадения и встаёт на первое. `None` — не нашлось.
     ///
     /// Ищем по **показанному** тексту: в разметке `##` и `**` на экране не видны, и находить их
@@ -1274,7 +1300,7 @@ impl Shell {
             return Outcome::Error("no-headings".to_string());
         }
         let headings = viewer.headings().to_vec();
-        self.dialog = Some(tn_core::dialog::Dialog::goto_heading(&headings));
+        let _ = self.dialog_open(tn_core::dialog::Dialog::goto_heading(&headings));
         Outcome::Done
     }
 
@@ -1972,6 +1998,9 @@ impl Shell {
     /// `1` клик ставит точку, `2` берёт слово, `3` — логическую строку. Разряд запоминается
     /// для протяжки: иначе мышью в `F3` можно было выделить только по знаку.
     pub fn viewer_pointer_click(&mut self, row: usize, col: usize, clicks: usize) -> Outcome {
+        if self.text_wrap {
+            return Outcome::Error("wrap-on".to_string());
+        }
         self.text_granularity = tn_core::edit::Granularity::from_clicks(clicks);
         let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Viewer);
         let granularity = self.text_granularity;
@@ -2398,15 +2427,16 @@ impl Shell {
 
     /// Поиск в просмотре: все совпадения, текущее — первое.
     pub fn viewer_search(&mut self, query: &str) -> Outcome {
-        if query.trim().is_empty() {
-            return Outcome::Error("empty-query".to_string());
-        }
         let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Viewer);
         let Some(viewer) = self.viewer.as_mut() else {
             return Outcome::Error("no-viewer".to_string());
         };
         if viewer.binary() {
             return Outcome::Error("binary-file".to_string());
+        }
+        if query.is_empty() {
+            viewer.clear_search();
+            return Outcome::Done;
         }
         match viewer.search(query) {
             Some(_) => {
@@ -2636,6 +2666,7 @@ impl Shell {
             return Outcome::Done;
         }
         self.help_back = None;
+        self.viewer_follow = false;
         self.viewer = None;
         self.set_viewer_rows(None);
         // Фокус уходит правке, если она открыта, — иначе клавише некуда идти.
@@ -2910,6 +2941,12 @@ mod tests {
         // Явная установка — та же дверь, что у протокола и кнопки окна.
         assert!(matches!(shell.viewer_set_ansi(true), Outcome::Done));
         assert!(shell.viewer_ansi_enabled());
+        assert_eq!(shell.viewer_pointer_click(0, 1, 1), Outcome::Done);
+        assert_eq!(
+            shell.viewer_cursor(),
+            Some((0, 1)),
+            "ANSI-коды не занимают экранные колонки при позиционировании каретки"
+        );
     }
 
     #[test]
@@ -3223,6 +3260,13 @@ mod tests {
         );
         assert_eq!(shell.viewer_toggle_raw(), Outcome::Done);
         assert!(!shell.viewer_raw_enabled());
+    }
+
+    #[test]
+    fn a_search_for_spaces_is_not_treated_as_an_empty_query() {
+        let (mut shell, _) = shell_with_viewer("viewer-space-search", b"left right\n");
+        assert_eq!(shell.viewer_search(" "), Outcome::Done);
+        assert_eq!(shell.viewer().expect("просмотр").matches.len(), 1);
     }
 
     #[test]

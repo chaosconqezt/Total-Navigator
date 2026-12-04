@@ -143,8 +143,12 @@ impl Shell {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| self.pane(side).location().to_path_buf());
-        let _ = self.search_panel_off(side, "к файлу из списка поиска");
-        self.navigate(side, &dir);
+        // `load` сам снимет панель, но сперва `navigate` проверит блокировку. Так Enter
+        // не теряет список поиска при отказе, а цель ставится уже после очистки старых строк.
+        let outcome = self.navigate(side, &dir);
+        if !matches!(outcome, Outcome::Done) {
+            return outcome;
+        }
         self.pane_mut(side).set_cursor_to_path(&path);
         Outcome::Done
     }

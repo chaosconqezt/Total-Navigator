@@ -239,7 +239,9 @@ fn partial_delete_is_recorded_as_partial_not_failed() {
     std::fs::write(&second, b"a different and longer file").unwrap();
     let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).unwrap();
     let journal_path = journal_at(&mut shell, &dir);
-    let outcome = shell.delete_exact(targets, DeleteMode::Permanent);
+    let queued = shell.delete_exact(targets, DeleteMode::Permanent);
+    assert!(matches!(queued, Outcome::Queued(_)));
+    let outcome = shell.wait_jobs(std::time::Duration::from_secs(30));
     assert!(matches!(outcome, Outcome::Error(_)));
     assert!(!first.exists());
     assert_eq!(std::fs::read(&second).unwrap(), b"a different and longer file");
@@ -281,7 +283,8 @@ fn failed_delete_does_not_reuse_an_old_partial_report_in_the_journal() {
     let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).unwrap();
     let journal_path = journal_at(&mut shell, &dir);
     shell.remember_op("old", OpReport { files: 1, canceled: true, ..Default::default() });
-    assert!(matches!(shell.delete_exact(vec![target], DeleteMode::Permanent), Outcome::Error(_)));
+    assert!(matches!(shell.delete_exact(vec![target], DeleteMode::Permanent), Outcome::Queued(_)));
+    assert!(matches!(shell.wait_jobs(std::time::Duration::from_secs(30)), Outcome::Error(_)));
     assert_eq!(lines(&journal_path)[1]["state"], "failed");
     assert_eq!(std::fs::read(path).unwrap(), b"different and longer");
     let _ = std::fs::remove_dir_all(dir);
@@ -303,7 +306,9 @@ fn a_delete_writes_its_intent_and_its_result() {
         shot: tn_fs::ops::snapshot(&dir.join("gone.txt")).expect("снимок"),
         tree: None,
     };
-    let outcome = shell.delete_exact(vec![target], DeleteMode::Permanent);
+    let queued = shell.delete_exact(vec![target], DeleteMode::Permanent);
+    assert!(matches!(queued, Outcome::Queued(_)), "{queued:?}");
+    let outcome = shell.wait_jobs(std::time::Duration::from_secs(30));
     assert_eq!(outcome, Outcome::Done, "{outcome:?}");
     assert!(!dir.join("gone.txt").exists(), "файл удалён");
 

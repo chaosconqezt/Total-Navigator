@@ -55,19 +55,24 @@ pub(crate) const MENU_MIN_WIDTH: f32 = 360.0;
 
 /// Сколько строк панели видно в окне такой высоты. Хром считается из токенов темы и `rem`
 /// окна, а не из литерала: при смене системного кегля строки и полосы растут вместе.
-/// Верх списка: меню, тулбар, вкладки, шапка, колонки, сводка, строка состояния и полоса `F1..F10`.
-fn visible_rows(window: &Window) -> usize {
-    visible_rows_for(
+/// Постоянный хром и нижняя полоса; вызывающая сторона резервирует место под условные фильтры и статус.
+fn visible_rows(window: &Window, reserved_px: f32) -> usize {
+    visible_rows_for_reserved(
         f32::from(window.viewport_size().height),
         row_px(window),
         toolbar_px(window),
+        reserved_px,
     )
 }
 
 /// Чистая арифметика видимых строк: тест проверяет её без окна, отрисовка зовёт с
-/// настоящими `rem` и высотой окна.
+/// настоящими `rem`, высотой окна и условной высотой дополнительных полос.
 fn visible_rows_for(viewport_height: f32, row: f32, bar: f32) -> usize {
-    let chrome = row * 5.0 + bar * 3.0;
+    visible_rows_for_reserved(viewport_height, row, bar, 0.0)
+}
+
+fn visible_rows_for_reserved(viewport_height: f32, row: f32, bar: f32, reserved_px: f32) -> usize {
+    let chrome = row * 5.0 + bar * 3.0 + 8.0 + reserved_px.max(0.0);
     let usable = (viewport_height - chrome).max(row);
     ((usable / row).floor() as usize).clamp(1, 500)
 }
@@ -112,6 +117,29 @@ pub(crate) fn wheel_rows(event: &gpui_kit::ScrollEvent, row_height: f32) -> isiz
     match event.delta {
         gpui_kit::ScrollDelta::Lines(point) => -point.y.round() as isize,
         gpui_kit::ScrollDelta::Pixels(point) => (-f32::from(point.y) / row_height).round() as isize,
+    }
+}
+
+/// Колесо/тачпад с накоплением дробной строки: мелкие пиксельные события не теряются.
+pub(crate) fn wheel_rows_accumulated(
+    event: &gpui_kit::ScrollEvent,
+    row_height: f32,
+    remainder: &mut f32,
+) -> isize {
+    match event.delta {
+        gpui_kit::ScrollDelta::Lines(point) => {
+            *remainder = 0.0;
+            -point.y.round() as isize
+        }
+        gpui_kit::ScrollDelta::Pixels(point) => {
+            if row_height <= 0.0 {
+                return 0;
+            }
+            let rows = -f32::from(point.y) / row_height + *remainder;
+            let whole = rows.trunc() as isize;
+            *remainder = rows - whole as f32;
+            whole
+        }
     }
 }
 
@@ -378,6 +406,9 @@ fn pane_columns(
         header = header.child(column.on_mouse_down(
             gpui_kit::MouseButton::Left,
             cx.listener(move |this: &mut NavigatorRoot, event: &gpui_kit::MouseDownEvent, _window, cx| {
+                if this.shell.active() != side_for_click {
+                    this.shell.dispatch_switch(side_for_click);
+                }
                 let x = f32::from(event.position.x);
                 if !brief && let Some((size_x, date_x)) = edges_for_click.get() {
                     if (x - size_x).abs() <= 6.0 {
@@ -583,14 +614,19 @@ fn pane_breadcrumbs(side: Side, path: &str, palette: Palette, cx: &mut Context<N
         bar = bar.child(
             div()
                 .id(format!("breadcrumb-{}-{index}", side.id()))
-                .flex_none()
+                .min_w(px(0.))
+                .overflow_hidden()
                 .px_1p5()
                 .py_0p5()
                 .rounded(radius)
                 .whitespace_nowrap()
+                .text_ellipsis()
                 .hover(move |this| this.bg(hover_bg))
                 .on_click(
                     cx.listener(move |this: &mut NavigatorRoot, _, _window, cx| {
+                        if this.shell.active() != side_for_click {
+                            this.shell.dispatch_switch(side_for_click);
+                        }
                         let outcome = this.shell.navigate(side_for_click, &target);
                         this.status = status_text(&outcome);
                         cx.notify();
@@ -628,7 +664,7 @@ fn pane_header(
         && let Some(dialog) = root.shell.dialog()
     {
         let dialog_gen = root.dialog_gen();
-        let completions = root.path_completions(&dialog.text);
+        let completions = root.path_completions(&dialog.text, cx);
         let selected_comp = root.path_comp_index.get();
         let input_el = inline_path_input(dialog, dialog_gen, palette, window, cx, |this, action, cx| {
             this.apply_dialog_action(action);
@@ -847,9 +883,11 @@ pub struct NavigatorRoot {
     /// Полосы панелей: трек и место захвата — тот же `ScrollPointer`, что у полос окон
     /// `F3`/`F4`. Один тип на все полосы окна, значит, и ведут они себя одинаково.
     panel_scroll: [crate::windows::ScrollPointer; 2],
+    /// Дробная часть прокрутки тачпада отдельно для каждой панели.
+    wheel_remainder: [f32; 2],
     /// РџСЂРѕС€Р»С‹Р№ РєР»РёРє: РїР°РЅРµР»СЊ, СЃС‚СЂРѕРєР° Рё РєРѕРіРґР°. РР· РїР°СЂС‹ РєР»РёРєРѕРІ СЃРєР»Р°РґС‹РІР°РµС‚СЃСЏ РґРІРѕР№РЅРѕР№,
     /// который открывает каталог (в TC и в проводниках это основная привычка).
-    last_click: Option<(Side, usize, Instant)>,
+    last_click: Option<(Side, std::path::PathBuf, usize, Instant)>,
     /// Перетаскивание разделителя панелей; второй быстрый клик возвращает 50/50.
     split_dragging: bool,
     split_last_click: Option<Instant>,
@@ -962,8 +1000,22 @@ fn menu_panel(
         let tab_interceptor = cx.intercept_keystrokes(move |event, window, cx| {
             let modifiers = event.keystroke.modifiers;
             let key_lower = event.keystroke.key.trim().to_lowercase();
+            let main_focused = weak
+                .update(cx, |this: &mut Self, _cx| this.focus.is_focused(window))
+                .unwrap_or(false);
+            if !main_focused {
+                return;
+            }
+            let context_menu_open = weak
+                .update(cx, |this: &mut Self, _cx| this.context_menu.is_some())
+                .unwrap_or(false);
+            // Контекстное меню получает клавиши в on_key_down; не перехватываем Tab,
+            // стрелки формы пути или переключение панели под открытым меню.
+            if context_menu_open {
+                return;
+            }
             let path_nav = !modifiers.control && !modifiers.alt && !modifiers.platform
-                && matches!(key_lower.as_str(), "tab" | "up" | "arrowup" | "down" | "arrowdown");
+                && matches!(key_lower.as_str(), "tab" | "up" | "arrowup" | "down" | "arrowdown" | "enter");
             if path_nav {
                 let handled_path = weak
                     .update(cx, |this: &mut Self, cx| {
@@ -973,7 +1025,7 @@ fn menu_panel(
                         if dialog.kind != tn_core::dialog::DialogKind::Path {
                             return false;
                         }
-                        let completions = this.path_completions(&dialog.text);
+                        let completions = this.path_completions(&dialog.text, cx);
                         if completions.is_empty() {
                             return false;
                         }
@@ -993,6 +1045,26 @@ fn menu_panel(
                                     None => completions.len() - 1,
                                 };
                                 this.path_comp_index.set(Some(next));
+                                cx.notify();
+                                true
+                            }
+                            "enter" => {
+                                let Some(idx) = this.path_comp_index.get() else {
+                                    return false;
+                                };
+                                let fill = format!(
+                                    "{}{}",
+                                    completions[idx.min(completions.len() - 1)].display(),
+                                    std::path::MAIN_SEPARATOR
+                                );
+                                let caret = fill.len();
+                                this.apply_dialog_action(DialogAction::InputChanged {
+                                    target: DialogInputTarget::Text,
+                                    text: fill,
+                                    caret,
+                                    selection: None,
+                                });
+                                this.apply_dialog_action(DialogAction::Accept);
                                 cx.notify();
                                 true
                             }
@@ -1098,6 +1170,7 @@ fn menu_panel(
                 crate::windows::ScrollPointer::default(),
                 crate::windows::ScrollPointer::default(),
             ],
+            wheel_remainder: [0.0; 2],
             last_click: None,
             split_dragging: false,
             split_last_click: None,
@@ -1214,6 +1287,7 @@ fn menu_panel(
     fn panel_scroll_bar(
         &self,
         side: Side,
+        visible_rows: usize,
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1221,7 +1295,7 @@ fn menu_panel(
             Side::Left => 0,
             Side::Right => 1,
         };
-        let rows_visible = self.shell.window_rows().max(1);
+        let rows_visible = visible_rows.max(1);
         let (total, first) = if self.shell.pane(side).tree_mode() {
             self.tree_scroll_metrics(side, rows_visible)
         } else {
@@ -1293,7 +1367,7 @@ fn menu_panel(
                 cx.listener(
                     move |this: &mut Self, event: &gpui_kit::MouseDownEvent, _window, cx| {
                         this.panel_scroll[index].grab.set(None);
-                        let Some((height, total, visible, first)) = this.panel_geometry(side) else {
+                        let Some((height, total, visible, first)) = this.panel_geometry(side, visible_rows) else {
                             return;
                         };
                         let Some(track) =
@@ -1310,7 +1384,7 @@ fn menu_panel(
                         };
                         this.panel_scroll[index].grab.set(Some(grab));
                         if let Some(fraction) = track.fraction(y, grab) {
-                            this.shell.panel_scroll_fraction(side, fraction);
+                            this.shell.panel_scroll_fraction_with_rows(side, fraction, visible_rows);
                             cx.notify();
                         }
                     },
@@ -1325,7 +1399,7 @@ fn menu_panel(
                     let Some(grab) = this.panel_scroll[index].grab.get() else {
                         return;
                     };
-                    let Some((height, total, visible, first)) = this.panel_geometry(side) else {
+                    let Some((height, total, visible, first)) = this.panel_geometry(side, visible_rows) else {
                         return;
                     };
                     let Some(track) =
@@ -1338,7 +1412,7 @@ fn menu_panel(
                     };
                     let y = f64::from(f32::from(event.position.y) - top);
                     if let Some(fraction) = track.fraction(y, grab) {
-                        this.shell.panel_scroll_fraction(side, fraction);
+                        this.shell.panel_scroll_fraction_with_rows(side, fraction, visible_rows);
                         cx.notify();
                     }
                 },
@@ -1356,13 +1430,13 @@ fn menu_panel(
 
     /// Геометрия трека панели по текущему состоянию модели: `(высота, всего, видимых, верх)`.
     /// Спрашивается и отрисовкой, и мышью — поэтому список и ползунок не расходятся.
-    fn panel_geometry(&self, side: Side) -> Option<(f64, usize, usize, usize)> {
+    fn panel_geometry(&self, side: Side, visible_rows: usize) -> Option<(f64, usize, usize, usize)> {
         let index = match side {
             Side::Left => 0,
             Side::Right => 1,
         };
         let (_, height) = self.panel_scroll[index].bounds.get()?;
-        let visible = self.shell.window_rows().max(1);
+        let visible = visible_rows.max(1);
         let pane = self.shell.pane(side);
         if pane.tree_mode() {
             let (total, first) = self.tree_scroll_metrics(side, visible);
@@ -1560,6 +1634,7 @@ fn menu_panel(
         };
 
         let top_right = std::rc::Rc::clone(&self.list_top[index]);
+        let tree_rows_right = tree_rows.clone();
         div()
             .flex()
             .flex_col()
@@ -1591,7 +1666,7 @@ fn menu_panel(
                     if this.shell.active() != side {
                         this.shell.dispatch_switch(side);
                     }
-                    if !quick_here && !tree_mode {
+                    if !quick_here {
                         if let Some(list_top) = top_right.get() {
                             let y = f32::from(event.position.y - list_top);
                             if y >= 0.0
@@ -1603,7 +1678,14 @@ fn menu_panel(
                                     total,
                                 )
                             {
-                                let _ = this.shell.click_at(side, row + 1);
+                                if tree_mode {
+                                    if let Some(tree_row) = tree_rows_right.get(row) {
+                                        let outcome = this.shell.tree_select(side, &tree_row.path);
+                                        this.status = status_text(&outcome);
+                                    }
+                                } else {
+                                    let _ = this.shell.click_at(side, row + 1);
+                                }
                                 this.context_menu = Some(ContextMenu {
                                     kind: ContextMenuKind::Row,
                                     x: f32::from(event.position.x),
@@ -1680,23 +1762,35 @@ fn menu_panel(
                         cx.notify();
                         return;
                     }
-                    // Второй клик по той же строке — «открыть»: каталог входит внутрь,
-                    // `..` поднимается выше, файл честно отвечает «просмотр не сделан».
-                    // Раньше двойного клика не было вовсе: папка не открывалась.
+                    // Сверяем не только индекс, но и путь: после фонового перечитывания на той же
+                    // строке может стоять уже другой файл.
+                    let clicked_path = if tree_mode {
+                        tree_rows.get(row).map(|entry| entry.path.clone())
+                    } else {
+                        this.shell
+                            .pane(side)
+                            .rows()
+                            .get(row)
+                            .map(|entry| entry.path().to_path_buf())
+                    };
                     let now = Instant::now();
-                    let previous = this.last_click.and_then(|(last_side, last_row, at)| {
-                        (last_side == side).then(|| {
-                            (last_row, now.duration_since(at).as_millis() as u64)
+                    let previous = this.last_click.as_ref().and_then(|(last_side, last_path, last_row, at)| {
+                        (*last_side == side && Some(last_path) == clicked_path.as_ref()).then(|| {
+                            (*last_row, now.duration_since(*at).as_millis() as u64)
                         })
                     });
                     let previous_row = previous.map(|(last_row, _)| last_row);
                     let elapsed = previous.map_or(u64::MAX, |(_, elapsed)| elapsed);
-                    if crate::input::is_double_click(previous_row, row, elapsed) {
+                    if clicked_path.is_some()
+                        && crate::input::is_double_click(previous_row, row, elapsed)
+                    {
                         this.last_click = None;
                         let opened = this.shell.press_main("enter");
                         this.status = status_text(&opened);
+                    } else if let Some(path) = clicked_path {
+                        this.last_click = Some((side, path, row, now));
                     } else {
-                        this.last_click = Some((side, row, now));
+                        this.last_click = None;
                     }
                     cx.notify();
                 }),
@@ -1706,7 +1800,7 @@ fn menu_panel(
             // строки панель, а не вьюха, поэтому окно у TUI и окна одно и то же.
             .on_scroll(
                 cx.listener(move |this: &mut Self, event: &gpui_kit::ScrollEvent, _window, cx| {
-                    let rows = wheel_rows(event, row_height);
+                    let rows = wheel_rows_accumulated(event, row_height, &mut this.wheel_remainder[index]);
                     if debug_input() {
                         eprintln!("tn: колесо {side:?} дельта={:?} -> строк {}", event.delta, rows);
                     }
@@ -1868,48 +1962,87 @@ fn menu_panel(
         )
     }
 
-    fn path_completions(&self, input: &str) -> Vec<std::path::PathBuf> {
-        let mut cache = self.path_comp_cache.borrow_mut();
-        if cache.0 == input {
-            return cache.1.clone();
+    fn path_completions(
+        &self,
+        input: &str,
+        cx: &mut Context<Self>,
+    ) -> Vec<std::path::PathBuf> {
+        {
+            let mut cache = self.path_comp_cache.borrow_mut();
+            if cache.0 == input {
+                return cache.1.clone();
+            }
+            cache.0 = input.to_string();
+            cache.1.clear();
         }
+        self.path_comp_index.set(None);
+        if input.trim().is_empty() {
+            return Vec::new();
+        }
+
+        // Перечисление каталога может ждать сетевую ФС: начать worker, отрисовать пустые
+        // подсказки, а результат применить только к тому тексту, для которого его считали.
+        let input = input.to_string();
+        cx.spawn(async move |this, cx| {
+            let query = input.clone();
+            let results = cx
+                .background_executor()
+                .spawn(async move { Self::scan_path_completions(&query) })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                let mut cache = root.path_comp_cache.borrow_mut();
+                if cache.0 == input {
+                    cache.1 = results;
+                    drop(cache);
+                    root.path_comp_index.set(None);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        Vec::new()
+    }
+
+    fn scan_path_completions(input: &str) -> Vec<std::path::PathBuf> {
         let trimmed = input.trim();
         let mut results = Vec::new();
-        if !trimmed.is_empty() {
-            let ends_with_sep = trimmed.ends_with('/') || trimmed.ends_with('\\');
-            let path = std::path::Path::new(trimmed);
-            let (dir, prefix) = if ends_with_sep {
-                (path.to_path_buf(), String::new())
-            } else {
-                let dir = path
-                    .parent()
-                    .filter(|parent| !parent.as_os_str().is_empty())
-                    .map(std::path::Path::to_path_buf)
-                    .unwrap_or_else(|| std::path::PathBuf::from("."));
-                let prefix = path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().to_lowercase())
-                    .unwrap_or_default();
-                (dir, prefix)
-            };
-            if let Ok(entries) = std::fs::read_dir(&dir) {
-                for entry in entries.take(200).flatten() {
-                    let entry_path = entry.path();
-                    if !entry_path.is_dir() {
-                        continue;
-                    }
-                    let name = entry.file_name().to_string_lossy().to_lowercase();
-                    if prefix.is_empty() || name.starts_with(&prefix) {
-                        results.push(entry_path);
-                    }
-                }
-                results.sort();
-                results.truncate(8);
-            }
+        if trimmed.is_empty() {
+            return results;
         }
-        cache.0 = input.to_string();
-        cache.1 = results.clone();
-        self.path_comp_index.set(None);
+        let ends_with_sep = trimmed.ends_with('/') || trimmed.ends_with('\\');
+        let path = std::path::Path::new(trimmed);
+        let (dir, prefix) = if ends_with_sep {
+            (path.to_path_buf(), String::new())
+        } else {
+            let dir = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
+            let prefix = path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            (dir, prefix)
+        };
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_lowercase();
+                if !prefix.is_empty() && !name.starts_with(&prefix) {
+                    continue;
+                }
+                let entry_path = entry.path();
+                if !entry_path.is_dir() {
+                    continue;
+                }
+                results.push(entry_path);
+                if results.len() == 200 {
+                    break;
+                }
+            }
+            results.sort();
+            results.truncate(8);
+        }
         results
     }
 
@@ -1964,7 +2097,10 @@ fn menu_panel(
             .collect();
         let anchor_x = menu.x.min((viewport_width - MENU_MIN_WIDTH).max(0.0));
         let est_height = lines.len() as f32 * row_px(window) + 12.0;
-        let anchor_y = menu.y.min((viewport_height - est_height).max(0.0));
+        let max_height = (viewport_height - 16.0).max(0.0);
+        let anchor_y = menu
+            .y
+            .min((viewport_height - est_height.min(max_height) - 8.0).max(0.0));
         let cmds_hover = commands.clone();
         let _ = cmds_hover;
         let content = dropdown(
@@ -1989,7 +2125,9 @@ fn menu_panel(
                 }
                 cx.notify();
             },
-        );
+        )
+        .max_h(px(max_height))
+        .overflow_y_scrollbar();
         Some(dropdown_layer(0.0, 0.0, content, cx, |this, cx| {
             this.context_menu = None;
             cx.notify();
@@ -2532,12 +2670,30 @@ impl Render for NavigatorRoot {
             self.title = title;
         }
         let job_progress = job_progress_text(&self.shell);
+        let layout = self.shell.layout();
+        let filter_row_count = [Side::Left, Side::Right]
+            .into_iter()
+            .filter(|side| {
+                (!layout.hide_inactive || *side == self.shell.active())
+                    && !self.shell.pane(*side).tree_mode()
+                    && !self.shell.pane(*side).filter().is_empty()
+            })
+            .count();
+        let filter_rows_reserved = if layout.stacked && !layout.hide_inactive {
+            filter_row_count
+        } else {
+            usize::from(filter_row_count > 0)
+        };
+        let status_line_visible = !(self.shell.dialog().is_some() && self.status.starts_with("вопрос:"))
+            && (!self.status.is_empty() || !self.shell.hint_line().is_empty() || job_progress.is_some());
+        let reserved_px = filter_rows_reserved as f32 * row_px(window)
+            + if status_line_visible { 22.0 } else { 0.0 };
         // Слои `F3`/`F4` открываются своими окнами — синхронизируем до раскладки,
         // чтобы кадр и окна не расходились.
         self.sync_windows(window, cx);
         // Высота окна — тоже отложенным эффектом и только когда она изменилась:
         // `set_window_rows` двигает прокрутку панелей, а это правка модели.
-        let rows_visible = visible_rows(window);
+        let rows_visible = visible_rows(window, reserved_px);
         if self.shell.window_rows() != rows_visible {
             let root = cx.entity();
             cx.defer(move |cx| {
@@ -2573,7 +2729,6 @@ impl Render for NavigatorRoot {
                 }
                 cx.notify();
             }));
-        let layout = self.shell.layout();
         let pane_rows = if layout.stacked && !layout.hide_inactive {
             (rows_visible / 2).max(1)
         } else {
@@ -2593,7 +2748,7 @@ impl Render for NavigatorRoot {
                     window,
                     cx,
                 ))
-                .child(self.panel_scroll_bar(self.shell.active(), palette, cx))
+                .child(self.panel_scroll_bar(self.shell.active(), pane_rows, palette, cx))
         } else if layout.stacked {
             div()
                 .flex()
@@ -2614,9 +2769,9 @@ impl Render for NavigatorRoot {
                             window,
                             cx,
                         ))
-                        .child(self.panel_scroll_bar(Side::Left, palette, cx)),
+                        .child(self.panel_scroll_bar(Side::Left, pane_rows, palette, cx)),
                 )
-                .child(div().w_full().h(px(6.)).cursor_row_resize().bg(palette.border))
+                .child(div().w_full().h(px(6.)).bg(palette.border))
                 .child(
                     div()
                         .flex()
@@ -2631,7 +2786,7 @@ impl Render for NavigatorRoot {
                             window,
                             cx,
                         ))
-                        .child(self.panel_scroll_bar(Side::Right, palette, cx)),
+                        .child(self.panel_scroll_bar(Side::Right, pane_rows, palette, cx)),
                 )
         } else {
             div()
@@ -2640,10 +2795,10 @@ impl Render for NavigatorRoot {
                 .flex_1()
                 .min_h(px(0.))
                 .child(self.pane_element(Side::Left, pane_rows, left_width, palette, window, cx))
-                .child(self.panel_scroll_bar(Side::Left, palette, cx))
+                .child(self.panel_scroll_bar(Side::Left, pane_rows, palette, cx))
                 .child(split_divider)
                 .child(self.pane_element(Side::Right, pane_rows, right_width, palette, window, cx))
-                .child(self.panel_scroll_bar(Side::Right, palette, cx))
+                .child(self.panel_scroll_bar(Side::Right, pane_rows, palette, cx))
         };
         let panes = panes
             .on_mouse_move(cx.listener(move |this: &mut Self, event: &gpui_kit::MouseMoveEvent, _window, cx| {
@@ -2676,12 +2831,12 @@ impl Render for NavigatorRoot {
                 for side in [Side::Left, Side::Right] {
                     let index = if side == Side::Left { 0 } else { 1 };
                     let Some(grab) = this.panel_scroll[index].grab.get() else { continue };
-                    let Some((height, total, visible, first)) = this.panel_geometry(side) else { continue };
+                    let Some((height, total, visible, first)) = this.panel_geometry(side, pane_rows) else { continue };
                     let Some(track) = tn_core::textwin::ScrollTrack::new(height, total, visible, first) else { continue };
                     let Some((top, _)) = this.panel_scroll[index].bounds.get() else { continue };
                     let y = f64::from(f32::from(event.position.y) - top);
                     if let Some(fraction) = track.fraction(y, grab) {
-                        this.shell.panel_scroll_fraction(side, fraction);
+                        this.shell.panel_scroll_fraction_with_rows(side, fraction, pane_rows);
                         cx.notify();
                     }
                 }
@@ -2801,8 +2956,22 @@ impl Render for NavigatorRoot {
                         .child(summary_label(Side::Right)),
                 )
         };
-        let menu_open = self.menu_panel(palette, viewport, f32::from(window.viewport_size().height), window, cx);
-        let context_open = self.context_menu_panel(palette, viewport, f32::from(window.viewport_size().height), window, cx);
+        let viewport_height = f32::from(window.viewport_size().height);
+        let higher_layer_open = self.shell.menu().is_some()
+            || self.shell.palette().is_some()
+            || self.shell.keys_screen().is_some()
+            || self.shell.dialog().is_some();
+        if self.context_menu.is_some() && higher_layer_open {
+            let root = cx.entity();
+            cx.defer(move |cx| {
+                root.update(cx, |this, cx| {
+                    this.context_menu = None;
+                    cx.notify();
+                });
+            });
+        }
+        let menu_open = self.menu_panel(palette, viewport, viewport_height, window, cx);
+        let context_open = self.context_menu_panel(palette, viewport, viewport_height, window, cx);
         let palette_open = palette_layer(
             &self.shell,
             palette,
@@ -2895,15 +3064,32 @@ impl Render for NavigatorRoot {
                             cx.notify();
                             return;
                         }
-                        _ => {}
+                        _ => {
+                            // Не выпускаем клавиши из локального меню в файловую панель.
+                            cx.stop_propagation();
+                            return;
+                        }
                     }
                 }
                 // Настоящий GPUI Kit Input уже сам обработает набор, каретку, выделение и
                 // Backspace/Delete. Не пропускаем эти нажатия ещё раз в модель поверх поля.
                 if window.has_focused_input(cx) {
-                    if event.keystroke.key.eq_ignore_ascii_case("escape") {
+                    let key = event.keystroke.key.trim().to_ascii_lowercase();
+                    let modifiers = event.keystroke.modifiers;
+                    let dialog = this.shell.dialog();
+                    let main_dialog = this.shell.dialog_owner() == tn_shell::DialogOwner::Main;
+                    let model_navigation = main_dialog
+                        && dialog.is_some_and(|dialog| {
+                            (dialog.kind == tn_core::dialog::DialogKind::Name(
+                                tn_core::dialog::NameAction::Rename,
+                            ) && key == "f6" && modifiers.shift)
+                                || (dialog.kind == tn_core::dialog::DialogKind::Properties
+                                    && matches!(key.as_str(), "up" | "arrowup" | "down" | "arrowdown"))
+                        });
+                    if key == "escape" || model_navigation {
                         this.handle_press(&event.keystroke);
                         cx.notify();
+                        cx.stop_propagation();
                     }
                     return;
                 }

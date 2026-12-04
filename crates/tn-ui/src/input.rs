@@ -251,8 +251,8 @@ pub fn is_double_click(previous_row: Option<usize>, row: usize, elapsed_ms: u64)
 }
 
 /// Строка под курсором мыши: `y` — координата внутри списка, `row_height` — высота
-/// строки, `first_visible` — первая нарисованная строка. Клик не должен врать:
-/// попадание вне диапазона возвращает первую/последнюю строку, а не «ничего».
+/// строки, `first_visible` — первая нарисованная строка. Клик вне реально видимого
+/// списка не выбирает соседнюю строку.
 pub fn click_row(
     y: f32,
     row_height: f32,
@@ -260,12 +260,15 @@ pub fn click_row(
     visible_rows: usize,
     total_rows: usize,
 ) -> Option<usize> {
-    if total_rows == 0 || row_height <= 0.0 {
+    if total_rows == 0 || visible_rows == 0 || row_height <= 0.0 || y < 0.0 {
         return None;
     }
-    let offset = (y / row_height).floor().max(0.0) as usize;
-    let index = first_visible + offset.min(visible_rows.saturating_sub(1));
-    Some(index.min(total_rows - 1))
+    let offset = (y / row_height).floor() as usize;
+    if offset >= visible_rows {
+        return None;
+    }
+    let index = first_visible.saturating_add(offset);
+    (index < total_rows).then_some(index)
 }
 
 #[cfg(test)]
@@ -494,8 +497,9 @@ mod tests {
         // Пять строк по 20 пикселей, видны три начиная с седьмой.
         assert_eq!(click_row(0.0, 20.0, 7, 3, 100), Some(7));
         assert_eq!(click_row(41.0, 20.0, 7, 3, 100), Some(9));
-        // Ниже списка — последняя видимая, а не «ничего» и не 101-я.
-        assert_eq!(click_row(500.0, 20.0, 7, 3, 10), Some(9));
+        // Ниже списка — попадания нет; последняя строка не активируется случайно.
+        assert_eq!(click_row(500.0, 20.0, 7, 3, 10), None);
+        assert_eq!(click_row(60.0, 20.0, 7, 3, 10), None, "точно под последней строкой");
         assert_eq!(click_row(0.0, 20.0, 0, 3, 0), None, "пустой каталог");
         assert_eq!(click_row(0.0, 0.0, 0, 3, 5), None, "нулевая высота строки");
     }

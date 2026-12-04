@@ -65,7 +65,7 @@ pub use search::{QueryEdit, SearchPanel};
 pub use viewer::{Viewer, ViewerRow};
 use viewer::ViewerData;
 
-use jobs::{Cancel, DirSnapshotDone, Jobs};
+use jobs::{Cancel, Jobs};
 pub use jobs::Current;
 use scans::ScanPool;
 

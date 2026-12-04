@@ -158,6 +158,18 @@ pub(crate) fn dropdown_layer<V: 'static>(
 /// ширина не уже `MENU_MIN_WIDTH` (дальше — по самой длинной строке). `on_hover` — мышь наведена на
 /// выбираемую строку `item` (вызывающий ставит на неё курсор), `on_run` — клик по строке.
 /// Строки без номера (`✗`, разделители, подписи-состояния) не реагируют на мышь.
+pub(crate) fn dropdown_height(lines: &[MenuLine], row_height: f32) -> f32 {
+    let mut height = 10.0; // py_1() сверху/снизу + 2px рамки
+    for line in lines.iter().filter(|line| !line.header) {
+        if line.title.is_empty() && line.key.is_none() && !line.missing {
+            height += 9.0;
+        } else {
+            height += row_height;
+        }
+    }
+    height
+}
+
 pub(crate) fn dropdown<V: 'static>(
     lines: Vec<MenuLine>,
     anchor: f32,
@@ -169,6 +181,7 @@ pub(crate) fn dropdown<V: 'static>(
 ) -> gpui_kit::Div {
     let on_hover = Rc::new(on_hover);
     let on_run = Rc::new(on_run);
+    let has_missing = lines.iter().any(|line| !line.header && line.missing);
     div()
         .absolute()
         .top(px(top))
@@ -230,14 +243,14 @@ pub(crate) fn dropdown<V: 'static>(
                         .h(ROW_HEIGHT)
                         .w_full()
                         .text_color(text_color)
-                        // Крестик в своей колонке: названия начинаются на одной оси, есть он или нет.
-                        .child(
+                        // Крестик в своей колонке, только если в меню есть заглушки.
+                        .children(has_missing.then(|| {
                             div()
                                 .w(px(14.))
                                 .flex_shrink_0()
                                 .text_color(fade(palette.mark, 0.9))
-                                .child(if menu_line.missing { "✗" } else { "" }),
-                        )
+                                .child(if menu_line.missing { "✗" } else { "" })
+                        }))
                         .child(
                             div()
                                 .flex_1()

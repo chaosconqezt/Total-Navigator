@@ -19,8 +19,7 @@ use gpui_kit::{
 use gpui_kit_theme::{RADIUS_CONTROL, ROW_HEIGHT, TEXT, TOOLBAR_CONTROL, TextToken as _};
 
 use crate::dialog::{dialog_layer, theme_button, theme_icon_button, theme_toggle_button};
-use crate::dropdown::{dropdown, menu_bar};
-use crate::dropdown::dropdown_layer;
+use crate::dropdown::{dropdown, dropdown_height, dropdown_layer, menu_bar};
 use crate::gui::{
     MENU_MIN_WIDTH, NavigatorRoot, Palette, ansi_color, class_color, fade, hex_color, wheel_rows,
 };
@@ -464,13 +463,6 @@ fn chrome_bar_px(window: &Window, zoom: Zoom) -> f32 {
     f32::from(CHROME_BAR_REMS.to_pixels(window.rem_size())) * zoom.scale()
 }
 
-/// Полоса меню окна от системного кегля: это не текст, зум её не касается.
-/// Меню `F10` висит в тех же координатах, что и шапка, но при 200 % шапка выше —
-/// поэтому у меню свой расчёт, а не `chrome_bar_px`.
-fn chrome_bar_px_system(window: &Window) -> f32 {
-    f32::from(CHROME_BAR_REMS.to_pixels(window.rem_size()))
-}
-
 fn row_px(window: &Window) -> f32 {
     f32::from(ROW_HEIGHT.to_pixels(window.rem_size()))
 }
@@ -781,7 +773,7 @@ fn window_menu<V: MenuHost>(
     let viewport = window.viewport_size();
     let viewport_width = f32::from(viewport.width);
     let viewport_height = f32::from(viewport.height);
-    let bar_top = chrome_bar_px_system(window);
+    let bar_top = 0.0;
     let bar_h = row_px(window);
     let dropdown_top = bar_top + bar_h;
     let dropdown_max_h = (viewport_height - dropdown_top).max(0.0);
@@ -820,10 +812,11 @@ fn window_menu<V: MenuHost>(
             .map(|(_, x)| *x)
             .unwrap_or(0.0)
             .min((viewport_width - MENU_MIN_WIDTH).max(0.0));
-        let content = dropdown(
+        let need_scroll = dropdown_height(&lines, bar_h) > dropdown_max_h;
+        let menu = dropdown(
             lines.clone(),
             anchor,
-            // Под полосой меню: шапка окна (с иконочными кнопками) + сама полоса.
+            // Под полосой меню: самая верхняя полоса окна.
             dropdown_top,
             palette,
             cx,
@@ -831,9 +824,14 @@ fn window_menu<V: MenuHost>(
             |this: &mut V, item: usize, window: &mut Window, cx: &mut Context<V>| {
                 this.menu_run_item(item, window, cx);
             },
-        )
-        .max_h(px(dropdown_max_h))
-        .overflow_y_scrollbar();
+        );
+        let content: gpui_kit::AnyElement = if need_scroll {
+            menu.max_h(px(dropdown_max_h))
+                .overflow_y_scrollbar()
+                .into_any_element()
+        } else {
+            menu.into_any_element()
+        };
         dropdown_layer(bar_top, bar_h, content, cx, |this: &mut V, cx| {
             this.menu_close(cx);
         })

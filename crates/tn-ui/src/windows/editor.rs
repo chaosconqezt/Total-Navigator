@@ -169,16 +169,6 @@ impl EditorWindow {
         cx.notify();
     }
 
-    /// Перенос длинных строк в правке: `Alt+Z` и кнопка в шапке. У просмотра это было, у правки — нет:
-    /// длинная строка уезжала за край, и добраться до её конца можно было только горизонтальной прокруткой.
-    fn wrap_toggle(&mut self, cx: &mut Context<Self>) {
-        self.root.update(cx, |root, cx| {
-            root.wrap_toggle();
-            cx.notify();
-        });
-        cx.notify();
-    }
-
     /// Клик в тексте: колонку считаем по ширине моноширинного знака, модель
     /// подрезает её по длине строки. Строка и сдвиг — те, что нарисованы.
     /// Число кликов (`click_count`) решает модель: `1` — каретка, `2` — слово, `3` — строка.
@@ -368,7 +358,7 @@ impl EditorWindow {
                 }
                 _ => {
                     let save_shortcut = text.as_deref().is_some_and(|chord| {
-                        self.root.read(cx).shell().shortcut_matches(tn_core::command::Command::Save, chord)
+                        chord == tn_core::menu::SAVE_KEY.to_ascii_lowercase()
                     });
                     if save_shortcut || matches!(text.as_deref(), Some("f5" | "f8" | "f10" | "f11" | "alt-z")) {
                         if let Some(chord) = text.as_deref() {
@@ -614,10 +604,6 @@ impl Render for EditorWindow {
             .unwrap_or((0, None));
         // Слово из двойного клика — в сведения футера, как у просмотра.
         let word_fact = shell.editor().and_then(|editor| editor.word_label());
-        // Перечитывание в окне правки — `F5`; в общей карте `F5` — это копия, а
-        // `Ctrl+R` (`Refresh`) здесь переключает «только чтение». Поэтому подпись
-        // спрашивается у модели окна и с командой окна (`FM-59`, п. 5).
-        let refresh_key = shell.text_window_key(Command::ReloadEditor, "f5");
         let (cursor_row, cursor_col, total, editor_size) = match shell.editor() {
             Some(editor) => {
                 let (row, col) = editor.cursor();
@@ -700,18 +686,19 @@ impl Render for EditorWindow {
                 }),
             )
             // Шапка: слева название и метка «изменён», справа действия — тот же порядок,
-            // что у просмотра: переключатели → действия → закрытие. Кодировка и концы строк
-            // переехали из футера сюда иконками: там они были кнопками в `BUTTON_WIDTH` и
-            // выдавливали подсказки, а сведения о файле остаются в футере текстом.
+            // Меню — самая верхняя полоса под заголовком окна (как в главном окне и TC).
+            // В режиме чтения скрывается и открывается `F10` поверх окна (`FM-50`, п. 6).
+            .children((!reading || shell.window_menu_is_open(tn_core::winmenu::WindowKind::Editor)).then_some(menu_bar))
+            // Панель режимов окна правки: переключатели → действия (без дублирования имени и `×` в обычном режиме).
             .child(
                 chrome_bar(palette)
-                    .child(chrome_title(palette, title, dirty))
+                    .children(reading.then(|| chrome_title(palette, title, dirty)))
                     .child(
                         theme_toggle_button(
                             "editor-reading",
                             if reading { "Выйти (F11)" } else { "Читать (F11)" },
                         )
-                        .outline()
+                        .ghost()
                         .selected(reading)
                         .tooltip(tn_core::menu::tooltip("Режим чтения", Some("F11")))
                         .on_click(cx.listener(|this, _, _window, cx| {
@@ -724,7 +711,7 @@ impl Render for EditorWindow {
                     )
                     .child(
                         theme_toggle_button("editor-paper", format!("Бумага: {}", paper.label()))
-                            .outline()
+                            .ghost()
                             .tooltip(tn_core::menu::tooltip(
                                 tn_core::menu::title(Command::CycleTextPaper),
                                 shell
@@ -739,14 +726,16 @@ impl Render for EditorWindow {
                                 cx.notify();
                             })),
                     )
-                    .when(!reading, |this| this.child(
-                        chrome_actions()
-                            .child({
-                                let button = theme_toggle_button(
-                                    "editor-readonly",
-                                    if read_only { "RO" } else { "RW" },
-                                )
-                                .outline()
+                    .when(!reading, |this| {
+                        this.child(div().w(px(1.)).h(px(16.)).mx_1().bg(palette.border))
+                            .child(
+                                chrome_actions()
+                                    .child({
+                                        let button = theme_toggle_button(
+                                            "editor-readonly",
+                                            if read_only { "RO" } else { "RW" },
+                                        )
+                                        .ghost()
                                 .selected(read_only)
                                 // Название — из реестра команд, а клавиша — **окна**:
                                 // у `ToggleReadOnly` привязки в карте нет вовсе, а в окне
@@ -769,22 +758,10 @@ impl Render for EditorWindow {
                                     cx.notify();
                                 }))
                             })
-                            .child(
-                                theme_toggle_button("editor-wrap", "Перенос")
-                                    .outline()
-                                    .selected(wrap)
-                                    .tooltip(tn_core::menu::tooltip(
-                                        "Перенос строк",
-                                        shell.shortcut_label(Command::ToggleWrap).as_deref(),
-                                    ))
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.wrap_toggle(cx);
-                                    })),
-                            )
                             // Кодировка и концы строк — подписями со значением.
                             .child(
                                 theme_toggle_button("editor-encoding", encoding.to_string())
-                                    .outline()
+                                    .ghost()
                                     .tooltip(tn_core::menu::tooltip(
                                         &format!("Кодировка · {encoding}"),
                                         // `Ctrl+E` в окне правки — **смена кодировки**
@@ -811,7 +788,7 @@ impl Render for EditorWindow {
                             )
                             .child(
                                 theme_toggle_button("editor-eol", line_ending.to_string())
-                                    .outline()
+                                    .ghost()
                                     .tooltip(tn_core::menu::tooltip(
                                         &format!("Концы строк · {line_ending}"),
                                         // Кнопка жмёт `editor_toggle_line_ending`, а клавиша
@@ -830,52 +807,13 @@ impl Render for EditorWindow {
                                     });
                                     cx.notify();
                                 })),
-                            )
-                            // Иконки «сохранить» в наборе темы нет, а слово «F2» — то же
-                            // действие той же клавишей, что и раньше: кнопка осталась, но
-                            // теперь в рамке, как остальные действия шапки.
-                            .child(
-                                theme_button("editor-save", "Записать")
-                                    .outline()
-                                    .tooltip(tn_core::menu::tooltip(
-                                        "Записать файл",
-                                        Some(tn_core::menu::SAVE_KEY),
-                                    ))
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.root.update(cx, |root, cx| {
-                                            root.editor_toolbar_press("save");
-                                            cx.notify();
-                                        });
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                theme_icon_button("editor-close", IconName::Close).outline().tooltip(tn_core::menu::tooltip(
-                                        "Закрыть",
-                                        Some(tn_core::menu::CLOSE_KEY),
-                                    ))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        let closed = this.root.update(cx, |root, cx| {
-                                            // Не вытесняем чужой модальный вопрос вопросом о записи.
-                                            if root.shell().dialog().is_some()
-                                                || root.shell().palette().is_some()
-                                                || root.shell().keys_screen().is_some()
-                                            {
-                                                return false;
-                                            }
-                                            let closed = root.close_editor();
-                                            cx.notify();
-                                            closed
-                                        });
-                                        if closed {
-                                            window.remove_window();
-                                        }
-                                    })),
                             ),
-                    ))
+                    )
+                    })
+                    .when(!reading, |this| this.child(div().flex_1()))
                     .children(reading.then(|| {
                         theme_icon_button("editor-close-reading", IconName::Close)
-                            .outline()
+                            .ghost()
                             .tooltip(tn_core::menu::tooltip("Закрыть", Some(tn_core::menu::CLOSE_KEY)))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let closed = this.root.update(cx, |root, cx| {
@@ -895,9 +833,6 @@ impl Render for EditorWindow {
                             }))
                     })),
             )
-            // Меню под заголовком: разделы и пункты открытого раздела. В режиме чтения
-            // полосы нет — меню открывается `F10` поверх окна (`FM-50`, п. 6).
-            .children((!reading || shell.window_menu_is_open(tn_core::winmenu::WindowKind::Editor)).then_some(menu_bar))
             // Полоса кнопок правки: в чтении скрыта вместе с меню; F11 возвращает обычный вид.
             .children((!reading).then_some(toolbar))
             // Баннер внешней правки: те же три выхода, но штатными кнопками темы.
@@ -951,6 +886,7 @@ impl Render for EditorWindow {
                     // Режим чтения: та же колонка, что в просмотре, и тот же воздух —
                     // иначе два окна читались бы по-разному (`FM-50`, п. 6).
                     .when(reading, |this| this.max_w(px(READING_WIDTH)).mx_auto().px_6().py_4())
+                    .when(!reading, |this| this.pt_1())
                     .child(
                         div()
                             .flex()
@@ -1256,24 +1192,7 @@ impl Render for EditorWindow {
                     )
                     .children((!reading).then(|| {
                         status_hints()
-                            .child(format!(
-                                "{} записать · {} перечитать",
-                                tn_core::menu::SAVE_KEY,
-                                refresh_key.as_deref().unwrap_or("F5")
-                            ))
-                            .child(if error_line.is_some() {
-                                "F8 к ошибке"
-                            } else {
-                                // «Колесо с `Ctrl`» — описание жеста мыши, а не привязка
-                                // из карты: у колеса своей команды нет, кегль двигают
-                                // `zoom_in`/`zoom_out`. Подпись через модель всё равно
-                                // спрашивается, чтобы литерал не стал третьим источником.
-                                shell
-                                    .text_window_key(Command::ZoomIn, "ctrl-=")
-                                    .map_or_else(|| "Ctrl+колесо: кегль".to_string(), |key| {
-                                        format!("{key} / Ctrl+колесо: кегль")
-                                    })
-                            })
+                            .children(error_line.is_some().then_some("F8 к ошибке"))
                             .child(format!("{} %", zoom.percent()))
                     })),
             )

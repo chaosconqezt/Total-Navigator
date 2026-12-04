@@ -277,7 +277,7 @@ pub const SECTIONS: &[MenuSection] = &[
     },
     MenuSection {
         id: "own",
-        title: "Custom",
+        title: "Навигатор",
         // Раздел для того, чего в TC нет вовсе (round 56). Пользователь: «сделай
         // что-то под наши уникальные пункты, назови как хочешь — на тестировании
         // я сразу вижу своё». Поэтому у наших команд одно место, а не отстойник.
@@ -574,6 +574,7 @@ pub fn title(command: Command) -> &'static str {
         Command::PanelsStacked => "Панели одна над другой",
         Command::PanelsEqualSize => "Установить размеры панелей одинаковыми",
         Command::HideInactivePane => "Скрыть неактивную панель",
+        Command::DirectoryTree => "Дерево каталогов",
         Command::SyncDirs => "Синхронная смена каталогов в панелях",
         Command::WatchDirs => "Включить слежение за каталогами",
         Command::HistoryList => "История каталогов",
@@ -635,7 +636,7 @@ pub fn title(command: Command) -> &'static str {
         Command::MenuTabs => "Меню «Вкладки»",
         Command::MenuConfig => "Меню «Конфигурация»",
         Command::MenuTools => "Меню «Инструменты»",
-        Command::MenuOwn => "Меню «Custom»",
+        Command::MenuOwn => "Меню «Навигатор»",
         Command::MenuHelp => "Меню «Справка»",
         Command::ContextMenu => "Показать контекстное меню",
         Command::MenuClose => "Закрыть меню",
@@ -968,7 +969,7 @@ mod tests {
             .find(|section| section.id == "own")
             .expect("раздел «Наше» есть");
         assert!(!RIGHT_SECTIONS.contains(&own.id), "«Наше» стоит слева");
-        assert_eq!(own.title, "Custom");
+        assert_eq!(own.title, "Навигатор");
     }
 
     #[test]

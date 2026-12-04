@@ -8,8 +8,6 @@
 //! Тест читает `command.rs` и `dispatch.rs` и сверяет списки. Он не знает про `match`:
 //! обе команды — обычные файлы, а тест — единственный, кто видит оба целиком.
 
-use super::*;
-
 /// Имена вариантов из `Command::ALL` — в порядке объявления.
 fn all_commands() -> Vec<String> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -50,9 +48,10 @@ fn handled() -> Vec<String> {
             continue;
         }
         let mut tail = rest[name.len()..].trim_start().to_string();
+        let mut chain = vec![name.clone()];
         loop {
             if tail.starts_with("=>") {
-                out.push(name);
+                out.extend(chain);
                 break;
             }
             // `| Command::Y` — цепочка продолжается, проверяем следующий вариант.
@@ -71,6 +70,7 @@ fn handled() -> Vec<String> {
                 break;
             }
             name = next;
+            chain.push(name.clone());
             tail = after_name[name.len()..].trim_start().to_string();
         }
     }

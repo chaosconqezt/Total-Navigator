@@ -251,7 +251,10 @@ impl Shell {
         }
         let last = self.pane(side).rows().len().saturating_sub(1);
         let index = row.saturating_sub(1).min(last);
-        self.pane_mut(side).set_cursor(index);
+        let visible = self.window_rows;
+        let pane = self.pane_mut(side);
+        pane.set_cursor(index);
+        pane.ensure_visible(visible);
         Outcome::Done
     }
 

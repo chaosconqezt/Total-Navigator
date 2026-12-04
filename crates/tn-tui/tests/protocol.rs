@@ -3364,7 +3364,8 @@ fn the_paper_and_the_reading_mode_are_model_state_in_the_protocol() {
 /// * каталоги — у каждой фикстуры свой, поэтому пути нормализуются, а не выбрасываются;
 /// * `free` — свободное место тома: копия успела занять байты, число плавает;
 /// * `jobs.done` — задачу могли снять до старта **или** она уже начала работу: оба
-///   исхода законны (какой именно — проверяет отдельный тест очереди).
+///   исхода законны (какой именно — проверяет отдельный тест очереди);
+/// * `recovery.ops[].id`, `at`, `pid` — случайный ID, время и PID текущего процесса.
 ///
 /// Всё остальное — `cursor`, `marks`, `last_op`, `current`, `queued` — сравнение
 /// оставляет как есть: разошлось, значит разошлось.
@@ -3383,6 +3384,13 @@ fn normalised_state(state: &str, left: &std::path::Path, right: &std::path::Path
         value[side]["free"] = serde_json::Value::Null;
     }
     value["jobs"]["done"] = serde_json::Value::Null;
+    if let Some(ops) = value["recovery"]["ops"].as_array_mut() {
+        for op in ops {
+            for field in ["id", "at", "pid"] {
+                op[field] = serde_json::Value::Null;
+            }
+        }
+    }
     value
 }
 
@@ -3403,6 +3411,7 @@ fn the_window_and_the_protocol_walk_the_same_scenario_to_the_same_model() {
 
     // Путь 1 — двери протокола: по одной на возможность, без клавиш и без меню.
     let by_doors = vec![
+        "pause".to_string(), // детерминированная отмена до старта
         "cursor 2".to_string(),
         "mark all".to_string(),
         "copy".to_string(),
@@ -3413,11 +3422,13 @@ fn the_window_and_the_protocol_walk_the_same_scenario_to_the_same_model() {
     // Путь 2 — те же шаги в окне: клавиша, команда из меню, клавиша копии и отмена.
     // `cursor 2` дверью = `down` один раз: строка 2 — это второй видимый ряд.
     let by_keys = vec![
+        "pause".to_string(),
         "key down".to_string(),
         // `mark_all` — id команды «отметить всё» из реестра `Command`; тот же id,
         // что у меню, поэтому шаг не расходится со сценарием в окне.
         "cmd mark_all".to_string(),
         "key f5".to_string(),
+        "answer copy".to_string(),
         "job cancel 1".to_string(),
         "state".to_string(),
         "quit".to_string(),
@@ -3427,46 +3438,55 @@ fn the_window_and_the_protocol_walk_the_same_scenario_to_the_same_model() {
     let b = run_split(&by_keys, &left_b, &right_b);
 
     // Ответы по шагам совпадают: одна дверь — один ответ, чем бы её ни нажали.
-    assert_eq!(a[0], "ok", "навигация дверью `cursor`: {:?}", a);
-    assert_eq!(b[0], "ok", "навигация клавишей `down`: {:?}", b);
-    assert_eq!(a[1], "ok", "отметка дверью `mark all`: {:?}", a);
-    assert_eq!(b[1], "ok", "отметка командой `mark_all`: {:?}", b);
-    // `F5` сначала спрашивает назначение — это и есть паритет: окно и `key` идут
-    // одной дверью, поэтому и вопрос одинаков.
-    assert_eq!(b[2], "question: Копировать", "F5 открывает диалог: {:?}", b);
-    assert_eq!(b[3], "queued: 1", "подтверждение ставит задачу: {:?}", b);
-    assert_eq!(a[2], b[3], "задача копии: дверь и окно: {:?} / {:?}", a[2], b[3]);
-    assert_eq!(a[3], b[4], "отмена задачи по номеру: {:?} / {:?}", a[3], b[4]);
+    assert_eq!(a[0], "ok", "пауза очереди дверью: {:?}", a);
+    assert_eq!(b[0], "ok", "пауза очереди перед клавиатурным путём: {:?}", b);
+    assert_eq!(a[1], "ok", "навигация дверью `cursor`: {:?}", a);
+    assert_eq!(b[1], "ok", "навигация клавишей `down`: {:?}", b);
+    assert_eq!(a[2], "ok", "отметка дверью `mark all`: {:?}", a);
+    assert_eq!(b[2], "ok", "отметка командой `mark_all`: {:?}", b);
+    // `F5` спрашивает назначение, затем подтверждение ставит задачу в ту же очередь.
+    assert_eq!(b[3], "question: Копировать", "F5 открывает диалог: {:?}", b);
+    assert_eq!(a[3], "queued: 1", "дверь copy ставит задачу: {:?}", a);
+    assert_eq!(b[4], "queued: 1", "подтверждение окна ставит задачу: {:?}", b);
+    assert_eq!(a[3], b[4], "задача копии: дверь и окно: {:?} / {:?}", a[3], b[4]);
+    assert_eq!(a[4], b[5], "отмена задачи по номеру: {:?} / {:?}", a[4], b[5]);
     // Модель сравнивается после нормализации: каталоги у двух прогонов разные
     // (`fixture` даёт каждому своё имя), а значит и все пути внутри `state` разные.
     // Нормализация меняет **только** префикс каталога — остальное обязано совпасть
     // буква в букву, иначе паритет держался бы на честном слове.
-    let model_a = normalised_state(&a[4], &left_a, &right_a);
-    let model_b = normalised_state(&b[5], &left_b, &right_b);
+    let model_a = normalised_state(&a[5], &left_a, &right_a);
+    let model_b = normalised_state(&b[6], &left_b, &right_b);
     assert_eq!(
         model_a, model_b,
         "модель после сценария разошлась: один шаг повёл в другое место"
     );
 
     // …и модель действительно что-то помнит: сценарий не прошёл по пустоте.
-    let model: serde_json::Value = serde_json::from_str(&a[4]).expect("state — JSON");
+    let model: serde_json::Value = serde_json::from_str(&a[5]).expect("state — JSON");
     let pane = &model["left"];
     assert!(
         pane["cursor"].as_u64().unwrap_or(0) > 0,
         "курсор сдвинут, а не остался на `..`: {}",
-        a[4]
+        a[5]
     );
     let marked = pane["marks"]["count"].as_u64().unwrap_or(0);
     let rows = pane["rows"].as_u64().unwrap_or(0);
-    assert!(marked > 0, "отметка «всё» что-то отметила: {}", a[4]);
+    assert!(marked > 0, "отметка «всё» что-то отметила: {}", a[5]);
     assert!(
         marked <= rows,
         "отмечено больше, чем строк в панели: {marked} > {rows}"
     );
     assert_eq!(
-        model["jobs"]["done"].as_u64().unwrap_or(0),
-        1,
-        "отменённая задача закрыта, а не висит"
+        model["jobs"]["open"].as_u64().unwrap_or(0),
+        0,
+        "отменённая задача больше не открыта"
+    );
+    assert!(
+        model["jobs"]["open_ids"]
+            .as_array()
+            .is_some_and(|ids| ids.is_empty()),
+        "отменённой задачи нет в очереди: {}",
+        a[4]
     );
 }
 
@@ -3490,7 +3510,7 @@ fn the_spoken_door_says_the_row_the_panel_and_the_dialog() {
             "spoken row",       // 4: та же строка, но уже отмечена
             "spoken panel",     // 5: панель целиком
             "spoken dialog",    // 6: диалога нет — отказ, а не пустота
-            "key f6",           // 7: переименование строки под курсором
+            "key shift-f6",     // 7: переименование строки под курсором
             "spoken dialog",    // 8: диалог: заголовок и главная кнопка
             "spoken nonsense",  // 9: неизвестный вопрос
             "quit",

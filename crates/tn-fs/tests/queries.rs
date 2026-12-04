@@ -24,6 +24,7 @@ fn sample(name: &str, root: Root) -> SavedQuery {
         name: name.to_string(),
         mask: "*.log".to_string(),
         content: Some("ошибка".to_string()),
+        regex: false,
         shallow: true,
         root,
     }
@@ -90,6 +91,7 @@ fn the_conditions_go_to_disk_and_the_results_never_do() {
         name: "логи".to_string(),
         mask: "*.log".to_string(),
         content: None,
+        regex: false,
         shallow: false,
         root: Root::Panel,
     };

@@ -716,7 +716,7 @@ pub const VIEWER_MENUS: &[WindowMenu] = &[
     // переход, ошибки, статистика, зум. Стоят после TC-разделов, чтобы карта Lister читалась первой.
     WindowMenu {
         id: "own",
-        title: "Наше",
+        title: "Дополнительно",
         entries: &[
             WindowEntry::Key {
                 label: "Перечитать",
@@ -824,7 +824,7 @@ pub const VIEWER_MENUS: &[WindowMenu] = &[
     // своих местах, чтобы человек видел, чего ждать, и не искал их молча.
     WindowMenu {
         id: "features",
-        title: "Фичи",
+        title: "Планы",
         entries: &[
             // ghostwriter: сплит «текст и разметка» рядом.
             WindowEntry::Missing {
@@ -1068,7 +1068,7 @@ mod tests {
         let ids: Vec<&str> = VIEWER_MENUS.iter().map(|menu| menu.id).collect();
         assert_eq!(ids, ["file", "edit", "view", "encoding", "own", "features", "help"]);
         let titles: Vec<&str> = VIEWER_MENUS.iter().map(|menu| menu.title).collect();
-        assert_eq!(titles, ["Файл", "Правка", "Вид", "Кодировка", "Наше", "Фичи", "Справка"]);
+        assert_eq!(titles, ["Файл", "Правка", "Вид", "Кодировка", "Дополнительно", "Планы", "Справка"]);
     }
 
     #[test]

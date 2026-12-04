@@ -122,6 +122,7 @@ pub(crate) fn theme_toggle_button(
 ) -> Button {
     Button::new(id.into())
         .with_size(CONTROL_SIZE)
+        .h(TOOLBAR_CONTROL)
         .flex_none()
         .label(label)
 }
@@ -153,6 +154,7 @@ pub(crate) fn theme_flex_button(
         .ghost()
         .flex_1()
         .min_w(px(0.))
+        .px_1()
         .overflow_hidden()
         .justify_center()
         .label(label)
@@ -374,6 +376,28 @@ fn framed_input(
         .child(text)
 }
 
+/// Компактное однострочное поле ввода пути в шапке панели в стиле TC:
+/// без скруглений и лишних отступов, ровно в высоту строки.
+fn inline_framed_input(
+    palette: Palette,
+    text: impl IntoElement,
+) -> gpui_kit::Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .w_full()
+        .h(ROW_HEIGHT)
+        .px_1()
+        .bg(palette.content)
+        .border_1()
+        .border_color(palette.accent)
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_color(palette.text)
+        .child(text)
+}
+
 /// Встроенное поле редактирования пути в шапке панели (использует тот же `dialog_input`).
 pub(crate) fn inline_path_input<V: 'static>(
     dialog: &Dialog,
@@ -383,9 +407,6 @@ pub(crate) fn inline_path_input<V: 'static>(
     cx: &mut Context<V>,
     on_action: impl Fn(&mut V, DialogAction, &mut Context<V>) + 'static,
 ) -> gpui_kit::Div {
-    let theme = cx.theme();
-    let input_border = theme.input;
-    let radius_control = px(RADIUS_CONTROL);
     let act: ActionCallback<V> = Rc::new(on_action);
     let control = dialog_input(
         window,
@@ -398,7 +419,7 @@ pub(crate) fn inline_path_input<V: 'static>(
         true,
         &act,
     );
-    framed_input(palette, input_border, radius_control, control, true)
+    inline_framed_input(palette, control)
 }
 
 /// Является ли кнопка разрушающим подтверждением (удаление мимо корзины, потеря буфера).
@@ -808,6 +829,7 @@ pub(crate) fn dialog_layer<V: 'static>(
                                 .justify_end()
                                 .overflow_hidden()
                                 .whitespace_nowrap()
+                                .text_ellipsis()
                                 .text_color(palette.text)
                                 .child(display),
                         )

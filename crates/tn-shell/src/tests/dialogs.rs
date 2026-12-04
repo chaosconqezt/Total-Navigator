@@ -199,7 +199,7 @@ fn the_replace_window_remembers_which_kind_of_pattern_it_asks_for() {
     assert_eq!(shell.open_replace(), Outcome::Done);
     assert_eq!(
         shell.dialog().map(|dialog| dialog.field_labels()),
-        Some(tn_core::dialog::REPLACE_REGEX_FIELD_LABELS),
+        Some(&tn_core::dialog::REPLACE_REGEX_FIELD_LABELS[..]),
         "окно замены называет первое поле «Выражение»"
     );
     assert_eq!(shell.editor_replace_regex_mode("toggle"), Outcome::Done);

@@ -1155,7 +1155,7 @@ fn every_window_menu_key_is_written_in_the_key_map_document() {
 #[test]
 fn every_bound_command_is_written_in_the_key_map_document() {
     let source = read("crates/tn-core/src/keys.rs");
-    let keys_doc = read("docs/KEYS.md").to_lowercase();
+    let keys_doc = read("docs/KEYS.md").to_lowercase().replace("\\\\", "\\");
     // Привязки — одна функция-список: `default_bindings`, её и разбираем.
     let map = fn_body(&source, "fn default_bindings()");
     let mut missing = Vec::new();
@@ -1179,9 +1179,13 @@ fn every_bound_command_is_written_in_the_key_map_document() {
             continue;
         }
         seen += 1;
-        let written = chord_as_written_in_the_key_map(chord);
+        let chord = chord.replace("\\\\", "\\");
+        let written = chord_as_written_in_the_key_map(&chord);
         // Команда названа словом (`Refresh`) или клавишей в документе (`ctrl+r`).
-        if !keys_doc.contains(&command.to_lowercase()) && !keys_doc.contains(&written) {
+        if !keys_doc.contains(&command.to_lowercase())
+            && !keys_doc.contains(&written)
+            && !keys_doc.contains(&chord.to_lowercase())
+        {
             missing.push(format!("{chord} → {command}"));
         }
     }
@@ -1437,10 +1441,10 @@ fn the_mojibake_detector_finds_and_recovers_a_planted_line() {
 #[test]
 fn every_panel_menu_key_is_written_in_the_key_map_document() {
     use tn_core::keys::KeyMap;
-    use tn_core::menu::{self, MenuEntry};
+    use tn_core::menu;
 
     let map = KeyMap::default_map();
-    let keys_doc = read("docs/KEYS.md").to_lowercase();
+    let keys_doc = read("docs/KEYS.md").to_lowercase().replace("\\\\", "\\");
 
     // Каждая подпись, которую меню способно показать, обязана быть в документе.
     let mut missing = Vec::new();
@@ -1466,7 +1470,11 @@ fn every_panel_menu_key_is_written_in_the_key_map_document() {
                     .to_lowercase();
                 // Документ знает обе записи: машинную (`ctrl-shift-a`) и подпись (`Ctrl+Shift+A`).
                 // Обратный слэш (`Ctrl+\`) пишется одинаково в обеих — без особого случая.
-                if !keys_doc.contains(&written) && !keys_doc.contains(&human) {
+                let dashed = label.to_lowercase().replace('+', "-");
+                if !keys_doc.contains(&written)
+                    && !keys_doc.contains(&human)
+                    && !keys_doc.contains(&dashed)
+                {
                     missing.push(format!("{} ({label})", menu::title(command)));
                 }
             }

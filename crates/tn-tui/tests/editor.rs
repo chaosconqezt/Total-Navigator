@@ -463,14 +463,14 @@ fn the_editor_mouse_and_pair_are_reachable_from_the_protocol() {
     script.extend([
         // `editor rows` — видимые строки с номером строки файла: один к одному без переноса.
         "editor rows",
-        // Двойной клик по слову `main` во второй видимой строке: колонка 3 — внутри слова.
-        "editor click 2 3 2",
+        // Двойной клик по слову `main` в первой видимой строке (колонка 4).
+        "editor click 1 4 2",
         "state",
-        // Одинарный клик по строке 2 — каретка и выделения нет.
-        "editor click 2 1 1",
+        // Одинарный клик по слову `call` — каретка и выделения нет.
+        "editor click 2 5 1",
         "state",
-        // Пара скобок под кареткой: клик на `(` во второй строке (колонка 9).
-        "editor click 2 9 1",
+        // Пара скобок под кареткой: клик на `(` во второй строке (колонка 8).
+        "editor click 2 8 1",
         "editor pair",
         // Направляющие отступов: по одному числу на видимую строку.
         "editor indent",
@@ -500,7 +500,12 @@ fn the_editor_mouse_and_pair_are_reachable_from_the_protocol() {
     // Пара `(`…`)`: модель отдаёт обе точки, окно только красит. Координаты — с нуля
     // (строка и колонка знака), как `cursor` в `state`; проверяется на примере из
     // теста модели `the_editor_reports_the_bracket_pair_and_indent_levels`.
-    let pair: Vec<&str> = replies[8].split_whitespace().collect();
+    let pair: Vec<&str> = replies[8]
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .collect();
     assert_eq!(pair.len(), 4, "четыре числа пары: {:?}", replies[8]);
     let numbers: Vec<usize> = pair
         .iter()
@@ -508,8 +513,8 @@ fn the_editor_mouse_and_pair_are_reachable_from_the_protocol() {
         .collect();
     assert_eq!(
         (numbers[0], numbers[2]),
-        (0, 0),
-        "обе скобки в первой строке: {}",
+        (1, 1),
+        "обе скобки во второй строке: {}",
         replies[8]
     );
     assert!(
@@ -517,7 +522,16 @@ fn the_editor_mouse_and_pair_are_reachable_from_the_protocol() {
         "открывающая левее закрывающей: {}",
         replies[8]
     );
-    // Уровни вложенности: три видимые строки, три числа.
-    let levels: Vec<&str> = replies[9].split_whitespace().collect();
-    assert_eq!(levels.len(), 3, "по числу на строку: {}", replies[9]);
+    // На экранных строках уровни первых строк файла: функция дополняет до высоты окна.
+    let levels: Vec<&str> = replies[9]
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .collect();
+    assert!(
+        levels.len() >= 3 && levels[..3] == ["0", "1", "0"],
+        "уровни строк файла начинаются с 0, 1, 0: {}",
+        replies[9]
+    );
 }

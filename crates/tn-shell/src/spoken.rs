@@ -242,10 +242,14 @@ pub fn say(shell: &crate::Shell, what: &str) -> Option<String> {
             Some(panel(&path, rows, marked))
         }
         "dialog" => {
-            let dialog = shell.dialog()?;
+            let active_dialog = shell.dialog()?;
             // Главная кнопка — та, которую нажмёт `Enter`, а не первая в списке.
-            let default = dialog.selected_choice().map(|choice| choice.title());
-            Some(dialog(&dialog.title, &dialog.prompt, default))
+            let default = active_dialog.selected_choice().map(|choice| choice.title());
+            Some(dialog(
+                &active_dialog.title,
+                &active_dialog.prompt,
+                default,
+            ))
         }
         _ => None,
     }

@@ -634,7 +634,7 @@ fn the_encoding_and_line_ending_buttons_name_their_own_keys() {
 #[test]
 fn a_long_line_is_broken_by_width_only_when_wrap_is_on() {
     let long = "x".repeat(120);
-    let (mut shell, path) = shell_with_editor("editor-wrap", format!("{long}\nвторая\n").as_bytes());
+    let (mut shell, path) = shell_with_editor("editor-wrap", format!("{long}\nвторая").as_bytes());
 
     // Ширина окна — состояние модели: ею и считается перенос (`FM-45`).
     shell.set_text_cols(tn_core::winmenu::WindowKind::Editor, Some(20));

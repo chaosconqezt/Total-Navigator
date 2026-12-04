@@ -467,12 +467,16 @@ fn window_and_protocol_agree_on_the_row_under_the_pointer() {
 fn the_window_height_is_model_state_for_both_frontends() {
     let f = Fixture::new();
     f.write("left/long.txt", &numbered(40));
+    for index in 0..20 {
+        f.write(&format!("left/z-item-{index:02}.txt"), b"x");
+    }
     let mut script = OPEN.to_vec();
     script.extend([
         "rows viewer",
         "rows viewer 5",
         "rows viewer",
         "view rows",
+        "view close",
         "rows panel 30",
         "rows panel",
         "rows panel 4",
@@ -484,32 +488,55 @@ fn the_window_height_is_model_state_for_both_frontends() {
     ]);
     let replies = f.run(&script);
 
-    assert_eq!(replies[2], "ok", "{:?}", replies);
-    let before: usize = replies[3].trim().parse().expect("число строк до");
-    assert_eq!(replies[4], "ok", "высота задаётся числом: {:?}", replies);
-    let after: usize = replies[5].trim().parse().expect("число строк после");
+    let before: usize = replies[2]
+        .lines()
+        .next()
+        .unwrap_or("")
+        .parse()
+        .expect("число строк до");
+    assert_eq!(replies[3], "ok", "высота задаётся числом: {:?}", replies);
+    let after: usize = replies[4]
+        .lines()
+        .next()
+        .unwrap_or("")
+        .parse()
+        .expect("число строк после");
     assert_eq!(after, 5, "дверь `rows viewer 5` не применилась: {after}");
     assert_ne!(
         before, after,
         "высота не изменилась — дверь не двигает модель ({before})"
     );
     // Строк в окне ровно столько, сколько сказали: это тот же счётчик, что у окна.
-    let visible = replies[6].lines().count();
-    assert_eq!(visible, 5, "видимых строк ровно пять: {}", replies[6]);
-    assert_eq!(replies[7], "ok", "панели — тоже числом: {:?}", replies);
-    assert_eq!(replies[8].trim(), "30", "высота панелей в модели: {}", replies[8]);
+    let visible = replies[5].lines().count();
+    assert_eq!(visible, 5, "видимых строк ровно пять: {}", replies[5]);
+    assert_eq!(replies[6], "ok", "просмотр закрыт перед навигацией панели: {:?}", replies);
+    assert_eq!(replies[7], "ok", "высота панели задаётся числом: {:?}", replies);
+    assert_eq!(
+        replies[8].lines().next().unwrap_or("").trim(),
+        "30",
+        "высота панелей в модели: {}",
+        replies[8]
+    );
     assert_eq!(replies[9], "ok");
     // Высота панели — состояние модели: с четырьмя строками курсор обязан уехать в окно.
-    assert_eq!(replies[11], "ok", "{:?}", replies);
-    assert!(
-        replies[12].contains("\"scroll\":9") && replies[12].contains("\"cursor\":11"),
-        "высота панели двигает прокрутку, а не только число: {}",
-        replies[12]
+    assert_eq!(replies[10], "ok", "{:?}", replies);
+    let state: serde_json::Value = serde_json::from_str(&replies[11]).expect("state — JSON");
+    assert_eq!(
+        state["left"]["scroll"].as_u64(),
+        Some(8),
+        "высота панели двигает прокрутку: {}",
+        replies[11]
+    );
+    assert_eq!(
+        state["left"]["cursor"].as_u64(),
+        Some(11),
+        "курсор в двенадцатой строке: {}",
+        replies[11]
     );
     assert!(
-        replies[13].starts_with("error: usage: rows"),
+        replies[12].starts_with("error: usage: rows"),
         "чужое имя — отказ, а не число: {}",
-        replies[13]
+        replies[12]
     );
 }
 
@@ -575,8 +602,10 @@ fn dragging_past_the_edge_and_double_click_go_through_the_same_doors_in_both_win
         "view cursor on",
         // Двойной клик ставит выделение на слово: по нему считается блок `word`.
         "view click 1 2 2",
+        "view drag-end", // двойной клик завершился отпусканием кнопки
         "state",
-        // Тянем вниз и за край.
+        // Новое нажатие начинает протяжку; тянем вниз и за край.
+        "view click 1 2 1",
         "view drag 2 0",
         "view auto-scroll down",
         "state",

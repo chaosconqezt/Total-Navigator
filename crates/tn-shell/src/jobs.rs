@@ -9,7 +9,7 @@
 //! очередь, ни про потоки: спрашивает «не пора ли встать» и говорит «столько сделано».
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
@@ -927,6 +927,9 @@ fn now_secs() -> u64 {
 
 fn run_report_task(report: &ReportWork, control: &dyn Control) -> Result<ReportDone, FsError> {
     match report {
+        // `run_report` routes snapshots through `run_dirsnapshot` because their result is
+        // structured state, not a text-only `ReportDone`.
+        ReportWork::Snapshot { .. } => unreachable!("snapshot work is handled by run_report"),
         ReportWork::Compare { left, right } => {
             let report = tn_fs::compare::compare_files_with(left, right, control)?;
             Ok(ReportDone {

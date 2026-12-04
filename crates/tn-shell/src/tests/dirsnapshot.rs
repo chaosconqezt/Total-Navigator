@@ -190,6 +190,8 @@ fn the_window_door_takes_a_snapshot_then_compares_with_it() {
     assert!(diff.added.is_empty(), "ничего не менялось — ничего не добавилось");
     assert!(diff.removed.is_empty());
     assert!(diff.modified.is_empty());
+    // Сравнение открывает отчёт; закрываем его, как сделал бы человек, прежде чем повторить вход.
+    assert_eq!(shell.dialog_choose(Choice::Ok), Outcome::Done);
 
     // Изменение видно следующим нажатием: дописать файл — и сравнение говорит `modified`.
     std::fs::write(dir.join("keep.bin"), vec![1u8; 11]).expect("файл изменён");
@@ -197,7 +199,7 @@ fn the_window_door_takes_a_snapshot_then_compares_with_it() {
     let finished = shell.wait_jobs(std::time::Duration::from_secs(30));
     assert!(!matches!(finished, Outcome::Error(_)), "{finished:?}");
     let (_, diff) = shell.dirsnapshot_report().expect("сравнение состоялось");
-    assert_eq!(diff.modified.len(), 1, "изменённый файл назван");
+    assert_eq!(diff.modified.len(), 1, "изменённый файл назван: {diff:?}");
     assert!(
         diff.modified[0].0.ends_with("keep.bin"),
         "назван именно изменённый: {:?}",

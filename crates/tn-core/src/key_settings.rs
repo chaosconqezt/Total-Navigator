@@ -118,7 +118,9 @@ mod tests {
             ..KeySettings::default()
         };
 
-        assert!(screen.rows(&map).is_empty(), "такого пункта нет — и это честно");
+        let rows = screen.rows(&map);
+        assert_eq!(rows.len(), 1, "фильтр находит пункт корзины");
+        assert_eq!(rows[0].command, Command::TrashList);
 
         // После переноса массового переименования подстроку «переимен» носят две
         // команды: обычное и массовое. Фильтр обязан найти обе, а не выбрать одну.

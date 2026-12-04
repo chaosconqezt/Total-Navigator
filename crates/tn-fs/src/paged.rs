@@ -27,14 +27,19 @@ pub struct PagedFile {
     path: PathBuf,
     size: u64,
     encoding: TextEncoding,
+    /// Идентичность файла при создании страницы: замена по тому же пути не должна подменить F3.
+    expected: Option<crate::ops::Snapshot>,
 }
 
 impl PagedFile {
     pub fn new(path: impl Into<PathBuf>, size: u64, encoding: TextEncoding) -> Self {
+        let path = path.into();
+        let expected = crate::ops::snapshot(&path).ok();
         Self {
-            path: path.into(),
+            path,
             size,
             encoding,
+            expected,
         }
     }
 
@@ -123,7 +128,13 @@ impl PagedFile {
     fn read_snapshot(&self, file: &std::fs::File) -> Result<crate::ops::Snapshot, FsError> {
         let meta = file.metadata().map_err(|error| FsError::from_io(&error, &self.path))?;
         let shot = crate::ops::snapshot_from_metadata(&self.path, &meta);
-        if meta.len() != self.size || !self.path_matches(&shot) {
+        if meta.len() != self.size
+            || !self.path_matches(&shot)
+            || self
+                .expected
+                .as_ref()
+                .is_some_and(|expected| !expected.same_element(&shot))
+        {
             return Err(FsError::ElementChanged { path: self.path.clone() });
         }
         Ok(shot)

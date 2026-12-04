@@ -431,67 +431,56 @@ pub(super) fn handle(
             // Поиск и замена — те же двери, что у `Ctrl+F`/`F3`/`Ctrl+Shift+F`.
             "next" => report(&mut out, shell.editor_next_match(1)),
             "prev" => report(&mut out, shell.editor_next_match(-1)),
-            other => match other.strip_prefix("replace-regex ") {
-                Some(arg) => report(&mut out, shell.editor_replace_regex_mode(arg)),
-                None => match other.strip_prefix("regex-count ") {
-                // Сколько замен сделает выражение — без правки (`FM-67`). Битое выражение —
-                // ошибка словами, а не `matches: 0`: ноль читался бы как «в файле такого нет».
-                Some(pattern) => match shell.editor_regex_count(pattern.trim()) {
-                    Some(count) => {
-                        let _ = writeln!(out, "matches: {count}");
+            other => {
+                if let Some(arg) = other.strip_prefix("replace-regex ") {
+                    let arg = arg.trim();
+                    if matches!(arg, "toggle" | "on" | "off" | "да" | "нет") {
+                        report(&mut out, shell.editor_replace_regex_mode(arg));
+                    } else if let Some((pattern, template)) = arg.split_once(' ') {
+                        // Образец отделён первым пробелом; оставшаяся строка может содержать пробелы.
+                        report(
+                            &mut out,
+                            shell.editor_replace_regex(pattern.trim(), template, false),
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "error: usage: edit replace-regex <выражение> <образец>"
+                        );
                     }
-                    None => {
-                        let _ = writeln!(out, "error: bad-regex");
+                } else if let Some(pattern) = other.strip_prefix("regex-count ") {
+                    // Сколько замен сделает выражение — без правки (`FM-67`). Битое выражение —
+                    // ошибка словами, а не `matches: 0`.
+                    match shell.editor_regex_count(pattern.trim()) {
+                        Some(count) => {
+                            let _ = writeln!(out, "matches: {count}");
+                        }
+                        None => {
+                            let _ = writeln!(out, "error: bad-regex");
+                        }
                     }
-                },
-            },
-            other => match other.strip_prefix("open ") {
-                Some(path) => report(&mut out, shell.open_edit_path(Path::new(path.trim()))),
-                None => match other.strip_prefix("type ") {
-                    Some(text) => report(&mut out, shell.editor_type(text)),
-                    None => match other.strip_prefix("search ") {
-                        Some(query) => report(&mut out, shell.editor_search(query.trim())),
-                        None => match other.strip_prefix("replace-regex ") {
-                            // Образец отделён пробелом: `$1` внутри образца пробелов не боится.
-                            Some(pair) => match pair.split_once(' ') {
-                                Some((pattern, template)) => report(
-                                    &mut out,
-                                    shell.editor_replace_regex(pattern.trim(), template, false),
-                                ),
-                                None => {
-                                    let _ = writeln!(
-                                        out,
-                                        "error: usage: edit replace-regex <выражение> <образец>"
-                                    );
-                                }
-                            },
-                            None => match other.strip_prefix("replace ") {
-                            // `найти<пробел>на что` — разделитель один: оба куска
-                            // с пробелами агент передаёт как есть.
-                            Some(rest) => match rest.split_once(' ') {
-                                Some((find, replace)) => report(
-                                    &mut out,
-                                    shell.editor_replace(find.trim(), replace.trim()),
-                                ),
-                                None => {
-                                    let _ = writeln!(
-                                        out,
-                                        "error: usage: edit replace <найти> <на что>"
-                                    );
-                                }
-                            },
-                            None => {
-                                let _ = writeln!(
-                                    out,
-                                    "error: usage: edit [open <путь>|type <текст>|search <текст>|next|prev|replace <найти> <на что>|save|close|copy|cut|paste|select all|select clear]"
-                                );
-                            }
-                        },
-                        },
+                } else if let Some(path) = other.strip_prefix("open ") {
+                    report(&mut out, shell.open_edit_path(Path::new(path.trim())));
+                } else if let Some(text) = other.strip_prefix("type ") {
+                    report(&mut out, shell.editor_type(text));
+                } else if let Some(query) = other.strip_prefix("search ") {
+                    report(&mut out, shell.editor_search(query.trim()));
+                } else if let Some(rest) = other.strip_prefix("replace ") {
+                    match rest.split_once(' ') {
+                        Some((find, replace)) => {
+                            report(&mut out, shell.editor_replace(find.trim(), replace.trim()));
+                        }
+                        None => {
+                            let _ = writeln!(out, "error: usage: edit replace <найти> <на что>");
+                        }
                     }
-                },
-                },
-            },
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "error: usage: edit [open <путь>|type <текст>|search <текст>|next|prev|regex-count <выражение>|replace-regex <выражение> <образец>|replace <найти> <на что>|save|close|copy|cut|paste|select all|select clear]"
+                    );
+                }
+            }
         },
         // Просмотр (`F3`): экран печатается отдельной командой, потому что
         // панели под ним остаются на месте — как в окне, где просмотр — слой.
@@ -766,7 +755,6 @@ pub(super) fn handle(
                             }
                         }
                     }
-                    Outcome::Done
                 }
                 // Мышь в тексте просмотра — одна дверь с окном (`FM-49`, `FM-59`):
                 // `1` клик — каретка, `2` — слово (его вхождения видны в `state.viewer.word`),
@@ -783,14 +771,17 @@ pub(super) fn handle(
                         .next()
                         .and_then(|clicks| clicks.parse::<usize>().ok())
                         .unwrap_or(1);
-                    match row {
-                        Some(row) if row >= 1 => {
-                            shell.viewer_pointer_click(row - 1, col, clicks)
-                        }
-                        _ => Outcome::Error(
-                            "usage: view click <строка с 1> [колонка] [кликов]".to_string(),
-                        ),
-                    }
+                    report(
+                        &mut out,
+                        match row {
+                            Some(row) if row >= 1 => {
+                                shell.viewer_pointer_click(row - 1, col, clicks)
+                            }
+                            _ => Outcome::Error(
+                                "usage: view click <строка с 1> [колонка] [кликов]".to_string(),
+                            ),
+                        },
+                    );
                 }
                 "drag" => {
                     let mut parts = arg.split_whitespace();
@@ -799,20 +790,26 @@ pub(super) fn handle(
                         .next()
                         .and_then(|col| col.parse::<usize>().ok())
                         .unwrap_or(0);
-                    match row {
-                        Some(row) if row >= 1 => shell.viewer_pointer_drag(row - 1, col),
-                        _ => Outcome::Error(
-                            "usage: view drag <строка с 1> [колонка]".to_string(),
-                        ),
-                    }
+                    report(
+                        &mut out,
+                        match row {
+                            Some(row) if row >= 1 => shell.viewer_pointer_drag(row - 1, col),
+                            _ => Outcome::Error(
+                                "usage: view drag <строка с 1> [колонка]".to_string(),
+                            ),
+                        },
+                    );
                 }
                 "drag-end" => {
                     let was = shell.text_drag_end();
-                    if was {
-                        Outcome::Done
-                    } else {
-                        Outcome::Error("not-dragging".to_string())
-                    }
+                    report(
+                        &mut out,
+                        if was {
+                            Outcome::Done
+                        } else {
+                            Outcome::Error("not-dragging".to_string())
+                        },
+                    );
                 }
                 // Листание просмотра: у окна это колесо и полоса. Строки — как у правки,
                 // доля 0…1 — как у полосы; без этого мышью и `key` достигалось,
@@ -824,22 +821,28 @@ pub(super) fn handle(
                         .next()
                         .and_then(|count| count.parse::<isize>().ok())
                         .map_or(3, |count| count.abs().max(1));
-                    match direction {
-                        "up" => shell.viewer_scroll(-count),
-                        "down" => shell.viewer_scroll(count),
-                        share => match share.parse::<f64>() {
-                            Ok(fraction) if (0.0..=1.0).contains(&fraction) => {
-                                shell.viewer_scroll_fraction(fraction)
-                            }
-                            _ => Outcome::Error(format!("bad-scroll: {share}")),
+                    report(
+                        &mut out,
+                        match direction {
+                            "up" => shell.viewer_scroll(-count),
+                            "down" => shell.viewer_scroll(count),
+                            share => match share.parse::<f64>() {
+                                Ok(fraction) if (0.0..=1.0).contains(&fraction) => {
+                                    shell.viewer_scroll_fraction(fraction)
+                                }
+                                _ => Outcome::Error(format!("bad-scroll: {share}")),
+                            },
                         },
-                    }
+                    );
                 }
-                "auto-scroll" => match arg {
-                    "up" => shell.viewer_auto_scroll(-1),
-                    "down" => shell.viewer_auto_scroll(1),
-                    other => Outcome::Error(format!("usage: view auto-scroll up|down (не {other})")),
-                },
+                "auto-scroll" => report(
+                    &mut out,
+                    match arg {
+                        "up" => shell.viewer_auto_scroll(-1),
+                        "down" => shell.viewer_auto_scroll(1),
+                        other => Outcome::Error(format!("usage: view auto-scroll up|down (не {other})")),
+                    },
+                ),
                 // Путь и запрос берутся из `arg`: в них бывают пробелы.
                 "open" if !arg.is_empty() => {
                     report(&mut out, shell.open_view_path(Path::new(arg)))

@@ -181,7 +181,7 @@ mod tests {
         // то есть нашла бы `xrs`; проверяем, что этого не происходит.
         let pattern = Pattern::parse("*.rs", false).expect("подстрока");
         assert!(!pattern.is_match("xrs"), "точка в подстроке — это точка");
-        assert!(!pattern.is_match("*.rs"), "звёздочка остаётся звёздочкой");
+        assert!(pattern.is_match("*.rs"), "звёздочка остаётся буквальной частью подстроки");
     }
 
     #[test]

@@ -5845,7 +5845,7 @@ fn tree_snapshot(root: &Path) -> Result<Vec<Snapshot>, FsError> {
 
 #[cfg(test)]
 mod identity_tests {
-    use super::{FileId, Snapshot};
+    use super::{FileId, Snapshot, VerifyMode};
     use std::path::PathBuf;
     use std::time::{Duration, SystemTime};
 

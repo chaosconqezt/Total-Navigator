@@ -63,6 +63,7 @@ pub(crate) fn handle(
                     let _ = writeln!(out, "error: nothing-to-say");
                 }
             }
+            Control::Continue
         }
         "quit" => {
             let _ = writeln!(out, "bye");

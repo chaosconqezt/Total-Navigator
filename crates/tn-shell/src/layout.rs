@@ -294,9 +294,6 @@ impl Shell {
             other => other.to_string(),
         };
         let content = content.trim().to_string();
-        // Режим запоминается в состоянии: `state.search.regex` и следующий запуск читают его,
-        // а не догадываются по виду строки.
-        self.search.regex = regex;
         let mut query = SearchQuery::new(root, &mask);
         if !subdirs {
             query = query.shallow();
@@ -308,7 +305,11 @@ impl Shell {
                 query.with_content(&content)
             };
         }
-        self.search_run(query)
+        let outcome = self.search_run(query);
+        // `SearchQuery::with_regex` intentionally clears regex for empty content; still remember
+        // the form's chosen mode so the next search opens with the same setting.
+        self.search.regex = regex;
+        outcome
     }
 
     /// Запуск готового запроса: окно поиска и сохранённый запрос идут **одним** путём —

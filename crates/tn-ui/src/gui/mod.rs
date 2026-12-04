@@ -51,7 +51,7 @@ fn toolbar_px(window: &Window) -> f32 {
 /// растягивалось на 600 px и читалось как пустая панель. Теперь ширина по содержимому, а нижняя
 /// граница — столько, чтобы длинные подписи TC («Декодировать (MIME, UUE, XXE, BinHex, yEnc)…»)
 /// не переносились.
-pub(crate) const MENU_MIN_WIDTH: f32 = 360.0;
+pub(crate) const MENU_MIN_WIDTH: f32 = 200.0;
 
 /// Сколько строк панели видно в окне такой высоты. Хром считается из токенов темы и `rem`
 /// окна, а не из литерала: при смене системного кегля строки и полосы растут вместе.
@@ -72,7 +72,7 @@ fn visible_rows_for(viewport_height: f32, row: f32, bar: f32) -> usize {
 }
 
 fn visible_rows_for_reserved(viewport_height: f32, row: f32, bar: f32, reserved_px: f32) -> usize {
-    let chrome = row * 5.0 + bar * 3.0 + 8.0 + reserved_px.max(0.0);
+    let chrome = row * 7.0 + bar + 8.0 + reserved_px.max(0.0);
     let usable = (viewport_height - chrome).max(row);
     ((usable / row).floor() as usize).clamp(1, 500)
 }
@@ -225,7 +225,12 @@ fn row_element(
         .px_1()
         .items_center();
     if look.cursor {
-        row_div = row_div.bg(look.background(&palette));
+        let bg = if active {
+            look.background(&palette)
+        } else {
+            fade(look.background(&palette), 0.35)
+        };
+        row_div = row_div.bg(bg);
     } else {
         // Ховер — нейтраль темы; у строки под курсором своя заливка, на неё он не накладывается.
         let hover = hover_background(&palette);
@@ -309,6 +314,7 @@ fn row_element(
                 div()
                     .w(px(date_width))
                     .flex_shrink_0()
+                    .pl_1()
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_color(body)
@@ -363,8 +369,9 @@ fn pane_columns(
             }
         });
     for (key, label, width) in columns {
-        let active = spec.key == key && panel_active;
-        let arrow = if active {
+        let sorted = spec.key == key;
+        let active = sorted && panel_active;
+        let arrow = if sorted {
             if spec.ascending { "↑" } else { "↓" }
         } else {
             ""
@@ -391,9 +398,15 @@ fn pane_columns(
                     .child(arrow),
             );
         if let Some(width) = width {
-            column = column.w(px(width)).flex_none();
+            column = column
+                .w(px(width))
+                .flex_none()
+                .border_l_1()
+                .border_color(palette.border);
             if key == tn_core::sort::SortKey::Size {
-                column = column.justify_end().pr_1();
+                column = column.justify_end().pr_2();
+            } else if key == tn_core::sort::SortKey::Modified {
+                column = column.pl_1();
             }
         } else {
             // Слот отметки в строке постоянный: заголовок «Имя» начинается там же, где имя.
@@ -431,12 +444,12 @@ fn pane_columns(
     header
 }
 
-/// Полоса вкладок: штатные кнопки темы без фиксированной ширины, выбор и закрытие через `tn-shell`.
+/// Полоса вкладок в стиле TC: плотные прямоугольные корешки высотой в строку,
+/// без кнопок `×` внутри (закрытие средней кнопкой мыши или через контекстное меню).
 fn pane_tabs(
     side: Side,
     shell: &Shell,
     palette: Palette,
-    window: &Window,
     cx: &mut Context<NavigatorRoot>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let tabs = shell.tabs(side);
@@ -446,12 +459,12 @@ fn pane_tabs(
         .flex()
         .flex_row()
         .items_center()
-        .gap_1()
+        .gap_0()
         .w_full()
-        // Высота контрола плюс рамка группы вкладки: `+/×` не должны обрезаться.
-        .h(px(toolbar_px(window) + 2.0))
-        .px_1()
+        .h(ROW_HEIGHT)
         .bg(palette.chrome)
+        .border_b_1()
+        .border_color(palette.border)
         .overflow_x_scroll();
     let tab_count = tabs.count();
     for index in 0..tab_count {
@@ -465,7 +478,7 @@ fn pane_tabs(
         let selected = index == active;
         let button = theme_tab_button(format!("tab-{}-{index}", side.id()), label)
             .ghost()
-            .selected(selected)
+            .text_color(if selected { palette.text } else { palette.text_muted })
             .tooltip(tabs.path_at(index).map(|path| path.display().to_string()).unwrap_or_default())
             .on_click(cx.listener(move |this: &mut NavigatorRoot, _, _window, cx| {
                 if this.shell.active() != side_select {
@@ -478,16 +491,14 @@ fn pane_tabs(
         let mut tab_group = div()
             .id(format!("tab-group-{}-{index}", side.id()))
             .flex()
+            .flex_none()
             .flex_row()
             .items_center()
-            .rounded(cx.theme().radius)
-            .border_1()
-            .border_color(if selected {
-                palette.border
-            } else {
-                fade(palette.border, 0.0)
-            })
-            .overflow_hidden()
+            .h_full()
+            .bg(if selected { palette.panel } else { palette.chrome })
+            .border_r_1()
+            .border_t_1()
+            .border_color(if selected { palette.accent } else { palette.border })
             .on_mouse_up(
                 gpui_kit::MouseButton::Right,
                 cx.listener(move |this: &mut NavigatorRoot, event: &gpui_kit::MouseUpEvent, _window, cx| {
@@ -502,6 +513,19 @@ fn pane_tabs(
                     cx.notify();
                     cx.stop_propagation();
                 }),
+            )
+            .on_mouse_up(
+                gpui_kit::MouseButton::Middle,
+                cx.listener(move |this: &mut NavigatorRoot, _event: &gpui_kit::MouseUpEvent, _window, cx| {
+                    if this.shell.tabs(side_select).count() > 1 {
+                        let _ = this.shell.tab_select(side_select, index);
+                        this.shell.dispatch_switch(side_select);
+                        let outcome = this.shell.dispatch_main(tn_core::command::Command::CloseTab);
+                        this.status = status_text(&outcome);
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }),
             );
         // Замок вкладки: полный `Lock`, частичный `LockKeyhole` — запрет закрытия без запрета ухода.
         match tabs.lock_at(index) {
@@ -509,7 +533,7 @@ fn pane_tabs(
                 tab_group = tab_group.child(
                     div()
                         .flex_none()
-                        .px_0p5()
+                        .pl_1()
                         .text_color(palette.warning)
                         .child(Icon::new(gpui_kit::assets::IconName::Lock)),
                 );
@@ -518,7 +542,7 @@ fn pane_tabs(
                 tab_group = tab_group.child(
                     div()
                         .flex_none()
-                        .px_0p5()
+                        .pl_1()
                         .text_color(palette.text_muted)
                         .child(Icon::new(gpui_kit::assets::IconName::LockKeyhole)),
                 );
@@ -526,25 +550,11 @@ fn pane_tabs(
             _ => {}
         }
         tab_group = tab_group.child(button);
-        if tab_count > 1 {
-            let side_close = side;
-            let close = theme_icon_button(format!("tab-close-{}-{index}", side.id()), IconName::Close)
-                .ghost()
-                .tooltip("Закрыть вкладку")
-                .on_click(cx.listener(move |this: &mut NavigatorRoot, _, _window, cx| {
-                    let _ = this.shell.tab_select(side_close, index);
-                    this.shell.dispatch_switch(side_close);
-                    let outcome = this.shell.dispatch_main(tn_core::command::Command::CloseTab);
-                    this.status = status_text(&outcome);
-                    cx.notify();
-                }));
-            tab_group = tab_group.child(close);
-        }
         bar = bar.child(tab_group);
     }
     let side_new = side;
     bar.child(
-        theme_icon_button(format!("tab-new-{}", side.id()), IconName::Plus)
+        theme_tab_button(format!("tab-new-{}", side.id()), "+")
             .ghost()
             .tooltip("Новая вкладка")
             .on_click(cx.listener(move |this: &mut NavigatorRoot, _, _window, cx| {
@@ -556,7 +566,8 @@ fn pane_tabs(
     )
 }
 
-/// Компоненты пути ведут к предку; длинный путь сохраняет корень и хвост.
+/// Компактный путь в стиле TC (`C:\vibecode\Total-Navigator`): сегменты кликабельны без веб-чипсов и `›`,
+/// длинный путь сохраняет корень и хвост, клик по пустому месту переводит в редактирование пути.
 fn pane_breadcrumbs(side: Side, path: &str, palette: Palette, cx: &mut Context<NavigatorRoot>) -> gpui_kit::Stateful<gpui_kit::Div> {
     let mut current = std::path::PathBuf::new();
     let mut items: Vec<(String, std::path::PathBuf)> = Vec::new();
@@ -581,20 +592,21 @@ fn pane_breadcrumbs(side: Side, path: &str, palette: Palette, cx: &mut Context<N
             }
         }
     }
-    if items.len() > 3 {
+    if items.len() > 4 {
         let tail_start = items.len() - 2;
         let target = items[tail_start - 1].1.clone();
         items.drain(1..tail_start);
         items.insert(1, ("…".to_string(), target));
     }
-    let radius = cx.theme().radius;
-    let hover_bg = fade(palette.accent, SOFT_ACCENT_FILL * 0.5);
+    let hover_bg = fade(palette.accent, SOFT_ACCENT_FILL * 0.6);
+    let sep = std::path::MAIN_SEPARATOR_STR;
     let mut bar = div()
         .id(format!("breadcrumbs-bar-{}", side.id()))
         .flex()
         .flex_row()
         .items_center()
         .flex_1()
+        .h_full()
         .min_w(px(0.))
         .overflow_hidden()
         .on_click(
@@ -607,8 +619,9 @@ fn pane_breadcrumbs(side: Side, path: &str, palette: Palette, cx: &mut Context<N
             }),
         );
     for (index, (label, target)) in items.into_iter().enumerate() {
-        if index > 0 {
-            bar = bar.child(div().flex_none().px_1().text_color(palette.text_muted).child("›"));
+        let needs_sep = index > 1 || (index == 1 && !path.starts_with('/') && !path.contains(":\\"));
+        if needs_sep {
+            bar = bar.child(div().flex_none().text_color(palette.text_muted).child(sep));
         }
         let side_for_click = side;
         bar = bar.child(
@@ -616,9 +629,6 @@ fn pane_breadcrumbs(side: Side, path: &str, palette: Palette, cx: &mut Context<N
                 .id(format!("breadcrumb-{}-{index}", side.id()))
                 .min_w(px(0.))
                 .overflow_hidden()
-                .px_1p5()
-                .py_0p5()
-                .rounded(radius)
                 .whitespace_nowrap()
                 .text_ellipsis()
                 .hover(move |this| this.bg(hover_bg))
@@ -639,8 +649,8 @@ fn pane_breadcrumbs(side: Side, path: &str, palette: Palette, cx: &mut Context<N
     bar
 }
 
-/// Заголовок панели: путь (или встроенное поле ввода при `EditPath`), компактные пометки режима,
-/// кнопка правки пути.
+/// Заголовок панели в стиле TC: сплошная строка пути высотой `ROW_HEIGHT` без лишних кнопок,
+/// или встроенное поле ввода при `EditPath`.
 fn pane_header(
     root: &NavigatorRoot,
     pane: &Pane,
@@ -664,80 +674,51 @@ fn pane_header(
         && let Some(dialog) = root.shell.dialog()
     {
         let dialog_gen = root.dialog_gen();
-        let completions = root.path_completions(&dialog.text, cx);
-        let selected_comp = root.path_comp_index.get();
         let input_el = inline_path_input(dialog, dialog_gen, palette, window, cx, |this, action, cx| {
             this.apply_dialog_action(action);
             cx.notify();
         });
-        let radius_surface = cx.theme().radius_lg;
-        let hover_bg = fade(palette.accent, SOFT_ACCENT_FILL * 0.6);
+        let path_bounds = std::rc::Rc::clone(&root.path_input_bounds);
         div()
-            .relative()
             .flex_1()
             .min_w(px(0.))
-            .child(input_el)
-            .when(!completions.is_empty(), |this| {
-                this.child(
-                    div()
-                        .id(format!("path-completions-{}", side.id()))
-                        .absolute()
-                        .top(px(28.))
-                        .left(px(0.))
-                        .right(px(0.))
-                        .flex()
-                        .flex_col()
-                        .py_1()
-                        .rounded(radius_surface)
-                        .bg(palette.panel)
-                        .border_1()
-                        .border_color(palette.border)
-                        .occlude()
-                        .children(completions.into_iter().enumerate().map(|(index, entry)| {
-                            let display = entry.display().to_string();
-                            let fill = format!("{display}{}", std::path::MAIN_SEPARATOR);
-                            let caret = fill.len();
-                            let active = selected_comp == Some(index);
-                            div()
-                                .id(format!("path-comp-{}-{index}", side.id()))
-                                .flex()
-                                .items_center()
-                                .h(ROW_HEIGHT)
-                                .px_2()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .text_color(if active { palette.accent } else { palette.text })
-                                .when(active, |this| this.bg(fade(palette.accent, SOFT_ACCENT_FILL)))
-                                .when(!active, |this| this.hover(move |this| this.bg(hover_bg)))
-                                .on_click(
-                                    cx.listener(move |this: &mut NavigatorRoot, _, _w, cx| {
-                                        this.apply_dialog_action(DialogAction::InputChanged {
-                                            target: DialogInputTarget::Text,
-                                            text: fill.clone(),
-                                            caret,
-                                            selection: None,
-                                        });
-                                        cx.notify();
-                                        cx.stop_propagation();
-                                    }),
-                                )
-                                .child(display)
-                        })),
-                )
+            .on_children_prepainted(move |bounds, _window, _cx| {
+                path_bounds.set(bounds.first().map(|b| {
+                    (
+                        f32::from(b.origin.x),
+                        f32::from(b.origin.y + b.size.height),
+                        f32::from(b.size.width),
+                    )
+                }));
             })
+            .child(input_el)
             .into_any_element()
     } else {
         pane_breadcrumbs(side, &pane.path, palette, cx).into_any_element()
     };
+    let drive_label = std::path::Path::new(&pane.path)
+        .components()
+        .next()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/".to_string());
+    let drive_cmd = match side {
+        Side::Left => tn_core::command::Command::DrivesLeft,
+        Side::Right => tn_core::command::Command::DrivesRight,
+    };
+    let drive_tooltip = menu::tooltip(
+        menu::title(drive_cmd),
+        root.shell.shortcut_label(drive_cmd).as_deref(),
+    );
     div()
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
         .gap_2()
-        .px_2()
-        .py_1()
+        .h(ROW_HEIGHT)
+        .when(!editing_here, |this| this.pr_2())
+        .bg(if pane.active { palette.panel } else { palette.chrome })
         .text_color(title_color)
         // Фокус панели — подчёркивание шапки (`PANE_UNDERLINE`), а не заливка: высота
         // одинакова у обеих панелей, и `Tab` не двигает строки.
@@ -747,26 +728,28 @@ fn pane_header(
         } else {
             fade(palette.accent, 0.0)
         })
+        .children((!editing_here).then(|| {
+            theme_tab_button(format!("drive-{}", side.id()), drive_label)
+                .ghost()
+                .border_r_1()
+                .border_color(palette.border)
+                .tooltip(drive_tooltip)
+                .on_click(cx.listener(move |this: &mut NavigatorRoot, _, _window, cx| {
+                    this.shell.dispatch_switch(side);
+                    let outcome = this.shell.open_drives(side);
+                    this.status = status_text(&outcome);
+                    cx.notify();
+                }))
+        }))
         .child(header_body)
         // В шапке остаются только компактные пометки режима (ветка, фильтр, только отмеченные),
         // чтобы не дублировать нижнюю сводку и не обрезать имя текущего каталога.
-        .children((!summary.is_empty()).then(|| {
+        .children((!summary.is_empty() && !editing_here).then(|| {
             div()
                 .flex_none()
                 .text_color(palette.text_muted)
                 .child(summary.to_string())
         }))
-        .child(
-            theme_icon_button(format!("edit-path-{}", side.id()), IconName::Folder)
-                .ghost()
-                .tooltip("Редактировать путь")
-                .on_click(cx.listener(move |this: &mut NavigatorRoot, _, _window, cx| {
-                    this.shell.dispatch_switch(side);
-                    let outcome = this.shell.dispatch_main(tn_core::command::Command::EditPath);
-                    this.status = status_text(&outcome);
-                    cx.notify();
-                })),
-        )
 }
 
 /// Цвет тона строки: лог-уровни и diff — из ролей темы, не из литералов.
@@ -924,6 +907,7 @@ pub struct NavigatorRoot {
     /// Кэш автодополнения пути в шапке: `(введённый текст, подходящие каталоги)`.
     path_comp_cache: std::cell::RefCell<(String, Vec<std::path::PathBuf>)>,
     path_comp_index: std::cell::Cell<Option<usize>>,
+    path_input_bounds: std::rc::Rc<std::cell::Cell<Option<(f32, f32, f32)>>>,
     size_col_width: f32,
     date_col_width: f32,
     col_resizing: Option<(ColResizeKind, f32, f32)>,
@@ -959,7 +943,9 @@ fn menu_panel(
     let anchor = measured
         .unwrap_or(self.menu_anchor)
         .min((viewport_width - MENU_MIN_WIDTH).max(0.0));
-    let content = dropdown(
+    let max_h = (viewport_height - menu_bar_height).max(0.0);
+    let need_scroll = crate::dropdown::dropdown_height(&lines, menu_bar_height) > max_h;
+    let menu = dropdown(
         lines,
         anchor,
         menu_bar_height,
@@ -980,10 +966,15 @@ fn menu_panel(
             this.status = status_text(&outcome);
             cx.notify();
         },
-    )
-    // Раздел «Файлы» длинный: без прокрутки «Выход» может оказаться за краем окна.
-    .max_h(px((viewport_height - menu_bar_height).max(0.0)))
-    .overflow_y_scrollbar();
+    );
+    // Раздел «Файлы» длинный: прокрутка включается только если меню не влезает в окно.
+    let content: gpui_kit::AnyElement = if need_scroll {
+        menu.max_h(px(max_h))
+            .overflow_y_scrollbar()
+            .into_any_element()
+    } else {
+        menu.into_any_element()
+    };
     Some(dropdown_layer(0.0, menu_bar_height, content, cx, |this, cx| {
         let outcome = this.shell.menu_close();
         this.status = status_text(&outcome);
@@ -1186,8 +1177,9 @@ fn menu_panel(
             dialog_open_seen: std::cell::Cell::new(false),
             path_comp_cache: std::cell::RefCell::new((String::new(), Vec::new())),
             path_comp_index: std::cell::Cell::new(None),
-            size_col_width: 96.0,
-            date_col_width: 132.0,
+            path_input_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
+            size_col_width: 80.0,
+            date_col_width: 118.0,
             col_resizing: None,
             col_edges: [
                 std::rc::Rc::new(std::cell::Cell::new(None)),
@@ -1635,31 +1627,13 @@ fn menu_panel(
 
         let top_right = std::rc::Rc::clone(&self.list_top[index]);
         let tree_rows_right = tree_rows.clone();
-        div()
+        let list_box = div()
             .flex()
             .flex_col()
-            .flex_none()
-            .w(px(pane_width))
-            .self_stretch()
+            .flex_1()
             .min_w(px(0.))
+            .self_stretch()
             .overflow_hidden()
-            .when(model.active, |this| this.bg(palette.content))
-            .child(pane_tabs(side, &self.shell, palette, window, cx))
-            .child(pane_header(self, &model, side, palette, &header_summary(&self.shell, side), window, cx))
-            .when(!tree_mode, |this| {
-                this.child(pane_columns(
-                    side,
-                    &self.shell,
-                    model.brief,
-                    self.size_col_width,
-                    self.date_col_width,
-                    row_height,
-                    std::rc::Rc::clone(&self.col_edges[index]),
-                    palette,
-                    cx,
-                ))
-            })
-            .children(filter_bar)
             .on_mouse_up(
                 gpui_kit::MouseButton::Right,
                 cx.listener(move |this: &mut Self, event: &gpui_kit::MouseUpEvent, _w, cx| {
@@ -1813,6 +1787,41 @@ fn menu_panel(
                     this.shell.scroll(rows);
                     cx.notify();
                 }),
+            );
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(pane_width))
+            .self_stretch()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .when(model.active, |this| this.bg(palette.content))
+            .child(pane_tabs(side, &self.shell, palette, cx))
+            .child(pane_header(self, &model, side, palette, &header_summary(&self.shell, side), window, cx))
+            .when(!tree_mode, |this| {
+                this.child(pane_columns(
+                    side,
+                    &self.shell,
+                    model.brief,
+                    self.size_col_width,
+                    self.date_col_width,
+                    row_height,
+                    std::rc::Rc::clone(&self.col_edges[index]),
+                    palette,
+                    cx,
+                ))
+            })
+            .children(filter_bar)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .w_full()
+                    .child(list_box)
+                    .child(self.panel_scroll_bar(side, rows_visible, palette, cx)),
             )
     }
 
@@ -1856,7 +1865,7 @@ fn menu_panel(
             (0, Command::HistoryForward, IconName::ArrowRight),
             (1, Command::KeySettings, IconName::Settings),
             (1, Command::MarkAll, IconName::Check),
-            (1, Command::MassRename, IconName::Copy),
+            (1, Command::MassRename, IconName::FileText),
             (1, Command::Attributes, IconName::Info),
             (2, Command::ToggleHidden, IconName::Eye),
             (2, Command::SearchFiles, IconName::Search),
@@ -2666,7 +2675,7 @@ impl Render for NavigatorRoot {
         let status_line_visible = !(self.shell.dialog().is_some() && self.status.starts_with("вопрос:"))
             && (!self.status.is_empty() || !self.shell.hint_line().is_empty() || job_progress.is_some());
         let reserved_px = filter_rows_reserved as f32 * row_px(window)
-            + if status_line_visible { 22.0 } else { 0.0 };
+            + if status_line_visible { row_px(window) } else { 0.0 };
         // Слои `F3`/`F4` открываются своими окнами — синхронизируем до раскладки,
         // чтобы кадр и окна не расходились.
         self.sync_windows(window, cx);
@@ -2692,9 +2701,11 @@ impl Render for NavigatorRoot {
         let split_divider = div()
             .w(px(6.))
             .h_full()
+            .flex()
+            .justify_center()
             .cursor_col_resize()
-            .bg(palette.border)
-            .hover(|this| this.bg(palette.accent))
+            .hover(move |this| this.bg(fade(palette.accent, 0.25)))
+            .child(div().w(px(1.)).h_full().bg(palette.border))
             .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|this: &mut Self, _, _window, cx| {
                 let now = Instant::now();
                 if this.split_last_click.is_some_and(|last| now.duration_since(last).as_millis() <= 450) {
@@ -2722,12 +2733,11 @@ impl Render for NavigatorRoot {
                 .child(self.pane_element(
                     self.shell.active(),
                     pane_rows,
-                    viewport - PANEL_SCROLLBAR_WIDTH,
+                    viewport,
                     palette,
                     window,
                     cx,
                 ))
-                .child(self.panel_scroll_bar(self.shell.active(), pane_rows, palette, cx))
         } else if layout.stacked {
             div()
                 .flex()
@@ -2743,12 +2753,11 @@ impl Render for NavigatorRoot {
                         .child(self.pane_element(
                             Side::Left,
                             pane_rows,
-                            viewport - PANEL_SCROLLBAR_WIDTH,
+                            viewport,
                             palette,
                             window,
                             cx,
-                        ))
-                        .child(self.panel_scroll_bar(Side::Left, pane_rows, palette, cx)),
+                        )),
                 )
                 .child(div().w_full().h(px(6.)).bg(palette.border))
                 .child(
@@ -2760,12 +2769,11 @@ impl Render for NavigatorRoot {
                         .child(self.pane_element(
                             Side::Right,
                             pane_rows,
-                            viewport - PANEL_SCROLLBAR_WIDTH,
+                            viewport,
                             palette,
                             window,
                             cx,
-                        ))
-                        .child(self.panel_scroll_bar(Side::Right, pane_rows, palette, cx)),
+                        )),
                 )
         } else {
             div()
@@ -2773,11 +2781,23 @@ impl Render for NavigatorRoot {
                 .flex_row()
                 .flex_1()
                 .min_h(px(0.))
-                .child(self.pane_element(Side::Left, pane_rows, left_width, palette, window, cx))
-                .child(self.panel_scroll_bar(Side::Left, pane_rows, palette, cx))
+                .child(self.pane_element(
+                    Side::Left,
+                    pane_rows,
+                    left_width + PANEL_SCROLLBAR_WIDTH,
+                    palette,
+                    window,
+                    cx,
+                ))
                 .child(split_divider)
-                .child(self.pane_element(Side::Right, pane_rows, right_width, palette, window, cx))
-                .child(self.panel_scroll_bar(Side::Right, pane_rows, palette, cx))
+                .child(self.pane_element(
+                    Side::Right,
+                    pane_rows,
+                    right_width + PANEL_SCROLLBAR_WIDTH,
+                    palette,
+                    window,
+                    cx,
+                ))
         };
         let panes = panes
             .on_mouse_move(cx.listener(move |this: &mut Self, event: &gpui_kit::MouseMoveEvent, _window, cx| {
@@ -2881,6 +2901,7 @@ impl Render for NavigatorRoot {
         let summary_label = |side: Side| {
             div()
                 .flex()
+                .w_full()
                 .min_w(px(0.))
                 .overflow_hidden()
                 .whitespace_nowrap()
@@ -2922,6 +2943,8 @@ impl Render for NavigatorRoot {
                         .flex_none()
                         .w(px(summary_left))
                         .min_w(px(0.))
+                        .overflow_hidden()
+                        .pr_2()
                         .child(summary_label(Side::Left)),
                 )
                 .child(div().w(px(1.)).h(px(14.)).bg(palette.border))
@@ -2931,6 +2954,8 @@ impl Render for NavigatorRoot {
                         .flex_none()
                         .w(px(summary_right))
                         .min_w(px(0.))
+                        .overflow_hidden()
+                        .pl_2()
                         .justify_end()
                         .child(summary_label(Side::Right)),
                 )
@@ -2950,6 +2975,66 @@ impl Render for NavigatorRoot {
             });
         }
         let menu_open = self.menu_panel(palette, viewport, viewport_height, window, cx);
+        let path_completions_open = self
+            .shell
+            .dialog()
+            .filter(|dialog| dialog.kind == tn_core::dialog::DialogKind::Path)
+            .and_then(|dialog| {
+                let (left, top, width) = self.path_input_bounds.get()?;
+                let completions = self.path_completions(&dialog.text, cx);
+                if completions.is_empty() {
+                    return None;
+                }
+                let selected_comp = self.path_comp_index.get();
+                let radius_surface = cx.theme().radius_lg;
+                let hover_bg = fade(palette.accent, SOFT_ACCENT_FILL * 0.6);
+                let side_id = self.shell.active().id();
+                Some(
+                    div()
+                        .id(format!("path-completions-{side_id}"))
+                        .absolute()
+                        .top(px(top))
+                        .left(px(left))
+                        .w(px(width.max(200.0)))
+                        .flex()
+                        .flex_col()
+                        .py_1()
+                        .rounded(radius_surface)
+                        .bg(palette.panel)
+                        .border_1()
+                        .border_color(palette.border)
+                        .occlude()
+                        .children(completions.into_iter().enumerate().map(|(index, entry)| {
+                            let display = entry.display().to_string();
+                            let fill = format!("{display}{}", std::path::MAIN_SEPARATOR);
+                            let caret = fill.len();
+                            let active = selected_comp == Some(index);
+                            div()
+                                .id(format!("path-comp-{side_id}-{index}"))
+                                .flex()
+                                .items_center()
+                                .h(ROW_HEIGHT)
+                                .px_2()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_color(if active { palette.accent } else { palette.text })
+                                .when(active, |this| this.bg(fade(palette.accent, SOFT_ACCENT_FILL)))
+                                .when(!active, |this| this.hover(move |this| this.bg(hover_bg)))
+                                .on_click(cx.listener(move |this: &mut NavigatorRoot, _, _w, cx| {
+                                    this.apply_dialog_action(DialogAction::InputChanged {
+                                        target: DialogInputTarget::Text,
+                                        text: fill.clone(),
+                                        caret,
+                                        selection: None,
+                                    });
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }))
+                                .child(display)
+                        })),
+                )
+            });
         let context_open = self.context_menu_panel(palette, viewport, viewport_height, window, cx);
         let palette_open = palette_layer(
             &self.shell,
@@ -3099,7 +3184,7 @@ impl Render for NavigatorRoot {
                     .flex()
                     .items_center()
                     .w_full()
-                    .h(px(22.))
+                    .h(ROW_HEIGHT)
                     .px_2()
                     .overflow_hidden()
                     .whitespace_nowrap()
@@ -3122,6 +3207,7 @@ impl Render for NavigatorRoot {
             )
             // Просмотр лежит под меню и диалогами: `Esc` сначала закрывает
             // верхний слой, и это порядок модели, а не рисования.
+            .children(path_completions_open)
             .children(menu_open)
             .children(context_open)
             .children(palette_open)

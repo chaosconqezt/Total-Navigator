@@ -299,6 +299,12 @@ pub const SECTIONS: &[MenuSection] = &[
             MenuEntry::Item(Command::ToggleReplaceRegex),
             MenuEntry::Item(Command::DirSnapshot),
             MenuEntry::Item(Command::CycleVerify),
+            MenuEntry::Separator,
+            // `FM-95`: экраны, у которых раньше была только дверь протокола.
+            MenuEntry::Item(Command::TrashList),
+            MenuEntry::Item(Command::LeftoverParts),
+            MenuEntry::Item(Command::Recovery),
+            MenuEntry::Item(Command::FindDuplicates),
         ],
     },
     MenuSection {
@@ -609,6 +615,10 @@ pub fn title(command: Command) -> &'static str {
         Command::ToggleReplaceRegex => "Замена: шаблон вместо подстроки",
         Command::DirSnapshot => "Снимок каталога и сравнение",
         Command::CycleVerify => "Проверка копии: следующая ступень",
+        Command::TrashList => "Корзина…",
+        Command::LeftoverParts => "Остатки прерванных операций…",
+        Command::Recovery => "Возврат после аварии…",
+        Command::FindDuplicates => "Одинаковые файлы…",
         Command::DirSize => "Подсчитать занимаемое место",
         Command::SearchFiles => "Поиск файлов…",
         Command::SearchToPanel => "Попадания панелью",

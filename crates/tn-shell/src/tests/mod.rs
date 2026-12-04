@@ -22,6 +22,7 @@ mod preview;
 mod reach;
 mod recovery;
 mod panel;
+mod screens;
 mod search;
 mod thumbs;
 mod tree;

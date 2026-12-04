@@ -249,6 +249,18 @@ pub enum Command {
     CommandPalette,
     KeySettings,
     CleanParts,
+    /// Корзина: что в ней лежит и возврат на место (`FM-92`, `FM-95`).
+    ///
+    /// Дверь `trash-list` и `trash-restore` были первыми (I16) — и единственными: в меню
+    /// не было ни следа корзины, а `F8` кладёт туда файлы. Человек не мог оттуда ничего
+    /// достать без протокола.
+    TrashList,
+    /// Остатки прерванных операций: `.tn-part` в текущем каталоге (`FM-62`, `FM-95`).
+    LeftoverParts,
+    /// Возврат после аварии по журналу (`FM-62`, `FM-95`): что не закончилось и вернуть ли.
+    Recovery,
+    /// Поиск одинаковых файлов (`FM-61`, `FM-95`): отчёт группами, копии — рукой.
+    FindDuplicates,
     DirSize,
     /// Поиск файлов по маске и содержимому (`Alt+F7`).
     SearchFiles,
@@ -403,6 +415,10 @@ impl Command {
         Command::CommandPalette,
         Command::KeySettings,
         Command::CleanParts,
+        Command::TrashList,
+        Command::LeftoverParts,
+        Command::Recovery,
+        Command::FindDuplicates,
         Command::DirSize,
         Command::SearchFiles,
         Command::SearchToPanel,
@@ -594,6 +610,10 @@ impl Command {
             Command::CommandPalette => "command_palette",
             Command::KeySettings => "key_settings",
             Command::CleanParts => "clean_parts",
+            Command::TrashList => "trash_list",
+            Command::LeftoverParts => "leftover_parts",
+            Command::Recovery => "recovery",
+            Command::FindDuplicates => "find_duplicates",
             Command::DirSize => "dir_size",
             Command::SearchFiles => "search_files",
             Command::SearchToPanel => "search_to_panel",

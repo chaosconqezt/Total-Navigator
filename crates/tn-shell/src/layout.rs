@@ -209,6 +209,10 @@ impl Shell {
                 let name = name.split(" — ").next().unwrap_or(name);
                 self.viewer_set_encoding(name)
             }
+            // Корзина (`FM-92`, `FM-95`): строка списка — исходный путь записи.
+            // Возврат — вопрос, а не тихий перенос: занятое имя на месте даст отказ
+            // `occupied`, и молчать об этом нельзя (`FS-SAFETY.md` §7).
+            PickAction::TrashRestore => self.trash_restore_pick(&chosen),
         }
     }
 

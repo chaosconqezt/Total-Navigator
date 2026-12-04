@@ -598,6 +598,11 @@ impl Shell {
             Command::Attributes => self.show_properties(),
             Command::Shortcut => self.create_shortcut_here(),
             Command::CleanParts => self.clean_parts(),
+            // `FM-95`: четыре экрана, у которых была только дверь протокола.
+            Command::TrashList => self.open_trash_list(),
+            Command::LeftoverParts => self.open_leftover_parts(),
+            Command::Recovery => self.open_recovery(),
+            Command::FindDuplicates => self.open_duplicates(),
             // Снимок каталога (`FM-71`): из окна не было ни одной двери — теперь одна
             // клавиша делает то же, что `snapshot take`, а следующим нажатием `snapshot compare`.
             Command::DirSnapshot => self.dir_snapshot(),

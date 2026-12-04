@@ -572,6 +572,13 @@ pub fn default_bindings() -> Vec<(Chord, Command)> {
     // Проверка копии (`FM-60`, `FM-95`): режим был только дверью `verify`. `Ctrl+Alt+V`
     // двигает его по кругу и пишет в то же поле, что дверь, — спорить им не о чем.
     bind("ctrl-alt-v", Command::CycleVerify);
+    // `FM-95`: четыре экрана, у которых были только двери протокола. Все четыре — наши:
+    // в TC корзины нет вовсе, дубликаты ищут отдельной программой, а «остатки» и «журнал
+    // аварии» — наши собственные механизмы. Потому `Ctrl+Alt`, а не TC-привычки.
+    bind("ctrl-alt-l", Command::TrashList);
+    bind("ctrl-alt-o", Command::LeftoverParts);
+    bind("ctrl-alt-i", Command::Recovery);
+    bind("ctrl-alt-f", Command::FindDuplicates);
     bind("ctrl-l", Command::DirSize);
     bind("space", Command::ToggleMarkStay);
     bind("shift-up", Command::MarkUpExtend);

@@ -50,20 +50,63 @@ fn read(relative: &str) -> String {
 /// * `ToggleReplaceRegex` — `edit replace-regex` (`FM-67`): режим окна замены в правке.
 /// * `DirSnapshot` — `snapshot take` + `snapshot compare` (`FM-71`): снимок каталога.
 /// * `CycleVerify` — `verify off|size|crc32|sha256` (`FM-60`): проверка копии после записи.
+///
+/// Заход 137 добавил пять, найденных сверкой **всех** 76 дверей: у `trash-list`,
+/// `parts`, `recovery` и `dupes` не было даже `Command` — человек за окном не мог
+/// ни увидеть их, ни нажать, хотя `F8` тихо кладёт файлы в корзину.
 const KEEP: &[(&str, &str)] = &[
     ("toggle_search_regex", "FM-67: search regex on|off"),
     ("toggle_replace_regex", "FM-67: edit replace-regex"),
     ("dir_snapshot", "FM-71: snapshot take/compare"),
     ("cycle_verify", "FM-60: verify off|size|crc32|sha256"),
+    // Сверка всех 76 дверей (заход 137): у этих пяти не было даже `Command`.
+    ("trash_list", "FM-92: trash-list"),
+    ("leftover_parts", "FM-62: parts"),
+    ("recovery", "FM-62: recovery"),
+    ("find_duplicates", "FM-61: dupes"),
 ];
 
 fn command_source() -> String {
     read("crates/tn-core/src/command.rs")
 }
 
-/// Аккорды из карты клавиш по умолчанию — тот же разбор, что у сторожа `docs.rs`.
+/// **Имя варианта → его `id`** — то, чем команду зовут протокол, конфиг и `KEEP`.
+///
+/// Разбор важен: `bind("ctrl-alt-s", Command::ToggleSearchRegex)` даёт **имя**, а в
+/// `KEEP` записан **`id`** (`toggle_search_regex`). Сверять их напрямую — значит получить
+/// сторож, который краснеет на здоровом коде: первая редакция этого теста именно так и
+/// делала, и поймал её не компилятор, а прогон на python по тем же данным.
+fn id_of() -> std::collections::BTreeMap<String, String> {
+    let source = command_source();
+    let mut out = std::collections::BTreeMap::new();
+    for (at, pattern) in source.match_indices("Command::") {
+        let rest = &source[at + pattern.len()..];
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        if name.is_empty() {
+            continue;
+        }
+        // `Command::X => "x"` — отображение объявлено рядом с реестром.
+        let after = rest[name.len()..].trim_start();
+        if let Some(arrow) = after.strip_prefix("=>") {
+            let arrow = arrow.trim_start();
+            if let Some(quoted) = arrow.strip_prefix('"')
+                && let Some(close) = quoted.find('"')
+                && close > 0
+            {
+                out.insert(name, quoted[..close].to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Аккорды из карты клавиш по умолчанию — `id` команды, а не имя варианта.
 fn default_bindings() -> Vec<(String, String)> {
     let source = read("crates/tn-core/src/keys.rs");
+    let ids = id_of();
     let mut out = Vec::new();
     for line in source.lines() {
         let Some(rest) = line.trim().strip_prefix("bind(\"") else {
@@ -73,15 +116,15 @@ fn default_bindings() -> Vec<(String, String)> {
             continue;
         };
         let chord = &rest[..close];
-        // `bind("f7", Command::CreateDir);` — до закрывающей скобки.
-        if let Some(command) = rest.split("Command::").nth(1) {
-            let id = command
-                .split(|c: char| !c.is_alphanumeric() && c != '_')
-                .next()
-                .unwrap_or("");
-            if !id.is_empty() {
-                out.push((chord.to_string(), id.to_string()));
-            }
+        let Some(command) = rest.split("Command::").nth(1) else {
+            continue;
+        };
+        let name: String = command
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        if let Some(id) = ids.get(&name) {
+            out.push((chord.to_string(), id.clone()));
         }
     }
     out
@@ -92,19 +135,19 @@ fn bound_commands() -> BTreeSet<String> {
     default_bindings().into_iter().map(|(_, id)| id).collect()
 }
 
-/// Команды главного меню: `MenuEntry::Item(Command::X)`.
+/// Команды главного меню — их `id` (`MenuEntry::Item(Command::X)` → `"x"`).
 fn menu_commands() -> BTreeSet<String> {
     let source = read("crates/tn-core/src/menu.rs");
+    let ids = id_of();
     source
         .match_indices("MenuEntry::Item(Command::")
         .filter_map(|(at, pattern)| {
             let rest = &source[at + pattern.len()..];
-            let name = rest.split(|c: char| !c.is_alphanumeric() && c != '_').next()?;
-            if name.is_empty() {
-                None
-            } else {
-                Some(name.to_string())
-            }
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            ids.get(&name).cloned()
         })
         .collect()
 }

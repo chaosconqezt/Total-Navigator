@@ -1,0 +1,73 @@
+//! Экраны без команды (`FM-97`): отказ вместо пустоты и **намерение умирает с отменой**.
+//!
+//! Второй тест — про баг, который жил в коде до захода 137: `pending_pick` переживал
+//! отмену диалога. Для `GoTo` это было незаметно (следующий список перезапишет), но
+//! `TrashRestore` — намерение с записью на диск. Без этого теста правка была бы верной
+//! на слово (`AGENTS.md` §5 требует мутацию).
+
+use super::*;
+
+#[test]
+fn an_empty_trash_is_an_honest_refusal_not_an_empty_list() {
+    let dir = work_dir("screens-trash-empty");
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    shell.settle_scans();
+
+    // На тестовой машине корзина может быть и не пуста: тогда дверь открывает список,
+    // и это тоже верный ответ. Проверяем именно **отказ вместо пустого списка**.
+    let outcome = shell.open_trash_list();
+    match outcome {
+        Outcome::Error(code) => assert_eq!(
+            code, "trash-empty",
+            "пустая корзина говорит `trash-empty`, а не открывает пустой список"
+        ),
+        Outcome::Question(_) | Outcome::Done => {
+            // Корзина не пуста — это не наш случай, но и не провал теста.
+        }
+        other => panic!("неожиданный ответ корзины: {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **Список, закрытый без выбора, не оставляет намерения.**
+///
+/// Сценарий бага: открыть корзину → `Esc` → открыть другой список → выбрать строку.
+/// До захода 137 `pending_pick` оставался `TrashRestore`, и выбор в **чужом** списке
+/// вернул бы из корзины файл, которого человек не выбирал.
+#[test]
+fn a_cancelled_list_does_not_leave_its_intent_behind() {
+    let dir = work_dir("screens-cancel-intent");
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    shell.settle_scans();
+
+    // Намерение ставится руками — так тест не зависит от того, пуста ли корзина машины.
+    shell.pending_pick = Some(PickAction::TrashRestore);
+    let _ = shell.dialog_open(tn_core::dialog::Dialog::pick(
+        "Корзина",
+        vec!["/tmp/что-угодно".to_string()],
+        None,
+    ));
+
+    // `Esc` — отказ. Намерение обязано умереть вместе с диалогом.
+    assert!(matches!(shell.dialog_cancel(), Outcome::Done));
+    assert!(
+        shell.pending_pick.is_none(),
+        "после `Esc` намерение не переживает диалог: иначе выбор в другом списке вернул бы \
+         файл, которого человек не выбирал"
+    );
+
+    // Кнопка «Отмена» — тот же отказ другим путём, и правило у него то же.
+    shell.pending_pick = Some(PickAction::TrashRestore);
+    let _ = shell.dialog_open(tn_core::dialog::Dialog::pick(
+        "Корзина",
+        vec!["/tmp/что-угодно".to_string()],
+        None,
+    ));
+    assert!(matches!(shell.dialog_choose(Choice::Cancel), Outcome::Done));
+    assert!(
+        shell.pending_pick.is_none(),
+        "«Отмена» кнопкой чистит намерение так же, как `Esc`: две дороги — одно правило"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

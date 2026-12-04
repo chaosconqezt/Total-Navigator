@@ -44,6 +44,7 @@
 ### надёжность
 
 - [~] **FM-95** дверь протокола без входа из окна — `tasks/fm-095-dver-protokola-bez-vhoda-iz-okna.md`
+- [~] **FM-97** экран без команды — корзина, авария, остатки, дубликаты — `tasks/fm-097-ekran-bez-komandy.md`
 - [~] **FM-59** окно — паритет с протоколом, фокус и масштаб — `tasks/fm-059-okno-paritet-i-dostupnost.md`
 
 ### поиск

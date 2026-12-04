@@ -437,6 +437,28 @@ quit
 ')
 expect 'четыре шага вернули проверку к off' '"verify":"off"' "$out"
 
+# `FM-97`: четыре экрана, у которых раньше была только дверь протокола. Команды те же,
+# что стоят пунктами в меню «Custom», и клавиши у них `Ctrl+Alt+L`/`O`/`I`/`F`.
+fresh screens
+out=$(tn 'cmd trash_list
+quit
+')
+expect 'корзина пуста — отказ, а не пустой список' 'error: trash-empty' "$out"
+out=$(tn 'cmd leftover_parts
+quit
+')
+expect 'нет остатков — отказ с именем' 'error: no-leftovers' "$out"
+out=$(tn 'cmd find_duplicates
+wait
+quit
+')
+expect 'одинаковые файлы ищутся из окна' 'ok' "$out"
+out=$(tn 'cmd recovery
+dialog
+quit
+')
+expect 'журнал аварии открывается отчётом' 'Возврат после аварии' "$out"
+
 # Выделение и буфер обмена в правке: текст, а не файлы. Буфер — в памяти, чтобы
 # проверка не трогала системный (то же, что делает агент в `tn-tui`).
 printf 'alpha beta\n' >"$LEFT/clip.txt"

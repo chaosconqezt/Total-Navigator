@@ -1402,3 +1402,96 @@ fn the_mojibake_detector_finds_and_recovers_a_planted_line() {
         assert_eq!(unmojibake(fine), None, "нормальная строка: {fine}");
     }
 }
+
+/// **`FM-59`, дыра 4: у каждого пункта меню есть клавиша, и она записана в `KEYS.md`.**
+///
+/// Меню панелей рисуется из карты (`KeyMap::primary_label` → `menu::render_view`), поэтому
+/// подпись и поведение врать не могут по отдельности — но могут разойтись с **документом**:
+/// человек ищет клавишу в `KEYS.md`, а меню показывает другую. Тест сверяет обе стороны, и
+/// заодно требует, чтобы пункт без привязки честно рисовался без клавиши, а не с пустотой.
+#[test]
+fn every_panel_menu_key_is_written_in_the_key_map_document() {
+    use tn_core::keys::KeyMap;
+    use tn_core::menu::{self, MenuEntry};
+
+    let map = KeyMap::default_map();
+    let keys_doc = read("docs/KEYS.md").to_lowercase();
+
+    // Каждая подпись, которую меню способно показать, обязана быть в документе.
+    let mut missing = Vec::new();
+    let mut with_keys = 0usize;
+    let mut without_keys = 0usize;
+    for command in menu_commands() {
+        match map.primary_label(command) {
+            Some(label) => {
+                with_keys += 1;
+                // `ctrl-\` в документе пишется машинной записью — трогать его не надо,
+                // а в подписи он же с плюсом. Сравниваем обе формы.
+                let written = chord_as_written_in_the_key_map(&label.to_lowercase());
+                let human = written
+                    .split('+')
+                    .map(|part| match part {
+                        "ctrl" => "Ctrl".to_string(),
+                        "alt" => "Alt".to_string(),
+                        "shift" => "Shift".to_string(),
+                        other => other.to_ascii_uppercase(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("+")
+                    .to_lowercase();
+                // Документ знает обе записи: машинную (`ctrl-shift-a`) и подпись (`Ctrl+Shift+A`).
+                // Обратный слэш (`Ctrl+\`) пишется одинаково в обеих — без особого случая.
+                if !keys_doc.contains(&written) && !keys_doc.contains(&human) {
+                    missing.push(format!("{} ({label})", menu::title(command)));
+                }
+            }
+            None => without_keys += 1,
+        }
+    }
+    assert!(
+        with_keys > 20,
+        "у главного меню почти не осталось клавиш: {with_keys} — карта сломалась"
+    );
+    assert!(
+        missing.is_empty(),
+        "пункт меню подписан клавишей, которой нет в `docs/KEYS.md`: {}\n\
+         Подпись меню и документ обязаны совпадать (`FM-59`, дыра 4).",
+        missing.join(", ")
+    );
+
+    // Пункт без клавиши рисуется без клавиши — не с пустой скобкой и не с чужим текстом:
+    // «меню обещает клавишу, которой нет» начинается ровно с такой строки.
+    let no_key = menu_commands()
+        .into_iter()
+        .find(|command| map.primary_label(*command).is_none())
+        .expect("в меню есть пункты без клавиши — иначе проверка ниже пустая");
+    let mut drawn = None;
+    for section in 0..menu::SECTIONS.len() {
+        for line in menu::render_view(&map, section, usize::MAX) {
+            if line.title == menu::title(no_key) && !line.header {
+                drawn = Some(line.key.clone());
+            }
+        }
+    }
+    assert_eq!(
+        drawn,
+        Some(None),
+        "пункт без привязки нарисован без клавиши: {:?}",
+        menu::title(no_key)
+    );
+    assert!(without_keys > 0, "такие пункты в меню есть: {without_keys}");
+}
+
+/// Все команды, которые главное меню показывает пунктами (без заголовков разделов).
+fn menu_commands() -> Vec<tn_core::command::Command> {
+    use tn_core::menu::{MenuEntry, SECTIONS};
+    let mut out = Vec::new();
+    for section in SECTIONS {
+        for entry in section.entries {
+            if let MenuEntry::Item(command) = entry {
+                out.push(*command);
+            }
+        }
+    }
+    out
+}

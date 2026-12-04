@@ -748,11 +748,17 @@ impl Render for EditorWindow {
                                 )
                                 .outline()
                                 .selected(read_only)
-                                // Название и клавиша — из модели: у `RO`/`RW` есть команда
-                                // `ToggleReadOnly` и своя привязка (`Ctrl+R`), литерал разошёлся бы.
+                                // Название — из реестра команд, а клавиша — **окна**:
+                                // у `ToggleReadOnly` привязки в карте нет вовсе, а в окне
+                                // правки `Ctrl+R` значит именно это (`FM-59`, дыра 11).
+                                // Раньше здесь стоял `shortcut_label`, и подсказка молчала.
                                 .tooltip(tn_core::menu::tooltip(
                                     tn_core::menu::title(Command::ToggleReadOnly),
-                                    shell.shortcut_label(Command::ToggleReadOnly).as_deref(),
+                                    Some(
+                                        &shell
+                                            .text_window_key(Command::ToggleReadOnly, "ctrl-r")
+                                            .unwrap_or_else(|| "Ctrl+R".to_string()),
+                                    ),
                                 ));
                                 let button = if read_only { button.danger() } else { button };
                                 button.on_click(cx.listener(|this, _, _window, cx| {

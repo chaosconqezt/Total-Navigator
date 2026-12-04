@@ -53,6 +53,11 @@ pub trait Control: Send + Sync {
         let _ = bytes;
     }
 
+    /// Начало обработки очередного файла: путь и полный размер в байтах.
+    fn start_file(&self, path: &Path, size: u64) {
+        let _ = (path, size);
+    }
+
     /// Один элемент опубликован целиком.
     fn add_file(&self) {}
 }
@@ -63,6 +68,7 @@ struct MoveFileControl<'a>(&'a dyn Control);
 impl Control for MoveFileControl<'_> {
     fn is_cancelled(&self) -> bool { self.0.is_cancelled() }
     fn add_bytes(&self, bytes: u64) { self.0.add_bytes(bytes); }
+    fn start_file(&self, path: &Path, size: u64) { self.0.start_file(path, size); }
 }
 
 /// Идентичность элемента по `FS-SAFETY.md` §3: на Unix — устройство и inode,
@@ -1169,8 +1175,11 @@ fn one_entry_hooked(
                 if shot.is_dir {
                     out.dirs += 1;
                 } else {
+                    control.start_file(source, shot.size);
                     out.files += 1;
                     out.bytes += shot.size;
+                    control.add_bytes(shot.size);
+                    control.add_file();
                 }
                 out.moved.push((source.to_path_buf(), target));
                 return Ok(out);
@@ -1903,6 +1912,7 @@ fn copy_tree(
         return Ok(true);
     }
 
+    control.start_file(source, shot.size);
     if !copy_file(
         source,
         target,
@@ -3580,7 +3590,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-<<<<<<< HEAD
     fn substituted_copy_part_is_not_published_even_without_verification() {
         use std::os::unix::fs::symlink;
         struct SwapPart { dir: PathBuf, foreign: PathBuf, saved: PathBuf, done: AtomicBool }
@@ -3617,83 +3626,6 @@ mod tests {
         }
     }
 
-=======
-    fn cancel_during_verification_names_the_unpublished_part() {
-        // После единственного блока разрешаем проверку конца источника, затем отменяем уже
-        // внутри повторного чтения части. Так тест не путает отмену записи с отменой проверки.
-        struct CancelOnVerify(AtomicU32);
-        impl Control for CancelOnVerify {
-            fn is_cancelled(&self) -> bool {
-                if self.0.load(Ordering::SeqCst) == 0 {
-                    return false;
-                }
-                self.0.fetch_add(1, Ordering::SeqCst) >= 2
-            }
-            fn add_bytes(&self, _: u64) {
-                self.0.store(1, Ordering::SeqCst);
-            }
-        }
-
-        let dir = temp_dir("cancel-verification");
-        let source = dir.join("source.txt");
-        let destination = dir.join("destination");
-        std::fs::create_dir(&destination).expect("каталог назначения");
-        std::fs::write(&source, b"original").expect("источник");
-        let control = CancelOnVerify(AtomicU32::new(0));
-        let report = copy_with(
-            std::slice::from_ref(&source),
-            &destination,
-            ConflictPolicy::Ask,
-            &control,
-            VerifyMode::SizeSha256,
-        )
-        .expect("отмена с отчётом, не голая ошибка");
-
-        assert!(report.canceled, "отмена названа");
-        assert_eq!(report.parts_left.len(), 1, "остаток назван: {report:?}");
-        assert_eq!(std::fs::read(&report.parts_left[0]).expect("часть"), b"original");
-        assert!(!destination.join("source.txt").exists(), "копия не опубликована");
-        assert_eq!(std::fs::read(&source).expect("источник"), b"original");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn missing_source_after_reading_is_not_silently_called_unchanged() {
-        struct RemoveSource {
-            path: PathBuf,
-            done: std::sync::atomic::AtomicBool,
-        }
-        impl Control for RemoveSource {
-            fn is_cancelled(&self) -> bool { false }
-            fn add_bytes(&self, _: u64) {
-                if !self.done.swap(true, Ordering::SeqCst) {
-                    std::fs::remove_file(&self.path).expect("источник исчезает во время чтения");
-                }
-            }
-        }
-        let dir = temp_dir("source-vanished-during-verify");
-        let source = dir.join("source.txt");
-        let destination = dir.join("destination");
-        std::fs::create_dir(&destination).expect("каталог назначения");
-        std::fs::write(&source, b"original").expect("источник");
-        let control = RemoveSource { path: source.clone(), done: std::sync::atomic::AtomicBool::new(false) };
-        let report = copy_with(
-            std::slice::from_ref(&source), &destination, ConflictPolicy::Ask, &control, VerifyMode::SizeSha256,
-        ).expect("отчёт копии");
-        assert!(report.notes.iter().any(|note| note.contains("изменяемого файла")), "{report:?}");
-        assert_eq!(std::fs::read(destination.join("source.txt")).expect("копия"), b"original");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn write_part_stops_on_the_next_block_and_keeps_the_partial_name() {
-        let dir = temp_dir("blocks");
-        let source = dir.join("big.bin");
-        std::fs::write(&source, vec![7u8; 1024 * 1024]).expect("источник");
-        let part = dir.join(".tn-part-1-1");
-
->>>>>>> d563ceb3b9dce1ca7384a4759d7b5f45597e259b
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn substituted_destination_before_reservation_is_not_called_a_success() {

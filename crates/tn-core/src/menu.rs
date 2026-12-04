@@ -316,6 +316,7 @@ pub const RIGHT_SECTIONS: &[&str] = &["help"];
 
 /// Команды, которым меню не место, и почему. Пусто в меню — не забыто, а решено.
 pub const NOT_IN_MENU: &[(&str, &str)] = &[
+    ("mark_stay", "клавиатурное действие — отметка пробелом без сдвига"),
     ("cursor_up", "курсор: клавиши без пункта меню (I14, KEYS §4)"),
     ("cursor_down", "курсор: клавиши без пункта меню"),
     ("cursor_left", "курсор: клавиши без пункта меню"),
@@ -356,6 +357,7 @@ pub const NOT_IN_MENU: &[(&str, &str)] = &[
     ("zoom_out", "Ctrl+- в окне F3/F4: кегль текста, шаг вниз"),
     ("zoom_reset", "Ctrl+0 в окне F3/F4: кегль обратно к 100 %"),
     ("toggle_wrap", "Alt+Z в окне F3/F4: перенос длинных строк"),
+    ("editor_new", "Ctrl+N в окне F4: новый пустой буфер правки"),
     // Клавиши окна правки (`F4`): меню панелей их не показывает, жить им там негде.
     ("reload_editor", "F5 в окне правки: перечитывание файла, а не каталога"),
     ("reload_viewer", "F5 в окне просмотра: перечитывание показанного файла"),
@@ -469,6 +471,7 @@ pub fn title(command: Command) -> &'static str {
         Command::Paste => "Вставить из буфера в текущий каталог",
         Command::Quit => "Выход",
         Command::ToggleMark => "Отметить / снять",
+        Command::ToggleMarkStay => "Отметить (без сдвига)",
         Command::MarkMask => "Выделить группу…",
         Command::UnmarkMask => "Снять выделение группы…",
         Command::InvertMarks => "Инвертировать выделение",
@@ -623,6 +626,7 @@ pub fn title(command: Command) -> &'static str {
         Command::ZoomOut => "Мельче",
         Command::ZoomReset => "Кегль 100 %",
         Command::ToggleWrap => "Перенос строк",
+        Command::EditorNew => "Новый файл в правке",
     }
 }
 

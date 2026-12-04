@@ -116,10 +116,56 @@ pub fn typed_char(key: &str, shift: bool) -> Option<char> {
     }
 }
 
-/// Клавиша редактора: сначала привязка, затем отдельный печатный знак без модификаторов
-/// команды. Путь через `press_in` сохраняет приоритет диалогов и меню над редактором.
-/// Это запасной путь по имени клавиши, а не полноценный ввод раскладки или IME.
-pub fn editor_key_text(press: Press<'_>, platform: bool) -> Option<String> {
+/// Имя клавиши платформы — именованная (непечатная) клавиша управления или навигации.
+pub fn is_named_key(key: &str) -> bool {
+    if key == " " {
+        return true;
+    }
+    let lowered = key.trim().to_lowercase();
+    match lowered.as_str() {
+        "" | " " | "space" | "escape" | "esc" | "return" | "enter" | "tab" | "backspace"
+        | "delete" | "del" | "insert" | "ins" | "home" | "end" | "pageup" | "page_up"
+        | "pagedown" | "page_down" | "arrowup" | "up" | "arrowdown" | "down" | "arrowleft"
+        | "left" | "arrowright" | "right" => true,
+        other => other
+            .strip_prefix('f')
+            .and_then(|rest| rest.parse::<u8>().ok())
+            .is_some_and(|n| (1..=24).contains(&n)),
+    }
+}
+
+/// Символ по раскладке ОС (`key_char`), если он есть и клавиша не управляющая;
+/// иначе запасной разбор по имени клавиши и `Shift`.
+pub fn layout_char(key: &str, key_char: Option<&str>, shift: bool) -> Option<char> {
+    if is_named_key(key) {
+        return None;
+    }
+    if let Some(ch_str) = key_char {
+        let mut chars = ch_str.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next())
+            && !ch.is_control()
+        {
+            return Some(ch);
+        }
+    }
+    typed_char(key, shift)
+}
+
+/// Клавиша редактора: для обычного набора без модификаторов команды — сначала символ раскладки ОС
+/// (`key_char`), затем привязка, затем запасной печатный знак по имени клавиши. Путь через `press_in`
+/// сохраняет приоритет диалогов и меню над редактором.
+pub fn editor_key_text_with_char(
+    press: Press<'_>,
+    platform: bool,
+    key_char: Option<&str>,
+) -> Option<String> {
+    if !press.ctrl
+        && !press.alt
+        && !platform
+        && let Some(ch) = layout_char(press.key, key_char, press.shift)
+    {
+        return Some(ch.to_string());
+    }
     chord_text(press).or_else(|| {
         if press.ctrl || press.alt || platform {
             None
@@ -127,6 +173,11 @@ pub fn editor_key_text(press: Press<'_>, platform: bool) -> Option<String> {
             typed_char(press.key, press.shift).map(|ch| ch.to_string())
         }
     })
+}
+
+/// Клавиша редактора без `key_char` (совместимость для модульных тестов).
+pub fn editor_key_text(press: Press<'_>, platform: bool) -> Option<String> {
+    editor_key_text_with_char(press, platform, None)
 }
 
 /// Первоначальный фокус можно запросить повторно; после его получения модальный слой
@@ -270,6 +321,26 @@ mod tests {
         assert_eq!(editor_key_text(Press::new("f5", false, false, false), false).as_deref(), Some("f5"));
         assert_eq!(editor_key_text(Press::new("x", true, false, false), false).as_deref(), Some("ctrl-x"));
         assert_eq!(editor_key_text(Press::new("left", false, false, false), false).as_deref(), Some("left"));
+        assert_eq!(
+            editor_key_text_with_char(Press::new("3", false, false, true), false, Some("#")).as_deref(),
+            Some("#"),
+            "Shift+3 по US-раскладке даёт '#', а не 'shift-3'"
+        );
+        assert_eq!(
+            editor_key_text_with_char(Press::new("3", false, false, true), false, Some("№")).as_deref(),
+            Some("№"),
+            "Shift+3 по русской раскладке даёт '№'"
+        );
+        assert_eq!(
+            editor_key_text_with_char(Press::new("+", false, false, false), false, Some("+")).as_deref(),
+            Some("+"),
+            "'+' в редакторе печатается как '+', а не уходит в 'num+'"
+        );
+        assert_eq!(
+            editor_key_text_with_char(Press::new("tab", false, false, true), false, Some("\t")).as_deref(),
+            Some("shift-tab"),
+            "именованная клавиша сохраняет привязку даже при наличии key_char"
+        );
     }
 
     #[test]
@@ -330,8 +401,8 @@ mod tests {
         assert_eq!(command_for(Press::new("z", true, false, false)), None);
         assert_eq!(
             command_for(Press::new(" ", false, false, false)),
-            Some(Command::DirSize),
-            "пробел — размер каталога под курсором"
+            Some(Command::ToggleMarkStay),
+            "пробел — отметка без сдвига курсора"
         );
         assert_eq!(
             command_for(Press::new("down", false, false, true)),

@@ -403,7 +403,12 @@ impl Shell {
     /// Пункт меню в конкретном окне: у `saveas` два адресата, и окно знает своё.
     pub fn window_action_for(&mut self, kind: WindowKind, id: &str) -> Outcome {
         match (kind, id) {
+            (WindowKind::Editor, "open") => self.open_editor_open_dialog(),
             (WindowKind::Editor, "saveas") => self.open_editor_save_as(),
+            (WindowKind::Editor, "step-prev") => self.editor_step_file(-1),
+            (WindowKind::Editor, "step-next") => self.editor_step_file(1),
+            (WindowKind::Editor, "find") => self.open_find(),
+            (WindowKind::Editor, "replace") => self.open_replace(),
             (WindowKind::Viewer, "saveas") => self.open_save_view_as(),
             _ => self.window_action(id),
         }

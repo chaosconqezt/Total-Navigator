@@ -7,6 +7,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use gpui_kit::component::theme::ActiveTheme as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, IntoElement, MouseButton, Window, div, px};
 
@@ -36,7 +37,7 @@ pub(crate) fn menu_bar<V: 'static>(
         div()
             .id(format!("menu-section-{index}"))
             .px_1()
-            .text_color(if active { palette.folder } else { palette.text })
+            .text_color(if active { palette.accent } else { palette.text })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this: &mut V, event: &gpui_kit::MouseDownEvent, _w, cx| {
@@ -96,35 +97,50 @@ pub(crate) fn menu_bar<V: 'static>(
         .children(children)
 }
 
-/// Подложка раскрытого меню перехватывает указатель ниже полосы разделов. Клик снаружи
-/// закрывает меню и не передаёт нажатие списку; сама полоса разделов остаётся доступна.
+type CloseCallback<V> = Rc<dyn Fn(&mut V, &mut Context<V>)>;
+
+/// Подложка раскрытого меню перехватывает указатель выше и ниже полосы разделов. Клик снаружи
+/// закрывает меню и не передаёт нажатие списку или шапке окна; сама полоса разделов остаётся доступна.
 pub(crate) fn dropdown_layer<V: 'static>(
-    top: f32,
+    bar_top: f32,
+    bar_height: f32,
+    // Не `Div`: слой принимает и обёрнутое — например `Scrollable<Div>` из
+    // `.overflow_y_scrollbar()`. Иначе меню со прокруткой не собрать.
     content: impl IntoElement,
     cx: &mut Context<V>,
     on_close: impl Fn(&mut V, &mut Context<V>) + 'static,
 ) -> gpui_kit::Div {
+    let on_close: CloseCallback<V> = Rc::new(on_close);
+    let backdrop = |id: &'static str, cx: &mut Context<V>| {
+        let on_close = Rc::clone(&on_close);
+        div()
+            .id(id)
+            .absolute()
+            .left(px(0.))
+            .right(px(0.))
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this: &mut V, _: &gpui_kit::MouseDownEvent, _window, cx| {
+                    on_close(this, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            // В текстовых окнах колесо слушает корень; подложка не должна листать файл.
+            .on_scroll(cx.listener(|_this: &mut V, _: &gpui_kit::ScrollEvent, _window, cx| {
+                cx.stop_propagation();
+            }))
+    };
     div()
         .absolute()
         .inset_0()
+        .when(bar_top > 0.0, |this| {
+            this.child(backdrop("menu-backdrop-top", cx).top(px(0.)).h(px(bar_top)))
+        })
         .child(
-            div()
-                .id("menu-backdrop")
-                .absolute()
-                .inset_0()
-                .top(px(top))
-                .occlude()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this: &mut V, _: &gpui_kit::MouseDownEvent, _window, cx| {
-                        on_close(this, cx);
-                        cx.stop_propagation();
-                    }),
-                )
-                // В текстовых окнах колесо слушает корень; подложка не должна листать файл.
-                .on_scroll(cx.listener(|_this: &mut V, _: &gpui_kit::ScrollEvent, _window, cx| {
-                    cx.stop_propagation();
-                })),
+            backdrop("menu-backdrop", cx)
+                .top(px(bar_top + bar_height))
+                .bottom(px(0.)),
         )
         .child(content)
 }
@@ -155,6 +171,7 @@ pub(crate) fn dropdown<V: 'static>(
         .py_1()
         .flex()
         .flex_col()
+        .rounded(cx.theme().radius_lg)
         .bg(palette.panel)
         // Разделители и недоступные пункты тоже перекрывают список под меню.
         .occlude()
@@ -223,11 +240,11 @@ pub(crate) fn dropdown<V: 'static>(
                                 .child(menu_line.key.clone().unwrap_or_default()),
                         );
                     if menu_line.selected {
-                        row = row.bg(palette.accent);
+                        row = row.bg(fade(palette.accent, 0.45));
                     } else if menu_line.item.is_some() {
                         // Ховер виден, но слабее выбора: иначе не понять, что подсвечено мышью,
                         // а что выбрано клавиатурой.
-                        let hover = fade(palette.accent, SOFT_ACCENT_FILL);
+                        let hover = fade(palette.accent, SOFT_ACCENT_FILL * 0.6);
                         row = row.hover(move |this| this.bg(hover));
                     }
                     // Мышь как в TC: наведение ставит выбор на пункт, клик запускает. `✗` ничего не делают.

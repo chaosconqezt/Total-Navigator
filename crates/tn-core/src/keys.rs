@@ -562,7 +562,7 @@ pub fn default_bindings() -> Vec<(Chord, Command)> {
     // Список сохранённых запросов: та же `F7`, что у поиска, но с `Alt+Shift`.
     bind("alt-shift-f7", Command::SearchQueries);
     bind("ctrl-l", Command::DirSize);
-    bind("space", Command::DirSize);
+    bind("space", Command::ToggleMarkStay);
     bind("shift-up", Command::MarkUpExtend);
     bind("shift-down", Command::MarkDownExtend);
     bind("ctrl-a", Command::MarkAll);
@@ -595,6 +595,7 @@ pub fn default_bindings() -> Vec<(Chord, Command)> {
     bind("ctrl--", Command::ZoomOut);
     bind("ctrl-0", Command::ZoomReset);
     bind("alt-z", Command::ToggleWrap);
+    bind("ctrl-n", Command::EditorNew);
     bind("shift-delete", Command::DeletePermanent);
     bind("ctrl-c", Command::ClipboardCopy);
     bind("ctrl-x", Command::ClipboardCut);

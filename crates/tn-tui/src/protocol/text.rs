@@ -215,6 +215,23 @@ pub(super) fn handle(
                     shell.watch_editor_now();
                     Outcome::Done
                 }
+                "new" => shell.editor_new(),
+                "step-file" => match arg {
+                    "next" => shell.editor_step_file(1),
+                    "prev" => shell.editor_step_file(-1),
+                    _ => Outcome::Error("usage: editor step-file <next|prev>".to_string()),
+                },
+                "toolbar" => {
+                    if arg.is_empty() {
+                        let _ = write!(out, "{}", shell.render_editor_toolbar());
+                        return None;
+                    }
+                    if let Some(id) = arg.strip_prefix("press ") {
+                        shell.editor_toolbar_press(id.trim())
+                    } else {
+                        Outcome::Error("usage: editor toolbar [press <id>]".to_string())
+                    }
+                }
                 // Отказ — той же формы, что у `view`: агент видит, что можно.
                 _ => Outcome::Error(
                     "usage: editor [reload|reload-force|save|save-as <путь>|overwrite|goto <строка>|cols <знаков>|left|right [знаков]|specials on|off|toggle|scroll up|down [строк]|encoding <метка>|encoding-next|eol <метка>|toggle-eol|copy|cut|paste|select all|clear|readonly on|off|toggle|ignore-change|watch]"

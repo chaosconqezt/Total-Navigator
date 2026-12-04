@@ -659,7 +659,8 @@ fn a_queued_copy_is_closed_when_its_job_finishes() {
     let path = journal_at(&mut shell, &left);
     shell.settle_scans();
     shell.dispatch(Command::MarkFiles);
-    assert!(matches!(shell.dispatch(Command::Copy), Outcome::Queued(_)));
+    assert!(matches!(shell.dispatch(Command::Copy), Outcome::Question(_)));
+    assert!(matches!(shell.dialog_accept(), Outcome::Queued(_)));
     let done = shell.wait_jobs(std::time::Duration::from_secs(30));
     assert_eq!(done, Outcome::Done, "{done:?}");
 

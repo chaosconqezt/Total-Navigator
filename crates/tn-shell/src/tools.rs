@@ -598,6 +598,26 @@ impl Shell {
         self.last_op.as_ref()
     }
 
+    /// `F5`/`F6`: открыть диалог копирования или перемещения в каталог неактивной панели.
+    pub fn ask_transfer(&mut self, moving: bool) -> Outcome {
+        if self.dialog.is_some() {
+            return Outcome::Error("dialog-open".to_string());
+        }
+        let side = self.active;
+        let sources = self.selection(side);
+        if sources.is_empty() {
+            return Outcome::Error("nothing-selected".to_string());
+        }
+        let destination = self.destination_dir(side);
+        let count = sources.len();
+        self.pending_transfer = Some(sources);
+        self.dialog_open(Dialog::transfer(
+            moving,
+            count,
+            &destination.to_string_lossy(),
+        ))
+    }
+
     pub fn copy_selection(&mut self, policy: ConflictPolicy) -> Outcome {
         if self.dialog.is_some() { return Outcome::Error("dialog-open".to_string()); }
         let side = self.active;

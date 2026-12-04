@@ -189,6 +189,7 @@ pub enum Command {
     FocusFilter,
     ClearFilter,
     ToggleMark,
+    ToggleMarkStay,
     MarkAll,
     ClearMarks,
     InvertMarks,
@@ -228,6 +229,7 @@ pub enum Command {
     ZoomReset,
     /// Перенос длинных строк в окне `F3`/`F4` (`Alt+Z`).
     ToggleWrap,
+    EditorNew,
     Copy,
     Move,
     Delete,
@@ -350,6 +352,7 @@ impl Command {
         Command::FocusFilter,
         Command::ClearFilter,
         Command::ToggleMark,
+        Command::ToggleMarkStay,
         Command::MarkAll,
         Command::ClearMarks,
         Command::InvertMarks,
@@ -401,6 +404,7 @@ impl Command {
         Command::ZoomOut,
         Command::ZoomReset,
         Command::ToggleWrap,
+        Command::EditorNew,
     ];
 
     /// Стабильный идентификатор для конфига, протокола и тестов.
@@ -525,6 +529,7 @@ impl Command {
             Command::FocusFilter => "focus_filter",
             Command::ClearFilter => "clear_filter",
             Command::ToggleMark => "toggle_mark",
+            Command::ToggleMarkStay => "mark_stay",
             Command::MarkAll => "mark_all",
             Command::ClearMarks => "clear_marks",
             Command::InvertMarks => "invert_marks",
@@ -584,6 +589,7 @@ impl Command {
             Command::ZoomOut => "zoom_out",
             Command::ZoomReset => "zoom_reset",
             Command::ToggleWrap => "toggle_wrap",
+            Command::EditorNew => "editor_new",
         }
     }
 

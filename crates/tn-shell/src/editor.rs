@@ -70,6 +70,21 @@ pub struct Editor {
     pub(super) last_check: Instant,
     /// Где стояла каретка до перехода к ошибке (`F8`): `Shift+F8` возвращает туда.
     problem_return: Option<(usize, usize)>,
+    /// Пустой новый буфер («Без имени»), ещё не привязанный к файлу на диске.
+    unnamed: bool,
+}
+
+/// Кнопка полосы окна правки `F4`, обогащённая состоянием модели (`FM-42` / `F4-18`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolbarItem {
+    pub id: &'static str,
+    pub group: &'static str,
+    pub title: &'static str,
+    pub icon: &'static str,
+    pub enabled: bool,
+    pub checked: bool,
+    pub stub: bool,
+    pub tooltip: String,
 }
 
 impl Editor {
@@ -512,6 +527,7 @@ impl Shell {
                             .unwrap_or(false),
                     last_check: Instant::now(),
                     problem_return: None,
+                    unnamed: false,
                 });
                 self.viewer = None;
                 let _ = self.window_menu_close(tn_core::winmenu::WindowKind::Viewer);
@@ -834,6 +850,9 @@ impl Shell {
     /// снаружи, запись не проходит: молча затереть чужую правку хуже, чем сказать о ней
     /// (`FS-SAFETY.md` §2).
     pub fn editor_save(&mut self) -> Outcome {
+        if self.editor.as_ref().is_some_and(|editor| editor.unnamed) {
+            return self.open_editor_save_as();
+        }
         // Файл правили снаружи — спрашиваем, а не отвечаем кодом в пустоту:
         // человек уже нажал `F2` и ждёт записи, а решает пусть он.
         if !self.editor_read_only() && self.editor_external_change() {
@@ -936,6 +955,7 @@ impl Shell {
         editor.external_change = false;
         editor.window.ignore_stamp(None);
         editor.buffer.mark_saved();
+        editor.unnamed = false;
         let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Editor);
         if let Some(editor) = self.editor.as_mut() {
             editor.follow_cursor(visible);
@@ -1376,11 +1396,17 @@ impl Shell {
     /// `F5`: перечитать файл с диска. Черновик не теряем молча — без `force`
     /// отказываем, а решение «перечитать и потерять правки» принимает диалог.
     pub fn editor_reload(&mut self) -> Outcome {
+        if self.editor.as_ref().is_some_and(|editor| editor.unnamed) {
+            return Outcome::Error("unnamed-file".to_string());
+        }
         self.reload_editor(false)
     }
 
     /// То же, но сознательно поверх несохранённых правок.
     pub fn editor_reload_force(&mut self) -> Outcome {
+        if self.editor.as_ref().is_some_and(|editor| editor.unnamed) {
+            return Outcome::Error("unnamed-file".to_string());
+        }
         self.reload_editor(true)
     }
 
@@ -1426,6 +1452,7 @@ impl Shell {
                     readonly: file.truncated || readonly,
                     last_check: Instant::now(),
                     problem_return: None,
+                    unnamed: false,
                 });
                 if let Some(editor) = self.editor.as_mut() {
                     editor.buffer.set_cursor(cursor.0, cursor.1);
@@ -1795,6 +1822,7 @@ impl Shell {
             // `Ctrl+S` — то же, что `F2`. Глобально эта клавиша уводит фокус в
             // фильтр панели, но в окне правки человек ждёт записи файла.
             "ctrl-s" => Some(EditorPress::Return(self.editor_save())),
+            "ctrl-n" => Some(EditorPress::Return(self.editor_new())),
             "ctrl-/" => Some(EditorPress::Return(
                 self.editor_transform(tn_core::transform::Transform::Comment),
             )),
@@ -1892,6 +1920,280 @@ impl Shell {
             _ => return None,
         };
         Some(EditorPress::Continue(pressed))
+    }
+
+    /// `Ctrl+N`: новый пустой безымянный буфер («Без имени»).
+    pub fn editor_new(&mut self) -> Outcome {
+        if self.editor.as_ref().is_some_and(Editor::is_dirty) {
+            return Outcome::Error("unsaved-changes".to_string());
+        }
+        self.editor_intent = None;
+        self.set_text_focus(Some(tn_core::winmenu::WindowKind::Editor));
+        self.text_rows[tn_core::winmenu::WindowKind::Editor.index()] = None;
+        let window = TextWindow::new(
+            PathBuf::from("Без имени"),
+            tn_fs::TextEncoding::Utf8,
+            tn_fs::LineEnding::Lf,
+            false,
+        );
+        self.editor = Some(Editor {
+            window,
+            buffer: tn_core::edit::Buffer::from_text(""),
+            stamp: tn_fs::FileStamp {
+                len: 0,
+                modified: None,
+            },
+            check: tn_core::check::CheckStatus::Unsupported,
+            check_pending: false,
+            colors: Vec::new(),
+            external_change: false,
+            content_hash: 0,
+            bytes: Vec::new(),
+            encoding_choice: None,
+            matches: Vec::new(),
+            current: None,
+            readonly: false,
+            last_check: Instant::now(),
+            problem_return: None,
+            unnamed: true,
+        });
+        Outcome::Done
+    }
+
+    /// «Открыть…» в окне правки: форма пути с до 5 недавними путями из `view_history`.
+    pub fn open_editor_open_dialog(&mut self) -> Outcome {
+        let initial = self
+            .editor
+            .as_ref()
+            .filter(|editor| !editor.unnamed)
+            .map(|editor| editor.path().to_path_buf())
+            .unwrap_or_else(|| self.pane(self.active).location().to_path_buf());
+        let recent: Vec<String> = self
+            .view_history
+            .iter()
+            .take(5)
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        self.dialog_open(Dialog::open_editor_path(&initial, &recent))
+    }
+
+    /// Открыть выбранный в диалоге путь в правке (не затирая несохранённый буфер).
+    pub(super) fn open_edit_path_from_dialog(&mut self, path: &Path) -> Outcome {
+        if path.as_os_str().is_empty() {
+            return Outcome::Error("bad-path: empty".to_string());
+        }
+        if self.editor.as_ref().is_some_and(Editor::is_dirty) {
+            return Outcome::Error("unsaved-changes".to_string());
+        }
+        self.open_edit_path_now(path)
+    }
+
+    /// Сосед по каталогу в окне правки: `+1` — следующий файл, `-1` — предыдущий.
+    pub fn editor_step_file(&mut self, delta: isize) -> Outcome {
+        let Some(editor) = self.editor.as_ref() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        if editor.unnamed {
+            return Outcome::Error("unnamed-file".to_string());
+        }
+        if editor.is_dirty() {
+            return Outcome::Error("unsaved-changes".to_string());
+        }
+        let current = editor.path().to_path_buf();
+        let files: Vec<PathBuf> = self
+            .pane(self.active)
+            .rows()
+            .iter()
+            .filter(|entry| entry.kind() == EntryKind::File)
+            .map(|entry| entry.path().to_path_buf())
+            .collect();
+        let Some(index) = files.iter().position(|path| path == &current) else {
+            return Outcome::Error("editor-not-in-pane".to_string());
+        };
+        let next = index as isize + delta;
+        if next < 0 || next as usize >= files.len() {
+            return Outcome::Error("edge-of-list".to_string());
+        }
+        let path = files[next as usize].clone();
+        self.open_edit_path_now(&path)
+    }
+
+    fn editor_can_step(&self, delta: isize) -> bool {
+        let Some(editor) = self.editor.as_ref() else {
+            return false;
+        };
+        if editor.unnamed || editor.is_dirty() {
+            return false;
+        }
+        let current = editor.path();
+        let files: Vec<&Path> = self
+            .pane(self.active)
+            .rows()
+            .iter()
+            .filter(|entry| entry.kind() == EntryKind::File)
+            .map(|entry| entry.path())
+            .collect();
+        let Some(index) = files.iter().position(|path| *path == current) else {
+            return false;
+        };
+        let next = index as isize + delta;
+        next >= 0 && (next as usize) < files.len()
+    }
+
+    fn editor_has_clipboard_text(&self) -> bool {
+        self.last_clipboard
+            .as_deref()
+            .is_none_or(|text| !text.is_empty())
+    }
+
+    fn editor_toolbar_tooltip(&self, button: &tn_core::toolbar::Button) -> String {
+        use tn_core::toolbar::ButtonKind;
+        match button.kind {
+            ButtonKind::Key { chord } => {
+                let mapped = match chord {
+                    "ctrl-n" => self.shortcut_label(Command::EditorNew),
+                    "f5" => self.shortcut_label(Command::Refresh),
+                    "ctrl-f" => self.shortcut_label(Command::FindText),
+                    "ctrl-=" => self.shortcut_label(Command::ZoomIn),
+                    "ctrl--" => self.shortcut_label(Command::ZoomOut),
+                    _ => None,
+                }
+                .or_else(|| tn_core::keys::Chord::parse(chord).map(|c| c.label()));
+                tn_core::menu::tooltip(button.title, mapped.as_deref())
+            }
+            ButtonKind::Action { door: "find" } => {
+                tn_core::menu::tooltip(button.title, self.shortcut_label(Command::FindText).as_deref())
+            }
+            ButtonKind::Action { door: "replace" } => tn_core::menu::tooltip(
+                button.title,
+                self.shortcut_label(Command::ReplaceText).as_deref(),
+            ),
+            ButtonKind::Action { .. } | ButtonKind::Toggle { .. } => button.title.to_string(),
+            ButtonKind::Missing { why } => format!("пока не сделано: {why}"),
+        }
+    }
+
+    /// Полоса кнопок окна правки `F4` с живой доступностью и подсказками из модели.
+    pub fn editor_toolbar(&self) -> Vec<ToolbarItem> {
+        let editor = self.editor.as_ref();
+        let has_selection = editor.is_some_and(|editor| editor.buffer.has_selection());
+        let writable = editor.is_some_and(|editor| !editor.readonly);
+        let can_comment = writable
+            && editor
+                .and_then(|editor| tn_core::transform::comment_for(editor.path()))
+                .is_some();
+        let has_clipboard = writable && self.editor_has_clipboard_text();
+
+        tn_core::toolbar::EDITOR_BUTTONS
+            .iter()
+            .map(|button| {
+                let stub = matches!(button.kind, tn_core::toolbar::ButtonKind::Missing { .. });
+                let enabled = if stub {
+                    false
+                } else {
+                    match button.id {
+                        "new" | "open" | "find" | "replace" | "specials" => editor.is_some(),
+                        "reload" => editor.is_some_and(|editor| !editor.unnamed),
+                        "save" | "saveas" => editor.is_some_and(|editor| {
+                            editor.is_dirty() && !editor.window.truncated() && !editor.readonly
+                        }),
+                        "prev" => self.editor_can_step(-1),
+                        "next" => self.editor_can_step(1),
+                        "cut" | "delete" => writable && has_selection,
+                        "copy" => has_selection,
+                        "paste" => has_clipboard,
+                        "undo" => writable && editor.is_some_and(|editor| editor.buffer.can_undo()),
+                        "redo" => writable && editor.is_some_and(|editor| editor.buffer.can_redo()),
+                        "comment" | "uncomment" => can_comment,
+                        "zoom-in" => {
+                            editor.is_some() && zoom_step(self.text_zoom, 1) != self.text_zoom
+                        }
+                        "zoom-out" => {
+                            editor.is_some() && zoom_step(self.text_zoom, -1) != self.text_zoom
+                        }
+                        _ => false,
+                    }
+                };
+                let checked = button.id == "specials" && self.text_specials;
+                ToolbarItem {
+                    id: button.id,
+                    group: button.group,
+                    title: button.title,
+                    icon: button.icon,
+                    enabled,
+                    checked,
+                    stub,
+                    tooltip: self.editor_toolbar_tooltip(button),
+                }
+            })
+            .collect()
+    }
+
+    /// Нажать кнопку тулбара окна правки по её `id` (без второго пути поведения).
+    pub fn editor_toolbar_press(&mut self, id: &str) -> Outcome {
+        let Some(button) = tn_core::toolbar::find_button(id) else {
+            return Outcome::Error(format!("unknown-toolbar-button: {id}"));
+        };
+        if let tn_core::toolbar::ButtonKind::Missing { why } = button.kind {
+            return Outcome::Error(format!("not-implemented: {why}"));
+        }
+        if self.editor.is_none() {
+            return Outcome::Error("no-editor".to_string());
+        }
+        if id == "delete" && !self.editor.as_ref().is_some_and(|e| e.buffer.has_selection()) {
+            return Outcome::Error("nothing-selected".to_string());
+        }
+        let item = self.editor_toolbar().into_iter().find(|item| item.id == id);
+        if item.as_ref().is_some_and(|item| !item.enabled) {
+            return match id {
+                "prev" | "next" => self.editor_step_file(if id == "prev" { -1 } else { 1 }),
+                "save" | "saveas" => Outcome::Error("nothing-to-save".to_string()),
+                "undo" => Outcome::Error("nothing-to-undo".to_string()),
+                "redo" => Outcome::Error("nothing-to-redo".to_string()),
+                "cut" | "copy" | "delete" => Outcome::Error("nothing-selected".to_string()),
+                "paste" => Outcome::Error("clipboard-empty".to_string()),
+                "comment" | "uncomment" => Outcome::Error("no-comment-syntax".to_string()),
+                _ => Outcome::Error(format!("toolbar-disabled: {id}")),
+            };
+        }
+        match button.kind {
+            tn_core::toolbar::ButtonKind::Key { chord } => {
+                self.press_in(tn_core::winmenu::WindowKind::Editor, chord)
+            }
+            tn_core::toolbar::ButtonKind::Action { door } => {
+                self.window_action_for(tn_core::winmenu::WindowKind::Editor, door)
+            }
+            tn_core::toolbar::ButtonKind::Toggle { id: "specials" } => self.specials_toggle(),
+            tn_core::toolbar::ButtonKind::Toggle { id: other } => {
+                Outcome::Error(format!("unknown-toolbar-toggle: {other}"))
+            }
+            tn_core::toolbar::ButtonKind::Missing { .. } => unreachable!(),
+        }
+    }
+
+    /// Печать полосы тулбара `F4` по 10 группам для протокола `editor toolbar`.
+    pub fn render_editor_toolbar(&self) -> String {
+        let items = self.editor_toolbar();
+        let mut out = String::new();
+        for group in tn_core::toolbar::GROUPS {
+            out.push_str(&format!("[{}] {}\n", group.id, group.title));
+            for item in items.iter().filter(|item| item.group == group.id) {
+                let state = if item.stub {
+                    "stub ✗"
+                } else if !item.enabled {
+                    "disabled"
+                } else if item.checked {
+                    "checked"
+                } else {
+                    "enabled"
+                };
+                out.push_str(&format!(
+                    "  {}  {}  ({})  [{}]\n",
+                    item.id, item.title, item.tooltip, state
+                ));
+            }
+        }
+        out
     }
 
     /// Экран редактора (`F4`) для протокола: заголовок, строки, курсор.
@@ -2532,7 +2834,6 @@ mod tests {
         // Работающий пункт идёт той же дверью, что клавиша: «Сохранить» пишет файл.
         shell.editor_type("X");
         let outcome = shell.window_menu_choose(WindowKind::Editor, "file", 0);
-<<<<<<< HEAD
         // Замена публикует новую версию и убирает резерв: `Done`, рядом с файлом ничего не копится.
         expect_clean_save(&mut shell, outcome);
         assert_eq!(std::fs::read_to_string(&path).expect("файл"), "Xone\n");
@@ -2541,18 +2842,6 @@ mod tests {
             .filter(|name| name.starts_with(".tn-"))
             .collect();
         assert!(leftovers.is_empty(), "резервов не осталось: {leftovers:?}");
-=======
-        // Замена сохраняет прежнюю версию под резервным именем: успешная запись обязана
-        // показать предупреждение, а не молча оставлять данные рядом с файлом.
-        acknowledge_editor_backup(&mut shell, outcome);
-        assert_eq!(std::fs::read_to_string(&path).expect("файл"), "Xone\n");
-        let backups: Vec<_> = std::fs::read_dir(path.parent().expect("каталог"))
-            .expect("каталог").map(|entry| entry.unwrap().path())
-            .filter(|entry| entry.file_name().unwrap().to_string_lossy().starts_with(".tn-backup-"))
-            .collect();
-        assert_eq!(backups.len(), 1, "после записи назван один резерв");
-        assert_eq!(std::fs::read(&backups[0]).unwrap(), b"one\n");
->>>>>>> d563ceb3b9dce1ca7384a4759d7b5f45597e259b
         // Пункт-состояние только показывает: нажимать в нём нечего.
         let view = shell
             .window_menus(WindowKind::Editor)
@@ -2581,26 +2870,13 @@ mod tests {
         shell.settle_scans();
         // Номер строки — с единицы, как видит человек: строка 1 — «..», файл во второй.
         assert_eq!(shell.set_cursor_row(2), Outcome::Done);
-<<<<<<< HEAD
         // Окончательное удаление спрашивает, и у вопроса есть видимая «Отмена».
-=======
-        // F8 сейчас отказывает до вопроса и не переключается на окончательное удаление.
-        let outcome = shell.dispatch(Command::Delete);
-        assert!(matches!(outcome, Outcome::Error(ref error) if error.starts_with("unsupported:") && error.contains("корзину временно отключено")), "{outcome:?}");
-        assert!(shell.dialog().is_none());
-        assert_eq!(std::fs::read(dir.join("gone.txt")).unwrap(), b"x");
-        // Модель вопроса корзины сохраняет кнопку для будущего безопасного включения.
-        let trash_dialog = Dialog::confirm(ConfirmAction::TrashDelete, &["gone.txt".to_string()]);
-        assert!(trash_dialog.choices.contains(&Choice::Cancel));
-
->>>>>>> d563ceb3b9dce1ca7384a4759d7b5f45597e259b
         let outcome = shell.dispatch(Command::DeletePermanent);
         assert!(matches!(outcome, Outcome::Question(_)), "{outcome:?}");
         let dialog = shell.dialog().cloned().expect("вопрос открыт");
         assert!(dialog.choices.contains(&Choice::Cancel), "у вопроса удаления нет «Отмены»: {:?}", dialog.choices);
         assert_eq!(shell.dialog_choose(Choice::Cancel), Outcome::Done);
         assert_eq!(std::fs::read(dir.join("gone.txt")).unwrap(), b"x", "отмена ничего не удалила");
-<<<<<<< HEAD
 
         // F8 отправляет в корзину сразу, без вопроса — так делают все файловые менеджеры.
         // На Windows корзины пока нет: там F8 открывает вопрос, и это тоже проверено ниже.
@@ -2618,8 +2894,6 @@ mod tests {
         // где корзины нет и удаление безвозвратное.
         let trash_dialog = Dialog::confirm(ConfirmAction::TrashDelete, &["gone.txt".to_string()]);
         assert!(trash_dialog.choices.contains(&Choice::Cancel));
-=======
->>>>>>> d563ceb3b9dce1ca7384a4759d7b5f45597e259b
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3583,6 +3857,57 @@ mod tests {
             )),
             "строка с ошибкой проверки помечена: {rows:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn editor_toolbar_reflects_state_and_presses_through_doors() {
+        let dir = work_dir("editor-toolbar");
+        let a = dir.join("a.rs");
+        let b = dir.join("b.bin");
+        std::fs::write(&a, b"let x = 1;\n").expect("файл a");
+        std::fs::write(&b, b"raw\n").expect("файл b");
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+        assert!(matches!(shell.open_edit_path(&a), Outcome::Done));
+
+        let items = shell.editor_toolbar();
+        assert_eq!(items.iter().filter(|i| i.stub).count(), 3);
+        let save = items.iter().find(|i| i.id == "save").expect("save");
+        assert!(!save.enabled, "чистый буфер — Сохранить серая");
+        let undo = items.iter().find(|i| i.id == "undo").expect("undo");
+        assert!(!undo.enabled, "нет истории — Отменить серая");
+        let comment = items.iter().find(|i| i.id == "comment").expect("comment");
+        assert!(comment.enabled, "для .rs маркер комментария есть");
+
+        assert_eq!(shell.editor_toolbar_press("comment"), Outcome::Done);
+        assert_eq!(shell.editor().expect("editor").buffer().line(0), Some("// let x = 1;"));
+        let items_after = shell.editor_toolbar();
+        assert!(items_after.iter().find(|i| i.id == "save").expect("save").enabled);
+        assert!(items_after.iter().find(|i| i.id == "undo").expect("undo").enabled);
+
+        assert_eq!(shell.editor_toolbar_press("uncomment"), Outcome::Done);
+        assert_eq!(shell.editor().expect("editor").buffer().line(0), Some("let x = 1;"));
+        assert_eq!(shell.editor_toolbar_press("undo"), Outcome::Done);
+        assert_eq!(shell.editor().expect("editor").buffer().line(0), Some("// let x = 1;"));
+        assert_eq!(shell.editor_toolbar_press("undo"), Outcome::Done);
+        assert_eq!(shell.editor().expect("editor").buffer().line(0), Some("let x = 1;"));
+
+        assert_eq!(shell.editor_toolbar_press("specials"), Outcome::Done);
+        assert!(shell.editor_toolbar().iter().find(|i| i.id == "specials").expect("specials").checked);
+        assert!(shell.state_json().contains("\"specials\":true"));
+
+        // .bin не имеет маркера комментария — обе кнопки серые.
+        assert!(matches!(shell.open_edit_path(&b), Outcome::Done));
+        let bin_items = shell.editor_toolbar();
+        assert!(!bin_items.iter().find(|i| i.id == "comment").expect("comment").enabled);
+        assert!(!bin_items.iter().find(|i| i.id == "uncomment").expect("uncomment").enabled);
+
+        // Новый буфер («Без имени»): чистый — Сохранить серая; после правки — открывает Сохранить как.
+        assert_eq!(shell.editor_toolbar_press("new"), Outcome::Done);
+        assert!(!shell.editor_toolbar().iter().find(|i| i.id == "save").expect("save").enabled);
+        assert_eq!(shell.press_in(tn_core::winmenu::WindowKind::Editor, "x"), Outcome::Done);
+        assert!(shell.editor_toolbar().iter().find(|i| i.id == "save").expect("save").enabled);
+        assert!(matches!(shell.editor_toolbar_press("save"), Outcome::Question(_)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

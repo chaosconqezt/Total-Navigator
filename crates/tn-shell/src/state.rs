@@ -163,6 +163,8 @@ impl Shell {
                     .collect::<Vec<_>>(),
                 "row": dialog.row_cursor(),
                 "dirty": dialog.dirty(),
+                "policy": matches!(dialog.kind, tn_core::dialog::DialogKind::Transfer { .. })
+                    .then(|| dialog.transfer_policy_id()),
                 // Сколько объектов в окне: галочка «разное» имеет смысл только
                 // когда их больше одного (`UI.md` §5).
                 "objects": self.properties_targets.len(),
@@ -408,6 +410,9 @@ impl Shell {
                 "files_total": job.files_total,
                 "bytes_done": job.bytes_done,
                 "bytes_total": job.bytes_total,
+                "current_file": job.current_file,
+                "file_done": job.file_done,
+                "file_total": job.file_total,
             }),
             None => Value::Null,
         }
@@ -609,9 +614,25 @@ impl Shell {
             .iter()
             .map(|color| json!({"hex": color.hex, "count": color.count()}))
             .collect();
+        let toolbar: Vec<Value> = self
+            .editor_toolbar()
+            .into_iter()
+            .map(|item| {
+                json!({
+                    "id": item.id,
+                    "group": item.group,
+                    "title": item.title,
+                    "enabled": item.enabled,
+                    "checked": item.checked,
+                    "stub": item.stub,
+                    "tooltip": item.tooltip,
+                })
+            })
+            .collect();
         if let Some(map) = common.as_object_mut() {
             map.insert("check".to_string(), check);
             map.insert("colors".to_string(), json!(colors));
+            map.insert("toolbar".to_string(), json!(toolbar));
         }
         common
     }

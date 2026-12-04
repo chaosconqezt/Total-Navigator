@@ -22,7 +22,6 @@ use serde_json::{json, Value};
 
 /// Имя файла журнала в каталоге настроек.
 pub(crate) const JOURNAL_NAME: &str = "operations.jsonl";
-<<<<<<< HEAD
 /// Предел размера: больше — из начала уходят только **завершённые** старые строки.
 /// Подрезка идёт только на Unix (ниже — почему), поэтому на прочих ОС пределы никто не читает;
 /// тесты формата журнала их всё равно держат.
@@ -30,13 +29,6 @@ pub(crate) const JOURNAL_NAME: &str = "operations.jsonl";
 pub(crate) const JOURNAL_LIMIT: u64 = 1024 * 1024;
 /// Предел возраста: старше — тоже только завершённые строки. Незавершённое не стареет.
 #[cfg_attr(not(unix), allow(dead_code))]
-=======
-/// Прежний целевой предел: используется для проверки сохранения большого журнала.
-#[cfg(test)]
-pub(crate) const JOURNAL_LIMIT: u64 = 1024 * 1024;
-/// Прежний целевой возраст: старые неразрешённые записи по-прежнему видны.
-#[cfg(test)]
->>>>>>> d563ceb3b9dce1ca7384a4759d7b5f45597e259b
 pub(crate) const JOURNAL_AGE: u64 = 30 * 24 * 60 * 60;
 
 /// Случайный ключ новых намерений. Номер виден пользователю, полный токен связывает итог.
@@ -633,19 +625,6 @@ impl Journal {
         { let _ = (body, expected); Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "подрезка журнала на этой ОС не поддержана")) }
     }
 
-    /// Неблокирующая межпроцессная блокировка для записи. Файл блокировки не
-    /// переименовываем и не удаляем: иначе два процесса могли бы запереть разные inode.
-    fn try_write_lock(&self) -> Option<std::fs::File> {
-        let file = open_journal_append(&self.path.with_extension("jsonl.lock"), true).ok()?;
-        file.try_lock().ok()?;
-        Some(file)
-    }
-
-    /// Автоматическая подрезка временно отключена: переназначаемые пути журнала или
-    /// временной части могут быть подменены между проверкой и `rename`/удалением. Лучше
-    /// не ограничивать рост журнала, чем без вопроса заменить чужую запись на старте.
-    pub(crate) fn trim(&self) {}
-
     /// Дописать строку и сбросить её на диск.
     fn append(&self, value: Value) -> bool {
         self.append_with_sync(value, |file| file.sync_data())
@@ -704,54 +683,6 @@ impl Journal {
         // Сбой сброса не является подтверждённой записью, даже если write_all завершился.
         sync(&file).is_ok()
     }
-<<<<<<< HEAD
-=======
-}
-
-    /// Переписать журнал целиком (подрезка). Через временное имя: половину файла не оставляем.
-    fn replace(&self, body: &str) -> std::io::Result<()> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        for _ in 0..64 {
-            let suffix = NEXT.fetch_add(1, Ordering::Relaxed);
-            let spare = self.path.with_extension(format!("jsonl.tmp-{}-{suffix}", std::process::id()));
-            let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(&spare) {
-                Ok(file) => file,
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error),
-            };
-            let result = file.write_all(body.as_bytes()).and_then(|()| file.sync_data());
-            drop(file);
-            let result = result.and_then(|()| std::fs::rename(&spare, &self.path));
-            if result.is_err() {
-                let _ = std::fs::remove_file(&spare);
-            }
-            return result;
-        }
-        Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "не удалось занять временное имя журнала"))
-    }
-    value
-}
-
-fn parse_dismiss_target(value: &Value) -> Option<Intent> {
-    let intent = parse_intent(value)?;
-    // Повреждённая или неполная отметка не должна скрывать запись по значениям по умолчанию.
-    (intent_value(&intent) == *value).then_some(intent)
-}
-
-fn parse_intent(value: &Value) -> Option<Intent> {
-    Some(Intent {
-        id: value["id"].as_u64()?,
-        token: parse_token(value),
-        op: value["op"].as_str().unwrap_or("?").to_string(),
-        sources: value["sources"].as_array().map(|items| items.iter()
-            .filter_map(|item| item.as_str()).map(PathBuf::from).collect()).unwrap_or_default(),
-        destination: value["destination"].as_str().map(PathBuf::from),
-        trash: value["trash"].as_bool().unwrap_or(false),
-        at: value["at"].as_u64().unwrap_or(0),
-        pid: value["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok()).unwrap_or(0),
-    })
->>>>>>> d563ceb3b9dce1ca7384a4759d7b5f45597e259b
 }
 
 /// Один формат ссылки на намерение для записи и проверки отметки скрытия.
@@ -1425,104 +1356,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-<<<<<<< HEAD
     /// Подрезка убирает только старые завершённые строки: свежее и последнее остаётся,
     /// размер возвращается под предел.
     #[test]
     fn trimming_drops_old_finished_lines_and_keeps_the_newest() {
-=======
-    #[test]
-    fn oversized_journal_keeps_open_and_hidden_intents_and_their_history() {
-        let dir = dir("trim-open");
-        let path = dir.join(JOURNAL_NAME);
-        let journal = Journal::at(path.clone());
-        let key = Key::generate().expect("случайность");
-        let mut item = intent(key.id, vec![dir.join("source")]);
-        item.token = Token::Tagged(key.token());
-        assert!(journal.intent(&item));
-        let shown = journal.read().unwrap();
-        assert_eq!(journal.dismiss(&item, &shown), Ok(()));
-        let second_key = Key::generate().expect("случайность");
-        let mut visible = intent(second_key.id, vec![dir.join("visible")]);
-        visible.token = Token::Tagged(second_key.token());
-        assert!(journal.intent(&visible));
-        let filler = format!("{{\"kind\":\"other\",\"at\":{},\"padding\":\"{}\"}}\n", now(), "x".repeat(JOURNAL_LIMIT as usize));
-        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
-        file.write_all(filler.as_bytes()).unwrap();
-        drop(file);
-        let before = std::fs::read(&path).unwrap();
-        journal.trim();
-        assert_eq!(std::fs::read(&path).unwrap(), before);
-        assert!(journal.has_hidden().unwrap());
-        assert_eq!(journal.interrupted().unwrap()[0].intent, visible);
-        assert!(journal.result_key(key, "done"));
-        assert!(journal.history().unwrap().iter().any(|entry| entry.id == item.id && entry.state.as_deref() == Some("done")));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn trimming_keeps_legacy_correlation_history_and_damaged_lines() {
-        let dir = dir("trim-legacy");
-        let journal = Journal::at(dir.join(JOURNAL_NAME));
-        let first = intent(7, vec![dir.join("first")]);
-        assert!(journal.intent(&first));
-        assert!(journal.result(7, "done"));
-        let mut file = std::fs::OpenOptions::new().append(true).open(journal.path()).unwrap();
-        file.write_all(format!("{{\"at\":{},\"padding\":\"{}\"}}\n", now(), "x".repeat(JOURNAL_LIMIT as usize)).as_bytes()).unwrap();
-        drop(file);
-        journal.trim();
-        assert!(journal.intent(&intent(7, vec![dir.join("later")])));
-        assert!(journal.result(7, "done"));
-        assert_eq!(journal.interrupted().unwrap().len(), 1, "поздний итог неоднозначен");
-        let damaged_path = dir.join("damaged");
-        let damaged = Journal::at(damaged_path.clone());
-        std::fs::write(&damaged_path, "{broken\n").unwrap();
-        damaged.trim();
-        assert_eq!(std::fs::read_to_string(damaged_path).unwrap(), "{broken\n");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn an_active_writer_prevents_another_writer_and_trimming_from_replacing_its_journal() {
-        let dir = dir("write-lock");
-        let path = dir.join(JOURNAL_NAME);
-        let first = Journal::at(path.clone());
-        let second = Journal::at(path.clone());
-        let body = format!("{{\"kind\":\"intent\",\"id\":1,\"op\":\"copy\",\"at\":{}}}\n", now());
-        std::fs::write(&path, &body).expect("журнал");
-        let guard = first.try_write_lock().expect("замок");
-        assert!(!second.intent(&intent(2, vec![dir.join("source")])), "занятый замок — отказ записи");
-        second.trim();
-        assert_eq!(std::fs::read_to_string(&path).expect("журнал"), body);
-        drop(guard);
-        assert!(second.intent(&intent(2, vec![dir.join("source")])), "после освобождения запись возможна");
-        assert_eq!(first.interrupted().expect("журнал").len(), 2);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn disabled_trimming_does_not_replace_a_symlinked_journal_or_create_files() {
-        let dir = dir("trim-symlink");
-        let path = dir.join(JOURNAL_NAME);
-        let victim = dir.join("victim");
-        let line = format!("{{\"kind\":\"result\",\"id\":1,\"state\":\"done\",\"at\":{}}}\n", now());
-        let body = line.repeat(JOURNAL_LIMIT as usize / line.len() + 2);
-        std::fs::write(&victim, &body).unwrap();
-        std::os::unix::fs::symlink(&victim, &path).unwrap();
-        let journal = Journal::at(path.clone());
-        journal.trim();
-        assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
-        assert_eq!(std::fs::read_to_string(&victim).unwrap(), body);
-        let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
-        assert_eq!(entries.len(), 2, "нет даже временного файла или блокировки: {entries:?}");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// Большой завершённый журнал остаётся целиком: автоматическая замена отключена.
-    #[test]
-    fn disabled_trimming_keeps_the_entire_large_journal() {
->>>>>>> d563ceb3b9dce1ca7384a4759d7b5f45597e259b
         let dir = dir("trim");
         let path = dir.join(JOURNAL_NAME);
         let journal = Journal::at(path.clone());

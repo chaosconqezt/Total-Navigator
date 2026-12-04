@@ -638,7 +638,11 @@ fn the_editor_wheel_scrolls_the_window_and_ctrl_wheel_changes_the_zoom(cx: &mut 
         "колесо вниз на три строки двигает окно"
     );
 
-    let before = cx.read(|app| root.read(app).shell().viewer_capacity());
+    let before = cx.read(|app| {
+        root.read(app)
+            .shell()
+            .text_capacity(tn_core::winmenu::WindowKind::Editor)
+    });
     cx.update_window(editor_window, |_, window, cx| {
         window.dispatch_event(
             gpui_kit::PlatformInput::Scroll(ScrollEvent {
@@ -655,7 +659,11 @@ fn the_editor_wheel_scrolls_the_window_and_ctrl_wheel_changes_the_zoom(cx: &mut 
     })
     .expect("Ctrl+колесо в окне правки");
     cx.run_until_parked();
-    let after = cx.read(|app| root.read(app).shell().viewer_capacity());
+    let after = cx.read(|app| {
+        root.read(app)
+            .shell()
+            .text_capacity(tn_core::winmenu::WindowKind::Editor)
+    });
     assert!(
         after < before,
         "Ctrl+колесо увеличивает кегль: строк было {before}, стало {after}"
@@ -755,8 +763,8 @@ fn the_editor_palette_opens_the_color_dialog_on_click(cx: &mut TestAppContext) {
         .expect("отдельное окно правки");
     cx.update_window(editor_window, |_, window, cx| {
         window.render_frame(cx);
-        // Палитра прижата к правому краю под шапкой (26 px) и полосой меню (22 px).
-        let position = point(px(f32::from(window.viewport_size().width) - 70.0), px(58.0));
+        // Палитра прижата к правому краю под шапкой (36 px), полосой меню (22 px) и тулбаром (40 px).
+        let position = point(px(f32::from(window.viewport_size().width) - 70.0), px(108.0));
         window.pointer_down(position, MouseButton::Left, cx);
         window.pointer_up(position, MouseButton::Left, cx);
     })

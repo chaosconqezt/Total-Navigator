@@ -113,7 +113,7 @@ fn modal_shell(
     header: DialogHeader,
     body: impl IntoElement,
     footer: Option<DialogFooter>,
-) -> gpui_kit::Div {
+) -> gpui_kit::Stateful<gpui_kit::Div> {
     let mut card = div()
         .w(px(DIALOG_WIDTH))
         .min_w(px(DIALOG_WIDTH))
@@ -133,6 +133,7 @@ fn modal_shell(
         card = card.child(footer);
     }
     div()
+        .id("modal-overlay")
         .absolute()
         .inset_0()
         .flex()
@@ -142,6 +143,9 @@ fn modal_shell(
         .bg(overlay)
         // Вся модальная подложка, а не только карточка, закрывает панели от указателя.
         .occlude()
+        .on_scroll(|_, _, cx| {
+            cx.stop_propagation();
+        })
         .child(card)
 }
 
@@ -242,7 +246,7 @@ pub(crate) fn dialog_layer<V: 'static>(
     palette: Palette,
     cx: &mut Context<V>,
     on_action: impl Fn(&mut V, DialogAction, &mut Context<V>) + 'static,
-) -> gpui_kit::Div {
+) -> gpui_kit::Stateful<gpui_kit::Div> {
     let theme = cx.theme();
     let overlay = theme.overlay;
     let input_border = theme.input;
@@ -345,6 +349,38 @@ pub(crate) fn dialog_layer<V: 'static>(
                 format!("{head}▏{tail}"),
                 true,
             ));
+        }
+        if matches!(dialog.kind, DialogKind::Transfer { .. }) {
+            let toggle_act = Rc::clone(&act);
+            let hover = fade(palette.accent, SOFT_ACCENT_FILL * 0.6);
+            body = body.child(
+                div()
+                    .id("transfer-policy-row")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .min_h(px(ROW_HEIGHT))
+                    .px_2()
+                    .rounded(radius_control)
+                    .border_1()
+                    .border_color(palette.border)
+                    .hover(move |this| this.bg(hover))
+                    .on_click(cx.listener(move |this, _, _w, cx| {
+                        toggle_act(this, DialogAction::ToggleRow(0), cx);
+                    }))
+                    .child(
+                        div()
+                            .text_color(palette.text_muted)
+                            .child("При совпадении имён:"),
+                    )
+                    .child(
+                        div()
+                            .text_color(palette.text)
+                            .child(dialog.transfer_policy_label()),
+                    ),
+            );
         }
     }
 
@@ -557,7 +593,8 @@ pub(crate) fn dialog_layer<V: 'static>(
         .iter()
         .copied()
         .map(|choice| {
-            let disabled = choice == Choice::Apply && !dialog.dirty();
+            let disabled = (choice == Choice::Apply && !dialog.dirty())
+                || (dialog.has_input() && choice.is_default() && dialog.text.trim().is_empty());
             let active = selected == Some(choice);
             let destructive = is_destructive_choice(dialog.kind, choice);
             let primary = is_primary_choice(dialog.kind, choice);
@@ -610,7 +647,8 @@ pub(crate) fn palette_layer<V: 'static>(
     palette: Palette,
     cx: &mut Context<V>,
     on_close: impl Fn(&mut V, &mut Context<V>) + 'static,
-) -> Option<gpui_kit::Div> {
+    on_pick: impl Fn(&mut V, tn_core::command::Command, &mut Context<V>) + 'static,
+) -> Option<gpui_kit::Stateful<gpui_kit::Div>> {
     let state = shell.palette()?;
     let theme = cx.theme();
     let overlay = theme.overlay;
@@ -635,12 +673,17 @@ pub(crate) fn palette_layer<V: 'static>(
             true,
         ));
 
+    let on_pick = Rc::new(on_pick);
     let matches = shell.palette_matches();
-    let mut list = div().flex().flex_col().gap_0p5();
+    let mut list = div().flex().flex_col().gap_0p5().overflow_y_scrollbar();
     for (index, item) in matches.iter().take(12).enumerate() {
         let active = index == 0;
+        let command = item.command;
+        let pick = Rc::clone(&on_pick);
+        let hover = fade(palette.accent, SOFT_ACCENT_FILL * 0.6);
         list = list.child(
             div()
+                .id(format!("palette-row-{index}"))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -650,7 +693,13 @@ pub(crate) fn palette_layer<V: 'static>(
                 .when(active, |this| {
                     this.bg(fade(palette.accent, SOFT_ACCENT_FILL))
                 })
+                .when(!active, |this| this.hover(move |this| this.bg(hover)))
                 .text_color(if active { palette.text } else { palette.text_muted })
+                .on_click(
+                    cx.listener(move |this: &mut V, _, _w, cx| {
+                        pick(this, command, cx);
+                    }),
+                )
                 .child(format!("{}. {}", index + 1, item.title)),
         );
     }
@@ -671,7 +720,8 @@ pub(crate) fn keys_layer<V: 'static>(
     palette: Palette,
     cx: &mut Context<V>,
     on_close: impl Fn(&mut V, &mut Context<V>) + 'static,
-) -> Option<gpui_kit::Div> {
+    on_select: impl Fn(&mut V, isize, &mut Context<V>) + 'static,
+) -> Option<gpui_kit::Stateful<gpui_kit::Div>> {
     let state = shell.keys_screen()?;
     let theme = cx.theme();
     let overlay = theme.overlay;
@@ -680,6 +730,7 @@ pub(crate) fn keys_layer<V: 'static>(
     let radius_surface = theme.radius_lg;
 
     let header = header_bar("Горячие клавиши".to_string(), palette, Some(Rc::new(on_close)), cx);
+    let prompt_muted = state.capturing;
     let prompt = if state.capturing {
         "нажмите новую клавишу (Esc — отмена)".to_string()
     } else {
@@ -693,26 +744,35 @@ pub(crate) fn keys_layer<V: 'static>(
         .flex()
         .flex_col()
         .gap_2()
-        .child(framed_input(
-            palette,
-            input_border,
-            radius_control,
-            prompt,
-            true,
-        ));
+        .child(
+            framed_input(
+                palette,
+                input_border,
+                radius_control,
+                prompt,
+                true,
+            )
+            .when(prompt_muted, |this| this.text_color(palette.text_muted)),
+        );
 
+    let on_select = Rc::new(on_select);
     let rows = shell.keys_rows();
-    let mut list = div().flex().flex_col().gap_0p5();
+    let mut list = div().flex().flex_col().gap_0p5().overflow_y_scrollbar();
     // Сохраняем строки перед выбранной, вместо того чтобы обрезать список на курсоре.
     let start = state.selected.saturating_sub(6).min(rows.len().saturating_sub(12));
     for (index, row) in rows.iter().skip(start).take(12).enumerate() {
-        let active = start + index == state.selected;
+        let row_index = start + index;
+        let active = row_index == state.selected;
+        let delta = row_index as isize - state.selected as isize;
+        let select = Rc::clone(&on_select);
+        let hover = fade(palette.accent, SOFT_ACCENT_FILL * 0.6);
         let chord = row
             .chord
             .map(|value| value.label())
             .unwrap_or_else(|| "—".to_string());
         list = list.child(
             div()
+                .id(format!("keys-row-{row_index}"))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -724,6 +784,12 @@ pub(crate) fn keys_layer<V: 'static>(
                 .when(active, |this| {
                     this.bg(fade(palette.accent, SOFT_ACCENT_FILL))
                 })
+                .when(!active, |this| this.hover(move |this| this.bg(hover)))
+                .on_click(
+                    cx.listener(move |this: &mut V, _, _w, cx| {
+                        select(this, delta, cx);
+                    }),
+                )
                 .child(
                     div()
                         .text_color(if active { palette.text } else { palette.text_muted })
@@ -756,5 +822,150 @@ pub(crate) fn keys_layer<V: 'static>(
         body,
         None,
     ))
+}
+
+fn progress_bar_track(
+    palette: Palette,
+    radius_control: gpui_kit::Pixels,
+    done: u64,
+    total: u64,
+) -> gpui_kit::Div {
+    let fraction = if total > 0 {
+        (done as f64 / total as f64).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    let width_pct = (fraction * 100.0).round() as u8;
+    div()
+        .w_full()
+        .h(px(8.))
+        .rounded(radius_control)
+        .bg(palette.chrome)
+        .border_1()
+        .border_color(palette.border)
+        .overflow_hidden()
+        .child(
+            div()
+                .h_full()
+                .w(gpui_kit::relative(fraction))
+                .bg(palette.accent)
+                .id(format!("progress-{width_pct}")),
+        )
+}
+
+/// Модальное окно хода операции: текущий файл, две полосы и кнопка «Остановить» (`FM-43`).
+pub(crate) fn progress_layer<V: 'static>(
+    job: &tn_shell::Current,
+    palette: Palette,
+    cx: &mut Context<V>,
+    on_stop: impl Fn(&mut V, u64, &mut Context<V>) + 'static,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let theme = cx.theme();
+    let overlay = theme.overlay;
+    let radius_control = theme.radius;
+    let radius_surface = theme.radius_lg;
+
+    let title = if job.moving {
+        "Перемещение"
+    } else {
+        "Копирование"
+    };
+    let header = header_bar(title.to_string(), palette, None, cx);
+
+    let file_name = job.current_file.as_deref().unwrap_or("подсчёт…").to_string();
+    let file_pct = crate::gui::percent_of(job.file_done, job.file_total).unwrap_or(0);
+    let total_pct = crate::gui::percent_of(job.bytes_done, job.bytes_total)
+        .or_else(|| crate::gui::percent_of(job.files_done as u64, job.files_total as u64))
+        .unwrap_or(0);
+    let (overall_done, overall_total) = if job.bytes_total > 0 {
+        (job.bytes_done, job.bytes_total)
+    } else {
+        (job.files_done as u64, job.files_total as u64)
+    };
+
+    let body = div()
+        .px_3()
+        .py_2p5()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_color(palette.text)
+                .child(file_name),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_between()
+                        .text_color(palette.text_muted)
+                        .child("Текущий файл")
+                        .child(format!("{file_pct}%")),
+                )
+                .child(progress_bar_track(
+                    palette,
+                    radius_control,
+                    job.file_done,
+                    job.file_total,
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_between()
+                        .text_color(palette.text_muted)
+                        .child(format!("Всего: {}/{}", job.files_done, job.files_total))
+                        .child(format!("{total_pct}%")),
+                )
+                .child(progress_bar_track(
+                    palette,
+                    radius_control,
+                    overall_done,
+                    overall_total,
+                )),
+        );
+
+    let job_id = job.id;
+    let footer = DialogFooter::new()
+        .px_3()
+        .py_2()
+        .bg(palette.chrome)
+        .border_t_1()
+        .border_color(palette.border)
+        .justify_end()
+        .child(
+            theme_button("job-stop", "Остановить")
+                .danger()
+                .outline()
+                .on_click(cx.listener(move |this, _, _w, cx| {
+                    on_stop(this, job_id, cx);
+                })),
+        );
+
+    modal_shell(
+        palette,
+        overlay,
+        radius_surface,
+        header,
+        body,
+        Some(footer),
+    )
 }
 

@@ -192,6 +192,7 @@
 | `F2` | переименование, поле предзаполнено (`rename`); `Shift+F6` — тоже, а повторный `Shift+F6` в открытом окне переключает выделение «основа ↔ всё имя» (`state.dialog.selection`) |
 | `Num +` / `Num -` | маска отметки (`mark-mask` / `unmark-mask`) |
 | `F8` / `Shift+Delete` | F8 отправляет в корзину сразу, без вопроса (действие обратимо) — так делают все файловые менеджеры; если корзины нет, открывается вопрос «Корзины нет … удалить безвозвратно?» с отказом по умолчанию. Shift+Delete спрашивает перед окончательным удалением файла или каталога (`confirm-delete-permanent`), включая непустой — он снимается целиком, а неполный итог называется в `last_op` |
+| `F5`/`F6` | диалог передачи (`transfer-copy`/`transfer-move`, поле назначения + `policy`: `ask`/`skip`/`overwrite`/`keep-both`) |
 | `F5`/`F6` с занятым именем | конфликт (`conflict`) |
 | Вопрос при закрытии правки с несохранёнными изменениями (`Esc`) | «Сохранить изменения?» (`confirm-editor-save`): кнопки `save` / `discard` / `cancel` |
 | Вопрос при перечитывании правки с несохранёнными изменениями (`F5`) | «Перечитать с диска?» (`confirm-editor-reload`): кнопки `reload` / `cancel`, по умолчанию выбран `cancel` |
@@ -321,7 +322,8 @@
 `binary`, `truncated`, `read_only`, `external_change`, `zoom`, `wrap`, `specials`, `query`, `matches`,
 `current`, `hit`, `cursor`, `selection`, `image`; у просмотра сверх этого — `ansi`, `has_ansi`, `follow`, `stats`,
 `headings`, `search_in` (`shown` — искали по показанному тексту, `source` — по исходнику), у правки —
-`check`, `colors`. Различие окон видно только в значениях, а не в форме ответа;
+`check`, `colors`, `toolbar` (10 групп кнопок правки и их доступность/`checked`/`stub`; двери
+`editor toolbar`, `editor toolbar press <id>`, `editor step-file <next|prev>`, `editor new`). Различие окон видно только в значениях, а не в форме ответа;
 `selection` и `cursor` — **одна форма у обоих окон** (`F3-13`): `selection` — `null` или
 `{"start":[строка,колонка],"end":[строка,колонка],"chars":N,"lines":N,"words":N}` в координатах
 `row`/`col`, `cursor` — `{row,col}` или `null` (у просмотра — пока каретка выключена `F6`,

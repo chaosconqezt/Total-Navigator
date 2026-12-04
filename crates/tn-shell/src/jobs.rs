@@ -151,12 +151,15 @@ pub struct ReportDone {
     pub report: Option<OpReport>,
 }
 
-/// Живой прогресс задачи: байты и файлы, плюс кнопка «стоп».
+/// Живой прогресс задачи: байты, файлы и текущий файл, плюс кнопка «стоп».
 #[derive(Debug, Default)]
 pub struct Progress {
     cancel: CancelToken,
     bytes: AtomicU64,
     files: AtomicUsize,
+    file_done: AtomicU64,
+    file_total: AtomicU64,
+    current_file: std::sync::Mutex<Option<String>>,
 }
 
 impl Progress {
@@ -179,6 +182,21 @@ impl Progress {
     pub fn files(&self) -> usize {
         self.files.load(Ordering::SeqCst)
     }
+
+    pub fn file_done(&self) -> u64 {
+        self.file_done.load(Ordering::SeqCst)
+    }
+
+    pub fn file_total(&self) -> u64 {
+        self.file_total.load(Ordering::SeqCst)
+    }
+
+    pub fn current_file(&self) -> Option<String> {
+        self.current_file
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
 }
 
 impl Control for Progress {
@@ -188,6 +206,19 @@ impl Control for Progress {
 
     fn add_bytes(&self, bytes: u64) {
         self.bytes.fetch_add(bytes, Ordering::SeqCst);
+        self.file_done.fetch_add(bytes, Ordering::SeqCst);
+    }
+
+    fn start_file(&self, path: &std::path::Path, size: u64) {
+        self.file_done.store(0, Ordering::SeqCst);
+        self.file_total.store(size, Ordering::SeqCst);
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        if let Ok(mut guard) = self.current_file.lock() {
+            *guard = Some(name);
+        }
     }
 
     fn add_file(&self) {
@@ -323,6 +354,9 @@ pub struct Current {
     pub files_total: usize,
     pub bytes_done: u64,
     pub bytes_total: u64,
+    pub current_file: Option<String>,
+    pub file_done: u64,
+    pub file_total: u64,
 }
 
 /// Как движок исполняется. По умолчанию — настоящий `tn-fs`; тест подставляет
@@ -1358,6 +1392,9 @@ impl Jobs {
             files_total: running.files_total,
             bytes_done: running.progress.bytes(),
             bytes_total: running.bytes_total,
+            current_file: running.progress.current_file(),
+            file_done: running.progress.file_done(),
+            file_total: running.progress.file_total(),
         })
     }
 

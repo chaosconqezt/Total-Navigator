@@ -229,16 +229,11 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-<<<<<<< HEAD
     fn replacement_leaves_no_previous_config_behind() {
-=======
-    fn replacement_keeps_and_reports_the_previous_config() {
->>>>>>> d563ceb3b9dce1ca7384a4759d7b5f45597e259b
         let dir = scratch("backup");
         let target = dir.join("keys.conf");
         write(&target, "old").unwrap();
         let warnings = write(&target, "new").unwrap();
-<<<<<<< HEAD
         assert_eq!(std::fs::read(&target).unwrap(), b"new");
         // Каталог настроек не засоряется: успешная замена убирает резерв прежней версии.
         let leftovers: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten()
@@ -247,14 +242,6 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "резервов не осталось: {leftovers:?}");
         assert!(warnings.is_empty(), "{warnings:?}");
-=======
-        let backup = std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().path())
-            .find(|path| path.file_name().unwrap().to_string_lossy().starts_with(".tn-backup-"))
-            .unwrap();
-        assert_eq!(std::fs::read(&target).unwrap(), b"new");
-        assert_eq!(std::fs::read(&backup).unwrap(), b"old");
-        assert!(warnings.iter().any(|warning| warning.contains(&backup.display().to_string())));
->>>>>>> d563ceb3b9dce1ca7384a4759d7b5f45597e259b
         let _ = std::fs::remove_dir_all(dir);
     }
 

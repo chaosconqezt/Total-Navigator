@@ -978,3 +978,49 @@ fn a_refused_delete_question_leaves_no_confirmation_behind() {
     assert!(dir.join("one.txt").exists(), "файл на месте");
 }
 
+#[test]
+fn transfer_dialog_opens_with_destination_and_confirms_or_cancels() {
+    let dir = work_dir("transfer-dialog");
+    let left = dir.join("left");
+    let right = dir.join("right");
+    std::fs::create_dir_all(&left).expect("левый");
+    std::fs::create_dir_all(&right).expect("правый");
+    std::fs::write(left.join("a.txt"), b"hello").expect("файл");
+
+    let mut shell = Shell::with_scans(&left, &right, ScanPool::default()).expect("оболочка");
+    shell.settle_scans();
+    shell.pane_mut(Side::Left).set_cursor_to_path(&left.join("a.txt"));
+
+    // F5 открывает диалог копирования, задачу сразу не ставит.
+    assert!(matches!(shell.press("f5"), Outcome::Question(_)));
+    assert_eq!(shell.open_jobs(), 0);
+    let dialog = shell.dialog().expect("диалог копирования");
+    assert_eq!(dialog.kind, DialogKind::Transfer { moving: false });
+    assert_eq!(dialog.text, right.to_string_lossy());
+    assert_eq!(dialog.transfer_policy_id(), "ask");
+    assert!(shell.state_json().contains("\"kind\":\"transfer-copy\""));
+    assert!(shell.state_json().contains("\"policy\":\"ask\""));
+
+    // Переключение политики конфликтов.
+    assert_eq!(shell.dialog_toggle_row(), Outcome::Done);
+    assert_eq!(shell.dialog().expect("диалог").transfer_policy_id(), "skip");
+
+    // Esc отменяет без запуска задачи.
+    assert_eq!(shell.press("escape"), Outcome::Done);
+    assert!(shell.dialog().is_none());
+    assert_eq!(shell.open_jobs(), 0);
+    assert!(shell.pending_transfer.is_none());
+
+    // F6 открывает диалог перемещения, Enter подтверждает и ставит задачу.
+    assert!(matches!(shell.press("f6"), Outcome::Question(_)));
+    assert_eq!(
+        shell.dialog().expect("диалог перемещения").kind,
+        DialogKind::Transfer { moving: true }
+    );
+    assert!(shell.state_json().contains("\"kind\":\"transfer-move\""));
+    assert!(matches!(shell.press("enter"), Outcome::Queued(_)));
+    assert!(shell.dialog().is_none());
+    let _ = shell.wait_jobs(std::time::Duration::from_secs(10));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

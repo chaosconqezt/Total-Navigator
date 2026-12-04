@@ -143,6 +143,7 @@ impl Shell {
             last_editor_watch: Instant::now(),
             editor_intent: None,
             pending_delete: None,
+            pending_transfer: None,
             last_viewer_watch: Instant::now(),
         };
         shell.load(Side::Left, left, false)?;

@@ -584,7 +584,7 @@ fn low_disk_space_warns_before_copy_and_respects_cancel_or_yes() {
     let _ = shell.mark_mask("*.bin");
 
     // 1. Первая попытка копирования встаёт на предупреждении, не создав файл и `.tn-part-*`.
-    assert!(matches!(shell.dispatch(Command::Copy), Outcome::Queued(_)));
+    assert!(matches!(shell.copy_selection(ConflictPolicy::Ask), Outcome::Queued(_)));
     let paused = shell.wait_jobs(std::time::Duration::from_secs(10));
     assert_eq!(
         paused,
@@ -609,7 +609,7 @@ fn low_disk_space_warns_before_copy_and_respects_cancel_or_yes() {
     assert_eq!(shell.open_jobs(), 0, "висящей задачи не осталось");
 
     // 2. Вторая попытка + явное «Да» (`Choice::Yes`) принудительно завершает копию.
-    assert!(matches!(shell.dispatch(Command::Copy), Outcome::Queued(_)));
+    assert!(matches!(shell.copy_selection(ConflictPolicy::Ask), Outcome::Queued(_)));
     let paused = shell.wait_jobs(std::time::Duration::from_secs(10));
     assert_eq!(paused, Outcome::Question("Мало места на диске".to_string()));
     let resumed = shell.dialog_choose(Choice::Yes);
@@ -638,7 +638,7 @@ fn same_volume_move_does_not_warn_when_free_space_is_low() {
     shell.set_free_space_probe(std::sync::Arc::new(|_| Some(64)));
     let _ = shell.mark_mask("*.bin");
 
-    assert!(matches!(shell.dispatch(Command::Move), Outcome::Queued(_)));
+    assert!(matches!(shell.move_selection(ConflictPolicy::Ask), Outcome::Queued(_)));
     let done = shell.wait_jobs(std::time::Duration::from_secs(10));
     assert_eq!(done, Outcome::Done, "перенос внутри тома не должен спрашивать: {done:?}");
     assert!(shell.dialog().is_none());
@@ -1042,7 +1042,7 @@ fn continuing_after_the_low_space_question_checks_the_selected_element() {
     shell.settle_scans();
     shell.set_free_space_probe(std::sync::Arc::new(|_| Some(512)));
     assert_eq!(shell.dispatch(Command::MarkFiles), Outcome::Done);
-    assert!(matches!(shell.dispatch(Command::Copy), Outcome::Queued(_)));
+    assert!(matches!(shell.copy_selection(ConflictPolicy::Ask), Outcome::Queued(_)));
     assert_eq!(
         shell.wait_jobs(std::time::Duration::from_secs(30)),
         Outcome::Question("Мало места на диске".to_string())
@@ -1186,7 +1186,7 @@ fn a_copy_with_verification_succeeds_and_says_nothing_about_failures() {
     shell.settle_scans();
     assert_eq!(shell.set_verify("sha256"), Outcome::Done);
     assert!(matches!(shell.dispatch(Command::MarkFiles), Outcome::Done));
-    assert!(matches!(shell.dispatch(Command::Copy), Outcome::Queued(_)));
+    assert!(matches!(shell.copy_selection(ConflictPolicy::Ask), Outcome::Queued(_)));
     assert_eq!(
         shell.wait_jobs(std::time::Duration::from_secs(30)),
         Outcome::Done
@@ -1204,4 +1204,32 @@ fn a_copy_with_verification_succeeds_and_says_nothing_about_failures() {
     );
     let _ = std::fs::remove_dir_all(&left);
     let _ = std::fs::remove_dir_all(&right);
+}
+
+#[test]
+fn progress_reports_measured_totals_and_current_file() {
+    use tn_fs::ops::Control as _;
+
+    let progress = crate::jobs::Progress::new();
+    assert_eq!(progress.current_file(), None);
+    assert_eq!(progress.file_done(), 0);
+    assert_eq!(progress.file_total(), 0);
+
+    progress.start_file(std::path::Path::new("/tmp/first.bin"), 1024);
+    assert_eq!(progress.current_file().as_deref(), Some("first.bin"));
+    assert_eq!(progress.file_total(), 1024);
+    assert_eq!(progress.file_done(), 0);
+
+    progress.add_bytes(256);
+    assert_eq!(progress.file_done(), 256);
+    assert_eq!(progress.bytes(), 256);
+
+    progress.start_file(std::path::Path::new("/tmp/second.bin"), 512);
+    assert_eq!(progress.current_file().as_deref(), Some("second.bin"));
+    assert_eq!(progress.file_total(), 512);
+    assert_eq!(progress.file_done(), 0, "новый файл сбрасывает счётчик файла");
+    progress.add_bytes(512);
+    progress.add_file();
+    assert_eq!(progress.files(), 1);
+    assert_eq!(progress.bytes(), 768);
 }

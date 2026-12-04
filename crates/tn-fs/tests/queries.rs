@@ -118,15 +118,9 @@ fn an_occupied_temporary_name_is_preserved_and_old_content_is_retained() {
         .find(|path| path.file_name().unwrap().to_string_lossy().starts_with(".tn-backup-"));
     match outcome {
         Ok(warnings) => {
-<<<<<<< HEAD
             // Успешная запись не оставляет резерва прежней версии рядом с файлом настроек.
             assert!(backup.is_none(), "резерв убран: {backup:?}");
             assert!(warnings.is_empty(), "{warnings:?}");
-=======
-            let backup = backup.expect("прежняя версия сохранена");
-            assert_eq!(std::fs::read_to_string(&backup).unwrap(), before);
-            assert!(warnings.iter().any(|note| note.contains(&backup.display().to_string())));
->>>>>>> d563ceb3b9dce1ca7384a4759d7b5f45597e259b
             assert!(std::fs::read_to_string(&path).unwrap().contains("второй"));
         }
         Err(_) => {

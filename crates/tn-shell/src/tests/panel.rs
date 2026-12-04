@@ -54,7 +54,8 @@ fn marks_from_three_catalogs_copy_to_the_other_pane() {
         shell.press("insert");
     }
     assert_eq!(shell.pane(Side::Left).marked_count(), 3);
-    assert!(matches!(shell.dispatch(Command::Copy), Outcome::Queued(_)));
+    assert!(matches!(shell.dispatch(Command::Copy), Outcome::Question(_)));
+    assert!(matches!(shell.dialog_accept(), Outcome::Queued(_)));
     shell.wait_jobs(std::time::Duration::from_secs(30));
     for folder in ["one", "two", "three"] {
         assert!(

@@ -24,6 +24,7 @@ mod compare;
 mod dialogs;
 mod dispatch;
 mod editor;
+pub use editor::ToolbarItem;
 mod layout;
 mod menus;
 mod nav;
@@ -56,6 +57,7 @@ pub use viewer::{Viewer, ViewerRow};
 use viewer::ViewerData;
 
 use jobs::{Cancel, Jobs};
+pub use jobs::Current;
 use scans::ScanPool;
 
 use std::sync::Arc;
@@ -825,6 +827,8 @@ pub struct Shell {
     /// Вопрос об удалении несёт **элементы**, а не имена: снимки сняты в момент, когда человек
     /// смотрел на панель, и ответ относится к ним (`FS-SAFETY.md` §3, `FM-85`).
     pending_delete: Option<Vec<tn_fs::Confirmed>>,
+    /// Выбранные пути для диалога передачи (`F5`/`F6`).
+    pending_transfer: Option<Vec<PathBuf>>,
     /// Те же часы для просмотра: своя частота, свой файл.
     last_viewer_watch: Instant,
 }
@@ -914,7 +918,7 @@ fn pad_start(text: &str, width: usize) -> String {
 }
 
 /// Длинный путь режется **с начала**: хвост важнее, по нему ищут файл (`UI.md` §7).
-fn fit_path_tail(text: &str, width: usize) -> String {
+pub fn fit_path_tail(text: &str, width: usize) -> String {
     let count = text.chars().count();
     if count <= width {
         return text.to_string();
@@ -1112,8 +1116,11 @@ fn dialog_kind_id(kind: DialogKind) -> &'static str {
         DialogKind::GotoLine => "goto-line",
         DialogKind::SaveViewAs => "save-view-as",
         DialogKind::SaveEditorAs => "save-editor-as",
+        DialogKind::OpenEditorPath => "open-editor-path",
         DialogKind::Outline => "outline",
         DialogKind::ReplaceText => "replace-text",
+        DialogKind::Transfer { moving: false } => "transfer-copy",
+        DialogKind::Transfer { moving: true } => "transfer-move",
     }
 }
 

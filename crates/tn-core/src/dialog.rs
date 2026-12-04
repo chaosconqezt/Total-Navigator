@@ -104,9 +104,12 @@ pub enum DialogKind {
     SaveViewAs,
     /// «Сохранить как…» в правке: буфер пишется в новый путь, окно продолжает смотреть на него.
     SaveEditorAs,
+    OpenEditorPath,
     /// Замена в правке (`Ctrl+Shift+F`): форма из двух полей. `Enter` — заменить
     /// все вхождения одной записью отмены, как в HEX-палитре.
     ReplaceText,
+    /// Копирование (`F5`) или перемещение (`F6`): назначение и политика конфликтов (`FM-43`).
+    Transfer { moving: bool },
     /// Оглавление документа (`Ctrl+J` в просмотре): заголовки списком.
     /// Не поле и не форма: пункты лежат в `fields`, стрелки ходят по строкам как у списка (`Pick`),
     /// `Enter` ведёт окно к выбранному заголовку. Заголовки приходят из разбора (`markdown::outline`),
@@ -145,6 +148,10 @@ pub enum Choice {
     ConvertLf,
     /// «Оставить как было»: писать прежним стилем файла, а не переписывать всё в LF.
     KeepAsIs,
+    /// «Копировать» в диалоге передачи (`F5`).
+    Copy,
+    /// «Переместить» в диалоге передачи (`F6`).
+    Move,
 }
 
 impl Choice {
@@ -166,6 +173,8 @@ impl Choice {
             Choice::Reload => "reload",
             Choice::ConvertLf => "convert-lf",
             Choice::KeepAsIs => "keep-as-is",
+            Choice::Copy => "copy",
+            Choice::Move => "move",
         }
     }
 
@@ -187,6 +196,8 @@ impl Choice {
             Choice::Reload,
             Choice::ConvertLf,
             Choice::KeepAsIs,
+            Choice::Copy,
+            Choice::Move,
         ]
         .into_iter()
         .find(|choice| choice.id() == id)
@@ -210,12 +221,14 @@ impl Choice {
             Choice::Reload => "Перечитать",
             Choice::ConvertLf => "Привести к LF",
             Choice::KeepAsIs => "Оставить как было",
+            Choice::Copy => "Копировать",
+            Choice::Move => "Переместить",
         }
     }
 
     /// Кнопка по умолчанию для `Enter`: у подтверждения — «Да», у остальных «Ок».
     pub fn is_default(self) -> bool {
-        matches!(self, Choice::Ok | Choice::Yes | Choice::Save)
+        matches!(self, Choice::Ok | Choice::Yes | Choice::Save | Choice::Copy | Choice::Move)
     }
 }
 
@@ -451,6 +464,8 @@ pub struct Dialog {
     rows: Vec<CheckRow>,
     /// Курсор строк свойств: номер строки в `rows`.
     row_cursor: usize,
+    /// Выбранная политика конфликтов в диалоге передачи (`0..4`).
+    transfer_policy: usize,
 }
 
 impl Dialog {
@@ -479,6 +494,7 @@ impl Dialog {
             labels: &[],
             rows: Vec::new(),
             row_cursor: 0,
+            transfer_policy: 0,
         };
         dialog.caret = dialog.text.len();
         // Поле с готовым текстом открывается с выделением: иначе набор дописал бы
@@ -497,8 +513,9 @@ impl Dialog {
                 | DialogKind::ReplaceText
                 // Номер строки: как у «Путь» и поиска — открылся с готовым значением,
                 // значит его видно выделенным, а не спрятанным за кареткой.
-                | DialogKind::GotoLine => dialog.select_all(),
-                DialogKind::SaveViewAs | DialogKind::SaveEditorAs => {
+                | DialogKind::GotoLine
+                | DialogKind::Transfer { .. } => dialog.select_all(),
+                DialogKind::SaveViewAs | DialogKind::SaveEditorAs | DialogKind::OpenEditorPath => {
                     let start = dialog
                         .text
                         .rfind(['/', '\\'])
@@ -537,6 +554,59 @@ impl Dialog {
             vec![Choice::Ok, Choice::Cancel],
             None,
         )
+    }
+
+    /// Диалог копирования (`F5`) или перемещения (`F6`) в назначение с политикой конфликтов.
+    pub fn transfer(moving: bool, count: usize, destination: &str) -> Self {
+        let (title, verb, action) = if moving {
+            ("Переместить", "Переместить", Choice::Move)
+        } else {
+            ("Копировать", "Копировать", Choice::Copy)
+        };
+        let prompt = format!("{verb} элементов ({count}) в:");
+        Self::build(
+            DialogKind::Transfer { moving },
+            title,
+            prompt,
+            destination.to_string(),
+            vec![action, Choice::Cancel],
+            None,
+        )
+    }
+
+    /// Индекс выбранной политики конфликтов в диалоге передачи (`0..4`).
+    pub fn transfer_policy_index(&self) -> usize {
+        self.transfer_policy % 4
+    }
+
+    /// Идентификатор политики конфликтов для протокола `state.dialog.policy`.
+    pub fn transfer_policy_id(&self) -> &'static str {
+        match self.transfer_policy_index() {
+            1 => "skip",
+            2 => "overwrite",
+            3 => "keep-both",
+            _ => "ask",
+        }
+    }
+
+    /// Человеческая подпись политики конфликтов для окна.
+    pub fn transfer_policy_label(&self) -> &'static str {
+        match self.transfer_policy_index() {
+            1 => "Пропускать",
+            2 => "Заменять",
+            3 => "Оставлять оба",
+            _ => "Спрашивать",
+        }
+    }
+
+    /// Переключить политику конфликтов по кругу.
+    pub fn cycle_transfer_policy(&mut self) {
+        self.transfer_policy = (self.transfer_policy + 1) % 4;
+    }
+
+    /// Установить политику конфликтов по индексу (`0..4`).
+    pub fn set_transfer_policy(&mut self, index: usize) {
+        self.transfer_policy = index % 4;
     }
 
     /// Диалог замены цвета: поле открыто с текущим HEX, выделенным целиком.
@@ -678,6 +748,24 @@ impl Dialog {
             DialogKind::SaveViewAs,
             "Сохранить как",
             "Путь нового файла (существующий файл не затирается):".to_string(),
+            initial.clone(),
+            vec![Choice::Ok, Choice::Cancel],
+            Some(initial),
+        )
+    }
+
+    /// «Открыть…» в правке (`F4`): путь файла и до 5 недавних из истории.
+    pub fn open_editor_path(path: &std::path::Path, recent: &[String]) -> Self {
+        let initial = path.to_string_lossy().into_owned();
+        let prompt = if recent.is_empty() {
+            "Путь файла для открытия в правке:".to_string()
+        } else {
+            format!("Путь файла для открытия в правке:\nНедавние:\n{}", recent.join("\n"))
+        };
+        Self::build(
+            DialogKind::OpenEditorPath,
+            "Открыть в правке",
+            prompt,
             initial.clone(),
             vec![Choice::Ok, Choice::Cancel],
             Some(initial),
@@ -1242,7 +1330,9 @@ impl Dialog {
                 | DialogKind::GotoLine
                 | DialogKind::SaveViewAs
                 | DialogKind::SaveEditorAs
+                | DialogKind::OpenEditorPath
                 | DialogKind::ReplaceText
+                | DialogKind::Transfer { .. }
         )
     }
 

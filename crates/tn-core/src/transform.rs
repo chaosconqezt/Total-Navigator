@@ -56,6 +56,8 @@ pub enum Transform {
     TrimTrailing,
     RemoveEmpty,
     Comment,
+    CommentAdd,
+    Uncomment,
     JsonFormat,
     JsonMinify,
 }
@@ -71,6 +73,8 @@ pub const ALL: &[Transform] = &[
     Transform::TrimTrailing,
     Transform::RemoveEmpty,
     Transform::Comment,
+    Transform::CommentAdd,
+    Transform::Uncomment,
     Transform::JsonFormat,
     Transform::JsonMinify,
 ];
@@ -88,6 +92,8 @@ impl Transform {
             Transform::TrimTrailing => "trim-trailing",
             Transform::RemoveEmpty => "remove-empty",
             Transform::Comment => "comment",
+            Transform::CommentAdd => "comment-add",
+            Transform::Uncomment => "uncomment",
             Transform::JsonFormat => "json-format",
             Transform::JsonMinify => "json-minify",
         }
@@ -105,6 +111,8 @@ impl Transform {
             Transform::TrimTrailing => "Обрезать пробелы в конце строк",
             Transform::RemoveEmpty => "Убрать пустые строки",
             Transform::Comment => "Комментарий",
+            Transform::CommentAdd => "Закомментировать",
+            Transform::Uncomment => "Раскомментировать",
             Transform::JsonFormat => "JSON: форматировать",
             Transform::JsonMinify => "JSON: сжать",
         }
@@ -133,6 +141,8 @@ impl Transform {
             Transform::TrimTrailing => Some(trim_trailing(text)),
             Transform::RemoveEmpty => Some(remove_empty(text)),
             Transform::Comment => comment.and_then(|comment| toggle_comment(text, comment)),
+            Transform::CommentAdd => comment.and_then(|comment| set_comment(text, comment, true)),
+            Transform::Uncomment => comment.and_then(|comment| set_comment(text, comment, false)),
             Transform::JsonFormat => json(text, true),
             Transform::JsonMinify => json(text, false),
         }?;
@@ -219,6 +229,8 @@ fn remove_empty(text: &str) -> String {
 /// Комментарий: если все непустые строки уже с маркером — снять, иначе поставить. Отступ не
 /// съедается: маркер встаёт **после** пробелов, поэтому вложенность не ломается, а снятие
 /// возвращает строку ровно такой, какой она была.
+/// Закомментировать или раскомментировать строки: переключатель (`toggle_comment`)
+/// выбирает направление по строкам, а явный вызов (`set_comment`) делает одно из двух.
 fn toggle_comment(text: &str, comment: Comment) -> Option<String> {
     let tail = text.ends_with('\n');
     let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
@@ -237,11 +249,43 @@ fn toggle_comment(text: &str, comment: Comment) -> Option<String> {
         let body = line.trim_start();
         body.starts_with(open) && (!close.is_empty())
     });
-    if all_commented {
-        for line in &mut lines {
+    apply_comment_lines(&mut lines, comment, !all_commented);
+    let mut out = lines.join("\n");
+    if tail {
+        out.push('\n');
+    }
+    Some(out)
+}
+
+fn set_comment(text: &str, comment: Comment, add: bool) -> Option<String> {
+    let tail = text.ends_with('\n');
+    let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
+    if tail {
+        lines.pop();
+    }
+    if !lines.iter().any(|line| !line.trim().is_empty()) {
+        return None;
+    }
+    apply_comment_lines(&mut lines, comment, add);
+    let mut out = lines.join("\n");
+    if tail {
+        out.push('\n');
+    }
+    Some(out)
+}
+
+fn apply_comment_lines(lines: &mut [String], comment: Comment, add: bool) {
+    let (open, close) = match comment {
+        Comment::Line(token) => (token, token),
+        Comment::Block(open, close) => (open, close),
+    };
+    if !add {
+        for line in lines {
             let indent = line.len() - line.trim_start().len();
             let body = line.trim_start().to_string();
-            let mut rest = body.strip_prefix(open).unwrap_or(&body).to_string();
+            let Some(mut rest) = body.strip_prefix(open).map(str::to_string) else {
+                continue;
+            };
             // Хвост снимаем только у парного маркера: у строчного `//` в конце
             // строки — это уже чужой комментарий, а не наш.
             if matches!(comment, Comment::Block(..))
@@ -260,7 +304,7 @@ fn toggle_comment(text: &str, comment: Comment) -> Option<String> {
             *line = rebuilt;
         }
     } else {
-        for line in &mut lines {
+        for line in lines {
             if line.trim().is_empty() {
                 continue;
             }
@@ -279,11 +323,6 @@ fn toggle_comment(text: &str, comment: Comment) -> Option<String> {
             *line = rebuilt;
         }
     }
-    let mut out = lines.join("\n");
-    if tail {
-        out.push('\n');
-    }
-    Some(out)
 }
 
 /// JSON: `pretty` — с отступами, иначе — в одну строку. Не разбирается — `None`.

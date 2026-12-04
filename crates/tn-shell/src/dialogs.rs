@@ -155,6 +155,10 @@ impl Shell {
         let Some(dialog) = self.dialog.as_mut() else {
             return Outcome::Error("dialog-closed".to_string());
         };
+        if matches!(dialog.kind, DialogKind::Transfer { .. }) {
+            dialog.cycle_transfer_policy();
+            return Outcome::Done;
+        }
         if dialog.toggle_row_at(index) {
             Outcome::Done
         } else {
@@ -168,6 +172,10 @@ impl Shell {
         let Some(dialog) = self.dialog.as_mut() else {
             return Outcome::Error("dialog-closed".to_string());
         };
+        if matches!(dialog.kind, DialogKind::Transfer { .. }) {
+            dialog.cycle_transfer_policy();
+            return Outcome::Done;
+        }
         if dialog.toggle_row() {
             return Outcome::Done;
         }
@@ -257,6 +265,7 @@ impl Shell {
         self.editor_intent = None;
         // И вопросы об удалении: снимки относятся к ответу, которого не будет.
         self.pending_delete = None;
+        self.pending_transfer = None;
         self.rename_target = None;
         self.split_target = None;
         self.attributes_target = None;
@@ -314,6 +323,7 @@ impl Shell {
             // «Нет» — такой же отказ, как `Esc`: подтверждение относится к ответу, которого не будет,
             // и оставленный снимок однажды удалил бы старый выбор (`FM-85`, уточнено аудитом).
             self.pending_delete = None;
+            self.pending_transfer = None;
             self.recovery_pending_parts.clear();
             self.recovery_pending_dismiss = None;
             // Форма массового переименования отменена: её снимок больше не нужен.
@@ -347,6 +357,31 @@ impl Shell {
             },
             // «Сохранить как…» у правки: пустой путь и существующий файл оставляют поле.
             DialogKind::SaveEditorAs => self.editor_save_as(Path::new(dialog.text.trim())),
+            DialogKind::OpenEditorPath => self.open_edit_path_from_dialog(Path::new(dialog.text.trim())),
+            DialogKind::Transfer { moving } => {
+                let target = dialog.text.trim();
+                if target.is_empty() {
+                    Outcome::Error("bad-path: empty".to_string())
+                } else {
+                    let sources = self
+                        .pending_transfer
+                        .take()
+                        .unwrap_or_else(|| self.selection(self.active));
+                    let policy = match dialog.transfer_policy_index() {
+                        1 => ConflictPolicy::Skip,
+                        2 => ConflictPolicy::Overwrite,
+                        3 => ConflictPolicy::KeepBoth,
+                        _ => ConflictPolicy::Ask,
+                    };
+                    self.transfer(
+                        if moving { "move" } else { "copy" },
+                        &sources,
+                        Path::new(target),
+                        policy,
+                        moving,
+                    )
+                }
+            }
             DialogKind::Mask(MaskAction::Mark) => self.mark_mask(&dialog.text),
             DialogKind::Mask(MaskAction::Unmark) => self.unmark_mask(&dialog.text),
             DialogKind::Confirm(action) => match action {

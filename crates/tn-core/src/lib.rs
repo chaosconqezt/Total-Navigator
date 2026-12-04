@@ -31,6 +31,7 @@ pub mod stats;
 pub mod textwin;
 pub mod units;
 pub mod toml_check;
+pub mod toolbar;
 pub mod transform;
 pub mod winmenu;
 

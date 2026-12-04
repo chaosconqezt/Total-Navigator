@@ -142,6 +142,9 @@ pub(super) fn dialog_title_id(dialog: &tn_core::dialog::Dialog) -> &'static str 
         DialogKind::GotoLine => "goto-line",
         DialogKind::SaveViewAs => "save-view-as",
         DialogKind::SaveEditorAs => "save-editor-as",
+        DialogKind::OpenEditorPath => "open-editor-path",
+        DialogKind::Transfer { moving: false } => "transfer-copy",
+        DialogKind::Transfer { moving: true } => "transfer-move",
         DialogKind::ReplaceText => "replace-text",
     }
 }

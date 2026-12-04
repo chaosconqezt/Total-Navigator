@@ -202,7 +202,9 @@ touched_rows}`; дверь `answer apply` отвечает `error: nothing-to-ap
   `tn_core::menu::tooltip(menu::title(command), KeyMap::primary_label(command))`: название и клавиша
   приходят из модели, поэтому переназначение в `Ctrl+Shift+K` меняет подсказку без перезапуска, а
   кнопка без клавиши остаётся без скобок и хвоста — сторожит
-  `ui_rules::icon_buttons_are_32px_and_every_toolbar_button_carries_a_model_tooltip`;
+  `ui_rules::icon_buttons_are_32px_and_every_toolbar_button_carries_a_model_tooltip`. Полоса
+  кнопок окна правки `F4` (`tn-core/src/toolbar.rs`, `Shell::editor_toolbar`) строится теми же
+  кнопками по 10 группам; заглушки (`Найти в файлах`, `Вставить символ`, `Шрифт`) — серые с `✗`;
 - единственное исключение с `.flex_1()` — нижняя панель клавиш `F1..F10` (`theme_flex_button`), где
   те же штатные `Button` делят строку поровну с центрированным текстом и обрезкой;
 - галочки свойств — `Checkbox` (`.checked(...)`, `.indeterminate(...)`), полоса кнопок диалога —
@@ -238,8 +240,10 @@ touched_rows}`; дверь `answer apply` отвечает `error: nothing-to-ap
 (`FOCUS_RING` в теме выключен — фокус это цветная рамка, а не свечение); скрытый слой не ловит ни
 клик, ни `Tab`.
 
-**У нас:** занятость — `jobs.rs` (очередь в фоне, I24), ошибки — код `FsError::wire()`, а не текст
-ОС; приглушение неактивной панели — `DIM_OPACITY`.
+**У нас:** занятость — `jobs.rs` (очередь в фоне, I24; окно хода `progress_layer`: текущий файл,
+две полосы — текущий файл и общий ход, кнопка «Остановить» в фиксированной ширине `DIALOG_WIDTH`;
+`jobs.current` отдаёт `current_file`, `file_done`, `file_total`), ошибки — код `FsError::wire()`, а не текст ОС;
+приглушение неактивной панели — `DIM_OPACITY`.
 
 **Проверка:** инвариант I24 + смотрит человек — «что видно, пока идёт копирование 2 ГБ».
 

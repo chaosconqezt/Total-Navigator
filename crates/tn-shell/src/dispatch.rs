@@ -361,6 +361,10 @@ impl Shell {
                 self.advance_after_mark(side);
                 Outcome::Done
             }
+            Command::ToggleMarkStay => {
+                self.pane_mut(side).toggle_mark_at_cursor();
+                Outcome::Done
+            }
             Command::MarkAll => {
                 self.pane_mut(side).mark_all();
                 Outcome::Done
@@ -573,8 +577,8 @@ impl Shell {
             Command::DirSize => self.dir_size(),
             Command::Properties => self.show_properties(),
             Command::MassRename => self.open_mass_rename(),
-            Command::Copy => self.copy_selection(ConflictPolicy::Ask),
-            Command::Move => self.move_selection(ConflictPolicy::Ask),
+            Command::Copy => self.ask_transfer(false),
+            Command::Move => self.ask_transfer(true),
             _ => return None,
         };
         Some(outcome)
@@ -621,6 +625,7 @@ impl Shell {
             Command::ZoomOut => self.zoom_by(-1),
             Command::ZoomReset => self.zoom_reset(),
             Command::ToggleWrap => self.wrap_toggle(),
+            Command::EditorNew => self.editor_new(),
             _ => return None,
         };
         Some(outcome)

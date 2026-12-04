@@ -4,8 +4,10 @@
 //! модели: содержимое и клавиши решает `tn-shell`. Окна, а не слои: слой спорит за место с панелями
 //! и закрывает их, а окно можно отодвинуть и смотреть рядом, как в TC.
 
+use gpui_kit::component::Disableable as _;
 use gpui_kit::component::Selectable as _;
 use gpui_kit::component::button::ButtonVariants as _;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::IconName;
 use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::prelude::*;
@@ -18,10 +20,10 @@ use crate::dialog::{dialog_layer, theme_button, theme_icon_button};
 use crate::dropdown::{dropdown, menu_bar};
 use crate::dropdown::dropdown_layer;
 use crate::gui::{
-    MENU_BAR_HEIGHT, MENU_MIN_WIDTH, NavigatorRoot, Palette, ansi_color, class_color, fade,
-    hex_color, wheel_rows,
+    MENU_BAR_HEIGHT, MENU_MIN_WIDTH, NavigatorRoot, Palette, TOOLBAR_HEIGHT, ansi_color,
+    class_color, fade, hex_color, wheel_rows,
 };
-use crate::input::{Press, chord_text, typed_char};
+use crate::input::{Press, chord_text, editor_key_text_with_char, layout_char};
 use crate::roles::DIM_OPACITY;
 use tn_core::command::Command;
 
@@ -67,7 +69,7 @@ fn text_line(
     let total = if caret == Some(len) { len + 1 } else { len };
     let selected_at =
         |index: usize| selection.is_some_and(|(start, end)| index >= start && index < end);
-    let mut line = div().flex().flex_row();
+    let mut line = div().flex().flex_row().flex_wrap();
     let mut index = 0;
     while index < total {
         let mut end = index + 1;
@@ -247,6 +249,8 @@ fn scroll_bar<V: ScrollHost>(
     let measured = pointer.clone();
     let weak = cx.weak_entity();
     div()
+        // Измерение объявлено **до** `.id(...)`: `on_children_prepainted` — метод `Div`, а `id`
+        // делает его `Stateful<Div>`, у которого такого метода нет (`gpui-kit` 0.12).
         .on_children_prepainted(move |bounds, _window, cx| {
             let next = bounds.first().map(|bounds| {
                 (f32::from(bounds.origin.y), f32::from(bounds.size.height))
@@ -372,11 +376,14 @@ fn line_height(zoom: Zoom) -> f32 {
 /// Сколько строк текста помещается между шапкой и нижней строкой. Модель
 /// получает это число: иначе прокрутка считала бы по высоте главного окна и
 /// прятала конец файла за краем.
-fn text_rows(window: &Window, zoom: Zoom, banner: bool) -> usize {
-    // Шапка (с иконочными кнопками) + футер; баннер — третья полоса, когда он есть.
+fn text_rows(window: &Window, zoom: Zoom, banner: bool, has_toolbar: bool) -> usize {
+    // Шапка (с иконочными кнопками) + футер; баннер и тулбар правки — когда они есть.
     let mut chrome = CHROME_BAR_HEIGHT + BAR_HEIGHT + MENU_BAR_HEIGHT;
+    if has_toolbar {
+        chrome += TOOLBAR_HEIGHT;
+    }
     if banner {
-        chrome += BAR_HEIGHT;
+        chrome += CHROME_BAR_HEIGHT;
     }
     let available = (f32::from(window.viewport_size().height) - chrome).max(0.0);
     ((available / line_height(zoom)).floor() as usize).max(1)
@@ -475,7 +482,7 @@ fn external_banner(palette: Palette) -> gpui_kit::Div {
         .flex_row()
         .items_center()
         .gap_2()
-        .h(px(BAR_HEIGHT))
+        .h(px(CHROME_BAR_HEIGHT))
         .px_2()
         .bg(fade(palette.warning, 0.16))
         .text_color(palette.warning)
@@ -604,7 +611,7 @@ fn window_menu<V: MenuHost>(
                 this.menu_run_item(item, window, cx);
             },
         );
-        dropdown_layer(CHROME_BAR_HEIGHT + MENU_BAR_HEIGHT, content, cx, |this: &mut V, cx| {
+        dropdown_layer(CHROME_BAR_HEIGHT, MENU_BAR_HEIGHT, content, cx, |this: &mut V, cx| {
             this.menu_close(cx);
         })
     });
@@ -804,7 +811,11 @@ impl ViewerWindow {
                     if modifiers.control || modifiers.alt || modifiers.platform {
                         return;
                     }
-                    if let Some(ch) = typed_char(&event.keystroke.key, modifiers.shift) {
+                    if let Some(ch) = layout_char(
+                        &event.keystroke.key,
+                        event.keystroke.key_char.as_deref(),
+                        modifiers.shift,
+                    ) {
                         if let Some(query) = self.search.as_mut() {
                             query.push(ch);
                         }
@@ -895,7 +906,7 @@ impl Render for ViewerWindow {
         };
         let text_size = px(base * zoom.scale());
         let row_height = px(line_height(zoom));
-        let rows_visible = text_rows(window, zoom, external);
+        let rows_visible = text_rows(window, zoom, external, false);
         // `render` не обновляет модель: высоту окна отдаём отложенным эффектом.
         // Иначе `set_viewer_rows` входит в `NavigatorRoot` прямо из кадра.
         if self.root.read(cx).shell().viewer_capacity() != rows_visible {
@@ -939,6 +950,13 @@ impl Render for ViewerWindow {
         };
         let root = self.root.read(cx);
         let shell = root.shell();
+        // Числа поиска считаем сразу, а не внутри `.children(...)`: замыкание утащило бы в себя
+        // `shell` (а через него — `cx` на весь кадр), и следующая же цепочка с `cx.listener`
+        // получала конфликт заимствования (`gpui-kit` 0.12). Значения копируемые — их и берём.
+        let search_counts = shell
+            .viewer()
+            .map(|viewer| (viewer.matches(), viewer.current_match()))
+            .unwrap_or((0, None));
         // Шапка — только имя: строки, размер, кодировка и концы строк живут в футере, иначе одно и то же
         // висело бы в двух местах и полосы окон `F3`/`F4` разошлись бы. У справки (`F1`) пути нет: в шапке
         // её название, иначе «просмотр».
@@ -1054,11 +1072,15 @@ impl Render for ViewerWindow {
         // Футер говорит о трёх главных клавишах, а не о всех: длинный хвост подсказок
         // вылезал за край и обрезался (`LFCtrl+F…`). Остальные — в меню и в подсказках
         // кнопок шапки, где у каждой клавиши своё место.
-        let hint = format!("Ctrl+F поиск · Alt+Z перенос · {raw_hint}F5 перечитать");
-        let search_match = shell
-            .viewer()
-            .map(|viewer| (viewer.matches(), viewer.current_match()))
-            .unwrap_or((0, None));
+        let find_key = shell
+            .shortcut_label(Command::FindText)
+            .unwrap_or_else(|| "Ctrl+F".to_string());
+        let wrap_key = shell
+            .shortcut_label(Command::ToggleWrap)
+            .unwrap_or_else(|| "Alt+Z".to_string());
+        let refresh_key = shell.shortcut_label(Command::Refresh);
+        let refresh_label = refresh_key.as_deref().unwrap_or("F5");
+        let hint = format!("{find_key} поиск · {wrap_key} перенос · {raw_hint}{refresh_label} перечитать");
 
         div()
             .id("viewer-window-body")
@@ -1137,7 +1159,7 @@ impl Render for ViewerWindow {
                                 }))
                             }))
                             .child(
-                                theme_button("viewer-wrap", "перенос")
+                                theme_button("viewer-wrap", "Перенос")
                                     .outline()
                                     .selected(wrap)
                                     .tooltip(tn_core::menu::tooltip(
@@ -1192,8 +1214,12 @@ impl Render for ViewerWindow {
             // Файл изменили снаружи: показываем это до `F5`, а не после.
             .children(external.then(|| {
                 external_banner(palette).child(
-                    theme_button("viewer-reload", "Перечитать (F5)")
+                    theme_button("viewer-reload", "Перечитать")
                         .outline()
+                        .tooltip(tn_core::menu::tooltip(
+                            "Перечитать с диска",
+                            refresh_key.as_deref(),
+                        ))
                         .on_click(cx.listener(|this, _, _window, cx| {
                             this.root.update(cx, |root, cx| {
                                 root.viewer_reload();
@@ -1383,7 +1409,7 @@ impl Render for ViewerWindow {
             }))
             // Строка поиска — над футером, как в первой версии.
             .children(self.search.as_ref().map(|query| {
-                let (matches, current) = search_match;
+                let (matches, current) = search_counts;
                 search_bar(palette, radius_control, query, matches, current)
             }))
             // Нижняя строка: сведения о файле слева (по порциям через `gap_3`), клавиши
@@ -1690,7 +1716,7 @@ impl EditorWindow {
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let modifiers = event.keystroke.modifiers;
-        let text = crate::input::editor_key_text(
+        let text = editor_key_text_with_char(
             Press::new(
                 &event.keystroke.key,
                 modifiers.control,
@@ -1698,6 +1724,7 @@ impl EditorWindow {
                 modifiers.shift,
             ),
             modifiers.platform,
+            event.keystroke.key_char.as_deref(),
         );
         // Ввод, клавиши правки, кегль и перенос решает модель (`tn-shell`):
         // здесь только пересылка — так окно и протокол не расходятся.
@@ -1749,7 +1776,7 @@ impl Render for EditorWindow {
         };
         let text_size = px(base * zoom.scale());
         let row_height = px(line_height(zoom));
-        let rows_visible = text_rows(window, zoom, external);
+        let rows_visible = text_rows(window, zoom, external, true);
         // Как и в просмотре: высота окна применяется отложенно, а не из кадра.
         // Считается она по **своему** окну: у правки и просмотра высоты разные.
         if self.root.read(cx).editor_capacity() != rows_visible {
@@ -1768,6 +1795,8 @@ impl Render for EditorWindow {
         // а `root.read` ниже занимает `cx` до конца кадра. Полоса разделов и раскрывашка —
         // тот же компонент, что у просмотра и у панелей: подписи, клавиши и `✗` считает модель.
         let viewport_width = f32::from(window.viewport_size().width);
+        let toolbar_items = self.root.read(cx).shell().editor_toolbar();
+        let toolbar = editor_toolbar_bar(palette, toolbar_items, cx);
         let active_dialog = self.root.read(cx).shell().dialog().cloned();
         let dialog_open = active_dialog.as_ref().map(|dialog| {
             dialog_layer(dialog, palette, cx, |this: &mut Self, action, cx| {
@@ -1829,6 +1858,7 @@ impl Render for EditorWindow {
             .map(|editor| editor.line_ending().label())
             .unwrap_or("—");
         let read_only = shell.editor_read_only();
+        let refresh_key = shell.shortcut_label(Command::Refresh);
         let (cursor_row, cursor_col, total, editor_size) = match shell.editor() {
             Some(editor) => {
                 let (row, col) = editor.cursor();
@@ -1928,7 +1958,7 @@ impl Render for EditorWindow {
                                 }))
                             })
                             .child(
-                                theme_button("editor-wrap", "перенос")
+                                theme_button("editor-wrap", "Перенос")
                                     .outline()
                                     .selected(wrap)
                                     .tooltip(tn_core::menu::tooltip(
@@ -1940,8 +1970,13 @@ impl Render for EditorWindow {
                                     })),
                             )
                             .child(
-                                theme_icon_button("editor-encoding", IconName::FileText).outline().tooltip(format!("Кодировка · {encoding} · Ctrl+E"))
-                                .on_click(cx.listener(|this, _, _window, cx| {
+                                theme_icon_button("editor-encoding", IconName::FileText)
+                                    .outline()
+                                    .tooltip(tn_core::menu::tooltip(
+                                        &format!("Кодировка · {encoding}"),
+                                        Some("Ctrl+E"),
+                                    ))
+                                    .on_click(cx.listener(|this, _, _window, cx| {
                                     this.root.update(cx, |root, cx| {
                                         root.editor_cycle_encoding();
                                         cx.notify();
@@ -1968,7 +2003,7 @@ impl Render for EditorWindow {
                             // действие той же клавишей, что и раньше: кнопка осталась, но
                             // теперь в рамке, как остальные действия шапки.
                             .child(
-                                theme_button("editor-save", "F2")
+                                theme_button("editor-save", "Записать")
                                     .outline()
                                     .tooltip(tn_core::menu::tooltip(
                                         "Записать файл",
@@ -1976,7 +2011,10 @@ impl Render for EditorWindow {
                                     ))
                                     .on_click(cx.listener(|this, _, _window, cx| {
                                         this.root.update(cx, |root, cx| {
-                                            root.send_key("f2");
+                                            root.send_key_in(
+                                                tn_core::winmenu::WindowKind::Editor,
+                                                "f2",
+                                            );
                                             cx.notify();
                                         });
                                         cx.notify();
@@ -2009,6 +2047,8 @@ impl Render for EditorWindow {
             )
             // Меню под заголовком: разделы и пункты открытого раздела.
             .child(menu_bar)
+            // Полоса кнопок правки: 10 групп с разделителями, данные и доступность из модели.
+            .child(toolbar)
             // Баннер внешней правки: те же три выхода, но штатными кнопками темы.
             .children(external.then(|| {
                 external_banner(palette)
@@ -2086,7 +2126,7 @@ impl Render for EditorWindow {
                                     .flex()
                                     .flex_row()
                                     .w_full()
-                                    .when(wrap, |this| this.items_start().py_1())
+                                    .when(wrap, |this| this.min_h(row_height).items_start().py_1())
                                     .when(!wrap, |this| this.h(row_height).items_center())
                                     .px_2()
                                     // Клик ставит каретку на строку и колонку: та же
@@ -2226,7 +2266,11 @@ impl Render for EditorWindow {
                     )
                     .child(
                         status_hints()
-                            .child("F2 записать · F5 перечитать")
+                            .child(format!(
+                                "{} записать · {} перечитать",
+                                tn_core::menu::SAVE_KEY,
+                                refresh_key.as_deref().unwrap_or("F5")
+                            ))
                             .child(if error_line.is_some() {
                                 "F8 к ошибке"
                             } else {
@@ -2241,6 +2285,84 @@ impl Render for EditorWindow {
     }
 }
 
+/// Иконка кнопки тулбара правки из набора темы.
+fn editor_toolbar_icon(name: &str) -> IconName {
+    match name {
+        "file-plus" => IconName::File,
+        "folder-open" => IconName::Folder,
+        "refresh" => IconName::RotateCw,
+        "save" => IconName::Check,
+        "file-text" => IconName::FileText,
+        "chevron-left" => IconName::ArrowLeft,
+        "chevron-right" => IconName::ArrowRight,
+        "scissors" | "trash" => IconName::Delete,
+        "copy" => IconName::Copy,
+        "clipboard" => IconName::PanelLeft,
+        "undo" => IconName::ArrowLeft,
+        "redo" => IconName::ArrowRight,
+        "search" | "folder-search" => IconName::Search,
+        "replace" => IconName::Replace,
+        "type" | "message-square" => IconName::Info,
+        "minus" | "zoom-out" => IconName::Minus,
+        "settings" => IconName::Settings,
+        "zoom-in" => IconName::Plus,
+        "eye" => IconName::Eye,
+        _ => IconName::Info,
+    }
+}
+
+/// Полоса кнопок окна правки `F4`: 10 групп с разделителями и иконочными кнопками `32 px`.
+fn editor_toolbar_bar(
+    palette: Palette,
+    items: Vec<tn_shell::ToolbarItem>,
+    cx: &mut Context<EditorWindow>,
+) -> gpui_kit::Div {
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .px_2()
+        .h(px(TOOLBAR_HEIGHT))
+        .bg(palette.chrome)
+        .border_b_1()
+        .border_color(palette.border);
+    let mut prev_group: Option<&'static str> = None;
+    for item in items {
+        if let Some(prev) = prev_group
+            && prev != item.group
+        {
+            row = row.child(div().w(px(1.)).h(px(20.)).mx_1().bg(palette.border));
+        }
+        prev_group = Some(item.group);
+        let id = item.id;
+        let icon = if item.stub {
+            IconName::Close
+        } else {
+            editor_toolbar_icon(item.icon)
+        };
+        let mut button = theme_icon_button(format!("editor-tb-{id}"), icon)
+            .tooltip(item.tooltip)
+            .disabled(!item.enabled);
+        button = if item.checked {
+            button.outline().selected(true)
+        } else {
+            button.ghost()
+        };
+        if item.enabled {
+            button = button.on_click(cx.listener(move |this, _, _window, cx| {
+                this.root.update(cx, |root, cx| {
+                    root.editor_toolbar_press(id);
+                    cx.notify();
+                });
+                cx.notify();
+            }));
+        }
+        row = row.child(button);
+    }
+    row
+}
+
 /// HEX-палитра правки — полосой справа от текста, как в первой версии
 /// (`fm-ui/views/editor/colors.rs`): квадрат цвета, `#RRGGBB`, число вхождений.
 /// Клик открывает диалог замены — тот же путь, что у протокола.
@@ -2248,7 +2370,7 @@ fn color_strip(
     root: &gpui_kit::Entity<NavigatorRoot>,
     palette: Palette,
     cx: &mut Context<EditorWindow>,
-) -> Option<gpui_kit::Div> {
+) -> Option<gpui_kit::AnyElement> {
     let colors = root.read(cx).shell().editor_colors();
     if colors.is_empty() {
         return None;
@@ -2266,8 +2388,8 @@ fn color_strip(
                 .items_center()
                 .gap_2()
                 .px_2()
-                .h(px(LINE_HEIGHT))
-                .hover(move |this| this.bg(fade(palette.accent, 0.35)))
+                .h(px(crate::gui::ROW_HEIGHT))
+                .hover(move |this| this.bg(fade(palette.accent, crate::gui::SOFT_ACCENT_FILL)))
                 .on_mouse_down(
                     gpui_kit::MouseButton::Left,
                     cx.listener(move |_this, _: &gpui_kit::MouseDownEvent, _window, cx| {
@@ -2302,10 +2424,12 @@ fn color_strip(
             .flex_col()
             .flex_none()
             .w(px(COLOR_STRIP_WIDTH))
+            .overflow_y_scrollbar()
             .bg(palette.panel)
             .border_l_1()
             .border_color(palette.border)
-            .children(rows),
+            .children(rows)
+            .into_any_element(),
     )
 }
 

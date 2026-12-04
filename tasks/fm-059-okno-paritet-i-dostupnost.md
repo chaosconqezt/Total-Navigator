@@ -65,6 +65,15 @@
    `paper`, `rows panel|viewer|editor`), и тесты `window_and_protocol_agree_on_the_row_under_the_pointer`,
    `the_window_height_is_model_state_for_both_frontends`, `paper_is_one_door_for_both_text_windows`,
    `the_editor_mouse_and_pair_are_reachable_from_the_protocol`. **Не сделано:** прогон в окне (человек).
+   **Сделано (заход 123) — сценарий целиком:**
+   `tn-tui/tests/protocol.rs::the_window_and_the_protocol_walk_the_same_scenario_to_the_same_model` —
+   «навигация → отметка → копия → отмена → отчёт» двумя путями (`cursor 2`/`mark all`/`copy`/`job cancel`
+   против `key down`/`cmd mark_all`/`key f5`+`enter`/`job cancel`), сравнение модели после нормализации.
+   Нормализация названа поимённо: пути фикстур, `free`, `jobs.done`; `cursor`, `marks`, `last_op`,
+   `current`, `queued` обязаны совпасть буква в букву. Попутно выяснено и записано в тесте: `F5`
+   открывает диалог передачи (заход 114), а дверь `copy` ставит задачу сразу — это замысел, а не
+   расхождение, и сценарий сравнивает честную пару. Для теста `tn-tui` получил `serde_json` в
+   dev-зависимостях, `Cargo.lock` поправлен вручную. Прогон по-прежнему за человеком.
 2. **Тест клавиш без GUI**: пройти по пунктам меню и карте клавиш, сверить с `docs/KEYS.md`; живёт в
    `tn-shell`/`tn-tui` и идёт в обычном прогоне — то есть проверяем агентом.
    **Сделано (заход 123):** `tn-tui/tests/docs.rs::every_window_menu_key_is_written_in_the_key_map_document`

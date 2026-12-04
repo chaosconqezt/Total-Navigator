@@ -225,7 +225,9 @@ impl Shell {
     pub fn search_open(&mut self) -> Outcome {
         let root = self.pane(self.active).location().display().to_string();
         let mask = self.search.mask.clone();
-        self.dialog_open(Dialog::search(&root, &mask))
+        // Режим — из состояния: четвёртое поле формы показывает то, что сработает (`FM-95`).
+        let regex = self.search.regex;
+        self.dialog_open(Dialog::search(&root, &mask, regex))
     }
 
     /// Режим шаблона при поиске по содержимому (`FM-67`): подстрока или регулярное выражение.

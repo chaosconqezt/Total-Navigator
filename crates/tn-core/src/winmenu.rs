@@ -160,6 +160,13 @@ pub const EDITOR_MENUS: &[WindowMenu] = &[
                 label: "Заменить…",
                 chord: "ctrl-shift-f",
             },
+            // `FM-95`: тот же переключатель, что у двери `edit replace-regex`. Пункт-ключ,
+            // а не `Toggle`: отметку `✓` брать неоткуда без второго состояния в модели окна,
+            // а режим и так назван в подписи поля формы замены («Выражение»).
+            WindowEntry::Key {
+                label: "Заменить выражением",
+                chord: "ctrl-alt-r",
+            },
             WindowEntry::Key {
                 label: "Перейти к строке…",
                 chord: "ctrl-g",
@@ -839,7 +846,10 @@ pub const VIEWER_MENUS: &[WindowMenu] = &[
                 label: "Ссылки: переход по Ctrl+клик",
                 chord: "",
             },
-            // micro: поиск по регулярному выражению.
+            // micro: поиск по регулярному выражению **в тексте окна**. Остаётся `✗`:
+            // `FM-67` сделал выражение у поиска **файлов** и у замены, а `Ctrl+F` в окне
+            // ищет подстрокой и режима не имеет. `Ctrl+Alt+S` здесь не подходит — он про
+            // форму `Alt+F7`, и `FM-95` не должен выдавать одно за другое.
             WindowEntry::Missing {
                 label: "Поиск по регулярному выражению",
                 chord: "",
@@ -920,6 +930,8 @@ pub fn command_allowed_under_text_window(command: crate::command::Command) -> bo
             | Command::IgnoreExternalChange
             | Command::FindText
             | Command::ReplaceText
+            // `FM-95`: режим замены — про текст под окном правки, а не про панель.
+            | Command::ToggleReplaceRegex
             | Command::GotoLine
             | Command::ZoomIn
             | Command::ZoomOut

@@ -291,6 +291,14 @@ pub const SECTIONS: &[MenuSection] = &[
             MenuEntry::Separator,
             MenuEntry::Item(Command::ToggleHidden),
             MenuEntry::Item(Command::FocusFilter),
+            MenuEntry::Separator,
+            // `FM-95`: двери, которые были только у протокола (`search regex`,
+            // `edit replace-regex`, `snapshot`), получили вход из окна. Живут в «Custom»:
+            // в TC таких пунктов нет, а в TC-разделах у нас только карта TC (I14).
+            MenuEntry::Item(Command::ToggleSearchRegex),
+            MenuEntry::Item(Command::ToggleReplaceRegex),
+            MenuEntry::Item(Command::DirSnapshot),
+            MenuEntry::Item(Command::CycleVerify),
         ],
     },
     MenuSection {
@@ -596,6 +604,11 @@ pub fn title(command: Command) -> &'static str {
         Command::CommandPalette => "Палитра команд",
         Command::KeySettings => "Настройка клавиш",
         Command::CleanParts => "Убрать остатки операций",
+        // `FM-95`: подпись называет режим, в который переключит, — как `✓` у переключателей.
+        Command::ToggleSearchRegex => "Поиск: шаблон вместо подстроки",
+        Command::ToggleReplaceRegex => "Замена: шаблон вместо подстроки",
+        Command::DirSnapshot => "Снимок каталога и сравнение",
+        Command::CycleVerify => "Проверка копии: следующая ступень",
         Command::DirSize => "Подсчитать занимаемое место",
         Command::SearchFiles => "Поиск файлов…",
         Command::SearchToPanel => "Попадания панелью",

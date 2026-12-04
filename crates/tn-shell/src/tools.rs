@@ -616,6 +616,16 @@ impl Shell {
         self.verify
     }
 
+    /// **Следующая ступень проверки из окна** (`FM-60`, `FM-95`): `off → size → crc32 → sha256`.
+    ///
+    /// Дверь `verify <имя>` называет режим словом; клавиша, у которой нет поля ввода, двигает
+    /// по кругу. Дорога одна: `set_verify` пишет выбор и в оболочку, и в очередь, поэтому
+    /// `state.transfer.verify` показывает то же, что сработает для следующей копии.
+    pub fn cycle_verify(&mut self) -> Outcome {
+        let next = self.verify.next();
+        self.set_verify(next.id())
+    }
+
     pub fn clipboard_clear(&mut self) -> Outcome {
         self.clipboard = None;
         self.clipboard_confirmed = None;

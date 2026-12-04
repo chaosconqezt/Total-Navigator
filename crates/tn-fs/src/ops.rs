@@ -304,6 +304,21 @@ impl VerifyMode {
     pub fn on(self) -> bool {
         self != VerifyMode::Off
     }
+
+    /// Следующий режим по кругу: `off → size → size-crc32 → size-sha256 → off`.
+    ///
+    /// Порядок — цена проверки: сначала ничего, потом размер, потом размер с CRC, потом
+    /// размер с SHA-256. Перебор нужен, когда режим включают из окна клавишей, а не пишут
+    /// именем в протоколе (`FM-95`): одно нажатие двигает на один шаг, и человек видит,
+    /// что стало, а не угадывает имя у агента.
+    pub fn next(self) -> Self {
+        match self {
+            VerifyMode::Off => VerifyMode::Size,
+            VerifyMode::Size => VerifyMode::SizeCrc32,
+            VerifyMode::SizeCrc32 => VerifyMode::SizeSha256,
+            VerifyMode::SizeSha256 => VerifyMode::Off,
+        }
+    }
 }
 
 /// Что именно не сошлось при проверке копии: одно поле вместо свободного текста — по нему можно
@@ -5873,5 +5888,34 @@ mod identity_tests {
         let stamp = Some(SystemTime::UNIX_EPOCH);
         assert!(shot(stamp).same_element(&shot(stamp)));
         assert!(shot(None).same_element(&shot(None)));
+    }
+
+    /// **Перебор режима проверки по кругу** (`FM-95`): четыре шага возвращают к `off`.
+    ///
+    /// Правило одно и проверяется целиком: порядок — цена проверки, обратный проход
+    /// возможен (круга хватает), и `next` не теряет режим, который поставили дверью
+    /// `verify` словом. Если круг когда-нибудь разорвётся, клавиша из окна начнёт
+    /// молча застревать на одном режиме.
+    #[test]
+    fn the_verify_modes_walk_a_full_circle() {
+        let start = VerifyMode::Off;
+        let steps = [start.next(), start.next().next(), start.next().next().next()];
+        assert_eq!(steps[0], VerifyMode::Size);
+        assert_eq!(steps[1], VerifyMode::SizeCrc32);
+        assert_eq!(steps[2], VerifyMode::SizeSha256);
+        assert_eq!(
+            steps[2].next(),
+            VerifyMode::Off,
+            "четвёртый шаг возвращает к выключенной проверке"
+        );
+        // Каждая ступень названа так же, как её зовут дверь и `state`.
+        for mode in [start, steps[0], steps[1], steps[2]] {
+            assert_eq!(
+                VerifyMode::parse(mode.id()),
+                Some(mode),
+                "id «{}» разбирается обратно в тот же режим",
+                mode.id()
+            );
+        }
     }
 }

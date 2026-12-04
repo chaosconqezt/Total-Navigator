@@ -626,11 +626,19 @@ impl Shell {
                     let fields = dialog.fields();
                     let mask = fields.first().cloned().unwrap_or_default();
                     let content = fields.get(1).cloned().unwrap_or_default();
-                    let subdirs = !matches!(
-                        fields.get(2).map(|value| value.trim().to_lowercase()),
-                        Some(value) if value == "нет" || value == "no" || value == "n" || value == "0"
-                    );
-                    self.search_start(&mask, &content, subdirs)
+                    let yes = |index: usize| {
+                        !matches!(
+                            fields.get(index).map(|value| value.trim().to_lowercase()),
+                            Some(value)
+                                if value == "нет" || value == "no" || value == "n" || value == "0"
+                        )
+                    };
+                    let subdirs = yes(2);
+                    // Четвёртое поле — режим шаблона (`FM-95`): форма не только показывает
+                    // режим из состояния, но и меняет его. Поле молча не спорит с дверью:
+                    // `search_start_with` записывает выбор в `search.regex`, и `state` его видит.
+                    let regex = yes(3);
+                    self.search_start_with(&mask, &content, subdirs, regex)
                 }
                 _ => Outcome::Done,
             },

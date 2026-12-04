@@ -150,3 +150,60 @@ fn a_snapshot_file_can_be_deleted_and_a_missing_one_is_named() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// **Снимок достижим из окна одной дверью** (`FM-95`).
+///
+/// Повод: девять дверей `snapshot` были первыми (I16), а из окна нельзя было нажать ни
+/// одной — отчёт рисовался, но открыть его было нечем. `dir_snapshot` — вход из окна:
+/// первое нажатие снимает, второе сравнивает. Проверяется именно это правило, а не
+/// устройство: состояние решает, что сделает клавиша, и подпись пункта меню говорит то же.
+#[test]
+fn the_window_door_takes_a_snapshot_then_compares_with_it() {
+    let dir = dir_with_files("window-door");
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    shell.settle_scans();
+    assert!(
+        !shell.dir_snapshot_ready(),
+        "до снимка каталога вход из окна ничего не сравнит"
+    );
+    assert_eq!(shell.dir_snapshot_title(), "Снять снимок каталога");
+
+    // Первое нажатие — съёмка. Имя выбирается свободное, имя каталога — для читаемости.
+    assert!(matches!(shell.dir_snapshot(), Outcome::Queued(_)));
+    let finished = shell.wait_jobs(std::time::Duration::from_secs(30));
+    assert!(!matches!(finished, Outcome::Error(_)), "{finished:?}");
+
+    let taken = shell.dirsnapshot_last_taken().expect("снимок снят");
+    let name = taken.name.clone();
+    assert_eq!(taken.root, dir, "снят каталог активной панели");
+    assert!(taken.error.is_none(), "{:?}", taken.error);
+
+    // Второе нажатие — сравнение: подпись уже другая, и это то, что увидит человек.
+    assert!(shell.dir_snapshot_ready());
+    assert_eq!(shell.dir_snapshot_title(), "Сравнить со снимком");
+    assert!(matches!(shell.dir_snapshot(), Outcome::Queued(_)));
+    let finished = shell.wait_jobs(std::time::Duration::from_secs(30));
+    assert!(!matches!(finished, Outcome::Error(_)), "{finished:?}");
+
+    let (compared, diff) = shell.dirsnapshot_report().expect("сравнение состоялось");
+    assert_eq!(compared, name, "сравнение с тем снимком, что снял вход из окна");
+    assert!(diff.added.is_empty(), "ничего не менялось — ничего не добавилось");
+    assert!(diff.removed.is_empty());
+    assert!(diff.modified.is_empty());
+
+    // Изменение видно следующим нажатием: дописать файл — и сравнение говорит `modified`.
+    std::fs::write(dir.join("keep.bin"), vec![1u8; 11]).expect("файл изменён");
+    assert!(matches!(shell.dir_snapshot(), Outcome::Queued(_)));
+    let finished = shell.wait_jobs(std::time::Duration::from_secs(30));
+    assert!(!matches!(finished, Outcome::Error(_)), "{finished:?}");
+    let (_, diff) = shell.dirsnapshot_report().expect("сравнение состоялось");
+    assert_eq!(diff.modified.len(), 1, "изменённый файл назван");
+    assert!(
+        diff.modified[0].0.ends_with("keep.bin"),
+        "назван именно изменённый: {:?}",
+        diff.modified[0].0
+    );
+
+    drop_snapshot(&name);
+    let _ = std::fs::remove_dir_all(&dir);
+}

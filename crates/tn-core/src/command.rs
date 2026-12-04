@@ -258,6 +258,28 @@ pub enum Command {
     SearchSaveQuery,
     /// Список сохранённых запросов: запуск, удаление, переименование (`Alt+Shift+F7`).
     SearchQueries,
+    /// Режим шаблона в форме поиска файлов: подстрока или выражение (`FM-67`, `FM-95`).
+    ///
+    /// Дверь `search regex on|off` была первой (I16), а окно до захода 136 включать режим
+    /// не умело — форма показывала три поля без переключателя. Теперь режим — четвёртое
+    /// поле формы, и читается оно моделью, а не рендером: окно и TUI видят одно и то же.
+    ToggleSearchRegex,
+    /// Режим окна замены (`FM-67`, `FM-95`): подстрока или выражение.
+    ///
+    /// Открыть окно замены `Ctrl+Shift+F` мог, а переключить режим из окна — нет: режим
+    /// меняла только дверь `edit replace-regex`. Команда ставит его из меню окна правки.
+    ToggleReplaceRegex,
+    /// Проверка копии после записи по кругу (`FM-95`): `off → size → crc32 → sha256`.
+    ///
+    /// Режим был только дверью `verify off|size|crc32|sha256` и полем `state.transfer.verify`:
+    /// человек видел его в отчёте, а включить из окна не мог. Команда двигает на шаг и
+    /// пишет выбор туда же, куда дверь, — в `jobs`.
+    CycleVerify,
+    /// Снимок каталога активной панели (`FM-71`, `FM-95`): снять и сравнить с прошлым.
+    ///
+    /// Девять дверей `snapshot` были первыми (I16), а из окна не было ни одной: результат
+    /// и сравнение рисовались, но открыть их было нечем. Команда снимает и сравнивает.
+    DirSnapshot,
     MarkUpExtend,
     MarkDownExtend,
     MenuOpen,
@@ -411,6 +433,10 @@ impl Command {
         Command::ToggleReadingMode,
         Command::CycleTextPaper,
         Command::EditorNew,
+        Command::ToggleSearchRegex,
+        Command::ToggleReplaceRegex,
+        Command::CycleVerify,
+        Command::DirSnapshot,
     ];
 
     /// Стабильный идентификатор для конфига, протокола и тестов.
@@ -598,6 +624,10 @@ impl Command {
             Command::ToggleReadingMode => "toggle_reading_mode",
             Command::CycleTextPaper => "cycle_text_paper",
             Command::EditorNew => "editor_new",
+            Command::ToggleSearchRegex => "toggle_search_regex",
+            Command::ToggleReplaceRegex => "toggle_replace_regex",
+            Command::CycleVerify => "cycle_verify",
+            Command::DirSnapshot => "dir_snapshot",
         }
     }
 

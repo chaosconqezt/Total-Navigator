@@ -19,6 +19,7 @@ mod ops;
 mod pane;
 mod pointer;
 mod preview;
+mod reach;
 mod recovery;
 mod panel;
 mod search;

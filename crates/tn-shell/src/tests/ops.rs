@@ -1270,6 +1270,19 @@ fn the_verify_option_is_a_setting_of_the_transfer_not_a_fact_about_it() {
     assert_eq!(shell.verify_mode(), tn_fs::ops::VerifyMode::SizeCrc32);
 
     assert_eq!(shell.set_verify("off"), Outcome::Done);
+
+    // `FM-95`: тот же режим двигается из окна — клавишей, без имени режима. Дорога одна:
+    // `cycle_verify` идёт через `set_verify`, поэтому оболочка и очередь узнают одно и то же,
+    // а `state` показывает то, с чем уйдёт следующая копия.
+    assert_eq!(shell.cycle_verify(), Outcome::Done);
+    assert_eq!(shell.verify_mode(), tn_fs::ops::VerifyMode::Size);
+    assert!(shell.state_json().contains("\"transfer\":{\"verify\":\"size\"}"));
+    assert_eq!(shell.jobs.verify(), shell.verify_mode(), "очередь знает то же");
+    for expected in ["size-crc32", "size-sha256", "off"] {
+        assert_eq!(shell.cycle_verify(), Outcome::Done);
+        assert_eq!(shell.verify_mode().id(), expected);
+        assert_eq!(shell.jobs.verify(), shell.verify_mode(), "очередь знает то же");
+    }
     let _ = std::fs::remove_dir_all(&left);
     let _ = std::fs::remove_dir_all(&right);
 }

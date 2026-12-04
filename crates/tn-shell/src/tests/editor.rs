@@ -573,3 +573,27 @@ fn opening_another_file_goes_through_the_second_question() {
         "отложенный файл открыт после ответа"
     );
 }
+
+#[test]
+fn the_reload_toolbar_button_names_the_key_the_window_really_uses() {
+    // Находка `FM-59` п. 5: подсказка брала `shortcut_label(Refresh)` из карты панелей,
+    // а там первая привязка `Ctrl+R` — в окне правки эта клавиша переключает
+    // «только чтение». Кнопка же жмёт `f5`, то есть перечитывание с диска.
+    let (shell, path) = shell_with_editor("tooltip-reload", b"one\n");
+    let reload = shell
+        .editor_toolbar()
+        .into_iter()
+        .find(|item| item.id == "reload")
+        .expect("в полосе правки есть кнопка перечитывания");
+    assert!(
+        reload.tooltip.contains("F5"),
+        "подсказка перечитывания называет клавишу окна, а не панели: {:?}",
+        reload.tooltip
+    );
+    assert!(
+        !reload.tooltip.contains("Ctrl+R"),
+        "`Ctrl+R` в окне правки — «только чтение», а не перечитывание: {:?}",
+        reload.tooltip
+    );
+    let _ = std::fs::remove_dir_all(path.parent().unwrap_or(&path));
+}

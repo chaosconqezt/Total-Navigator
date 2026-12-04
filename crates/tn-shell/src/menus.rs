@@ -440,9 +440,13 @@ impl Shell {
     /// метка нажатия, которое окно действительно обрабатывает. Одна функция на
     /// оба окна, чтобы вьюха не писала клавиши строками и не расходилась с моделью.
     pub fn text_window_key(&self, command: Command, chord: &str) -> Option<String> {
-        self.map
-            .primary_label(command)
-            .or_else(|| tn_core::keys::Chord::parse(chord).map(|chord| chord.label()))
+        // Порядок обратный, чем у панели: в окне текста клавишу задаёт окно, а карта
+        // панелей подсказывает только тогда, когда у окна своей привязки нет. Иначе
+        // `F5` подписывался бы как `Ctrl+R` (`Refresh` в карте), а в окне правки
+        // `Ctrl+R` переключает «только чтение» — подсказка врала бы (`FM-59`, п. 5).
+        tn_core::keys::Chord::parse(chord)
+            .map(|chord| chord.label())
+            .or_else(|| self.map.primary_label(command))
     }
 
     /// Машинная запись основной привязки — для пунктов оконных меню, которые показывают

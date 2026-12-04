@@ -2293,7 +2293,10 @@ impl Shell {
             ButtonKind::Key { chord } => {
                 let mapped = match chord {
                     "ctrl-n" => self.shortcut_label(Command::EditorNew),
-                    "f5" => self.shortcut_label(Command::Refresh),
+                    // `F5` в окне правки — перечитывание с диска, а не «обновить панель»
+                    // из карты: у `Refresh` первая привязка `Ctrl+R`, и подсказка врала
+                    // (`Ctrl+R` здесь переключает «только чтение»). `FM-59`, п. 5.
+                    "f5" => self.shortcut_label(Command::ReloadEditor),
                     "ctrl-f" => self.shortcut_label(Command::FindText),
                     "ctrl-=" => self.shortcut_label(Command::ZoomIn),
                     "ctrl--" => self.shortcut_label(Command::ZoomOut),

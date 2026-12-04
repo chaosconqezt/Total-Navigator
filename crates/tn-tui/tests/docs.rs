@@ -1012,3 +1012,190 @@ fn a_carded_file_in_the_archive_is_closed() {
         loose.join(", ")
     );
 }
+
+// --------------------------------------------------- клавиши меню окна и `KEYS.md`
+//
+// `FM-59`, п. 2: «у каждого пункта меню с клавишей она есть в `KEYS.md`». До этого
+// теста связь держалась на памяти: движок меню окна (chord в `tn_core::winmenu`)
+// и карта клавиш (`tn_core::keys`) жили отдельно от документа, и пункт с клавишей,
+// которой в `KEYS.md` нет, никто не ловил.
+//
+// Формат документа — **строчные через `+`**: `alt+up`, `ctrl+/`, `ctrl+=`, `shift+n`.
+// Машинная запись карты — дефисы: `alt-up`, `ctrl-/`. Мост между ними — одна
+// функция (`chord_as_written_in_the_key_map`), чтобы формат документа не
+// расползался по тесту.
+
+/// Тело функции `fn <signature>` от `{` до парной `}` — тот же приём, что в `ui_rules`.
+fn fn_body<'a>(source: &'a str, signature: &str) -> &'a str {
+    let start = source
+        .find(signature)
+        .unwrap_or_else(|| panic!("не найдена сигнатура `{signature}`"));
+    let rest = &source[start..];
+    let open = rest
+        .find('{')
+        .unwrap_or_else(|| panic!("у `{signature}` нет тела"));
+    let mut depth = 0usize;
+    for (offset, ch) in rest[open..].char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &rest[open..=open + offset];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("незакрытое тело функции `{signature}`");
+}
+
+/// Машинная запись → вид документа: `ctrl-shift-m` → `ctrl+shift+m`, `ctrl--` → `ctrl+-`,
+/// `escape` → `escape`, `f5` → `f5`. Всё строчными: `KEYS.md` пишет так.
+fn chord_as_written_in_the_key_map(chord: &str) -> String {
+    chord.replace("--", "-minus").split('-').collect::<Vec<_>>().join("+").replace("minus", "-")
+}
+
+/// Клавиши пунктов меню окна: только машинная запись сочетания (`ctrl-f`, `f5`).
+/// Подписи без дефиса (`A`, `n`, `F`) и номера режимов (`1`…`5`), нумерация чужих
+/// инструментов (`(1253)`; в исходнике это `chord: "(1253)"`, но скобки отрезаны
+/// до разбора) и двери (`transform sort`, с пробелом) — не карта.
+fn window_menu_chords(menu: &str) -> std::collections::BTreeSet<String> {
+    let mut chords = std::collections::BTreeSet::new();
+    for piece in menu.split("chord:").skip(1) {
+        let Some(text) = piece.trim_start().strip_prefix('"') else {
+            continue;
+        };
+        let Some(end) = text.find('"') else { continue };
+        let chord = &text[..end];
+        if chord.contains(' ') || chord.starts_with('(') || chord.is_empty() {
+            continue;
+        }
+        if !chord.contains('-') && chord.chars().count() <= 1 {
+            continue;
+        }
+        chords.insert(chord.to_string());
+    }
+    chords
+}
+
+#[test]
+fn every_window_menu_key_is_written_in_the_key_map_document() {
+    let menu = read("crates/tn-core/src/winmenu.rs");
+    let keys_doc = read("docs/KEYS.md").to_lowercase();
+    let chords = window_menu_chords(&menu);
+    assert!(
+        chords.len() > 20,
+        "разбор меню окна сломался: нашлось {} клавиш, ожидалось больше двадцати",
+        chords.len()
+    );
+
+    // Подпись вида `Ctrl+F` в документе тоже считается — там, где таблица ведёт
+    // человеком, а не картой (§7а и выше).
+    let mut missing = Vec::new();
+    for chord in &chords {
+        let written = chord_as_written_in_the_key_map(chord);
+        let human = written
+            .split('+')
+            .map(|part| match part {
+                "ctrl" => "Ctrl".to_string(),
+                "alt" => "Alt".to_string(),
+                "shift" => "Shift".to_string(),
+                other => other.to_ascii_uppercase(),
+            })
+            .collect::<Vec<_>>()
+            .join("+");
+        // Документ знает оба вида: дефисы в таблицах-картах (`ctrl-shift-a`) и
+        // `+` в тексте раздела окна (`ctrl+shift+a`).
+        let dashed = chord.to_lowercase();
+        if !keys_doc.contains(&written)
+            && !keys_doc.contains(&human.to_lowercase())
+            && !keys_doc.contains(&dashed)
+        {
+            missing.push(format!("{chord} ({written})"));
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "пункт меню окна обещает клавишу, которой нет в `docs/KEYS.md`: {}\n\
+         Клавиша меню и карта клавиш обязаны совпадать (`FM-59`, п. 2): \
+         либо клавиша в карту и документ, либо пункт без клавиши.",
+        missing.join(", ")
+    );
+}
+
+/// Обратная сторона: команда, у которой в карте есть клавиша, обязана быть
+/// записана в `KEYS.md`. Иначе карта молча разойдётся с документом, по которому
+/// человек ищет клавишу.
+#[test]
+fn every_bound_command_is_written_in_the_key_map_document() {
+    let source = read("crates/tn-core/src/keys.rs");
+    let keys_doc = read("docs/KEYS.md").to_lowercase();
+    // Привязки — одна функция-список: `default_bindings`, её и разбираем.
+    let map = fn_body(&source, "fn default_bindings()");
+    let mut missing = Vec::new();
+    let mut seen = 0usize;
+    for line in map.lines() {
+        let Some(rest) = line.split("bind(").nth(1) else {
+            continue;
+        };
+        let Some(chord) = rest.trim_start().strip_prefix('"').and_then(|r| r.split('"').next())
+        else {
+            continue;
+        };
+        let Some(command) = rest.split("Command::").nth(1) else {
+            continue;
+        };
+        let command = command
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .next()
+            .unwrap_or("");
+        if command.is_empty() {
+            continue;
+        }
+        seen += 1;
+        let written = chord_as_written_in_the_key_map(chord);
+        // Команда названа словом (`Refresh`) или клавишей в документе (`ctrl+r`).
+        if !keys_doc.contains(&command.to_lowercase()) && !keys_doc.contains(&written) {
+            missing.push(format!("{chord} → {command}"));
+        }
+    }
+    assert!(seen > 50, "разбор карты клавиш сломался: {seen} привязок");
+    // Документ пишет серии диапазоном: `ctrl-1`…`ctrl-4` — одна запись на четыре
+    // привязки. Тест обязан понимать серию, иначе он требует расписывать каждый
+    // алиас отдельной строкой (а документ этого не делает намеренно, §4).
+    let in_series = |chord: &str| -> bool {
+        let Some((prefix, last)) = chord.rsplit_once('-') else {
+            return false;
+        };
+        let Ok(last) = last.parse::<u32>() else {
+            return false;
+        };
+        for first in 1..=last {
+            let series = format!("`{prefix}-{first}`…`{prefix}-");
+            if let Some(at) = keys_doc.find(&series) {
+                let tail = &keys_doc[at + series.len()..];
+                let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
+                if digits.parse::<u32>().is_ok_and(|end| end >= last) {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    let ranged: Vec<String> = missing
+        .into_iter()
+        .filter(|entry| {
+            let Some((chord, _)) = entry.split_once(" → ") else {
+                return true;
+            };
+            !in_series(chord)
+        })
+        .collect();
+    assert!(
+        ranged.is_empty(),
+        "клавиша привязана, но не названа в `docs/KEYS.md`: {}\n\
+         Карта (`crates/tn-core/src/keys.rs`) и документ — один источник истины (`FM-59`, п. 2).",
+        ranged.join(", ")
+    );
+}

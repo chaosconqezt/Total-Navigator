@@ -995,3 +995,65 @@ fn ctrl_q_opens_quick_view_in_the_inactive_pane(cx: &mut TestAppContext) {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[gpui_kit::test]
+fn ctrl_z_in_the_window_takes_the_typing_back_and_ctrl_y_returns_it(cx: &mut TestAppContext) {
+    // `FM-59`, дыра 3: отмена была проверена в `tn-shell` и в протоколе, но **не в окне**.
+    // «Отмена всегда» (`UI.md`) держалась на пути, которого никто не нажимал руками:
+    // клавиша могла уйти в панель, а набранное — остаться. Здесь нажимают по-настоящему.
+    let dir = fixture("undo", 2);
+    let file = dir.join("file-000.txt");
+    std::fs::write(&file, b"abc\n").expect("файл");
+    init(cx);
+    let (root, cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("f4");
+    cx.run_until_parked();
+
+    // Строка буфера правки — то, что человек видит в окне; `None` — окно закрылось.
+    let line = |cx: &mut VisualTestContext| -> Option<String> {
+        cx.read(|app| {
+            root.read(app)
+                .shell()
+                .editor()
+                .map(|editor| editor.buffer().line(0).unwrap_or_default().to_string())
+        })
+    };
+
+    cx.simulate_keystrokes("x");
+    cx.simulate_keystrokes("y");
+    cx.run_until_parked();
+    assert_eq!(line(cx).as_deref(), Some("yxabc"), "набранное доходит до буфера правки");
+
+    // `Ctrl+Z` — последний шаг назад, не весь набор: отмена идёт по шагам.
+    cx.simulate_keystrokes("ctrl-z");
+    cx.run_until_parked();
+    assert_eq!(
+        line(cx).as_deref(),
+        Some("xabc"),
+        "`Ctrl+Z` в окне снимает последний набранный знак"
+    );
+    assert!(
+        cx.read(|app| root.read(app).shell().editor().is_some_and(|editor| editor.is_dirty())),
+        "после отмены буфер всё ещё отличается от файла — окно не закрылось, правка жива"
+    );
+
+    cx.simulate_keystrokes("ctrl-z");
+    cx.run_until_parked();
+    assert_eq!(line(cx).as_deref(), Some("abc"), "второй `Ctrl+Z` возвращает строку целиком");
+
+    // `Ctrl+Y` — вперёд по той же стопке: отменённое возвращается, а не теряется.
+    cx.simulate_keystrokes("ctrl-y");
+    cx.run_until_parked();
+    assert_eq!(line(cx).as_deref(), Some("xabc"), "`Ctrl+Y` в окне возвращает отменённый знак");
+
+    // И до диска это не доходит само: отмена — про буфер, запись — по `F2`.
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("файл на диске"),
+        "abc\n",
+        "отмена в окне не пишет файл молча"
+    );
+}

@@ -624,3 +624,57 @@ fn the_encoding_and_line_ending_buttons_name_their_own_keys() {
 
     let _ = std::fs::remove_dir_all(path.parent().unwrap_or(&path));
 }
+
+/// **`FM-59`, дыра 2: перенос текста в `F4` работает, а не обещается.**
+///
+/// Окно правки (`GUI.md` §3) показывает длинную строку сломанной по ширине окна, и
+/// у продолжения номера строки нет — это та же строка файла. В модели перенос был
+/// мёртвым: `Editor::rows` не читал `text_wrap`. Здесь проверяется само поведение:
+/// с переносом одна длинная строка файла даёт несколько строк окна, без переноса — одну.
+#[test]
+fn a_long_line_is_broken_by_width_only_when_wrap_is_on() {
+    let long = "x".repeat(120);
+    let (mut shell, path) = shell_with_editor("editor-wrap", format!("{long}\nвторая\n").as_bytes());
+
+    // Ширина окна — состояние модели: ею и считается перенос (`FM-45`).
+    shell.set_text_cols(tn_core::winmenu::WindowKind::Editor, Some(20));
+
+    // Без переноса: одна строка файла — одна строка окна.
+    let flat = shell.editor_rows();
+    assert_eq!(
+        flat.first().map(|row| row.number.trim().to_string()),
+        Some("1".to_string()),
+        "первая строка окна — первая строка файла"
+    );
+    assert_eq!(
+        flat.len(),
+        2,
+        "без переноса длинная строка не дробится: строк файла две — и строк окна две"
+    );
+
+    // С переносом: та же строка файла даёт несколько строк окна.
+    assert!(matches!(shell.wrap_toggle(), Outcome::Done), "перенос включается");
+    let wrapped = shell.editor_rows();
+    assert!(
+        wrapped.len() > flat.len(),
+        "с переносом длинная строка делится по ширине: было {}, стало {}",
+        flat.len(),
+        wrapped.len()
+    );
+    // Номер — только у начала строки файла; продолжение остаётся без номера, иначе
+    // клик по продолжению и маркер ошибки уезжали бы на выдуманную строку (`FM-59`, дыра 10).
+    let numbers: Vec<&str> = wrapped.iter().map(|row| row.number.trim()).collect();
+    assert_eq!(numbers[0], "1", "начало длинной строки — номер 1");
+    assert!(
+        numbers.iter().skip(1).take_while(|number| number.is_empty()).count() > 0,
+        "у продолжения переноса номера нет: {numbers:?}"
+    );
+    // И текст продолжений собирается в исходную строку: перенос режет, а не теряет.
+    let glued: String = wrapped
+        .iter()
+        .take_while(|row| row.number.trim() != "2")
+        .map(|row| row.text.clone())
+        .collect();
+    assert_eq!(glued.trim_end(), long, "перенос режет строку, а не теряет знаки");
+    let _ = std::fs::remove_dir_all(path.parent().expect("каталог теста"));
+}

@@ -781,11 +781,17 @@ impl Render for EditorWindow {
                                     .outline()
                                     .tooltip(tn_core::menu::tooltip(
                                         &format!("Кодировка · {encoding}"),
-                                        // `Ctrl+E` в окне — не карта панелей (`FM-59`):
-                                        // там эта клавиша — строка истории ввода.
+                                        // `Ctrl+E` в окне правки — **смена кодировки**
+                                        // (`editor_cycle_encoding`), а в карте панелей эта же
+                                        // клавиша листает историю ввода. Своей команды у двери
+                                        // нет, поэтому подпись берётся из клавиши окна, а чужая
+                                        // команда не подставляется вовсе (`FM-59`, дыра 11).
                                         Some(
                                             &shell
-                                                .text_window_key(Command::ToggleLineEnding, "ctrl-e")
+                                                .text_window_key(
+                                                    Command::ToggleLineEnding,
+                                                    "ctrl-e",
+                                                )
                                                 .unwrap_or_else(|| "Ctrl+E".to_string()),
                                         ),
                                     ))
@@ -802,9 +808,14 @@ impl Render for EditorWindow {
                                     .outline()
                                     .tooltip(tn_core::menu::tooltip(
                                         &format!("Концы строк · {line_ending}"),
-                                        shell
-                                            .shortcut_label(Command::ToggleLineEnding)
-                                            .as_deref(),
+                                        // Кнопка жмёт `editor_toggle_line_ending`, а клавиша
+                                        // окна — `Ctrl+Shift+E`; карта панелей про неё не знает
+                                        // (`FM-59`, дыра 11).
+                                        Some(
+                                            &shell
+                                                .text_window_key(Command::ToggleLineEnding, "ctrl-shift-e")
+                                                .unwrap_or_else(|| "Ctrl+Shift+E".to_string()),
+                                        ),
                                     ))
                                 .on_click(cx.listener(|this, _, _window, cx| {
                                     this.root.update(cx, |root, cx| {

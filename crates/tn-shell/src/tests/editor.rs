@@ -597,3 +597,30 @@ fn the_reload_toolbar_button_names_the_key_the_window_really_uses() {
     );
     let _ = std::fs::remove_dir_all(path.parent().unwrap_or(&path));
 }
+
+#[test]
+fn the_encoding_and_line_ending_buttons_name_their_own_keys() {
+    // Находка `FM-59`, дыра 11: кнопка кодировки подписывалась клавишей концов строк,
+    // а кнопка концов строк — командой панели, которой окно не пользуется: в окне
+    // `Ctrl+E` меняет кодировку, `Ctrl+Shift+E` — концы строк, а в карте панелей те же
+    // клавиши листают историю ввода и чистят командную строку.
+    let (shell, path) = shell_with_editor("tooltip-encoding", b"one\n");
+
+    let encoding = shell
+        .text_window_key(Command::ToggleLineEnding, "ctrl-e")
+        .expect("подпись смены кодировки");
+    assert_eq!(
+        encoding, "Ctrl+E",
+        "кнопка кодировки называет свою клавишу, а не чужую команду"
+    );
+
+    let line_ending = shell
+        .text_window_key(Command::ToggleLineEnding, "ctrl-shift-e")
+        .expect("подпись концов строк");
+    assert_eq!(
+        line_ending, "Ctrl+Shift+E",
+        "кнопка концов строк называет клавишу окна, а не `CommandLineClear` из карты"
+    );
+
+    let _ = std::fs::remove_dir_all(path.parent().unwrap_or(&path));
+}

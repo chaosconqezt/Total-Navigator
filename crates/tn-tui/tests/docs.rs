@@ -1660,3 +1660,59 @@ fn the_safety_table_names_every_test() {
             .join(", ")
     );
 }
+
+/// **Число тестов `ops.rs` одно на все документы — или его нет вовсе.**
+///
+/// Заход 127 нашёл «11 тестов» в трёх местах (`FS-SAFETY.md` §9, `GAPS.md`, `INVARIANTS.md`)
+/// при 23 в файле, а `PLAN.md` ссылался на «11 тестов §9». Число, размноженное по
+/// документам, стареет в каждом по отдельности: один поправили, два забыли — и человек
+/// читает три разных ответа на вопрос «что проверяет движок».
+///
+/// Правило: если документ называет число рядом со словом «тест» и упоминает `ops.rs`,
+/// оно обязано совпасть с файлом. `PORT.md` не в счёте: там тесты **источника** PR,
+/// а не наши, и это названо в реестре исключений.
+#[test]
+fn the_number_of_ops_tests_is_the_same_in_every_document() {
+    let source = read("crates/tn-fs/tests/ops.rs");
+    let real = source.lines().filter(|line| line.trim() == "#[test]").count();
+    assert!(real > 15, "разбор `ops.rs` сломался: {real} тестов");
+
+    const EXEMPT: &[&str] = &["PORT.md", "JOURNAL.md", "PLAN-archive.md"];
+    let mut stale = Vec::new();
+    let docs = root().join("docs");
+    for entry in fs::read_dir(&docs).expect("docs/ читается").flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if path.extension().is_none_or(|ext| ext != "md") || EXEMPT.contains(&name.as_str()) {
+            continue;
+        }
+        let text = fs::read_to_string(&path).unwrap_or_default();
+        for (number, line) in text.lines().enumerate() {
+            // Интересует только строка, где число стоит рядом с «тест» И упомянут `ops.rs`.
+            if !line.contains("ops.rs") || !line.contains("тест") {
+                continue;
+            }
+            let words: Vec<&str> = line.split_whitespace().collect();
+            for pair in words.windows(2) {
+                let digits: String = pair[0].chars().filter(char::is_ascii_digit).collect();
+                if digits.is_empty() || !pair[1].starts_with("тест") {
+                    continue;
+                }
+                if digits.parse::<usize>().ok() != Some(real) {
+                    stale.push(format!(
+                        "{name}:{} — «{} {}» при {real} в файле",
+                        number + 1,
+                        digits,
+                        pair[1]
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        stale.is_empty(),
+        "документ называет не то число тестов `ops.rs`: {}\n\
+         Счёт называет файл: одна правка в `ops.rs` — и все документы за ней.",
+        stale.join("; ")
+    );
+}

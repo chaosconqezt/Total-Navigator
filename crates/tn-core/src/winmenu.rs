@@ -331,6 +331,18 @@ pub const EDITOR_MENUS: &[WindowMenu] = &[
                 chord: "",
             },
             WindowEntry::Separator,
+            // `FM-50`: наши пункты — в TC ни режима чтения, ни бумаги окна нет (`KEYS.md` §7d).
+            // Переключатель жмёт клавишу, `✓` читается из модели (`reading_mode`).
+            WindowEntry::Toggle {
+                label: "Режим чтения",
+                chord: "f11",
+                id: "reading",
+            },
+            WindowEntry::Key {
+                label: "Бумага (фон окна)",
+                chord: "ctrl-shift-d",
+            },
+            WindowEntry::Separator,
             WindowEntry::State {
                 title: "Проверка",
                 id: "check",
@@ -540,6 +552,16 @@ pub const VIEWER_MENUS: &[WindowMenu] = &[
                 label: "Показывать текстовый курсор",
                 chord: "f6",
                 id: "cursor",
+            },
+            // `FM-50`: те же два пункта, что в правке, — состояние одно на оба окна.
+            WindowEntry::Toggle {
+                label: "Режим чтения",
+                chord: "f11",
+                id: "reading",
+            },
+            WindowEntry::Key {
+                label: "Бумага (фон окна)",
+                chord: "ctrl-shift-d",
             },
             WindowEntry::Separator,
             WindowEntry::Missing {
@@ -903,6 +925,9 @@ pub fn command_allowed_under_text_window(command: crate::command::Command) -> bo
             | Command::ZoomOut
             | Command::ZoomReset
             | Command::ToggleWrap
+            // `FM-50`: бумага и режим чтения — про окно текста, а не про панель под ним.
+            | Command::ToggleReadingMode
+            | Command::CycleTextPaper
             // Стрелки и страницы: в TUI они приходят командой, а `dispatch`
             // передаёт их открытому окну — листать файл, а не панель.
             | Command::CursorUp
@@ -1148,7 +1173,7 @@ mod tests {
                 for entry in menu.entries {
                     if let WindowEntry::Toggle { id, chord, .. } = entry {
                         assert!(
-                        ["wrap", "follow", "ansi", "raw", "cursor"].contains(id),
+                        ["wrap", "follow", "ansi", "raw", "cursor", "reading"].contains(id),
                         "неизвестное состояние {id}"
                     );
                         assert!(!chord.is_empty(), "переключатель {id} без клавиши");

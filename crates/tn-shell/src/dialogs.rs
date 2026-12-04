@@ -19,8 +19,60 @@ impl Shell {
             self.properties_snapshots.clear();
         }
         let title = dialog.title.clone();
+        self.dialog_owner = self.dialog_owner_hint;
         self.dialog = Some(dialog);
         Outcome::Question(title)
+    }
+
+    /// Полный снимок текста/каретки из настоящего GPUI Input. Не синтезирует набор
+    /// посимвольно: мышиное выделение и вставка сохраняют свои точные байтовые смещения.
+    pub fn dialog_input_changed(
+        &mut self,
+        text: String,
+        caret: usize,
+        selection: Option<(usize, usize)>,
+    ) -> Outcome {
+        let mut filter = None;
+        if let Some(dialog) = self.dialog.as_mut()
+            && dialog.has_input()
+        {
+            dialog.set_input_state(text, caret, selection);
+            if dialog.is_filter() {
+                filter = Some(dialog.text.clone());
+            }
+        }
+        if let Some(text) = filter {
+            self.pane_mut(self.active).set_filter(text);
+        }
+        self.refresh_mass_rename();
+        Outcome::Done
+    }
+
+    /// Снимок отдельного поля формы из GPUI Input.
+    pub fn dialog_field_changed(
+        &mut self,
+        index: usize,
+        text: String,
+        caret: usize,
+        selection: Option<(usize, usize)>,
+    ) -> Outcome {
+        if let Some(dialog) = self.dialog.as_mut() {
+            dialog.set_field_state(index, text, caret, selection);
+        }
+        self.refresh_mass_rename();
+        Outcome::Done
+    }
+
+    /// Снимок даты из GPUI Input. Здесь временно допускается неполная дата —
+    /// окончательная проверка остаётся у действия «Применить».
+    pub fn dialog_date_changed(&mut self, id: &str, text: &str) -> Outcome {
+        let Some(dialog) = self.dialog.as_mut() else {
+            return Outcome::Error("dialog-closed".to_string());
+        };
+        match dialog.set_date(id, text) {
+            Ok(()) => Outcome::Done,
+            Err(code) => Outcome::Error(code.to_string()),
+        }
     }
 
     pub fn dialog_type(&mut self, text: &str) -> Outcome {
@@ -249,10 +301,11 @@ impl Shell {
     pub fn dialog_cancel(&mut self) -> Outcome {
         // Отказ закрывает вопрос — и отложенный тоже показываем: он ждал не ответа, а места.
         let outcome = self.dialog_cancel_now();
-        if self.dialog.is_none()
-            && let Some(next) = self.resume_held_results()
-        {
-            return next;
+        if self.dialog.is_none() {
+            self.dialog_owner = DialogOwner::Main;
+            if let Some(next) = self.resume_held_results() {
+                return next;
+            }
         }
         outcome
     }
@@ -282,10 +335,18 @@ impl Shell {
     }
 
     pub fn dialog_accept(&mut self) -> Outcome {
-        match self.dialog.as_ref().and_then(Dialog::selected_choice) {
-            Some(choice) => self.dialog_choose(choice),
-            None => Outcome::Error("dialog-empty".to_string()),
+        let Some(dialog) = self.dialog.as_ref() else {
+            return Outcome::Error("dialog-empty".to_string());
+        };
+        let Some(choice) = dialog.selected_choice() else {
+            return Outcome::Error("dialog-empty".to_string());
+        };
+        let disabled = (choice == Choice::Apply && !dialog.dirty())
+            || (dialog.has_input() && choice.is_default() && dialog.text.trim().is_empty());
+        if disabled {
+            return Outcome::Done;
         }
+        self.dialog_choose(choice)
     }
 
     /// Выбор кнопки: одна и та же дверь для мыши, `Enter`, стрелок и протокола.
@@ -294,10 +355,11 @@ impl Shell {
         // Ответ закрыл вопрос — показываем следующий отложенный, если он ждал своей очереди
         // (`FM-89`, №2): иначе второй вопрос так и остался бы без ответа, а его задача — без
         // продолжения.
-        if self.dialog.is_none()
-            && let Some(next) = self.resume_held_results()
-        {
-            return next;
+        if self.dialog.is_none() {
+            self.dialog_owner = DialogOwner::Main;
+            if let Some(next) = self.resume_held_results() {
+                return next;
+            }
         }
         outcome
     }

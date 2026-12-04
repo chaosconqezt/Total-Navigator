@@ -57,6 +57,26 @@ fn a_key_named_for_a_window_goes_there() {
     let _ = std::fs::remove_dir_all(path.parent().expect("каталог"));
 }
 
+/// В GUI просмотр (`F3`) и правка (`F4`) открываются в любом порядке и работают параллельно.
+#[test]
+fn viewer_and_editor_coexist_in_any_order_and_main_window_keeps_its_keys() {
+    let (mut shell, path) = shell_with_forty("focus-both");
+    assert_eq!(shell.open_view_path(&path), Outcome::Done);
+    assert!(shell.viewer().is_some(), "просмотр открылся первым");
+
+    assert_eq!(shell.open_edit_path(&path), Outcome::Done);
+    assert!(shell.editor().is_some(), "правка открылась");
+    assert!(shell.viewer().is_some(), "открытие правки больше не закрывает просмотр");
+
+    // Главное окно при открытом `F4` продолжает управлять панелями, а `F3` обновляет просмотр.
+    shell.pane_mut(Side::Left).set_cursor(1);
+    assert_eq!(shell.press_main("f3"), Outcome::Done);
+    assert!(shell.viewer().is_some());
+    assert!(shell.editor().is_some());
+
+    let _ = std::fs::remove_dir_all(path.parent().expect("каталог"));
+}
+
 /// `state.text.focus` называет окно: `viewer`, `editor` или `null`.
 #[test]
 fn state_text_focus_names_the_window_that_got_the_key() {

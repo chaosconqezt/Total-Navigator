@@ -144,12 +144,12 @@ fn shift_up_extends_the_range_upwards_from_the_mark() {
 }
 
 #[test]
-fn space_counts_the_size_of_the_directory_under_the_cursor() {
+fn space_marks_the_row_and_counts_the_size_of_the_directory() {
     let (left, right) = fixture("size");
     let answers = run(
         &[
-            "cursor 2", // sub
-            "key space",
+            "cursor 2",   // sub
+            "key space",  // одна клавиша: отметка ставится, размер каталога считается
             "wait",
             "screen --sizes",
             "quit",
@@ -159,6 +159,8 @@ fn space_counts_the_size_of_the_directory_under_the_cursor() {
     );
     assert_eq!(answers[1], "queued: 1", "счёт идёт в очереди: {}", answers[1]);
     assert_eq!(answers[2], "ok", "{}", answers[2]);
+    // Строка отмечена — Пробел не только считает.
+    assert!(answers[3].contains("marks 1"), "отметка поставлена: {}", answers[3]);
     // Колонка размера у каталога: 7 байт в двух файлах, а не `<dir>`.
     let sub = answers[3]
         .lines()
@@ -168,6 +170,18 @@ fn space_counts_the_size_of_the_directory_under_the_cursor() {
     assert!(!sub.contains("<dir>"), "{sub}");
     // Файлы при этом не тронуты: счёт — это чтение.
     assert!(left.join("sub/one.bin").exists());
+}
+
+#[test]
+fn space_on_the_parent_row_neither_marks_nor_counts() {
+    let (left, right) = fixture("size-parent");
+    let answers = run(&["cursor 1", "key space", "state", "quit"], &left, &right);
+    assert_eq!(answers[1], "ok", "`..` не повод для ошибки: {}", answers[1]);
+    assert!(
+        answers[2].contains("\"jobs\":{\"open\":0"),
+        "задачи не появилось: {}",
+        answers[2]
+    );
 }
 
 #[test]

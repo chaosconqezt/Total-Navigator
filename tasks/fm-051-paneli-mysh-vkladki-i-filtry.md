@@ -2,7 +2,7 @@
 
 **Вид:** фича   **Тема:** панели   **Приоритет:** P2   **Ждёт:** —   **Вместе с:** —   **Проверка:** окно
 
-**Статус:** [ ] — в очереди, `[x]` — закрыта (закрытая уезжает строкой «Заход N» в `docs/JOURNAL.md`,
+**Статус:** [~] — модель под мышь готова (заход 120), отрисовка — заход 121, `[x]` — закрыта (закрытая уезжает строкой «Заход N» в `docs/JOURNAL.md`,
 уезжает в `archive/`).
 
 **Зачем:** панели управляются клавишами образца TC, а мышью — почти никак: заголовок колонки не
@@ -105,6 +105,16 @@ scripts/smoke.sh
 - [ ] Плашка фильтра видна и сбрасывается `×`.
 - [ ] Вкладки: `+`, `×`, СКМ, перетаскивание; активная отмечена полоской.
 - [ ] Полоса заполнения тома; при < 10 % — цветом `palette.warning`.
+
+## Заход 120: модельная половина (сделано)
+
+Доля панелей (`LayoutState.split` 0.2…0.8 + `set_panel_split`, `panels split|equal|stacked`,
+`state.layout.split`), клик по заголовку (`sort_column`, `sort-column <поле> [left|right]`),
+счёт «показано N из M» (`Pane::counts()`, `state.panes[].shown/total`), вкладки мышью
+(`TabbedPane::select_index`/`move_tab`, `tab select <n>`, `tab move <from> <to>`). Тесты:
+`the_panel_split_is_model_state_and_refuses_the_edges`, `clicking_the_same_column_twice_flips_the_order`,
+`tabs_are_selected_and_moved_like_a_mouse_drag`, `the_filter_counts_what_is_shown_and_what_is_there`,
+`the_mouse_doors_of_the_panels_are_in_the_protocol`, `tabs_take_a_click_and_a_drag_through_the_protocol`.
 
 ## Доки
 

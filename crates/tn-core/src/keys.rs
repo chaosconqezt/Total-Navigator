@@ -595,6 +595,12 @@ pub fn default_bindings() -> Vec<(Chord, Command)> {
     bind("ctrl--", Command::ZoomOut);
     bind("ctrl-0", Command::ZoomReset);
     bind("alt-z", Command::ToggleWrap);
+    // `FM-50`: обе клавиши — наше, в карте TC этих функций нет (`F11` не назначена вовсе).
+    // Бумага просилась на `Ctrl+Shift+P`, но этот аккорд у нас уже занят `SearchToPanel`
+    // (наш же поиск «в отдельную панель»), а две команды на одном аккорде — молча потерянная
+    // клавиша. Поэтому `Ctrl+Shift+D` — свободен и в нашей карте, и в карте TC.
+    bind("f11", Command::ToggleReadingMode);
+    bind("ctrl-shift-d", Command::CycleTextPaper);
     bind("ctrl-n", Command::EditorNew);
     bind("shift-delete", Command::DeletePermanent);
     bind("ctrl-c", Command::ClipboardCopy);

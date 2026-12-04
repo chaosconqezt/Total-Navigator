@@ -224,11 +224,17 @@ fresh copy
 printf '\nоперации\n'
 out=$(tn 'mark apple.txt
 key f5
+state
+quit
+')
+expect 'копия сначала спрашивает назначение' '"kind":"transfer-copy"' "$out"
+out=$(tn 'mark apple.txt
+key f5
+answer copy
 wait
 state
 quit
 ')
-expect 'копия поставлена в очередь' 'queued: 1' "$out"
 expect 'копия выполнена' '"kind":"copy","files":1' "$out"
 out=$(tn 'screen
 quit
@@ -238,6 +244,7 @@ expect 'файл на месте в правой панели' 'apple.txt' "$(bl
 printf '\nконфликт не затирает\n'
 out=$(tn 'mark apple.txt
 key f5
+answer copy
 wait
 state
 quit
@@ -245,6 +252,7 @@ quit
 expect 'конфликт открыл диалог' '"kind":"conflict"' "$out"
 out=$(tn 'mark apple.txt
 key f5
+answer copy
 wait
 answer skip
 wait
@@ -258,6 +266,7 @@ fresh undo
 printf '\nотмена снесена\n'
 out=$(tn 'mark banana.txt
 key f5
+answer copy
 wait
 key ctrl-z
 wait
@@ -432,7 +441,7 @@ expect 'после «Отмены» буфер цел' '"dirty":true' "$out"
 printf 'stay\n' >"$LEFT/stay.txt"
 out=$(tn 'filter stay.txt
 cursor 2
-key f8
+key shift-delete
 state
 answer cancel
 quit
@@ -800,7 +809,7 @@ menu
 quit
 ')
 expect 'раздел «Наше»: палитра команд' 'Палитра команд' "$out"
-expect 'раздел «Наше»: отмена' 'Отменить' "$out"
+expect 'раздел «Наше»: убрать остатки операций' 'Убрать остатки операций' "$out"
 expect 'раздел «Наше»: быстрый фильтр' 'Быстрый фильтр' "$out"
 out=$(tn 'menu at 8
 menu
@@ -1446,6 +1455,7 @@ quit
 ')
 expect 'переход ставит ту строку, что просили' '30  line 30' "$out"
 
+
 out=$(tn 'edit open '$LEFT'/ro.txt
 key f7
 state
@@ -1462,6 +1472,26 @@ expect '«ветка» панели не включилась' '"branch":false' 
 out=$({ printf 'wait\nstate\n'; sleep 0.1; printf 'status\nstate\nquit\n'; } | "$BIN" --left "$LEFT" --right "$RIGHT" 2>&1)
 expect 'свободное место: приписка в status' ' · free ' "$out"
 expect_not 'свободное место: ноль не подставляется' '"free":0' "$out"
+
+
+# Бумага и чтение: состояние общее для F3/F4, а выход восстанавливает прежний перенос (FM-50).
+fresh text-paper
+printf 'first\nsecond\n' >"$LEFT/reading.txt"
+out=$(tn 'view open '$LEFT'/reading.txt
+view paper dark
+state
+view reading on
+state
+view reading off
+state
+view paper system
+state
+quit
+')
+expect 'бумага видна в state' '"paper":"dark"' "$out"
+expect 'режим чтения включает перенос' '"reading_mode":true' "$out"
+expect 'выход из чтения возвращает перенос' '"reading_mode":false' "$out"
+expect 'бумага возвращается к System' '"paper":"system"' "$out"
 
 printf '\nитог: %s ок, %s провалов\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

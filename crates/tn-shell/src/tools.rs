@@ -485,6 +485,57 @@ impl Shell {
     }
 
     /// `Alt+Z` и кнопка «перенос» в шапке — одно и то же действие.
+    /// Бумага окон `F3`/`F4` — по кругу `System → Dark → Light → System` (`Ctrl+Shift+D`,
+    /// пункт «Вид» в меню окна). Общая на оба окна, как кегль: окно не держит свой фон.
+    pub fn cycle_text_paper(&mut self) -> Outcome {
+        let paper = self.text_paper.next();
+        self.set_text_paper(paper)
+    }
+
+    /// Бумага по имени: одна дверь для протокола (`view paper dark`), меню и клавиши.
+    pub fn set_text_paper(&mut self, paper: tn_core::textwin::TextPaper) -> Outcome {
+        self.text_paper = paper;
+        Outcome::Done
+    }
+
+    /// Какая бумага выбрана: её читают окно (фон), `state` и шапка.
+    pub fn text_paper(&self) -> tn_core::textwin::TextPaper {
+        self.text_paper
+    }
+
+    /// Режим чтения: включить/выключить. Включая, запоминаем прежний перенос и включаем его
+    /// принудительно (в узкой колонке длинная строка иначе уезжает за край); выключая —
+    /// возвращаем то, что было. Одно состояние на оба окна (`FM-50`).
+    pub fn set_reading_mode(&mut self, on: bool) -> Outcome {
+        if self.reading_mode == on {
+            return Outcome::Done;
+        }
+        if !self.has_text_window() {
+            return Outcome::Error("no-text-window".to_string());
+        }
+        self.reading_mode = on;
+        if on {
+            self.reading_wrap_was = Some(self.text_wrap);
+            if !self.text_wrap {
+                return self.wrap_toggle();
+            }
+        } else if let Some(was) = self.reading_wrap_was.take()
+            && was != self.text_wrap
+        {
+            return self.wrap_toggle();
+        }
+        Outcome::Done
+    }
+
+    /// Переключатель режима чтения (`F11`).
+    pub fn toggle_reading_mode(&mut self) -> Outcome {
+        self.set_reading_mode(!self.reading_mode)
+    }
+
+    pub fn reading_mode(&self) -> bool {
+        self.reading_mode
+    }
+
     pub fn wrap_toggle(&mut self) -> Outcome {
         if !self.has_text_window() {
             return Outcome::Error("no-text-window".to_string());

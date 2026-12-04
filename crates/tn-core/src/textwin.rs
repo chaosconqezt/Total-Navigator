@@ -59,6 +59,78 @@ pub fn match_positions<S: AsRef<str>>(lines: &[S], query: &str) -> Vec<(usize, u
     found
 }
 
+/// Сколько знаков слова показывать в подписи футера: длинный путь или слово не должны
+/// выдавливать остальное из нижней строки.
+pub const WORD_SHOWN_CHARS: usize = 24;
+/// Длиннее этого — уже не слово, а выделенный кусок: подсвечивать все его вхождения
+/// в файле значит подсвечивать половину текста.
+pub const WORD_MAX_CHARS: usize = 64;
+
+/// Слово из выделения: пробелы по краям срезаются, внутри пробельных знаков быть не должно.
+/// `None` — выделен кусок текста, а не слово (`FM-49`).
+pub fn selected_word(text: &str) -> Option<&str> {
+    let word = text.trim();
+    if word.is_empty() || word.chars().count() > WORD_MAX_CHARS {
+        return None;
+    }
+    if word.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(word)
+}
+
+/// Подпись счётчика вхождений для футера: `слово foo: 3`.
+pub fn word_label(word: &str, count: usize) -> String {
+    let mut shown: String = word.chars().take(WORD_SHOWN_CHARS).collect();
+    if word.chars().count() > WORD_SHOWN_CHARS {
+        shown.push('…');
+    }
+    format!("слово {shown}: {count}")
+}
+
+/// Байтовое смещение пары `(строка, колонка)` в тексте, собранном из строк через `\n`.
+/// Нужно мостику «каретка модели → смещение для `brackets::find_match`».
+pub fn byte_offset<S: AsRef<str>>(lines: &[S], row: usize, col: usize) -> usize {
+    let mut offset = 0usize;
+    for line in lines.iter().take(row.min(lines.len())) {
+        offset += line.as_ref().len() + 1;
+    }
+    lines
+        .get(row)
+        .map(|line| {
+            let text = line.as_ref();
+            offset
+                + text
+                    .char_indices()
+                    .nth(col)
+                    .map(|(byte, _)| byte)
+                    .unwrap_or(text.len())
+        })
+        .unwrap_or(offset)
+}
+
+/// Обратный ход: байтовое смещение → `(строка, колонка)` в знаках, с нуля.
+/// Смещение за концом текста подрезается по последней строке.
+pub fn char_position(text: &str, byte: usize) -> (usize, usize) {
+    let head = text.get(..byte.min(text.len())).unwrap_or_default();
+    let row = head.matches('\n').count();
+    let col = head
+        .rsplit('\n')
+        .next()
+        .map(|tail| tail.chars().count())
+        .unwrap_or(0);
+    (row, col)
+}
+
+/// Строки для рисок на треке полосы: из вхождений `(строка, колонка)` берутся строки,
+/// без повторов и по возрастанию. Своей арифметики у окна нет — оно рисует это.
+pub fn track_lines(matches: &[(usize, usize)]) -> Vec<usize> {
+    let mut lines: Vec<usize> = matches.iter().map(|(row, _)| *row).collect();
+    lines.sort_unstable();
+    lines.dedup();
+    lines
+}
+
 /// Шаг по кругу: индекс `delta` шагов от `current` среди `count` совпадений. С последнего `n`
 /// возвращает к первому, а не упирается в конец: так ищут и `F3`, и `n` в просмотре.
 pub fn step_index(current: Option<usize>, delta: isize, count: usize) -> Option<usize> {
@@ -153,6 +225,42 @@ pub fn centered_scroll(line: usize, visible: usize, last: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_selection_becomes_a_word_only_when_it_is_one() {
+        assert_eq!(selected_word("  foo  "), Some("foo"));
+        assert_eq!(selected_word("foo bar"), None);
+        assert_eq!(selected_word("   "), None);
+        let long = "x".repeat(WORD_MAX_CHARS + 1);
+        assert_eq!(selected_word(&long), None);
+    }
+
+    #[test]
+    fn the_word_label_counts_and_cuts_long_words() {
+        assert_eq!(word_label("foo", 3), "слово foo: 3");
+        let long = "y".repeat(WORD_SHOWN_CHARS + 5);
+        let label = word_label(&long, 1);
+        assert!(label.ends_with("…: 1"), "{label}");
+    }
+
+    #[test]
+    fn offsets_and_positions_are_inverse() {
+        let lines = vec!["abc".to_string(), "привет".to_string(), String::new()];
+        assert_eq!(byte_offset(&lines, 0, 1), 1);
+        assert_eq!(byte_offset(&lines, 1, 0), 4);
+        assert_eq!(byte_offset(&lines, 1, 6), 4 + "привет".len());
+        assert_eq!(byte_offset(&lines, 2, 0), 4 + "привет".len() + 1);
+        let text = "abc\nпривет\n";
+        assert_eq!(char_position(text, 4), (1, 0));
+        assert_eq!(char_position(text, 4 + "при".len()), (1, 3));
+        assert_eq!(char_position(text, 10_000), (2, 0));
+    }
+
+    #[test]
+    fn track_lines_are_unique_and_ordered() {
+        assert_eq!(track_lines(&[(3, 0), (1, 2), (3, 7), (0, 1)]), vec![0, 1, 3]);
+        assert!(track_lines(&[]).is_empty());
+    }
 
     #[test]
     fn the_search_ignores_case_and_counts_columns_in_characters() {
@@ -272,6 +380,54 @@ impl TextKind {
         match self {
             TextKind::Viewer => "Esc закрыть",
             TextKind::Editor => "F2 записать · Esc закрыть",
+        }
+    }
+}
+
+/// Бумага окна текста: фон, независимый от темы ОС (`FM-50`).
+///
+/// В TC такой настройки нет — там фон окна задаётся цветами Lister в конфиге. У нас три
+/// положения и клавиша по кругу: `System` — как всё окно программы (тема ОС), `Dark`/`Light` —
+/// бумага из семейных документов темы, чтобы длинный текст читался при любом оформлении системы.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextPaper {
+    /// Фон главного окна: тема ОС. Умолчание — окно не должно отличаться от программы.
+    #[default]
+    System,
+    Dark,
+    Light,
+}
+
+impl TextPaper {
+    pub const ALL: [TextPaper; 3] = [TextPaper::System, TextPaper::Dark, TextPaper::Light];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            TextPaper::System => "system",
+            TextPaper::Dark => "dark",
+            TextPaper::Light => "light",
+        }
+    }
+
+    /// Подпись для шапки окна и пункта меню.
+    pub fn label(self) -> &'static str {
+        match self {
+            TextPaper::System => "как система",
+            TextPaper::Dark => "тёмная",
+            TextPaper::Light => "светлая",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|paper| paper.id() == text)
+    }
+
+    /// Следующая по кругу: `System → Dark → Light → System` (`Ctrl+Shift+P`).
+    pub fn next(self) -> Self {
+        match self {
+            TextPaper::System => TextPaper::Dark,
+            TextPaper::Dark => TextPaper::Light,
+            TextPaper::Light => TextPaper::System,
         }
     }
 }

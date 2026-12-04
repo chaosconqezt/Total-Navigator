@@ -229,6 +229,10 @@ pub enum Command {
     ZoomReset,
     /// Перенос длинных строк в окне `F3`/`F4` (`Alt+Z`).
     ToggleWrap,
+    /// Режим чтения окон `F3`/`F4` (`FM-50`): узкая колонка, воздух, убранный хром.
+    ToggleReadingMode,
+    /// Бумага окон `F3`/`F4` по кругу: `System → Dark → Light`.
+    CycleTextPaper,
     EditorNew,
     Copy,
     Move,
@@ -404,6 +408,8 @@ impl Command {
         Command::ZoomOut,
         Command::ZoomReset,
         Command::ToggleWrap,
+        Command::ToggleReadingMode,
+        Command::CycleTextPaper,
         Command::EditorNew,
     ];
 
@@ -589,6 +595,8 @@ impl Command {
             Command::ZoomOut => "zoom_out",
             Command::ZoomReset => "zoom_reset",
             Command::ToggleWrap => "toggle_wrap",
+            Command::ToggleReadingMode => "toggle_reading_mode",
+            Command::CycleTextPaper => "cycle_text_paper",
             Command::EditorNew => "editor_new",
         }
     }

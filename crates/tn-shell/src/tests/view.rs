@@ -168,6 +168,7 @@ fn the_first_batch_makes_the_pane_live_and_the_rest_extends_it() {
         waiter: true,
         moving: false,
         applied: false,
+        tree: false,
         cursor_before_scan: None,
     });
 
@@ -391,4 +392,66 @@ fn reverse_sort_turns_the_direction_without_changing_the_key() {
         .map(|entry| entry.name().to_string_lossy().to_string());
     assert_ne!(first, after, "порядок перевернулся");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- FM-50: бумага и режим чтения -------------------------------------------
+
+/// Режим чтения включается и выключается одной дверью, а перенос возвращается тем, каким был:
+/// в узкой колонке он включён принудительно, но выключать его человеку не просили.
+#[test]
+fn reading_mode_forces_the_wrap_and_returns_the_previous_one() {
+    let dir = work_dir("reading-mode");
+    std::fs::write(dir.join("long.txt"), "первая строка\nвторая строка\n").expect("файл");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    cursor_to(&mut shell, "long.txt");
+    assert_eq!(shell.dispatch(Command::View), Outcome::Done);
+    assert!(!shell.wrap_enabled(), "перенос по умолчанию выключен");
+    assert!(!shell.reading_mode());
+
+    // Включили: режим и перенос — сразу, и это видно модели.
+    assert_eq!(shell.dispatch(Command::ToggleReadingMode), Outcome::Done);
+    assert!(shell.reading_mode());
+    assert!(shell.wrap_enabled(), "в колонке 760 px длинная строка уехала бы за край");
+
+    // Выключили: перенос вернулся к прежнему значению, а не остался включённым.
+    assert_eq!(shell.dispatch(Command::ToggleReadingMode), Outcome::Done);
+    assert!(!shell.reading_mode());
+    assert!(!shell.wrap_enabled(), "перенос вернулся прежним");
+
+    // Повторное включение при уже включённом переносе ничего не портит.
+    assert_eq!(shell.wrap_toggle(), Outcome::Done);
+    assert!(shell.wrap_enabled());
+    assert_eq!(shell.set_reading_mode(true), Outcome::Done);
+    assert_eq!(shell.set_reading_mode(false), Outcome::Done);
+    assert!(shell.wrap_enabled(), "перенос был включён до режима — он и остался");
+
+    // Без окна режима нет: пустая просьба не создаёт состояние, которого не к чему приложить.
+    assert_eq!(shell.viewer_close(), Outcome::Done);
+    assert_eq!(
+        shell.set_reading_mode(true),
+        Outcome::Error("no-text-window".to_string())
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Бумага ходит по кругу тремя положениями и всегда возвращается в `system`: окно не должно
+/// остаться с чужим фоном после третьего нажатия.
+#[test]
+fn the_paper_cycles_through_three_states_and_back() {
+    use tn_core::textwin::TextPaper;
+    let dir = work_dir("paper");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    assert_eq!(shell.text_paper(), TextPaper::System, "по умолчанию — тема ОС");
+    assert_eq!(shell.cycle_text_paper(), Outcome::Done);
+    assert_eq!(shell.text_paper(), TextPaper::Dark);
+    assert_eq!(shell.cycle_text_paper(), Outcome::Done);
+    assert_eq!(shell.text_paper(), TextPaper::Light);
+    assert_eq!(shell.cycle_text_paper(), Outcome::Done);
+    assert_eq!(shell.text_paper(), TextPaper::System, "круг замкнулся");
+    // Имена — те же, что в протоколе: одна таблица на `state`, меню и `view paper`.
+    assert_eq!(TextPaper::parse("dark"), Some(TextPaper::Dark));
+    assert_eq!(TextPaper::parse("system"), Some(TextPaper::System));
+    assert_eq!(TextPaper::parse("light"), Some(TextPaper::Light));
+    assert_eq!(TextPaper::parse("sepia"), None, "четвёртой бумаги нет");
 }

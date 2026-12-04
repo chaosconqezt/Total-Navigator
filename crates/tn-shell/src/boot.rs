@@ -124,10 +124,18 @@ impl Shell {
             text_cols: [None, None],
             text_zoom: TEXT_ZOOM_DEFAULT,
             text_wrap: false,
+            // Бумага — по теме ОС, режим чтения выключен: окно не отличается от программы,
+            // пока человек не попросил (`FM-50`).
+            text_paper: tn_core::textwin::TextPaper::System,
+            reading_mode: false,
+            reading_wrap_was: None,
             text_specials: false,
             text_focus: None,
+            dialog_owner: DialogOwner::Main,
+            dialog_owner_hint: DialogOwner::Main,
             text_granularity: tn_core::edit::Granularity::Char,
             viewer_follow: false,
+            viewer_outline_column: false,
             viewer_encoding: None,
             view_history: Vec::new(),
             help_back: None,
@@ -218,11 +226,38 @@ impl Shell {
             // перечитывание, где панель уже стоит на месте.
             moving: self.pane(side).location() != path,
             applied: false,
+            tree: false,
             cursor_before_scan: self.pane(side).cursor_path().map(Path::to_path_buf),
         });
         self.scans
             .request_mode(path.to_path_buf(), epoch, self.branch[side.index()]);
         epoch
+    }
+
+    /// Запросить чтение раскрытых, но ещё не загруженных ветвей дерева.
+    /// Ответы возвращаются тем же фоновым пулом, что и чтение списков панелей.
+    pub(crate) fn request_tree_pending(&mut self, side: Side) {
+        let epoch = self.scan_epoch[side.index()];
+        let paths = self.pane(side).directory_tree().pending_expansions();
+        for path in paths {
+            if self.pending_scans.iter().any(|pending| {
+                pending.tree && pending.side == side && pending.path == path
+            }) {
+                continue;
+            }
+            self.pending_scans.push(PendingScan {
+                side,
+                path: path.clone(),
+                epoch,
+                record: false,
+                waiter: false,
+                moving: false,
+                applied: false,
+                tree: true,
+                cursor_before_scan: None,
+            });
+            self.scans.request_tree(path, epoch);
+        }
     }
 
     /// Забрать готовые сканы. Ответ применяется, только если поколение то же, под которым его просили,
@@ -260,7 +295,11 @@ impl Shell {
         let Some(index) = self
             .pending_scans
             .iter()
-            .position(|pending| pending.epoch == answer.epoch && pending.path == answer.path)
+            .position(|pending| {
+                pending.epoch == answer.epoch
+                    && pending.path == answer.path
+                    && pending.tree == answer.tree
+            })
         else {
             // Запрос из прошлой жизни: ответ никому не нужен.
             return;
@@ -272,6 +311,23 @@ impl Shell {
         let moving = self.pending_scans[index].moving;
         let applied = self.pending_scans[index].applied;
         let current = self.scan_epoch[side.index()];
+        if answer.tree {
+            // Скан дерева обновляет только кэш дочерних каталогов; он не меняет
+            // список файлов, курсор панели или её текущий каталог.
+            let applied_children = match answer.result {
+                Ok(batch) => batch.directories.is_some_and(|children| {
+                    self.pane_mut(side)
+                        .directory_tree_mut()
+                        .set_children(&answer.path, children)
+                }),
+                Err(_) => false,
+            };
+            self.pending_scans.remove(index);
+            if applied_children && self.pane(side).tree_mode() {
+                self.request_tree_pending(side);
+            }
+            return;
+        }
         // Ответ на чтение, заказанное до списка поиска (`FM-69`): панель показывает попадания,
         // и каталог поверх них был бы подменой. Запись снимается, ожидающий получает «готово».
         if self.search_panel[side.index()].is_some() {
@@ -456,6 +512,9 @@ impl Shell {
         match self.load(side, path, true) {
             Ok(()) => {
                 self.stats.navigations += 1;
+                if self.pane(side).tree_mode() {
+                    self.request_tree_pending(side);
+                }
                 // «Синхронная смена каталогов»: вторая панель идёт следом.
                 // Себя же не трогаем — иначе бесконечный обмен.
                 if self.sync_dirs {

@@ -8,7 +8,6 @@ impl Shell {
     /// окно текста забирает навигацию (I20), — и выбор семьи; сами команды разложены по семьям ниже,
     /// чтобы каждая читалась отдельно.
     pub(crate) fn dispatch_command(&mut self, command: Command) -> Outcome {
-        let side = self.active;
         // Открытое окно текста забирает навигацию: стрелки и страницы листают файл,
         // а курсор панели стоит там, где его оставили (I20). Какое из двух окон —
         // решает фокус (`state.text.focus`, `FM-48`): раньше порядок был зашит как
@@ -28,6 +27,12 @@ impl Shell {
                 return outcome;
             }
         }
+        self.dispatch_panels_command(command)
+    }
+
+    /// Диспетчер главного окна панелей: без перехвата клавиш фоновых окон `F3`/`F4`.
+    pub(crate) fn dispatch_panels_command(&mut self, command: Command) -> Outcome {
+        let side = self.active;
         if let Some(outcome) = self.dispatch_panes(command, side) {
             return outcome;
         }
@@ -94,6 +99,22 @@ impl Shell {
 
     /// Панель: курсор, вкладки, раскладка, вид и сортировка.
     fn dispatch_panes(&mut self, command: Command, side: Side) -> Option<Outcome> {
+        if self.pane(side).tree_mode() {
+            let outcome = match command {
+                Command::CursorUp => self.tree_move(side, -1),
+                Command::CursorDown => self.tree_move(side, 1),
+                Command::PageUp => self.tree_move(side, -(self.window_rows as isize)),
+                Command::PageDown => self.tree_move(side, self.window_rows as isize),
+                Command::CursorFirst => self.tree_move(side, isize::MIN / 4),
+                Command::CursorLast => self.tree_move(side, isize::MAX / 4),
+                Command::CursorLeft => self.tree_horizontal(side, false),
+                Command::CursorRight => self.tree_horizontal(side, true),
+                Command::Activate => self.tree_activate(side),
+                Command::Leave => self.leave_dir(side),
+                _ => return None,
+            };
+            return Some(outcome);
+        }
         let outcome = match command {
             // Сетка эскизов: стрелки идут по ячейкам, а не по строкам списка
             Command::CursorUp => self.cursor_step(side, 0, -1),
@@ -303,8 +324,13 @@ impl Shell {
                 self.layout.stacked = !self.layout.stacked;
                 Outcome::Done
             }
+            Command::ToggleReadingMode => self.toggle_reading_mode(),
+            Command::CycleTextPaper => self.cycle_text_paper(),
             Command::PanelsEqualSize => {
+                // «Одинаковые размеры» — это и флаг, и сама доля: без второго окно осталось бы
+                // прежним, а `state` говорил бы «поровну» (`FM-51`, п. 3).
                 self.layout.equal = true;
+                self.layout.split = PANEL_SPLIT_EQUAL;
                 Outcome::Done
             }
             Command::HideInactivePane => {
@@ -362,8 +388,20 @@ impl Shell {
                 Outcome::Done
             }
             Command::ToggleMarkStay => {
+                // Пробел — «выделить и посчитать»: отметка ставится и курсор стоит на месте,
+                // а у каталога сразу заводится задача счёта размера (у файла размер уже есть).
                 self.pane_mut(side).toggle_mark_at_cursor();
-                Outcome::Done
+                // `..` — тоже `is_dir()`, но размера у него не спрашивают: он не элемент панели.
+                let counts = self
+                    .pane(side)
+                    .cursor_entry()
+                    .map(|entry| entry.is_dir() && !entry.is_parent())
+                    .unwrap_or(false);
+                if counts {
+                    self.dir_size_in(side)
+                } else {
+                    Outcome::Done
+                }
             }
             Command::MarkAll => {
                 self.pane_mut(side).mark_all();
@@ -668,6 +706,12 @@ impl Shell {
     /// большого дерева — это секунды. У файла размер уже известен, спрашивать нечего.
     pub fn dir_size(&mut self) -> Outcome {
         let side = self.active;
+        self.dir_size_in(side)
+    }
+
+    /// Счёт размера строки под курсором **заданной** панели: `Space` считает размер
+    /// в той панели, где стоит его курсор, а не в активной «по совпадению».
+    fn dir_size_in(&mut self, side: Side) -> Outcome {
         let Some(entry) = self.pane(side).cursor_entry().cloned() else {
             return Outcome::Error("empty-pane".to_string());
         };

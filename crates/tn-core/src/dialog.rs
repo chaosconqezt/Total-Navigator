@@ -468,6 +468,21 @@ pub struct Dialog {
     transfer_policy: usize,
 }
 
+fn utf8_boundary(text: &str, offset: usize) -> usize {
+    let mut boundary = offset.min(text.len());
+    while !text.is_char_boundary(boundary) {
+        boundary = boundary.saturating_sub(1);
+    }
+    boundary
+}
+
+fn normalize_selection(text: &str, selection: Option<(usize, usize)>) -> Option<(usize, usize)> {
+    let (first, second) = selection?;
+    let low = utf8_boundary(text, first.min(second));
+    let high = utf8_boundary(text, first.max(second));
+    (low < high).then_some((low, high))
+}
+
 impl Dialog {
     fn build(
         kind: DialogKind,
@@ -935,6 +950,38 @@ impl Dialog {
     /// Какое поле активно.
     pub fn active_field(&self) -> usize {
         self.active
+    }
+
+    /// Синхронизировать однострочный ввод с контролом GPUI: текст, каретка и выделение
+    /// хранятся в байтовых смещениях UTF-8, как в модели поля.
+    pub fn set_input_state(
+        &mut self,
+        text: String,
+        caret: usize,
+        selection: Option<(usize, usize)>,
+    ) {
+        self.text = text;
+        self.caret = utf8_boundary(&self.text, caret);
+        self.selection = normalize_selection(&self.text, selection);
+    }
+
+    /// Изменить значение поля формы по индексу. Активное поле дополнительно хранит каретку
+    /// в общем `text`, остальные поля меняются без влияния на текущий ввод.
+    pub fn set_field_state(
+        &mut self,
+        index: usize,
+        text: String,
+        caret: usize,
+        selection: Option<(usize, usize)>,
+    ) -> bool {
+        let Some(field) = self.fields.get_mut(index) else {
+            return false;
+        };
+        *field = text.clone();
+        if self.active == index {
+            self.set_input_state(text, caret, selection);
+        }
+        true
     }
 
     /// Перейти к полю `index`: текст активного поля сохраняется в форме,
@@ -1492,6 +1539,27 @@ impl Dialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_state_keeps_utf8_boundaries_for_caret_and_selection() {
+        let mut dialog = Dialog::filter("");
+        dialog.set_input_state("ёжик".to_string(), 1, Some((1, 5)));
+        assert_eq!(dialog.text, "ёжик");
+        assert_eq!(dialog.caret(), 0, "байт внутри буквы округляется к её началу");
+        assert_eq!(dialog.selection(), Some((0, 4)));
+    }
+
+    #[test]
+    fn form_input_updates_the_requested_field_without_clobbering_another() {
+        let mut dialog = Dialog::search("/tmp", "*.txt");
+        assert!(dialog.set_field_state(1, "needle".to_string(), 3, Some((1, 4))));
+        assert_eq!(dialog.fields()[1], "needle");
+        assert_eq!(dialog.text, "*.txt", "неактивное поле не подменяет текст активного");
+        assert!(dialog.set_field_state(0, "*.rs".to_string(), 2, None));
+        assert_eq!(dialog.text, "*.rs");
+        assert_eq!(dialog.caret(), 2);
+        assert_eq!(dialog.selection(), None);
+    }
 
     #[test]
     fn editor_overwrite_defaults_to_cancel() {

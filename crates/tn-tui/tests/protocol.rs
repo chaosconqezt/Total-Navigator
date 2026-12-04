@@ -1568,7 +1568,8 @@ fn palette_searches_the_same_registry_and_runs_the_first_match() {
     let script = [
         "key end".to_string(), // курсор на файл: копировать «..» нельзя
         "palette копир".to_string(),
-        "key enter".to_string(),
+        "key enter".to_string(), // палитра выполнила F5 — открылся диалог передачи (`FM-43`)
+        "key enter".to_string(), // Enter в диалоге подтверждает назначение по умолчанию
         "wait".to_string(),
         "state".to_string(),
         "palette toggle_mark".to_string(),
@@ -1584,12 +1585,71 @@ fn palette_searches_the_same_registry_and_runs_the_first_match() {
         "{}",
         answers[1]
     );
-    // Enter выполнил первую команду — файловое копирование (F5) в свободную панель-двойник.
-    assert_eq!(answers[2], "queued: 1");
-    assert_eq!(answers[3], "ok");
-    assert!(answers[4].contains("\"last_op\":{\"kind\":\"copy\""), "{}", answers[4]);
+    // Enter выполнил первую команду — F5 открыл диалог передачи (заход 114), задачу он ещё не ставит.
+    assert_eq!(answers[2], "question: Копировать");
+    // Второй Enter подтвердил назначение — и только теперь задача в очереди.
+    assert_eq!(answers[3], "queued: 1");
+    assert_eq!(answers[4], "ok");
+    assert!(
+        answers[5].contains("\"last_op\":{\"kind\":\"copy\""),
+        "{}",
+        answers[5]
+    );
     // Поиск по id тоже работает: палитра — это реестр, а не второй список.
-    assert!(answers[5].contains("toggle_mark\tInsert"), "{}", answers[5]);
+    assert!(answers[6].contains("toggle_mark\tInsert"), "{}", answers[6]);
+}
+
+#[test]
+fn the_outline_column_door_sets_the_flag_the_window_draws() {
+    // Кнопка в шапке окна и эта дверь ставят один флаг модели: окно не заводит своего
+    // значения, иначе протокол и кнопка разъезжались бы (I16).
+    let dir = fixture();
+    let file = dir.join("doc.md");
+    std::fs::write(&file, b"# One\ntext\n## Two\n").expect("файл");
+    let open = format!("view open {}", file.display());
+    let answers = run(
+        &[
+            open.as_str(),
+            "view outline-column on",
+            "state viewer",
+            "view outline-column off",
+            "state viewer",
+            "view outline-column может",
+            "quit",
+        ],
+        &dir,
+    );
+    assert_eq!(answers[1], "ok");
+    assert!(
+        answers[2].contains("\"outline_column\":true"),
+        "флаг в состоянии: {}",
+        answers[2]
+    );
+    assert_eq!(answers[3], "ok");
+    assert!(
+        answers[4].contains("\"outline_column\":false"),
+        "флаг снят: {}",
+        answers[4]
+    );
+    assert!(
+        answers[5].starts_with("error: usage: view outline-column"),
+        "чужое слово — отказ: {}",
+        answers[5]
+    );
+}
+
+#[test]
+fn the_panel_scrollbar_door_takes_a_fraction_and_refuses_words() {
+    // Та же дверь, что у ползунка в окне: доля хода, а не «прокрутить на N».
+    let dir = fixture();
+    let answers = run(&["scroll 0.5", "scroll 1 right", "scroll abc", "quit"], &dir);
+    assert_eq!(answers[0], "ok", "половина хода");
+    assert_eq!(answers[1], "ok", "край полосы у правой панели");
+    assert!(
+        answers[2].starts_with("error: usage: scroll"),
+        "слово вместо доли — отказ: {}",
+        answers[2]
+    );
 }
 
 #[test]
@@ -3103,4 +3163,163 @@ fn a_search_door_refuses_a_missing_name_and_a_rename_without_an_arrow() {
         answers[2]
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_mouse_doors_of_the_panels_are_in_the_protocol() {
+    // `FM-51`: у мыши панелей нет своей логики — окно зовёт те же двери, что протокол.
+    // `sort-column` — клик по заголовку (повторный переворачивает), `panels split` — граница,
+    // `tab select`/`tab move` — клик и перетаскивание вкладки.
+    let dir = fixture();
+    let answers = run(
+        &[
+            "sort-column size",
+            "state",
+            "sort-column size",
+            "state",
+            "panels split 0.7",
+            "state",
+            "panels split 0.95",
+            "panels split abc",
+            "quit",
+        ],
+        &dir,
+    );
+    assert_eq!(answers[0], "ok", "клик по «Размеру»");
+    assert!(
+        answers[1].contains("\"sort\":\"size\",\"ascending\":true"),
+        "первый клик — по возрастанию: {}",
+        answers[1]
+    );
+    assert!(
+        answers[1].contains("\"split\":0.5"),
+        "доля панелей видна в `state` с самого начала: {}",
+        answers[1]
+    );
+    assert_eq!(answers[2], "ok", "повторный клик по той же колонке");
+    assert!(
+        answers[3].contains("\"sort\":\"size\",\"ascending\":false"),
+        "повторный клик переворачивает: {}",
+        answers[3]
+    );
+    assert_eq!(answers[4], "ok", "границу панелей сдвинули");
+    assert!(
+        answers[5].contains("\"split\":0.7"),
+        "доля попала в `state` числом: {}",
+        answers[5]
+    );
+    assert!(
+        answers[6].starts_with("error: split-out-of-range"),
+        "за пределом — отказ, а не подрезка: {}",
+        answers[6]
+    );
+    assert!(
+        answers[7].starts_with("error: usage: panels split"),
+        "слово вместо доли: {}",
+        answers[7]
+    );
+}
+
+#[test]
+fn tabs_take_a_click_and_a_drag_through_the_protocol() {
+    // Вкладки мышью: `tab select <n>` — клик, `tab move <from> <to>` — перетаскивание.
+    // Номеров нет — отказ `no-tab`, а не «ближайшая».
+    let dir = fixture();
+    let nested = dir.join("nested");
+    let script = [
+        format!("cd {}", nested.to_str().unwrap()),
+        "tab new".to_string(),
+        "state".to_string(),
+        "tab select 0".to_string(),
+        "state".to_string(),
+        "tab move 0 1".to_string(),
+        "state".to_string(),
+        "tab select 9".to_string(),
+        "tab move 0 9".to_string(),
+        "quit".to_string(),
+    ];
+    let script: Vec<&str> = script.iter().map(String::as_str).collect();
+    let answers = run(&script, &dir);
+    assert_eq!(answers[1], "ok", "новая вкладка");
+    assert!(
+        answers[2].contains(&format!("\"tabs\":{{\"count\":2,\"active\":1")),
+        "новая вкладка активна: {}",
+        answers[2]
+    );
+    assert_eq!(answers[3], "ok", "клик по нулевой вкладке");
+    assert!(
+        answers[4].contains("\"tabs\":{\"count\":2,\"active\":0"),
+        "активная переехала на нулевую: {}",
+        answers[4]
+    );
+    assert_eq!(answers[5], "ok", "перетаскивание вкладки");
+    assert!(
+        answers[6].contains(&format!("\"tabs\":{{\"count\":2,\"active\":1")),
+        "перетащенная вкладка стала активной: {}",
+        answers[6]
+    );
+    assert!(
+        answers[7].starts_with("error: no-tab: 9"),
+        "номера нет — отказ: {}",
+        answers[7]
+    );
+    assert!(
+        answers[8].starts_with("error: no-tab: 0 -> 9"),
+        "перестановка за предел — отказ: {}",
+        answers[8]
+    );
+}
+
+#[test]
+fn the_paper_and_the_reading_mode_are_model_state_in_the_protocol() {
+    // `FM-50`: бумага и режим чтения — состояние модели, а не окна, поэтому их видно и ставят
+    // протоколом. Сценарий — тот же, что в карточке: `view paper dark`, `view reading on`,
+    // `off` (перенос возвращается прежним), `view paper system`.
+    let dir = fixture();
+    let file = dir.join("a9.txt");
+    let script = [
+        format!("view open {}", file.display()),
+        "state".to_string(),
+        "view paper dark".to_string(),
+        "state".to_string(),
+        "key @viewer f11".to_string(),
+        "state".to_string(),
+        "view reading off".to_string(),
+        "state".to_string(),
+        "view paper system".to_string(),
+        "view paper sepia".to_string(),
+        "quit".to_string(),
+    ];
+    let script: Vec<&str> = script.iter().map(String::as_str).collect();
+    let answers = run(&script, &dir);
+    assert_eq!(answers[0], "ok", "просмотр открыт");
+    assert!(
+        answers[1].contains("\"paper\":\"system\"") && answers[1].contains("\"reading_mode\":false"),
+        "по умолчанию — тема ОС и обычный вид: {}",
+        answers[1]
+    );
+    assert_eq!(answers[2], "ok", "бумага выбрана");
+    assert!(
+        answers[3].contains("\"paper\":\"dark\""),
+        "бумага попала в `state`: {}",
+        answers[3]
+    );
+    assert_eq!(answers[4], "ok", "F11 в окне просмотра");
+    assert!(
+        answers[5].contains("\"reading_mode\":true") && answers[5].contains("\"wrap\":true"),
+        "режим чтения включает перенос: {}",
+        answers[5]
+    );
+    assert_eq!(answers[6], "ok");
+    assert!(
+        answers[7].contains("\"reading_mode\":false") && answers[7].contains("\"wrap\":false"),
+        "перенос вернулся прежним: {}",
+        answers[7]
+    );
+    assert_eq!(answers[8], "ok", "бумага вернулась к теме ОС");
+    assert!(
+        answers[9].starts_with("error: usage: view paper"),
+        "четвёртой бумаги нет: {}",
+        answers[9]
+    );
 }

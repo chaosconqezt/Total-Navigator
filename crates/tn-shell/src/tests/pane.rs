@@ -235,3 +235,46 @@ fn a_catalog_that_stops_reading_half_way_says_the_list_is_incomplete() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn the_panel_scrollbar_fraction_moves_the_window_and_pulls_the_cursor_inside() {
+    let dir = work_dir("panel-scrollbar");
+    for index in 0..60 {
+        std::fs::write(dir.join(format!("f{index:02}.txt")), b"x").expect("файл");
+    }
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    shell.settle_scans();
+    shell.set_window_rows(10);
+    // 61 строка списка: `..` и 60 файлов; 51 — самый большой верх окна.
+    assert_eq!(
+        shell.panel_scroll_fraction(Side::Left, 0.5),
+        Outcome::Done
+    );
+    let pane = shell.pane(Side::Left);
+    assert_eq!(pane.scroll(), 26, "половина хода: (61 − 10) / 2 с округлением");
+    assert_eq!(pane.cursor(), 26, "курсор подтянут в окно, а не остался за экраном");
+
+    // Край полосы — нижняя страница; курсор тоже внутри окна.
+    assert_eq!(shell.panel_scroll_fraction(Side::Left, 1.0), Outcome::Done);
+    let pane = shell.pane(Side::Left);
+    assert_eq!(pane.scroll(), 51, "ползунок внизу — последняя страница");
+    assert!(
+        pane.cursor() >= pane.scroll() && pane.cursor() < pane.scroll() + 10,
+        "курсор виден: cursor {} scroll {}",
+        pane.cursor(),
+        pane.scroll()
+    );
+
+    // Наверх — окно в начале, курсор не уезжает за список.
+    assert_eq!(shell.panel_scroll_fraction(Side::Left, 0.0), Outcome::Done);
+    assert_eq!(shell.pane(Side::Left).scroll(), 0);
+    assert!(shell.pane(Side::Left).cursor() < 10);
+
+    // Дробь вне полосы прижимается к краю, а NaN — не координата мыши, а отказ.
+    assert_eq!(shell.panel_scroll_fraction(Side::Left, 2.0), Outcome::Done);
+    assert_eq!(shell.pane(Side::Left).scroll(), 51);
+    assert_eq!(
+        shell.panel_scroll_fraction(Side::Left, f64::NAN),
+        Outcome::Error("invalid-scroll-fraction".to_string())
+    );
+}

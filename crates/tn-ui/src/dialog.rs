@@ -11,18 +11,22 @@ use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::dialog::{DialogFooter, DialogHeader};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::theme::ActiveTheme as _;
-use gpui_kit::component::{Disableable as _, IconName, Selectable as _, Sizable as _};
+use gpui_kit::component::{Disableable as _, Icon, IconName, Selectable as _, Sizable as _};
 use gpui_kit::prelude::*;
-use gpui_kit::{Context, IntoElement, MouseButton, MouseDownEvent, SharedString, div, px};
-use gpui_kit_theme::{CONTROL_SIZE, Palette};
+use gpui_kit::{Context, Entity, Focusable as _, IntoElement, MouseButton, MouseDownEvent, SharedString, Window, div, px};
+use gpui_kit_theme::{
+    CONTROL_SIZE, Palette, RADIUS_CONTROL, RADIUS_SURFACE, ROW_HEIGHT, TEXT, TOOLBAR_CONTROL,
+    TextToken as _, hover_background,
+};
 
 use tn_core::dialog::{CheckValue, Choice, ConfirmAction, Dialog, DialogKind, RowValue};
 use tn_shell::Shell;
 
-use crate::gui::{ROW_HEIGHT, SOFT_ACCENT_FILL, fade};
+use crate::gui::{SOFT_ACCENT_FILL, fade};
 
 /// Одна ширина карточки диалога: содержимое не может её раздвинуть. Иначе появление
 /// `изм.`, длинного имени или новой кнопки заставляло бы окно прыгать.
@@ -37,7 +41,22 @@ const INPUT_HEIGHT: f32 = 26.0;
 
 /// Действие пользователя в диалоге, передаваемое владельцу модели (`tn-shell`).
 #[derive(Clone, Debug)]
+pub(crate) enum DialogInputTarget {
+    Text,
+    FormField(usize),
+    DateRow { index: usize, id: String },
+}
+
+#[derive(Clone, Debug)]
 pub(crate) enum DialogAction {
+    InputChanged {
+        target: DialogInputTarget,
+        text: String,
+        caret: usize,
+        selection: Option<(usize, usize)>,
+    },
+    InputFocused(DialogInputTarget),
+    Accept,
     Choose(Choice),
     Cancel,
     FocusField(usize),
@@ -47,18 +66,13 @@ pub(crate) enum DialogAction {
     PickAccept(usize),
 }
 
-/// Фиксированная ширина всех штатных текстовых кнопок (шаг сетки 4: `26 × 4 = 104`).
+/// Фиксированная ширина всех штатных текстовых кнопок (шаг сетки 4: `32 × 4 = 128`).
 /// Текст центрируется внутри кнопки, а если не влезает — обрезается многоточием внутри
 /// `gpui-kit::Button` и никогда не расширяет кнопку.
-pub(crate) const BUTTON_WIDTH: f32 = 104.0;
-
-/// Фиксированный размер квадратной иконочной кнопки — **квадрат 32 px** на всё приложение
-/// (шаг сетки 4: `8 × 4 = 32`; `FM-42`). Один размер у тулбара, шапок окон `F3`/`F4` и у закрытия
-/// диалога: кнопки одного вида не должны отличаться между окнами.
-pub(crate) const ICON_BUTTON_SIZE: f32 = 32.0;
+pub(crate) const BUTTON_WIDTH: f32 = 128.0;
 
 /// Штатная текстовая кнопка фиксированной ширины из `gpui-kit` и `gpui-kit-theme`:
-/// все кнопки диалогов и панелей строго одной ширины (`BUTTON_WIDTH`), текст по центру,
+/// все кнопки действий диалогов и панелей строго одной ширины (`BUTTON_WIDTH`), текст по центру,
 /// переполнение режется внутри без расширения кнопки.
 pub(crate) fn theme_button(
     id: impl Into<SharedString>,
@@ -75,18 +89,56 @@ pub(crate) fn theme_button(
         .label(label)
 }
 
-/// Штатная иконочная кнопка фиксированной ширины из `gpui-kit` и `gpui-kit-theme`.
-pub(crate) fn theme_icon_button(id: impl Into<SharedString>, icon: IconName) -> Button {
+/// Штатная иконочная кнопка размера `TOOLBAR_CONTROL` из `gpui-kit` и `gpui-kit-theme`.
+pub(crate) fn theme_icon_button(id: impl Into<SharedString>, icon: impl Into<Icon>) -> Button {
     Button::new(id.into())
         .with_size(CONTROL_SIZE)
-        .w(px(ICON_BUTTON_SIZE))
-        .min_w(px(ICON_BUTTON_SIZE))
-        .max_w(px(ICON_BUTTON_SIZE))
-        .h(px(ICON_BUTTON_SIZE))
+        .w(TOOLBAR_CONTROL)
+        .min_w(TOOLBAR_CONTROL)
+        .max_w(TOOLBAR_CONTROL)
+        .h(TOOLBAR_CONTROL)
         .flex_none()
         .overflow_hidden()
         .justify_center()
-        .icon(icon)
+        .icon(icon.into())
+}
+
+/// Кнопка вкладки по содержимому: фиксированной ширины нет, подпись не сжимается и не режется.
+pub(crate) fn theme_tab_button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+) -> Button {
+    Button::new(id.into())
+        .with_size(CONTROL_SIZE)
+        .flex_none()
+        .label(label)
+}
+
+/// Кнопка-тумблер шапок/режимов (RO/RW, Перенос, UTF-8, LF, Читать, Бумага) по ширине подписи.
+pub(crate) fn theme_toggle_button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+) -> Button {
+    Button::new(id.into())
+        .with_size(CONTROL_SIZE)
+        .flex_none()
+        .label(label)
+}
+
+/// Обрезка длинного пути с начала (`…tail`), чтобы имя файла и конечный каталог всегда читались.
+pub(crate) fn clip_path_start(path: &str, max_chars: usize) -> String {
+    let count = path.chars().count();
+    if count <= max_chars || max_chars <= 1 {
+        return path.to_string();
+    }
+    let skip = count - (max_chars - 1);
+    let tail: String = path.chars().skip(skip).collect();
+    format!("…{tail}")
+}
+
+/// Тонкая прямоугольная каретка шириной 1.5 px вместо текстового символа `▏`.
+fn accent_caret(palette: Palette) -> gpui_kit::Div {
+    div().w(px(1.5)).h(TEXT).flex_none().bg(palette.accent)
 }
 
 /// Штатная flex-кнопка исключительно для нижней панели функциональных клавиш `F1..F10`:
@@ -120,6 +172,7 @@ fn modal_shell(
         .max_w(px(DIALOG_WIDTH))
         .flex()
         .flex_col()
+        .text_body()
         .overflow_hidden()
         .rounded(radius_surface)
         .bg(palette.panel)
@@ -151,6 +204,88 @@ fn modal_shell(
 
 type CloseCallback<V> = Rc<dyn Fn(&mut V, &mut Context<V>)>;
 type ActionCallback<V> = Rc<dyn Fn(&mut V, DialogAction, &mut Context<V>)>;
+
+struct DialogInputState {
+    input: Entity<InputState>,
+    was_active: bool,
+    _subscription: gpui_kit::Subscription,
+}
+
+/// Ключевое состояние настоящего однострочного поля GPUI Kit 0.12.0.
+/// Рендер только читает/подключает сущность; текстовые события синхронизируются в модель оболочки.
+fn dialog_input<V: 'static>(
+    window: &mut Window,
+    cx: &mut Context<V>,
+    key: String,
+    value: String,
+    caret: usize,
+    selection: Option<(usize, usize)>,
+    target: DialogInputTarget,
+    focus_on_mount: bool,
+    act: &ActionCallback<V>,
+) -> Input {
+    let weak_root = cx.weak_entity();
+    let input_target = target.clone();
+    let input_action = Rc::clone(act);
+    let initial = value.clone();
+    let state = window.use_keyed_state(
+        SharedString::from(key),
+        cx,
+        move |window, cx| {
+            let input = cx.new(|cx| InputState::new(window, cx).default_value(initial.clone()));
+            let start_end = selection.unwrap_or((caret, caret));
+            input.update(cx, |state, cx| {
+                state.set_selected_range(start_end.0.min(start_end.1)..start_end.0.max(start_end.1), cx);
+                if focus_on_mount {
+                    state.focus_handle(cx).focus(window, cx);
+                }
+            });
+            let weak_root = weak_root.clone();
+            let act = Rc::clone(&input_action);
+            let subscription = cx.subscribe(&input, move |_, input, event: &InputEvent, cx| {
+                let action = match event {
+                    InputEvent::Change => {
+                        let state = input.read(cx);
+                        let range = state.selected_range();
+                        DialogAction::InputChanged {
+                            target: input_target.clone(),
+                            text: state.value().to_string(),
+                            caret: state.cursor(),
+                            selection: (range.start < range.end).then_some((range.start, range.end)),
+                        }
+                    }
+                    InputEvent::Focus => DialogAction::InputFocused(input_target.clone()),
+                    InputEvent::PressEnter { .. } => DialogAction::Accept,
+                    InputEvent::Blur => return,
+                };
+                let _ = weak_root.update(cx, |this, cx| act(this, action, cx));
+            });
+            DialogInputState {
+                input,
+                was_active: focus_on_mount,
+                _subscription: subscription,
+            }
+        },
+    );
+
+    state.update(cx, |holder, cx| {
+        if focus_on_mount && !holder.was_active {
+            holder.input.read(cx).focus_handle(cx).focus(window, cx);
+        }
+        holder.was_active = focus_on_mount;
+        if holder.input.read(cx).value().as_ref() != value.as_str() {
+            let value = value.clone();
+            holder.input.update(cx, |state, cx| state.set_value(value, window, cx));
+        }
+    });
+    let input = state.read(cx).input.clone();
+    Input::new(&input)
+        .appearance(false)
+        .bordered(false)
+        .focus_bordered(false)
+        .h(px(INPUT_HEIGHT))
+        .w_full()
+}
 
 /// Шапка модального окна: ступень `palette.chrome`, заголовок и штатная кнопка закрытия.
 fn header_bar<V: 'static>(
@@ -222,6 +357,33 @@ fn framed_input(
         .child(text)
 }
 
+/// Встроенное поле редактирования пути в шапке панели (использует тот же `dialog_input`).
+pub(crate) fn inline_path_input<V: 'static>(
+    dialog: &Dialog,
+    dialog_gen: u64,
+    palette: Palette,
+    window: &mut Window,
+    cx: &mut Context<V>,
+    on_action: impl Fn(&mut V, DialogAction, &mut Context<V>) + 'static,
+) -> gpui_kit::Div {
+    let theme = cx.theme();
+    let input_border = theme.input;
+    let radius_control = px(RADIUS_CONTROL);
+    let act: ActionCallback<V> = Rc::new(on_action);
+    let control = dialog_input(
+        window,
+        cx,
+        format!("inline-path-{dialog_gen}"),
+        dialog.text.clone(),
+        dialog.caret(),
+        dialog.selection(),
+        DialogInputTarget::Text,
+        true,
+        &act,
+    );
+    framed_input(palette, input_border, radius_control, control, true)
+}
+
 /// Является ли кнопка разрушающим подтверждением (удаление мимо корзины, потеря буфера).
 fn is_destructive_choice(kind: DialogKind, choice: Choice) -> bool {
     matches!(
@@ -243,15 +405,17 @@ fn is_primary_choice(kind: DialogKind, choice: Choice) -> bool {
 /// Модальный диалог модели (`Dialog`) — общий для главного окна и окон `F3`/`F4`.
 pub(crate) fn dialog_layer<V: 'static>(
     dialog: &Dialog,
+    dialog_gen: u64,
     palette: Palette,
+    window: &mut Window,
     cx: &mut Context<V>,
     on_action: impl Fn(&mut V, DialogAction, &mut Context<V>) + 'static,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let theme = cx.theme();
     let overlay = theme.overlay;
     let input_border = theme.input;
-    let radius_control = theme.radius;
-    let radius_surface = theme.radius_lg;
+    let radius_control = px(RADIUS_CONTROL);
+    let radius_surface = px(RADIUS_SURFACE);
 
     let act: ActionCallback<V> = Rc::new(on_action);
     let close_act = Rc::clone(&act);
@@ -277,28 +441,39 @@ pub(crate) fn dialog_layer<V: 'static>(
         || dialog.has_input()
         || dialog.has_rows()
         || matches!(dialog.kind, DialogKind::Pick | DialogKind::Outline);
-    for text in dialog.prompt.split('\n').filter(|line| !line.is_empty()) {
-        body = body.child(
-            div()
-                .text_color(if has_controls {
-                    palette.text_muted
-                } else {
-                    palette.text
-                })
-                .child(text.to_string()),
-        );
+    let preview_below = matches!(dialog.kind, DialogKind::MassRename);
+    if !preview_below {
+        for text in dialog.prompt.split('\n').filter(|line| !line.is_empty()) {
+            body = body.child(
+                div()
+                    .text_color(if has_controls {
+                        palette.text_muted
+                    } else {
+                        palette.text
+                    })
+                    .child(text.to_string()),
+            );
+        }
     }
 
     if dialog.is_form() {
         let fields = dialog.fields();
         for (index, (label, value)) in dialog.field_labels().iter().zip(fields.iter()).enumerate() {
             let active = index == dialog.active_field();
-            let shown = if active {
-                format!("{value}▏")
-            } else {
-                value.clone()
-            };
             let focus_act = Rc::clone(&act);
+            let selection = active.then(|| dialog.selection()).flatten();
+            let caret = if active { dialog.caret() } else { value.len() };
+            let control = dialog_input(
+                window,
+                cx,
+                format!("dialog-form-field-{index}-{dialog_gen}"),
+                value.clone(),
+                caret,
+                selection,
+                DialogInputTarget::FormField(index),
+                active,
+                &act,
+            );
             body = body.child(
                 div()
                     .id(SharedString::from(format!("dialog-field-{index}")))
@@ -317,42 +492,65 @@ pub(crate) fn dialog_layer<V: 'static>(
                         palette,
                         input_border,
                         radius_control,
-                        shown,
+                        control,
                         active,
                     )),
             );
         }
-    } else if dialog.has_input() {
-        let at = dialog.caret().min(dialog.text.len());
-        let selected = dialog.selection().and_then(|(start, end)| {
-            // Границы в модели — байтовые позиции UTF-8; не режем текст, если они неверны.
-            (end == at).then_some((
-                dialog.text.get(..start)?,
-                dialog.text.get(start..end)?,
-                dialog.text.get(end..)?,
-            ))
-        });
-        if let Some((head, selection, tail)) = selected {
-            let text = div()
+        if preview_below && !dialog.prompt.is_empty() {
+            let mut preview = div()
                 .flex()
-                .flex_row()
-                .child(head.to_string())
-                .child(div().bg(fade(palette.accent, SOFT_ACCENT_FILL)).child(selection.to_string()))
-                .child(format!("▏{tail}"));
-            body = body.child(framed_input(palette, input_border, radius_control, text, true));
-        } else {
-            let (head, tail) = dialog.text.split_at(at);
-            body = body.child(framed_input(
-                palette,
-                input_border,
-                radius_control,
-                format!("{head}▏{tail}"),
-                true,
-            ));
+                .flex_col()
+                .gap_0p5()
+                .w_full()
+                .p_2()
+                .rounded(radius_control)
+                .bg(palette.content)
+                .border_1()
+                .border_color(palette.border);
+            for line in dialog.prompt.split('\n').filter(|line| !line.is_empty()) {
+                let conflict = line.contains("конфликт") || line.contains("ошибка");
+                preview = preview.child(
+                    div()
+                        .text_color(if conflict {
+                            palette.danger
+                        } else {
+                            palette.text_muted
+                        })
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(line.to_string()),
+                );
+            }
+            body = body.child(preview);
         }
+    } else if dialog.has_input() {
+        let control = dialog_input(
+            window,
+            cx,
+            format!(
+                "dialog-text-{}-{}-{dialog_gen}",
+                dialog.title,
+                dialog.context.as_deref().unwrap_or("")
+            ),
+            dialog.text.clone(),
+            dialog.caret(),
+            dialog.selection(),
+            DialogInputTarget::Text,
+            true,
+            &act,
+        );
+        body = body.child(framed_input(
+            palette,
+            input_border,
+            radius_control,
+            control,
+            true,
+        ));
         if matches!(dialog.kind, DialogKind::Transfer { .. }) {
             let toggle_act = Rc::clone(&act);
-            let hover = fade(palette.accent, SOFT_ACCENT_FILL * 0.6);
+            let hover = hover_background(&palette);
             body = body.child(
                 div()
                     .id("transfer-policy-row")
@@ -361,7 +559,7 @@ pub(crate) fn dialog_layer<V: 'static>(
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .min_h(px(ROW_HEIGHT))
+                    .min_h(ROW_HEIGHT)
                     .px_2()
                     .rounded(radius_control)
                     .border_1()
@@ -377,8 +575,17 @@ pub(crate) fn dialog_layer<V: 'static>(
                     )
                     .child(
                         div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
                             .text_color(palette.text)
-                            .child(dialog.transfer_policy_label()),
+                            .child(dialog.transfer_policy_label())
+                            .child(
+                                Icon::new(gpui_kit::assets::IconName::ChevronsUpDown)
+                                    .size(TEXT)
+                                    .text_color(palette.text_muted),
+                            ),
                     ),
             );
         }
@@ -406,7 +613,7 @@ pub(crate) fn dialog_layer<V: 'static>(
                     .flex_row()
                     .items_center()
                     .w_full()
-                    .min_h(px(ROW_HEIGHT))
+                    .min_h(ROW_HEIGHT)
                     .px_2()
                     .gap_2()
                     .text_color(if current { palette.accent } else { palette.text })
@@ -471,7 +678,7 @@ pub(crate) fn dialog_layer<V: 'static>(
                 .flex()
                 .flex_row()
                 .w_full()
-                .min_h(px(ROW_HEIGHT))
+                .min_h(ROW_HEIGHT)
                 .items_center()
                 .justify_between()
                 .px_1p5()
@@ -504,13 +711,17 @@ pub(crate) fn dialog_layer<V: 'static>(
                     let focus_act = Rc::clone(&act);
                     let now_act = Rc::clone(&act);
                     let row_id = row.id.clone();
-                    let shown = if cursor {
-                        format!("{text}▏")
-                    } else if text.is_empty() {
-                        "—".to_string()
-                    } else {
-                        text.clone()
-                    };
+                    let control = dialog_input(
+                        window,
+                        cx,
+                        format!("dialog-property-date-{}-{dialog_gen}", row.id),
+                        text.clone(),
+                        text.len(),
+                        None,
+                        DialogInputTarget::DateRow { index, id: row.id.clone() },
+                        cursor,
+                        &act,
+                    );
                     let date_input = div()
                         .id(SharedString::from(format!("prop-date-{}", row.id)))
                         .min_w(px(148.))
@@ -524,7 +735,7 @@ pub(crate) fn dialog_layer<V: 'static>(
                             palette,
                             input_border,
                             radius_control,
-                            shown,
+                            control,
                             cursor,
                         ));
                     let now_btn = theme_button(format!("prop-now-{}", row.id), "Текущие")
@@ -560,6 +771,8 @@ pub(crate) fn dialog_layer<V: 'static>(
                 RowValue::Text(value) => {
                     let display = if value.is_empty() {
                         "—".to_string()
+                    } else if row.id == "path" || row.id == "target" {
+                        clip_path_start(value, 44)
                     } else {
                         value.clone()
                     };
@@ -597,13 +810,15 @@ pub(crate) fn dialog_layer<V: 'static>(
                 || (dialog.has_input() && choice.is_default() && dialog.text.trim().is_empty());
             let active = selected == Some(choice);
             let destructive = is_destructive_choice(dialog.kind, choice);
-            let primary = is_primary_choice(dialog.kind, choice);
+            let primary = !disabled && active && is_primary_choice(dialog.kind, choice);
             let mut button = theme_button(
                 format!("dialog-choice-{}", choice.id()),
                 choice.title(),
             )
             .disabled(disabled);
-            if destructive {
+            if disabled {
+                button = button.outline();
+            } else if destructive {
                 button = if primary {
                     button.danger()
                 } else {
@@ -613,7 +828,7 @@ pub(crate) fn dialog_layer<V: 'static>(
                 button = button.primary();
             } else {
                 button = button.outline();
-                if active && !disabled {
+                if active {
                     button = button.selected(true);
                 }
             }
@@ -653,8 +868,8 @@ pub(crate) fn palette_layer<V: 'static>(
     let theme = cx.theme();
     let overlay = theme.overlay;
     let input_border = theme.input;
-    let radius_control = theme.radius;
-    let radius_surface = theme.radius_lg;
+    let radius_control = px(RADIUS_CONTROL);
+    let radius_surface = px(RADIUS_SURFACE);
 
     let header = header_bar("Палитра команд".to_string(), palette, Some(Rc::new(on_close)), cx);
     let mut body = div()
@@ -669,39 +884,65 @@ pub(crate) fn palette_layer<V: 'static>(
             palette,
             input_border,
             radius_control,
-            format!("{}▏", state.query),
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .child(state.query.clone())
+                .child(accent_caret(palette)),
             true,
         ));
 
     let on_pick = Rc::new(on_pick);
     let matches = shell.palette_matches();
-    let mut list = div().flex().flex_col().gap_0p5().overflow_y_scrollbar();
+    let mut list = div()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .p_1()
+        .rounded(radius_control)
+        .bg(palette.content)
+        .border_1()
+        .border_color(palette.border)
+        .overflow_y_scrollbar();
     for (index, item) in matches.iter().take(12).enumerate() {
         let active = index == 0;
         let command = item.command;
         let pick = Rc::clone(&on_pick);
-        let hover = fade(palette.accent, SOFT_ACCENT_FILL * 0.6);
-        list = list.child(
-            div()
-                .id(format!("palette-row-{index}"))
-                .flex()
-                .flex_row()
-                .items_center()
-                .min_h(px(ROW_HEIGHT))
-                .px_2()
-                .rounded(radius_control)
-                .when(active, |this| {
-                    this.bg(fade(palette.accent, SOFT_ACCENT_FILL))
-                })
-                .when(!active, |this| this.hover(move |this| this.bg(hover)))
-                .text_color(if active { palette.text } else { palette.text_muted })
-                .on_click(
-                    cx.listener(move |this: &mut V, _, _w, cx| {
-                        pick(this, command, cx);
-                    }),
-                )
-                .child(format!("{}. {}", index + 1, item.title)),
-        );
+        let hover = hover_background(&palette);
+        let mut row = div()
+            .id(format!("palette-row-{index}"))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .min_h(ROW_HEIGHT)
+            .px_2()
+            .rounded(radius_control)
+            .when(active, |this| {
+                this.bg(fade(palette.accent, SOFT_ACCENT_FILL))
+            })
+            .when(!active, |this| this.hover(move |this| this.bg(hover)))
+            .text_color(if active { palette.text } else { palette.text_muted })
+            .on_click(
+                cx.listener(move |this: &mut V, _, _w, cx| {
+                    pick(this, command, cx);
+                }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(format!("{}. {}", index + 1, item.title)),
+            );
+        if let Some(key) = &item.key {
+            row = row.child(div().flex_none().text_color(palette.text_muted).child(key.clone()));
+        }
+        list = list.child(row);
     }
     body = body.child(list);
     Some(modal_shell(
@@ -726,15 +967,22 @@ pub(crate) fn keys_layer<V: 'static>(
     let theme = cx.theme();
     let overlay = theme.overlay;
     let input_border = theme.input;
-    let radius_control = theme.radius;
-    let radius_surface = theme.radius_lg;
+    let radius_control = px(RADIUS_CONTROL);
+    let radius_surface = px(RADIUS_SURFACE);
 
     let header = header_bar("Горячие клавиши".to_string(), palette, Some(Rc::new(on_close)), cx);
     let prompt_muted = state.capturing;
-    let prompt = if state.capturing {
-        "нажмите новую клавишу (Esc — отмена)".to_string()
+    let prompt_el = if state.capturing {
+        div()
+            .text_color(palette.text_muted)
+            .child("нажмите новую клавишу (Esc — отмена)")
     } else {
-        format!("{}▏", state.query)
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .child(state.query.clone())
+            .child(accent_caret(palette))
     };
     let mut body = div()
         .max_h(px(DIALOG_BODY_MAX_HEIGHT))
@@ -749,7 +997,7 @@ pub(crate) fn keys_layer<V: 'static>(
                 palette,
                 input_border,
                 radius_control,
-                prompt,
+                prompt_el,
                 true,
             )
             .when(prompt_muted, |this| this.text_color(palette.text_muted)),
@@ -757,7 +1005,16 @@ pub(crate) fn keys_layer<V: 'static>(
 
     let on_select = Rc::new(on_select);
     let rows = shell.keys_rows();
-    let mut list = div().flex().flex_col().gap_0p5().overflow_y_scrollbar();
+    let mut list = div()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .p_1()
+        .rounded(radius_control)
+        .bg(palette.content)
+        .border_1()
+        .border_color(palette.border)
+        .overflow_y_scrollbar();
     // Сохраняем строки перед выбранной, вместо того чтобы обрезать список на курсоре.
     let start = state.selected.saturating_sub(6).min(rows.len().saturating_sub(12));
     for (index, row) in rows.iter().skip(start).take(12).enumerate() {
@@ -765,7 +1022,7 @@ pub(crate) fn keys_layer<V: 'static>(
         let active = row_index == state.selected;
         let delta = row_index as isize - state.selected as isize;
         let select = Rc::clone(&on_select);
-        let hover = fade(palette.accent, SOFT_ACCENT_FILL * 0.6);
+        let hover = hover_background(&palette);
         let chord = row
             .chord
             .map(|value| value.label())
@@ -778,7 +1035,7 @@ pub(crate) fn keys_layer<V: 'static>(
                 .items_center()
                 .justify_between()
                 .gap_3()
-                .min_h(px(ROW_HEIGHT))
+                .min_h(ROW_HEIGHT)
                 .px_2()
                 .rounded(radius_control)
                 .when(active, |this| {
@@ -862,8 +1119,8 @@ pub(crate) fn progress_layer<V: 'static>(
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let theme = cx.theme();
     let overlay = theme.overlay;
-    let radius_control = theme.radius;
-    let radius_surface = theme.radius_lg;
+    let radius_control = px(RADIUS_CONTROL);
+    let radius_surface = px(RADIUS_SURFACE);
 
     let title = if job.moving {
         "Перемещение"

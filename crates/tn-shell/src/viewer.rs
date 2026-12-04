@@ -77,6 +77,12 @@ pub struct Viewer {
     caret: (usize, usize),
     /// Якорь выделения: `Shift` ставит его при первом движении и держит, пока не отпустят.
     anchor: Option<(usize, usize)>,
+    /// Слово под выделением и его вхождения в файл (`FM-49`): футеру — счётчик, тексту —
+    /// мягкая подсветка. Пересчитываются при смене слова, а не в каждом кадре.
+    word: Option<String>,
+    word_matches: Vec<(usize, usize)>,
+    /// Тянем выделение мышью: без этого флага автопрокрутка не знает, чья это протяжка.
+    dragging: bool,
     /// Справка вместо файла (`F1`): строки собраны в памяти, диска нет.
     /// `F5` собирает её заново, `Ctrl+N`/`Ctrl+P` и follow честно отказывают.
     builtin: Option<tn_core::help::Sheet>,
@@ -278,6 +284,9 @@ impl ViewerData {
             matches: Vec::new(),
             current: None,
             last_problem: None,
+            word: None,
+            word_matches: Vec::new(),
+            dragging: false,
             stamp: self.stamp,
             mode: self.mode,
             trailing_newline: self.trailing_newline,
@@ -320,6 +329,9 @@ impl Viewer {
             matches: Vec::new(),
             current: None,
             last_problem: None,
+            word: None,
+            word_matches: Vec::new(),
+            dragging: false,
             stamp: None,
             mode: ViewerMode::Auto,
             trailing_newline: false,
@@ -573,6 +585,97 @@ impl Viewer {
             return false;
         }
         self.anchor = None;
+        self.refresh_word_matches();
+        true
+    }
+
+    /// Слово под выделением: только если выделено ровно слово (`FM-49`).
+    pub fn selected_word(&self) -> Option<&str> {
+        self.word.as_deref()
+    }
+
+    /// Вхождения этого слова в показанном тексте — `(строка, колонка)` с нуля.
+    pub fn word_matches(&self) -> &[(usize, usize)] {
+        &self.word_matches
+    }
+
+    /// Подпись счётчика для футера: `слово foo: 3`. `None` — слово не выделено.
+    pub fn word_label(&self) -> Option<String> {
+        let word = self.word.as_deref()?;
+        Some(tn_core::textwin::word_label(word, self.word_matches.len()))
+    }
+
+    /// Строки (с нуля) для рисок на треке полосы: совпадения поиска, без повторов.
+    pub fn track_lines(&self) -> Vec<usize> {
+        tn_core::textwin::track_lines(&self.matches)
+    }
+
+    /// Пересчитать слово и его вхождения. Дорого только при смене слова: протяжка внутри
+    /// одного слова файл не перечитывает.
+    pub fn refresh_word_matches(&mut self) {
+        let word = self
+            .selected_text()
+            .as_deref()
+            .and_then(tn_core::textwin::selected_word)
+            .map(str::to_string);
+        if word == self.word {
+            return;
+        }
+        self.word_matches = match word.as_deref() {
+            Some(word) => {
+                let last = self.line_count().saturating_sub(1);
+                let lines = self.shown_lines(0, last).unwrap_or_default();
+                tn_core::textwin::match_positions(&lines, word)
+            }
+            None => Vec::new(),
+        };
+        self.word = word;
+    }
+
+    /// Нажатие в тексте начинает протяжку: с этого места автопрокрутка за краем законна.
+    pub fn begin_drag(&mut self) {
+        self.dragging = true;
+    }
+
+    /// Кнопка отпущена — протяжка кончилась. `true` — она была.
+    pub fn end_drag(&mut self) -> bool {
+        let was = self.dragging;
+        self.dragging = false;
+        was
+    }
+
+    pub fn dragging(&self) -> bool {
+        self.dragging
+    }
+
+    /// Протяжка ушла за верхний (`direction < 0`) или нижний край: окно едет на строку,
+    /// а каретка дотягивает выделение до первой/последней видимой строки (`FM-49`, п. 3).
+    /// `false` — тянуть нечего: окно уже у края, каретки нет или это не протяжка.
+    pub fn pointer_drag_overflow(
+        &mut self,
+        direction: isize,
+        visible: usize,
+        granularity: tn_core::edit::Granularity,
+    ) -> bool {
+        if !self.dragging || !self.cursor || !self.can_have_cursor() {
+            return false;
+        }
+        let visible = visible.max(1);
+        let last = self.line_count().saturating_sub(1);
+        let old = self.window.scroll();
+        let next = tn_core::textwin::clamp_scroll(old, direction.signum(), last);
+        if next == old {
+            return false;
+        }
+        self.window.set_scroll(next);
+        // Крайняя видимая строка: вверх — верх окна, вниз — последняя видимая (и не дальше файла).
+        let row = if direction < 0 {
+            next
+        } else {
+            (next + visible - 1).min(last)
+        };
+        let col = self.caret.1.min(self.line_width(row));
+        self.pointer_drag(row, col, granularity);
         true
     }
 
@@ -593,6 +696,8 @@ impl Viewer {
     /// `1` клик — точка под курсором, `2` — слово, `3` — логическая строка целиком.
     /// Строки и колонки — те же, что видит окно: `shown_line` с уже скрытыми маркерами.
     pub fn pointer_down(&mut self, row: usize, col: usize, granularity: tn_core::edit::Granularity) -> bool {
+        // Нажатие — начало протяжки (`FM-49`): автопрокрутка за краем опирается на это.
+        self.dragging = true;
         if !self.can_have_cursor() {
             return false;
         }
@@ -620,6 +725,7 @@ impl Viewer {
                 };
             }
         }
+        self.refresh_word_matches();
         self.has_selection()
     }
 
@@ -655,6 +761,7 @@ impl Viewer {
                 };
             }
         }
+        self.refresh_word_matches();
     }
 
     /// Движение каретки: `up`/`down`/`left`/`right`/`home`/`end`/`pageup`/`pagedown`.
@@ -1894,6 +2001,73 @@ impl Shell {
         Outcome::Done
     }
 
+    /// Слово под выделением и подпись счётчика — футеру и `state` (`FM-49`).
+    pub fn viewer_word(&self) -> Option<(String, Vec<(usize, usize)>)> {
+        let viewer = self.viewer.as_ref()?;
+        let word = viewer.selected_word()?.to_string();
+        Some((word, viewer.word_matches().to_vec()))
+    }
+
+    /// Строки для рисок на треке просмотра: совпадения поиска без повторов.
+    pub fn viewer_track_lines(&self) -> Vec<usize> {
+        self.viewer
+            .as_ref()
+            .map(|viewer| viewer.track_lines())
+            .unwrap_or_default()
+    }
+
+    /// Протяжка мышью ушла за край окна: прокрутить на строку и дотянуть выделение
+    /// до крайней видимой строки (`FM-49`, п. 3). Состояние «тянем» — в модели, поэтому
+    /// окно зовёт эту дверь, а не считает само, чья это протяжка.
+    pub fn viewer_auto_scroll(&mut self, direction: isize) -> Outcome {
+        let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Viewer);
+        let granularity = self.text_granularity;
+        let Some(viewer) = self.viewer.as_mut() else {
+            return Outcome::Error("no-viewer".to_string());
+        };
+        if !viewer.dragging() {
+            return Outcome::Error("not-dragging".to_string());
+        }
+        if !viewer.pointer_drag_overflow(direction, visible, granularity) {
+            return Outcome::Error("no-scroll".to_string());
+        }
+        Outcome::Done
+    }
+
+    /// `Ctrl+J` в колонку: оглавление слева от текста (`FM-49`, п. 9). Флаг — модели,
+    /// список заголовков тот же, что у списка `Ctrl+J`; второй арифметики нет.
+    pub fn toggle_outline_column(&mut self) -> Outcome {
+        if self.viewer.is_none() {
+            return Outcome::Error("no-viewer".to_string());
+        }
+        self.viewer_outline_column = !self.viewer_outline_column;
+        Outcome::Done
+    }
+
+    /// Колонка оглавления явно: `view outline-column on|off` и любая другая дверь, которой
+    /// нужно состояние, а не переключение. Кнопка в шапке зовёт `toggle_outline_column` —
+    /// флаг один, дверей две, расходятся они только способом (I16).
+    pub fn viewer_outline_column_set(&mut self, on: bool) -> Outcome {
+        if self.viewer.is_none() {
+            return Outcome::Error("no-viewer".to_string());
+        }
+        self.viewer_outline_column = on;
+        Outcome::Done
+    }
+
+    /// Колонка оглавления: видима ли и что в ней. `None` — просмотра нет.
+    pub fn viewer_outline_column(&self) -> bool {
+        self.viewer_outline_column
+    }
+
+    /// Строки колонки оглавления: `(номер строки с единицы, уровень, подпись)`.
+    pub fn viewer_outline_rows(&self) -> Vec<(usize, u8, String)> {
+        self.viewer_outline()
+            .into_iter()
+            .map(|heading| (heading.line, heading.level, heading.text))
+            .collect()
+    }
+
     /// Клавиши каретки просмотра: `Shift` тянет выделение, без `Shift` — просто движение.
     fn viewer_press_cursor(&mut self, text: &str) -> Option<Outcome> {
         let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Viewer);
@@ -1926,6 +2100,7 @@ impl Shell {
             viewer.clear_selection();
         }
         viewer.follow_cursor(visible);
+        viewer.refresh_word_matches();
         Some(Outcome::Done)
     }
 
@@ -4239,4 +4414,98 @@ mod tests {
         assert_eq!(shown(&shell), if before { unmarked } else { marked });
         let _ = std::fs::remove_dir_all(&dir);
     }
+    /// `FM-49`, п. 6: двойной клик по слову даёт счётчик вхождений и подпись футера,
+    /// а не просто выделение. Считает модель — окно только красит.
+    #[test]
+    fn a_double_click_counts_the_occurrences_of_the_word() {
+        let (mut shell, _) =
+            shell_with_viewer("viewer-word", b"foo bar\nfoo\nbaz foo\n");
+        assert_eq!(shell.viewer_pointer_click(0, 1, 2), Outcome::Done, "двойной клик по foo");
+        let (word, matches) = shell.viewer_word().expect("слово под выделением");
+        assert_eq!(word, "foo");
+        assert_eq!(matches.len(), 3, "три вхождения: {matches:?}");
+        assert_eq!(matches[0], (0, 0));
+        assert_eq!(matches[2], (2, 4));
+        let state = shell.state_json();
+        assert!(state.contains("\"label\":\"слово foo: 3\""), "{state}");
+        // Выделение куска, а не слова, счётчика не даёт: подсвечивать половину файла незачем.
+        shell.viewer_pointer_click(0, 0, 1);
+        shell.viewer_pointer_drag(0, 7);
+        assert!(shell.viewer_word().is_none(), "выделено не слово");
+    }
+
+    /// `FM-49`, п. 4: строки для рисок на треке берутся из совпадений поиска — без повторов.
+    #[test]
+    fn the_track_marks_are_the_lines_of_the_search_matches() {
+        let (mut shell, _) =
+            shell_with_viewer("viewer-track-marks", b"foo foo\nbar\nfoo\n");
+        assert_eq!(shell.viewer_search("foo"), Outcome::Done);
+        assert_eq!(shell.viewer_track_lines(), vec![0, 2], "две строки, три вхождения");
+        let state = shell.state_json();
+        assert!(state.contains("\"track\":{\"matches\":[0,2]"), "{state}");
+    }
+
+    /// `FM-49`, п. 3: протяжка за нижний край прокручивает окно на строку и дотягивает
+    /// выделение до последней видимой строки. Без нажатия автопрокрутки нет: тянуть нечего.
+    #[test]
+    fn dragging_past_the_edge_scrolls_the_viewer_and_keeps_the_selection() {
+        let text = (0..40)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (mut shell, _) = shell_with_viewer("viewer-drag-edge", text.as_bytes());
+        shell.set_viewer_rows(Some(10));
+        assert_eq!(
+            shell.viewer_auto_scroll(1),
+            Outcome::Error("not-dragging".to_string()),
+            "до нажатия тянуть нечего"
+        );
+        assert_eq!(shell.viewer_pointer_click(0, 0, 1), Outcome::Done, "нажали");
+        assert!(shell.text_dragging(), "модель знает, что тянут");
+        assert_eq!(shell.viewer_auto_scroll(1), Outcome::Done);
+        let viewer = shell.viewer().expect("открыт");
+        assert_eq!(viewer.scroll(), 1, "окно сдвинулось на строку");
+        let caret = shell.viewer_cursor().expect("каретка");
+        assert_eq!(caret.0, 10, "каретка дотянула до последней видимой строки");
+        assert!(shell.text_drag_end(), "кнопку отпустили");
+        assert_eq!(
+            shell.viewer_auto_scroll(1),
+            Outcome::Error("not-dragging".to_string())
+        );
+    }
+
+    /// `FM-49`, п. 9: колонка оглавления — флаг модели и те же заголовки, что у списка.
+    #[test]
+    fn the_outline_column_is_model_state_with_the_same_headings() {
+        let dir = work_dir("viewer-outline-column");
+        let file = dir.join("doc.md");
+        std::fs::write(&file, b"# One\ntext\n## Two\n").expect("файл");
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+        shell.settle_scans();
+        assert_eq!(shell.open_view_path(&file), Outcome::Done);
+        assert!(!shell.viewer_outline_column(), "по умолчанию колонки нет");
+        assert_eq!(shell.toggle_outline_column(), Outcome::Done);
+        assert!(shell.viewer_outline_column());
+        let rows = shell.viewer_outline_rows();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0], (1, 1, "One".to_string()));
+        assert_eq!(rows[1], (3, 2, "Two".to_string()));
+        let state = shell.state_json();
+        assert!(state.contains("\"outline_column\":true"), "{state}");
+        assert_eq!(shell.toggle_outline_column(), Outcome::Done);
+        assert!(!shell.viewer_outline_column());
+        // Явная дверь не переключает, а ставит: протокол не обязан знать, что было до него.
+        assert_eq!(shell.viewer_outline_column_set(true), Outcome::Done);
+        assert!(shell.viewer_outline_column());
+        assert_eq!(shell.viewer_outline_column_set(true), Outcome::Done);
+        assert!(shell.viewer_outline_column(), "повторное `on` — не переключение");
+        assert_eq!(shell.viewer_outline_column_set(false), Outcome::Done);
+        assert!(!shell.viewer_outline_column());
+        assert_eq!(shell.viewer_close(), Outcome::Done);
+        assert_eq!(
+            shell.viewer_outline_column_set(true),
+            Outcome::Error("no-viewer".to_string())
+        );
+    }
+
 }

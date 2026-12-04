@@ -99,6 +99,25 @@ pub(super) fn handle(
             };
             report(&mut out, shell.scroll(delta));
         }
+        // Ползунок полосы панели: доля хода 0…1 (`scroll 0.5`, `scroll 1 right`). Та же
+        // дверь модели, что у мыши в окне, поэтому полоса на экране и протокол двигают окно
+        // одинаково. Не число — отказ, а не «прокрутить в начало».
+        "scroll" => {
+            let mut parts = rest.split_whitespace();
+            let value = parts.next().unwrap_or("");
+            let side = parts
+                .next()
+                .map(tn_shell::Side::from_id)
+                .unwrap_or(Some(shell.active()));
+            match (value.parse::<f64>(), side) {
+                (Ok(fraction), Some(side)) => {
+                    report(&mut out, shell.panel_scroll_fraction(side, fraction));
+                }
+                _ => {
+                    let _ = writeln!(out, "error: usage: scroll <доля 0..1> [left|right]");
+                }
+            }
+        }
         "click" => match rest.split_once(' ') {
             Some((side, row)) => {
                 let side = tn_shell::Side::from_id(side.trim());

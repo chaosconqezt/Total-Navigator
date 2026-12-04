@@ -54,7 +54,8 @@ pub use ops::{
 };
 pub use split::{base_of_part, join_parts, part_index, part_path, split_file, DEFAULT_PART_SIZE};
 pub use scan::{
-    scan_branch, scan_dir, scan_dir_batched, BranchScan, BATCH, FIRST_BATCH, MAX_BRANCH_DEPTH,
+    scan_branch, scan_child_directories, scan_dir, scan_dir_batched, BranchScan, BATCH,
+    FIRST_BATCH, MAX_BRANCH_DEPTH,
 };
 pub use paged::{PagedFile, PREVIEW_PAGE_LINES};
 pub use textfile::{

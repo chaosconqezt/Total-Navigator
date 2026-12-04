@@ -151,6 +151,26 @@ pub fn layout_char(key: &str, key_char: Option<&str>, shift: bool) -> Option<cha
     typed_char(key, shift)
 }
 
+/// Клавиша для слоя поверх текстового окна. Текстовые модалки получают символ раскладки,
+/// даже если клавиша не имеет имени для карты привязок (`:` на Shift+3); меню и захват
+/// привязки получают обычную chord-строку. Платформенный модификатор не печатает символ.
+pub fn layered_key_text(
+    press: Press<'_>,
+    platform: bool,
+    key_char: Option<&str>,
+    text_entry: bool,
+) -> Option<String> {
+    if platform {
+        return None;
+    }
+    let typed = if text_entry && !press.ctrl && !press.alt {
+        layout_char(press.key, key_char, press.shift).map(|ch| ch.to_string())
+    } else {
+        None
+    };
+    typed.or_else(|| chord_text(press))
+}
+
 /// Клавиша редактора: для обычного набора без модификаторов команды — сначала символ раскладки ОС
 /// (`key_char`), затем привязка, затем запасной печатный знак по имени клавиши. Путь через `press_in`
 /// сохраняет приоритет диалогов и меню над редактором.
@@ -299,6 +319,35 @@ mod tests {
         assert_eq!(typed_char("f3", false), None);
         assert_eq!(typed_char("escape", false), None);
         assert_eq!(typed_char("", false), None);
+    }
+
+    #[test]
+    fn overlays_keep_keyboard_priority_over_text_windows_and_use_layout_symbols() {
+        assert_eq!(
+            layered_key_text(Press::new("3", false, false, true), false, Some(":"), true).as_deref(),
+            Some(":"),
+            "текстовый диалог получает символ раскладки вместо имени сочетания"
+        );
+        assert_eq!(
+            layered_key_text(Press::new("tab", false, false, false), false, Some("\\t"), true).as_deref(),
+            Some("tab"),
+            "именованная клавиша остаётся командой слоя"
+        );
+        assert_eq!(
+            layered_key_text(Press::new("3", false, false, true), false, Some(":"), false).as_deref(),
+            Some("shift-3"),
+            "экран захвата привязки сохраняет chord, а не вводит ':'"
+        );
+        assert_eq!(
+            layered_key_text(Press::new("3", true, false, false), false, Some("#"), true).as_deref(),
+            Some("ctrl-3"),
+            "Ctrl-модификатор не превращается в текст"
+        );
+        assert_eq!(
+            layered_key_text(Press::new("3", false, false, false), true, Some("3"), true),
+            None,
+            "платформенный модификатор не должен превращаться в голую цифру"
+        );
     }
 
     #[test]

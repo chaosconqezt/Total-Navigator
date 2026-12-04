@@ -25,6 +25,12 @@ mod dialogs;
 mod dispatch;
 mod editor;
 pub use editor::ToolbarItem;
+/// Окно, в котором открыт текущий модальный диалог оболочки.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DialogOwner {
+    Main,
+    Window(tn_core::winmenu::WindowKind),
+}
 mod layout;
 mod menus;
 mod nav;
@@ -230,6 +236,8 @@ struct PendingScan {
     /// Применена ли первая партия: по ней панель переезжает и получает данные,
     /// следующие партии только дополняют список.
     applied: bool,
+    /// Ответ загружает дочерние каталоги дерева, а не строки обычной панели.
+    tree: bool,
     cursor_before_scan: Option<PathBuf>,
 }
 
@@ -362,12 +370,54 @@ impl TabbedPane {
         };
     }
 
+    /// Выбрать вкладку по номеру (клик мышью). Отказ — номера нет: окно не должно
+    /// менять активную вкладку на несуществующую.
+    pub fn select_index(&mut self, index: usize) -> bool {
+        if index >= self.tabs.len() {
+            return false;
+        }
+        self.active = index;
+        true
+    }
+
+    /// Переставить вкладку (`FM-51`, п. 8: перетаскивание мышью). Активная переезжает вместе
+    /// с ней: перетащил вкладку — работаешь в ней, а не в соседней.
+    pub fn move_tab(&mut self, from: usize, to: usize) -> bool {
+        let count = self.tabs.len();
+        if from >= count || to >= count {
+            return false;
+        }
+        if from == to {
+            return true;
+        }
+        let tab = self.tabs.remove(from);
+        let lock = self.locks.get(from).copied().unwrap_or(0);
+        if from < self.locks.len() {
+            self.locks.remove(from);
+        }
+        self.tabs.insert(to, tab);
+        self.locks.insert(to.min(self.locks.len()), lock);
+        if self.active == from {
+            self.active = to;
+        } else if from < self.active && to >= self.active {
+            self.active -= 1;
+        } else if from > self.active && to <= self.active {
+            self.active += 1;
+        }
+        true
+    }
+
     pub fn count(&self) -> usize {
         self.tabs.len()
     }
 
     pub fn active_index(&self) -> usize {
         self.active
+    }
+
+    /// Путь вкладки для отрисовки её ярлыка. `None` означает неверный индекс.
+    pub fn path_at(&self, index: usize) -> Option<&Path> {
+        self.tabs.get(index).map(Pane::location)
     }
 }
 
@@ -480,7 +530,7 @@ pub struct SearchState {
 }
 
 /// Раскладка панелей — состояние, а не настройка окна.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct LayoutState {
     /// `true` — панели друг под друга, `false` — рядом.
     pub stacked: bool,
@@ -488,6 +538,26 @@ pub struct LayoutState {
     pub hide_inactive: bool,
     /// Размеры панелей одинаковые (после ручного перетаскивания — `false`).
     pub equal: bool,
+    /// Доля левой панели: `0.5` — поровну. Живёт в модели, а не в окне: границу тянут мышью,
+    /// а `state` и протокол обязаны видеть то же число (`FM-51`, п. 3).
+    pub split: f64,
+}
+
+/// Пределы доли панелей: уже 20 % панель не читается, шире 80 % вторая исчезает.
+pub const PANEL_SPLIT_MIN: f64 = 0.2;
+pub const PANEL_SPLIT_MAX: f64 = 0.8;
+/// Поровну — то же число, что у `PanelsEqualSize` и двойного клика по границе.
+pub const PANEL_SPLIT_EQUAL: f64 = 0.5;
+
+impl Default for LayoutState {
+    fn default() -> Self {
+        Self {
+            stacked: false,
+            hide_inactive: false,
+            equal: true,
+            split: PANEL_SPLIT_EQUAL,
+        }
+    }
 }
 
 /// Маски, которые не показываются при включённом списке исключений.
@@ -701,12 +771,21 @@ pub struct Shell {
     /// зум, известный только окну, `state` не видит, и агент не может ни прочитать его, ни задать.
     text_zoom: u16,
     text_wrap: bool,
+    /// Бумага окон `F3`/`F4`: фон, независимый от темы ОС (`FM-50`). Одно состояние на оба
+    /// окна — как кегль и перенос: окно своих флагов не держит.
+    text_paper: tn_core::textwin::TextPaper,
+    /// Режим чтения: узкая колонка, воздух, убранный хром. При включении перенос включается
+    /// принудительно, а прежнее значение помнится здесь и возвращается на выходе.
+    reading_mode: bool,
+    reading_wrap_was: Option<bool>,
     /// Показ невидимых символов (`·`, `→`, `¶`) — одно состояние на оба окна, как перенос
     /// и кегль (`F4-19`; кнопка полосы — `F4-18`).
     text_specials: bool,
     /// Окно, которому принадлежит следующая клавиша: `viewer` или `editor` (`FM-48`).
     /// Его ставят `view open`, `edit open` и `key @viewer …`, читает `state.text.focus`.
     text_focus: Option<tn_core::winmenu::WindowKind>,
+    dialog_owner: DialogOwner,
+    dialog_owner_hint: DialogOwner,
     /// Как тянется выделение мышью в текстовом окне: ставится нажатием, читается протяжкой
     /// (`1` клик — по знакам, `2` — по словам, `3` — по строкам). Одно поле на `F3` и `F4`:
     /// окно не помнит своих чисел, а протокол и окно тянут одинаково.
@@ -723,6 +802,10 @@ pub struct Shell {
     /// Дочитывать хвост растущего файла в просмотре (`tail -f`). Живёт в модели, а не в окне:
     /// протокол обязан видеть режим и менять его, иначе окно знало бы то, чего не знает `state`.
     viewer_follow: bool,
+    /// Оглавление показано левой колонкой (`FM-49`, п. 9). Флаг — модели: окно рисует колонку
+    /// только по нему, а `state` говорит то же самое протоколу. Список заголовков один и тот же
+    /// (`viewer_outline`), второй арифметики нет.
+    viewer_outline_column: bool,
     /// Кодировка просмотра, выбранная человеком (меню «Кодировка», `view encoding`): держится, пока
     /// её не сменить или не выбрать авто, — как кодовая страница в Lister. `None` — автоопределение
     /// при каждом чтении. Живёт в модели: окно и протокол видят одно и то же.
@@ -862,6 +945,27 @@ impl FreeSpaceProbe {
 }
 
 impl Shell {
+    /// Окно-владелец открытого модального диалога.
+    pub fn dialog_owner(&self) -> DialogOwner {
+        self.dialog_owner
+    }
+
+    pub fn set_dialog_owner(&mut self, owner: DialogOwner) {
+        self.dialog_owner = owner;
+    }
+
+    pub(crate) fn with_dialog_owner<R>(
+        &mut self,
+        owner: DialogOwner,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let prev = self.dialog_owner_hint;
+        self.dialog_owner_hint = owner;
+        let result = f(self);
+        self.dialog_owner_hint = prev;
+        result
+    }
+
     /// Свой корень корзины: тест и протокол подставляют его, чтобы не трогать настоящую.
     pub fn set_trash_root(&mut self, dir: impl Into<PathBuf>) {
         self.trash_root = Some(dir.into());

@@ -695,7 +695,7 @@ fn collect_sources(dir: &Path, into: &mut String) {
 /// это нажатия (`space` через `key space`) и имена диалогов. Список короткий и
 /// именованный намеренно: новое имя здесь — повод перечитать правило.
 /// Сравнение идёт по первому слову, поэтому `Num +` попадает сюда как `Num`.
-const KEY_ROWS: &[&str] = &["space", "F2", "F5", "F7", "F8", "Shift+F4", "Num"];
+const KEY_ROWS: &[&str] = &["space", "ctrl-l", "F2", "F5", "F7", "F8", "Shift+F4", "Num"];
 
 #[test]
 fn every_protocol_command_in_the_docs_exists_in_the_protocol() {

@@ -19,7 +19,11 @@ impl Shell {
 
     /// Один шаг курсора в списке (`dx` в списке не двигает курсор — правило TC).
     pub(crate) fn cursor_step(&mut self, side: Side, _dx: isize, dy: isize) -> Outcome {
-        if dy != 0 {
+        if self.pane(side).tree_mode() {
+            if dy != 0 {
+                self.pane_mut(side).directory_tree_mut().move_selection(dy);
+            }
+        } else if dy != 0 {
             self.pane_mut(side).move_cursor(dy);
         }
         Outcome::Done
@@ -27,8 +31,94 @@ impl Shell {
 
     pub(crate) fn cursor_page(&mut self, side: Side, direction: isize) -> Outcome {
         let page = self.window_rows as isize * direction;
-        self.pane_mut(side).move_cursor(page);
+        if self.pane(side).tree_mode() {
+            self.pane_mut(side).directory_tree_mut().move_selection(page);
+        } else {
+            self.pane_mut(side).move_cursor(page);
+        }
         Outcome::Done
+    }
+
+    /// Включить/выключить дерево только в заданной панели.
+    pub fn toggle_directory_tree(&mut self, side: Side) -> Outcome {
+        let enabled = self.pane_mut(side).toggle_tree_mode();
+        if enabled {
+            self.request_tree_pending(side);
+        }
+        Outcome::Done
+    }
+
+    /// Выбрать видимый узел дерева (дверь для мыши и протокола).
+    pub fn tree_select(&mut self, side: Side, path: &Path) -> Outcome {
+        if self.active != side {
+            self.dispatch_switch(side);
+        }
+        if self.pane_mut(side).directory_tree_mut().select(path) {
+            Outcome::Done
+        } else {
+            Outcome::Error("tree-row-not-visible".to_string())
+        }
+    }
+
+    /// Переключить конкретную ветвь дерева и запросить её детей, если нужно.
+    pub fn tree_toggle_node(&mut self, side: Side, path: &Path) -> Outcome {
+        if self.active != side {
+            self.dispatch_switch(side);
+        }
+        let toggled = self.pane_mut(side).directory_tree_mut().toggle_expanded(path);
+        match toggled {
+            Some(_) => {
+                self.request_tree_pending(side);
+                Outcome::Done
+            }
+            None => Outcome::Error("tree-node-not-found".to_string()),
+        }
+    }
+
+    /// Двигать выделение по видимым узлам дерева.
+    pub fn tree_move(&mut self, side: Side, delta: isize) -> Outcome {
+        self.pane_mut(side).directory_tree_mut().move_selection(delta);
+        Outcome::Done
+    }
+
+    /// Горизонтальная навигация по дереву: вправо раскрывает/заходит в ребёнка,
+    /// влево сворачивает или выбирает родителя.
+    pub fn tree_horizontal(&mut self, side: Side, right: bool) -> Outcome {
+        let (selected, row) = {
+            let tree = self.pane(side).directory_tree();
+            let selected = tree.selected().to_path_buf();
+            let row = tree.visible_rows().into_iter().find(|row| row.path == selected);
+            (selected, row)
+        };
+        let Some(row) = row else { return Outcome::Done };
+        if right {
+            if row.expanded {
+                if let Some(child) = self.pane(side).directory_tree().visible_rows().into_iter()
+                    .find(|candidate| candidate.depth == row.depth + 1 && candidate.path.parent() == Some(selected.as_path()))
+                {
+                    self.pane_mut(side).directory_tree_mut().select(&child.path);
+                }
+            } else if self.pane_mut(side).directory_tree_mut().toggle_expanded(&selected).is_some() {
+                self.request_tree_pending(side);
+            }
+        } else if row.expanded {
+            self.pane_mut(side).directory_tree_mut().toggle_expanded(&selected);
+        } else if let Some(parent) = selected.parent() {
+            self.pane_mut(side).directory_tree_mut().select(parent);
+        }
+        Outcome::Done
+    }
+
+    /// Перейти в выбранный каталог, не трогая вторую панель.
+    pub fn tree_activate(&mut self, side: Side) -> Outcome {
+        if self.active != side {
+            self.dispatch_switch(side);
+        }
+        let selected = self.pane(side).directory_tree().selected().to_path_buf();
+        if selected == self.pane(side).location() {
+            return Outcome::Done;
+        }
+        self.navigate(side, &selected)
     }
 
     /// Сколько весит каталог, если это уже посчитано.
@@ -134,9 +224,23 @@ impl Shell {
         Outcome::Done
     }
 
+    /// Сбросить фильтр заданной панели, в том числе неактивной.
+    pub fn clear_filter(&mut self, side: Side) -> Outcome {
+        self.pane_mut(side).set_filter(String::new());
+        Outcome::Done
+    }
+
     /// Курсор по номеру строки с единицы, как в текстовом экране.
     pub fn set_cursor_row(&mut self, row: usize) -> Outcome {
         let side = self.active;
+        if self.pane(side).tree_mode() {
+            let rows = self.pane(side).directory_tree().visible_rows();
+            let Some(target) = rows.get(row.saturating_sub(1)) else {
+                return Outcome::Error("bad-row".to_string());
+            };
+            let path = target.path.clone();
+            return self.tree_select(side, &path);
+        }
         let last = self.pane(side).rows().len().saturating_sub(1);
         let index = row.saturating_sub(1).min(last);
         self.pane_mut(side).set_cursor(index);
@@ -212,11 +316,107 @@ impl Shell {
         }
         let side = self.active;
         let rows = self.window_rows;
-        self.pane_mut(side).scroll_by(delta, rows);
+        if self.pane(side).tree_mode() {
+            self.pane_mut(side).directory_tree_mut().move_selection(delta);
+        } else {
+            self.pane_mut(side).scroll_by(delta, rows);
+        }
+        Outcome::Done
+    }
+
+    /// Ползунок полосы панели: доля хода → верхняя строка окна. Считает та же
+    /// `textwin::scroll_for_fraction`, что и полоса окон `F3`/`F4`: две полосы одного окна
+    /// не могут двигать по-разному (I16). Курсор модель подтягивает в окно сама.
+    pub fn panel_scroll_fraction(&mut self, side: Side, fraction: f64) -> Outcome {
+        let visible = self.window_rows.max(1);
+        if self.pane(side).tree_mode() {
+            let rows = self.pane(side).directory_tree().visible_rows();
+            let Some(index) = tn_core::textwin::scroll_for_fraction(rows.len(), visible, fraction) else {
+                return Outcome::Error("invalid-scroll-fraction".to_string());
+            };
+            if let Some(row) = rows.get(index) {
+                self.pane_mut(side).directory_tree_mut().select(&row.path);
+            }
+        } else {
+            let total = self.pane(side).rows().len();
+            let Some(top) = tn_core::textwin::scroll_for_fraction(total, visible, fraction) else {
+                return Outcome::Error("invalid-scroll-fraction".to_string());
+            };
+            self.pane_mut(side).scroll_to(top, visible);
+        }
         Outcome::Done
     }
 
     /// Сортировка по ключу с явным направлением (`sort size desc` в протоколе).
+    /// Доля левой панели — одна дверь для мыши, двойного клика по границе и протокола
+    /// (`panels split <доля>`). За пределами `PANEL_SPLIT_MIN..=MAX` — отказ, а не подрезка:
+    /// подрезка молча даёт не то число, которое просили, и `state` расходится с жестом.
+    pub fn set_panel_split(&mut self, fraction: f64) -> Outcome {
+        if !(PANEL_SPLIT_MIN..=PANEL_SPLIT_MAX).contains(&fraction) {
+            return Outcome::Error(format!(
+                "split-out-of-range: {fraction:.2} ({PANEL_SPLIT_MIN}..={PANEL_SPLIT_MAX})"
+            ));
+        }
+        self.layout.split = fraction;
+        // Поровну — это и есть «одинаковые размеры»; сдвиг границы снимает флаг.
+        self.layout.equal = (fraction - PANEL_SPLIT_EQUAL).abs() < f64::EPSILON.max(1e-6);
+        Outcome::Done
+    }
+
+    /// Клик по заголовку колонки: повторный клик по той же колонке переворачивает порядок,
+    /// клик по другой — ставит её по возрастанию (как в TC). Та же дверь, что `Ctrl+F3..F6`:
+    /// `Pane::set_sort_key` держит правило в одном месте, окно только передаёт клик.
+    pub fn sort_column(&mut self, side: Side, key: SortKey) -> Outcome {
+        self.sort(side, key)
+    }
+
+    /// Клик по вкладке: номер с нуля, отказ — номера нет.
+    pub fn tab_select(&mut self, side: Side, index: usize) -> Outcome {
+        if self.tabs_mut(side).select_index(index) {
+            Outcome::Done
+        } else {
+            Outcome::Error(format!("no-tab: {index}"))
+        }
+    }
+
+    /// Перетаскивание вкладки: `from` на место `to`, номера с нуля.
+    pub fn tab_move(&mut self, side: Side, from: usize, to: usize) -> Outcome {
+        if self.tabs_mut(side).move_tab(from, to) {
+            Outcome::Done
+        } else {
+            Outcome::Error(format!("no-tab: {from} -> {to}"))
+        }
+    }
+
+    /// Drop панели использует тот же диалог передачи и снимки выбора, что F5/F6.
+    /// `destination` уже разрешён как каталог: если курсор цели стоял на файле,
+    /// фронтенд передаёт корень второй панели. Диалог остаётся обязательным.
+    pub fn panel_drop_transfer(
+        &mut self,
+        source: Side,
+        row: usize,
+        destination: &Path,
+        copy: bool,
+    ) -> Outcome {
+        if self.dialog.is_some() {
+            return Outcome::Error("dialog-open".to_string());
+        }
+        let Some(entry) = self.pane(source).rows().get(row) else {
+            return Outcome::Error("no-drop-source".to_string());
+        };
+        if entry.kind() == tn_core::entry::EntryKind::Parent {
+            return Outcome::Error("no-drop-source".to_string());
+        }
+        self.dispatch_switch(source);
+        self.pane_mut(source).set_cursor(row);
+        let outcome = self.ask_transfer(!copy);
+        if self.dialog.is_some() {
+            let path = destination.to_string_lossy().into_owned();
+            let _ = self.dialog_type(&path);
+        }
+        outcome
+    }
+
     pub fn set_sort(&mut self, key: SortKey, ascending: bool) -> Outcome {
         let side = self.active;
         let mut spec = self.pane(side).sort();

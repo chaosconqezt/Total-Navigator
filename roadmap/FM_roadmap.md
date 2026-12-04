@@ -56,15 +56,16 @@
 
 ### панели
 
-- [ ] **FM-51** панели, вкладки и фильтр — мышь там, где её ждут — `tasks/fm-051-paneli-mysh-vkladki-i-filtry.md`
+- [~] **FM-35** дерево каталогов в панели — `tasks/fm-035-derevo-katalogov.md`
+- [~] **FM-51** панели, вкладки и фильтр — мышь там, где её ждут — `tasks/fm-051-paneli-mysh-vkladki-i-filtry.md`
 - [ ] **FM-63** отметка по свойствам — выборка условиями, число до действия — `tasks/fm-063-otmetka-po-svoystvam.md`
 
 ### окна
 
 - [ ] **F3-05** PagedFile: дописывание продолжает индекс, подмена файла даёт changed-on-disk — `tasks/f3-005-pagedfile-dopisyvanie-prodolzhaet-indeks.md`
+- [~] **F4-20** полосы панелей, шапка `F4`, подсветка строки, каретка — `tasks/f4-020-polosa-paneley-shapka-podsvetka-karetka.md`
 - [~] **FM-88** окно — ввод символов, фокус, слои и вёрстка (аудит GUI 03.12) — `tasks/fm-088-vvod-fokus-sloi-i-verstka-gui.md`
 - [~] **FM-49** окна `F3`/`F4` — мышь в полосе прокрутки, маркеры и вид текста — `tasks/fm-049-f3-f4-mysh-polosa-i-vid.md`
-- [ ] **FM-50** окна `F3`/`F4` — фон («бумага») и режим чтения — `tasks/fm-050-f3-f4-fon-i-rezhim-chteniya.md`
 
 ### редактор
 

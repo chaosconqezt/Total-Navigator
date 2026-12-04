@@ -7,13 +7,13 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use gpui_kit::component::theme::ActiveTheme as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, IntoElement, MouseButton, Window, div, px};
+use gpui_kit_theme::{RADIUS_SURFACE, ROW_HEIGHT, RowLook, TextToken as _, hover_background};
 
 use tn_core::menu::{self, MenuLine};
 
-use crate::gui::{FONT_SIZE, MENU_BAR_HEIGHT, MENU_MIN_WIDTH, Palette, ROW_HEIGHT, SOFT_ACCENT_FILL, fade};
+use crate::gui::{MENU_MIN_WIDTH, Palette, fade};
 
 /// Полоса разделов меню: разделы идут слева подряд, а `RIGHT_SECTIONS` («Справка») прижаты к
 /// правому краю, как в TC — между ними распорка на всю оставшуюся ширину. `open` — индекс
@@ -79,9 +79,9 @@ pub(crate) fn menu_bar<V: 'static>(
         .items_center()
         .gap_3()
         .px_2()
-        .h(px(MENU_BAR_HEIGHT))
-        .text_size(px(FONT_SIZE))
-        .bg(palette.content)
+        .h(ROW_HEIGHT)
+        .text_body()
+        .bg(palette.chrome)
         .border_b_1()
         .border_color(palette.border)
         // Границы разделов знает только отрисовка; из них берётся якорь меню.
@@ -167,11 +167,11 @@ pub(crate) fn dropdown<V: 'static>(
         // Высота и ширина — по содержимому. Раньше здесь стояли `h_full()` и `min_w(полокна)`: меню из
         // пяти пунктов рисовалось панелью во всё окно и читалось как «сломанная вёрстка» (007b).
         .min_w(px(MENU_MIN_WIDTH))
-        .text_size(px(FONT_SIZE))
+        .text_body()
         .py_1()
         .flex()
         .flex_col()
-        .rounded(cx.theme().radius_lg)
+        .rounded(px(RADIUS_SURFACE))
         .bg(palette.panel)
         // Разделители и недоступные пункты тоже перекрывают список под меню.
         .occlude()
@@ -196,15 +196,18 @@ pub(crate) fn dropdown<V: 'static>(
                             .bg(palette.border)
                             .into_any_element();
                     }
-                    let text_color = if menu_line.missing {
-                        // Пункт без функции: приглушённый, но читаемый — это карта плана, а не мусор.
-                        fade(palette.text, 0.45)
-                    } else {
-                        // Выбранный пункт — обычным цветом текста: цветом фона на плашке он пропадал
-                        // (живой скриншот: пункт почти не виден).
-                        palette.text
+                    let look = RowLook {
+                        cursor: menu_line.selected,
+                        active: true,
+                        ..Default::default()
                     };
-                    let key_color = fade(palette.text, 0.6);
+                    let row_fg = look.foreground(&palette);
+                    let text_color = if menu_line.missing {
+                        palette.text_muted
+                    } else {
+                        row_fg
+                    };
+                    let key_color = fade(row_fg, 0.7);
                     // Уникальный `id` у каждой строки по её месту в списке: у нескольких `✗`
                     // `item == None`, и общий суффикс сталкивал бы их между собой и с нулевым пунктом.
                     let mut row = div()
@@ -212,10 +215,10 @@ pub(crate) fn dropdown<V: 'static>(
                         .flex()
                         .flex_row()
                         .items_center()
+                        .gap_2()
                         .px_2()
-                        // Высота строки — та же, что у строки панели: меню и списки читаются одной сеткой
-                        // (живой скриншот: «очень большое расстояние между пунктами»).
-                        .h(px(ROW_HEIGHT))
+                        // Высота строки — единый ритм `ROW_HEIGHT`: меню и списки читаются одной сеткой.
+                        .h(ROW_HEIGHT)
                         .w_full()
                         .text_color(text_color)
                         // Крестик в своей колонке: названия начинаются на одной оси, есть он или нет.
@@ -240,11 +243,10 @@ pub(crate) fn dropdown<V: 'static>(
                                 .child(menu_line.key.clone().unwrap_or_default()),
                         );
                     if menu_line.selected {
-                        row = row.bg(fade(palette.accent, 0.45));
+                        row = row.bg(look.background(&palette));
                     } else if menu_line.item.is_some() {
-                        // Ховер виден, но слабее выбора: иначе не понять, что подсвечено мышью,
-                        // а что выбрано клавиатурой.
-                        let hover = fade(palette.accent, SOFT_ACCENT_FILL * 0.6);
+                        // Едва заметный фон при наведении, чтобы не путать с выбором клавиатурой.
+                        let hover = hover_background(&palette);
                         row = row.hover(move |this| this.bg(hover));
                     }
                     // Мышь как в TC: наведение ставит выбор на пункт, клик запускает. `✗` ничего не делают.

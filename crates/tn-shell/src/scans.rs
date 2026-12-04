@@ -24,6 +24,8 @@ struct Request {
     epoch: u64,
     /// Ветка: вместо одного каталога — все файлы вложенных.
     branch: bool,
+    /// Дерево: только непосредственные дочерние каталоги.
+    tree: bool,
 }
 
 /// Одна партия прочитанного: `last` — чтение каталога закончено.
@@ -34,12 +36,15 @@ pub struct Batch {
     /// Каталоги, которые не прочитались при обходе ветки: путь от корня и причина.
     /// Пусто у обычного чтения одного каталога: там отказ — это `Err`, а не тишина.
     pub failed: Vec<(PathBuf, String)>,
+    /// `Some` только для скана непосредственных каталогов дерева.
+    pub directories: Option<Vec<PathBuf>>,
 }
 
 /// Готовый ответ: путь, поколение запроса и партия (или ошибка чтения).
 pub struct Answer {
     pub path: PathBuf,
     pub epoch: u64,
+    pub tree: bool,
     pub result: Result<Batch, FsError>,
 }
 
@@ -49,10 +54,12 @@ impl Answer {
         Self {
             path,
             epoch,
+            tree: false,
             result: Ok(Batch {
                 entries,
                 last,
                 failed: Vec::new(),
+                directories: None,
             }),
         }
     }
@@ -67,10 +74,12 @@ impl Answer {
         Self {
             path,
             epoch,
+            tree: false,
             result: Ok(Batch {
                 entries,
                 last: true,
                 failed,
+                directories: None,
             }),
         }
     }
@@ -119,6 +128,16 @@ impl ScanPool {
                 while let Ok(request) = requests.recv() {
                     let path = request.path;
                     let epoch = request.epoch;
+                    if request.tree {
+                        let result = tn_fs::scan_child_directories(&path).map(|directories| Batch {
+                            entries: Vec::new(),
+                            last: true,
+                            failed: Vec::new(),
+                            directories: Some(directories),
+                        });
+                        let _ = answers.send(Answer { path, epoch, tree: true, result });
+                        continue;
+                    }
                     // Ветка читается целиком, одной партией: обход вложенных
                     // каталогов — одна задача, а не поток партий.
                     if request.branch {
@@ -126,10 +145,12 @@ impl ScanPool {
                             entries: scan.entries,
                             last: true,
                             failed: scan.failed,
+                            directories: None,
                         });
                         let _ = answers.send(Answer {
                             path,
                             epoch,
+                            tree: false,
                             result,
                         });
                         continue;
@@ -142,10 +163,12 @@ impl ScanPool {
                             .send(Answer {
                                 path: path.clone(),
                                 epoch,
+                                tree: false,
                                 result: Ok(Batch {
                                     entries: batch,
                                     last,
                                     failed: Vec::new(),
+                                    directories: None,
                                 }),
                             })
                             .is_ok()
@@ -155,6 +178,7 @@ impl ScanPool {
                         let _ = answers.send(Answer {
                             path,
                             epoch,
+                            tree: false,
                             result: Err(error),
                         });
                     }
@@ -177,12 +201,17 @@ impl ScanPool {
 
     /// То же, но с выбором режима: обычный каталог или ветка (`Ctrl+B`).
     pub fn request_mode(&mut self, path: PathBuf, epoch: u64, branch: bool) {
+        self.send_request(path, epoch, branch, false);
+    }
+
+    /// Прочитать непосредственные дочерние каталоги одного узла дерева.
+    pub fn request_tree(&mut self, path: PathBuf, epoch: u64) {
+        self.send_request(path, epoch, false, true);
+    }
+
+    fn send_request(&mut self, path: PathBuf, epoch: u64, branch: bool, tree: bool) {
         if let Some(sender) = &self.to_worker {
-            let _ = sender.send(Request {
-                path,
-                epoch,
-                branch,
-            });
+            let _ = sender.send(Request { path, epoch, branch, tree });
         }
     }
 

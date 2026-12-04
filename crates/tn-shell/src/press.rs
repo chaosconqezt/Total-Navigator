@@ -18,22 +18,34 @@ impl Shell {
         if open {
             self.set_text_focus(Some(kind));
         }
-        if let Some(outcome) = self.press_over_windows(text) {
-            return outcome;
-        }
-        let handled = match kind {
-            tn_core::winmenu::WindowKind::Editor if self.editor.is_some() => self
-                .press_in_window_menu_of(kind, text)
-                .or_else(|| self.editor_press(text)),
-            tn_core::winmenu::WindowKind::Viewer if self.viewer.is_some() => self
-                .press_in_window_menu_of(kind, text)
-                .or_else(|| self.press_in_viewer(text)),
-            _ => None,
-        };
-        if let Some(outcome) = handled {
-            return outcome;
-        }
-        self.press_global(text)
+        self.with_dialog_owner(DialogOwner::Window(kind), |this| {
+            if let Some(outcome) = this.press_over_windows(text) {
+                return outcome;
+            }
+            let handled = match kind {
+                tn_core::winmenu::WindowKind::Editor if this.editor.is_some() => this
+                    .press_in_window_menu_of(kind, text)
+                    .or_else(|| this.editor_press(text)),
+                tn_core::winmenu::WindowKind::Viewer if this.viewer.is_some() => this
+                    .press_in_window_menu_of(kind, text)
+                    .or_else(|| this.press_in_viewer(text)),
+                _ => None,
+            };
+            if let Some(outcome) = handled {
+                return outcome;
+            }
+            this.press_global(text)
+        })
+    }
+
+    /// Нажатие в главном окне GUI: не проваливается в фоновые окна `F3`/`F4`.
+    pub fn press_main(&mut self, text: &str) -> Outcome {
+        self.with_dialog_owner(DialogOwner::Main, |this| {
+            if let Some(outcome) = this.press_over_windows(text) {
+                return outcome;
+            }
+            this.press_global_main(text)
+        })
     }
 
     /// Слои над окнами: диалог, настройка клавиш, меню, палитра — по порядку.
@@ -162,6 +174,8 @@ impl Shell {
             "down" if is_form => Some(self.dialog_step_field(1)),
             "tab" | "down" if !has_input => Some(self.dialog_move_choice(1)),
             "up" if !has_input => Some(self.dialog_move_choice(-1)),
+            "right" if !has_input && !is_pick && !is_properties => Some(self.dialog_move_choice(1)),
+            "left" if !has_input && !is_pick && !is_properties => Some(self.dialog_move_choice(-1)),
             "backspace" if has_input => Some(self.dialog_backspace()),
             // В поле стрелки двигают каретку, а не курсор в панели: открытый диалог
             // забирает ввод целиком (I20).
@@ -299,6 +313,13 @@ impl Shell {
     }
 
     pub(crate) fn press_global(&mut self, text: &str) -> Outcome {
+        if text.eq_ignore_ascii_case("alt-f10") || text.eq_ignore_ascii_case("alt+f10") {
+            if self.editor.is_some() || self.viewer.is_some() {
+                self.stats.errors += 1;
+                return Outcome::Error("window-open: tree".to_string());
+            }
+            return self.toggle_directory_tree(self.active);
+        }
         let Some(chord) = Chord::parse(text) else {
             self.stats.errors += 1;
             return Outcome::Error(format!("unknown-key: {text}"));
@@ -320,6 +341,35 @@ impl Shell {
                 Outcome::Error(format!("unbound: {}", chord.label()))
             }
         }
+    }
+
+    pub(crate) fn press_global_main(&mut self, text: &str) -> Outcome {
+        if text.eq_ignore_ascii_case("alt-f10") || text.eq_ignore_ascii_case("alt+f10") {
+            return self.toggle_directory_tree(self.active);
+        }
+        let Some(chord) = Chord::parse(text) else {
+            self.stats.errors += 1;
+            return Outcome::Error(format!("unknown-key: {text}"));
+        };
+        match self.map.command_for(&chord) {
+            Some(command) => self.dispatch_main(command),
+            None => {
+                self.stats.errors += 1;
+                Outcome::Error(format!("unbound: {}", chord.label()))
+            }
+        }
+    }
+
+    pub fn dispatch_main(&mut self, command: Command) -> Outcome {
+        let _ = self.drain_jobs();
+        if self.dialog.is_some() {
+            return Outcome::Error("dialog-open".to_string());
+        }
+        let outcome = self.with_dialog_owner(DialogOwner::Main, |this| {
+            this.dispatch_panels_command(command)
+        });
+        self.ensure_visible_all();
+        outcome
     }
 
     /// Любая команда проходит здесь: после неё окно прокрутки обеих панелей

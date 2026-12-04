@@ -74,6 +74,9 @@ impl Shell {
                     .map(|kind| self.text_cols(kind))
                     .unwrap_or(DEFAULT_TEXT_COLS),
                 "wrap": self.text_wrap,
+                // `FM-50`: бумага окон `F3`/`F4` и режим чтения — состояние модели, а не окна.
+                "paper": self.text_paper.id(),
+                "reading_mode": self.reading_mode,
             }),
             "viewer": self.viewer_state_json(),
             "editor": self.editor_state_json(),
@@ -94,6 +97,8 @@ impl Shell {
                 "stacked": self.layout.stacked,
                 "hide_inactive": self.layout.hide_inactive,
                 "equal": self.layout.equal,
+                // Доля левой панели — то же число, что тянет мышь (`FM-51`, п. 3).
+                "split": self.layout.split,
             },
             // Настройка передачи, а не факт: с ней уйдут задачи, поставленные после переключения.
             "transfer": { "verify": self.verify.id() },
@@ -500,7 +505,49 @@ impl Shell {
                 "words": selection.words,
             })),
             "image": header.image,
+            // Слово под выделением (`FM-49`): мягкая подсветка вхождений и счётчик в футере.
+            // `null` — выделен не один знак или выделено не слово: подсвечивать нечего.
+            "word": self.text_word_json(kind),
+            // Риски на треке полосы: строки совпадений поиска и строка ошибки проверки.
+            // Считает модель — окно только красит, своей арифметики строк у него нет.
+            "track": self.text_track_json(kind),
+            // Тянем выделение мышью: окно по этому флагу решает, ждать ли движения за краем.
+            "dragging": self.text_dragging(),
         }))
+    }
+
+    /// Блок `word` контракта `state`: слово под выделением, его вхождения и подпись футера.
+    fn text_word_json(&self, kind: tn_core::winmenu::WindowKind) -> Value {
+        let word = match kind {
+            tn_core::winmenu::WindowKind::Viewer => self.viewer_word(),
+            tn_core::winmenu::WindowKind::Editor => self.editor_word(),
+        };
+        let Some((word, matches)) = word else {
+            return Value::Null;
+        };
+        json!({
+            "text": word,
+            "count": matches.len(),
+            "label": tn_core::textwin::word_label(&word, matches.len()),
+            "matches": matches
+                .iter()
+                .map(|(row, col)| json!([row, col]))
+                .collect::<Vec<_>>(),
+        })
+    }
+
+    /// Блок `track` контракта `state`: строки с нуля для рисок на полосе прокрутки.
+    fn text_track_json(&self, kind: tn_core::winmenu::WindowKind) -> Value {
+        match kind {
+            tn_core::winmenu::WindowKind::Viewer => json!({
+                "matches": self.viewer_track_lines(),
+                "error": Value::Null,
+            }),
+            tn_core::winmenu::WindowKind::Editor => json!({
+                "matches": self.editor_track_lines(),
+                "error": self.editor.as_ref().and_then(|editor| editor.error_line()),
+            }),
+        }
     }
 
     /// Прокрутка окна: своя у каждого, но спрашивается одним именем.
@@ -571,6 +618,20 @@ impl Shell {
             }),
         );
         map.insert("headings".to_string(), json!(viewer.headings().len()));
+        // Оглавление колонкой (`FM-49`, п. 9): флаг живёт в модели, строки — те же заголовки,
+        // что у списка `Ctrl+J`. Ширину колонки считает окно по сетке, здесь её нет.
+        map.insert(
+            "outline_column".to_string(),
+            json!(self.viewer_outline_column),
+        );
+        map.insert(
+            "outline".to_string(),
+            json!(self
+                .viewer_outline_rows()
+                .into_iter()
+                .map(|(line, level, text)| json!({"line": line, "level": level, "title": text}))
+                .collect::<Vec<_>>()),
+        );
         // По чему искали: `shown` — по показанному тексту (разметка маркеров не показывает),
         // `source` — по исходнику (`F3-23`). Без этого поля `no-match` выглядит ошибкой модели.
         map.insert("search_in".to_string(), json!(viewer.search_in()));
@@ -694,11 +755,16 @@ fn pane_json(
     free: Option<u64>,
     virtual_panel: Option<&SearchPanel>,
 ) -> Value {
+    let counts = pane.counts();
     json!({
         "path": pane.location().display().to_string(),
         "cursor": pane.cursor(),
         "scroll": pane.scroll(),
         "rows": pane.rows().len(),
+        // «Показано N из M» для плашки фильтра (`FM-51`, п. 6): `shown` — строки без `..`,
+        // `total` — сколько записей в каталоге всего. Разница и есть работа фильтра.
+        "shown": counts.0,
+        "total": counts.1,
         "filter": pane.filter(),
         "sort": pane.sort().key.id(),
         "ascending": pane.sort().ascending,
@@ -711,6 +777,21 @@ fn pane_json(
         // `null` — каталог прочитан до конца. Строка — та же, что в подсказке.
         "scan_partial": scan_failed,
         "view": pane.view().id(),
+        "tree_mode": pane.tree_mode(),
+        "tree": {
+            "enabled": pane.tree_mode(),
+            "root": pane.directory_tree().root().display().to_string(),
+            "current": pane.directory_tree().current().display().to_string(),
+            "selected": pane.directory_tree().selected().display().to_string(),
+            "rows": pane.directory_tree().visible_rows().iter().map(|row| json!({
+                "path": row.path.display().to_string(),
+                "depth": row.depth,
+                "expanded": row.expanded,
+                "expandable": row.expandable,
+                "current": row.current,
+                "selected": row.selected,
+            })).collect::<Vec<_>>(),
+        },
         "marked_only": pane.marked_only(),
         "summary": pane.summary(),
         // Свободное место тома панели, в байтах; `null` — «не знаю»

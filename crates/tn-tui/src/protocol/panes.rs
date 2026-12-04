@@ -98,16 +98,87 @@ pub(super) fn handle(
                 let _ = writeln!(out, "error: usage: cursor <row>");
             }
         },
-        "tab" => match rest {
-            "new" => report(&mut out, shell.dispatch(Command::NewTab)),
-            "close" => report(&mut out, shell.dispatch(Command::CloseTab)),
-            "reopen" => report(&mut out, shell.dispatch(Command::ReopenTab)),
-            "next" => report(&mut out, shell.dispatch(Command::NextTab)),
-            "prev" => report(&mut out, shell.dispatch(Command::PrevTab)),
-            _ => {
-                let _ = writeln!(out, "error: usage: tab new|close|reopen|next|prev");
+        // Вкладки: слова через пробел, потому что у перестановки два числа (`FM-51`, п. 8).
+        "tab" => {
+            let mut parts = rest.split_whitespace();
+            let action = parts.next().unwrap_or("");
+            match action {
+                "new" => report(&mut out, shell.dispatch(Command::NewTab)),
+                "close" => report(&mut out, shell.dispatch(Command::CloseTab)),
+                "reopen" => report(&mut out, shell.dispatch(Command::ReopenTab)),
+                "next" => report(&mut out, shell.dispatch(Command::NextTab)),
+                "prev" => report(&mut out, shell.dispatch(Command::PrevTab)),
+                // Клик по вкладке: номер с нуля, как у `cursor`.
+                "select" => match parts.next().map(|text| text.parse::<usize>()) {
+                    Some(Ok(index)) => report(&mut out, shell.tab_select(shell.active(), index)),
+                    _ => {
+                        let _ = writeln!(out, "error: usage: tab select <n>");
+                    }
+                },
+                // Перетаскивание вкладки: `from` на место `to`, оба с нуля.
+                "move" => {
+                    let from = parts.next().and_then(|text| text.parse::<usize>().ok());
+                    let to = parts.next().and_then(|text| text.parse::<usize>().ok());
+                    match (from, to) {
+                        (Some(from), Some(to)) => {
+                            report(&mut out, shell.tab_move(shell.active(), from, to))
+                        }
+                        _ => {
+                            let _ = writeln!(out, "error: usage: tab move <from> <to>");
+                        }
+                    }
+                }
+                _ => {
+                    let _ = writeln!(
+                        out,
+                        "error: usage: tab new|close|reopen|next|prev|select <n>|move <from> <to>"
+                    );
+                }
             }
-        },
+        }
+        // Заголовок колонки в шапке панели: клик сортирует, повторный переворачивает
+        // (`FM-51`, п. 1). Отличие от `sort`: тот ставит направление явно, этот — как мышь.
+        "sort-column" => {
+            let mut parts = rest.split_whitespace();
+            let key = match parts.next() {
+                Some("name") => Some(SortKey::Name),
+                Some("ext") => Some(SortKey::Extension),
+                Some("size") => Some(SortKey::Size),
+                Some("mtime") => Some(SortKey::Modified),
+                Some("ctime") => Some(SortKey::Created),
+                _ => None,
+            };
+            let side = match parts.next() {
+                Some(id) => Side::from_id(id),
+                None => Some(shell.active()),
+            };
+            match (key, side) {
+                (Some(key), Some(side)) => report(&mut out, shell.sort_column(side, key)),
+                _ => {
+                    let _ = writeln!(
+                        out,
+                        "error: usage: sort-column name|ext|size|mtime|ctime [left|right]"
+                    );
+                }
+            }
+        }
+        // Раскладка панелей: граница, «поровну», друг под друга (`FM-51`, п. 3).
+        "panels" => {
+            let mut parts = rest.split_whitespace();
+            match parts.next() {
+                Some("split") => match parts.next().map(|text| text.parse::<f64>()) {
+                    Some(Ok(fraction)) => report(&mut out, shell.set_panel_split(fraction)),
+                    _ => {
+                        let _ = writeln!(out, "error: usage: panels split <0.2..0.8>");
+                    }
+                },
+                Some("equal") => report(&mut out, shell.dispatch(Command::PanelsEqualSize)),
+                Some("stacked") => report(&mut out, shell.dispatch(Command::PanelsStacked)),
+                _ => {
+                    let _ = writeln!(out, "error: usage: panels split <доля>|equal|stacked");
+                }
+            }
+        }
         // Диски: список для перехода (`Alt+F1`/`Alt+F2` — та же дверь).
         "drives" => match rest {
             "" => {

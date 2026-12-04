@@ -10,6 +10,7 @@ use crate::entry::{EntryKind, FileEntry};
 use crate::filter;
 use crate::mask::MaskSet;
 use crate::sort::{compare_entries, extension_of, SortKey, SortSpec};
+use crate::tree::DirectoryTree;
 
 /// Как панель показывает строки: пункты TC «Краткий» (`Ctrl+F1`) и «Подробный»
 /// (`Ctrl+F2`).
@@ -49,6 +50,9 @@ pub struct Pane {
     show_hidden: bool,
     /// Как показывать строки: кратко (только имена) или подробно (с размерами).
     view: ViewMode,
+    /// Дерево каталогов принадлежит вкладке панели; список файлов при этом не теряется.
+    tree: DirectoryTree,
+    tree_mode: bool,
     /// «Показать только выделенные объекты»: список сужается до отмеченных.
     marked_only: bool,
     /// Цель курсора из поиска (`Alt+F7`): файл, на который надо встать. Список
@@ -80,6 +84,7 @@ impl Pane {
         Self {
             excludes: Vec::new(),
             history: vec![location.clone()],
+            tree: DirectoryTree::new(location.clone()),
             location,
             entries: Vec::new(),
             rows: Vec::new(),
@@ -89,6 +94,7 @@ impl Pane {
             sort: SortSpec::default(),
             show_hidden: false,
             view: ViewMode::Detailed,
+            tree_mode: false,
             marked_only: false,
             focus: None,
             history_index: 0,
@@ -126,6 +132,7 @@ impl Pane {
     pub fn reset_location(&mut self, location: PathBuf) {
         // Новый каталог — новый список: старый диапазон к нему не относится.
         self.clear_range();
+        self.tree.sync_current(location.clone());
         self.location = location;
         self.entries.clear();
         self.rows.clear();
@@ -307,6 +314,25 @@ impl Pane {
         }
     }
 
+    /// Поставить окно на строку `top` — то, что делает ползунок полосы панели.
+    /// Правило то же, что у колеса: окно не выходит за список, а курсор остаётся внутри окна,
+    /// иначе он оказался бы за экраном и стрелки вели бы «в невидимое».
+    pub fn scroll_to(&mut self, top: usize, visible: usize) {
+        let rows = self.rows.len();
+        if rows == 0 {
+            self.scroll = 0;
+            return;
+        }
+        let visible = visible.max(1).min(rows);
+        let last_top = rows - visible;
+        self.scroll = top.min(last_top);
+        if self.cursor < self.scroll {
+            self.cursor = self.scroll;
+        } else if self.cursor >= self.scroll + visible {
+            self.cursor = self.scroll + visible - 1;
+        }
+    }
+
     /// Привести окно в порядок: курсор виден, окно не выходит за список.
     pub fn ensure_visible(&mut self, visible: usize) {
         let rows = self.rows.len();
@@ -376,6 +402,14 @@ impl Pane {
         }
     }
 
+    /// Сколько строк показано и сколько записей всего: «показано N из M» для плашки фильтра
+    /// (`FM-51`, п. 6). Строка `..` не считается — это не запись каталога, а переход наверх;
+    /// иначе при включённом фильтре человек видел бы `1 из 1` в пустой панели.
+    pub fn counts(&self) -> (usize, usize) {
+        let shown = self.rows.iter().filter(|entry| !entry.is_parent()).count();
+        (shown, self.entries.len())
+    }
+
     pub fn sort(&self) -> SortSpec {
         self.sort
     }
@@ -416,6 +450,28 @@ impl Pane {
 
     pub fn set_view(&mut self, view: ViewMode) {
         self.view = view;
+    }
+
+    /// Включён ли режим дерева вместо списка файлов этой панели.
+    pub fn tree_mode(&self) -> bool {
+        self.tree_mode
+    }
+
+    pub fn set_tree_mode(&mut self, enabled: bool) {
+        self.tree_mode = enabled;
+    }
+
+    pub fn toggle_tree_mode(&mut self) -> bool {
+        self.tree_mode = !self.tree_mode;
+        self.tree_mode
+    }
+
+    pub fn directory_tree(&self) -> &DirectoryTree {
+        &self.tree
+    }
+
+    pub fn directory_tree_mut(&mut self) -> &mut DirectoryTree {
+        &mut self.tree
     }
 
     /// Показаны ли только отмеченные («Показать только выделенные объекты»).
@@ -1068,6 +1124,21 @@ mod tests {
         let mut pane = Pane::new(PathBuf::from("/tmp"));
         pane.set_entries(vec![entry("beta.txt"), dir("alpha"), entry("gamma.rs")]);
         pane
+    }
+
+    #[test]
+    fn tree_mode_belongs_to_one_pane_and_tracks_its_location() {
+        let mut left = Pane::new(PathBuf::from("/work/project/src"));
+        let right = Pane::new(PathBuf::from("/other"));
+        assert!(!left.tree_mode());
+        assert!(!right.tree_mode());
+        assert!(left.toggle_tree_mode());
+        assert!(left.tree_mode());
+        assert!(!right.tree_mode(), "режим левой панели не включает дерево справа");
+
+        left.navigate_to(PathBuf::from("/work/project/tests"));
+        assert_eq!(left.directory_tree().current(), Path::new("/work/project/tests"));
+        assert_eq!(left.directory_tree().selected(), Path::new("/work/project/tests"));
     }
 
     /// Перенос по кругу — это не «шаг назад/вперёд», а полный круг.

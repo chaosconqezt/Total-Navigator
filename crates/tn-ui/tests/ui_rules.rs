@@ -40,13 +40,30 @@ const TEXT_SIZE_FORMS: &[&str] = &[
 /// Семейство шрифта берётся из темы: `theme.mono_font_family`, а не литерал.
 const FONT_FAMILY_FORMS: &[&str] = &[".font_family(mono)", ".font_family(MONO_FAMILY)"];
 
+fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).expect("src") {
+        let path = entry.expect("entry").path();
+        if path.is_dir() {
+            collect_rs(&path, out);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+fn read_windows() -> String {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/windows");
+    ["mod.rs", "viewer.rs", "editor.rs"]
+        .into_iter()
+        .map(|f| fs::read_to_string(base.join(f)).expect("windows/*.rs"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn sources() -> Vec<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files: Vec<PathBuf> = fs::read_dir(&root)
-        .expect("каталог src")
-        .map(|entry| entry.expect("запись каталога").path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
-        .collect();
+    let mut files: Vec<PathBuf> = Vec::new();
+    collect_rs(&root, &mut files);
     files.sort();
     assert!(files.len() >= 5, "исходники tn-ui не найдены: {}", root.display());
     files
@@ -62,7 +79,7 @@ fn one_size_and_one_family_for_the_whole_window() {
             .strip_prefix(&root)
             .unwrap_or(&path)
             .display()
-            .to_string();
+            .to_string().replace('\\', "/");
         let source = fs::read_to_string(&path).expect("исходник читается");
         for (index, line) in source.lines().enumerate() {
             let at = format!("{name}:{}", index + 1);
@@ -130,7 +147,7 @@ fn the_family_language_and_the_family_palette_are_the_only_ones() {
             .strip_prefix(&root)
             .unwrap_or(&path)
             .display()
-            .to_string();
+            .to_string().replace('\\', "/");
         let source = fs::read_to_string(&path).expect("исходник читается");
         for (index, line) in source.lines().enumerate() {
             // Комментарий — объяснение правила, а не его нарушение.
@@ -183,7 +200,7 @@ fn the_offscreen_window_keeps_the_monospaced_family() {
     // строк «плывут». Проверяем, что шрифт там берётся у темы, а не литералом.
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("src")
-        .join("windows.rs");
+        .join("windows/mod.rs");
     let source = fs::read_to_string(&path).expect("windows.rs читается");
     assert!(
         source.contains("theme.mono_font_family") || source.contains("mono_font_family"),
@@ -194,7 +211,7 @@ fn the_offscreen_window_keeps_the_monospaced_family() {
 #[test]
 fn a_mark_is_only_the_name_colour() {
     // У отметки нет ни заливки, ни полоски слева — только цвет имени (акцент темы).
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("gui.rs");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("gui/mod.rs");
     let source = fs::read_to_string(&path).expect("gui.rs читается");
     assert!(
         !source.contains(".bg(fade(palette.mark"),
@@ -214,7 +231,7 @@ fn a_mark_is_only_the_name_colour() {
 fn the_cursor_is_a_tint_not_a_slab() {
     // Сплошной акцент под курсором съедал цвета имён; рамка слева сдвигала
     // таблицу. Курсор — тент акцента (активный) или нейтраль (пассивный), без рамки.
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("gui.rs");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("gui/mod.rs");
     let source = fs::read_to_string(&path).expect("gui.rs читается");
     for slab in [
         "row_div = row_div.bg(palette.accent)",
@@ -252,7 +269,7 @@ fn the_menu_lives_on_the_panel_grid() {
         fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(file))
             .unwrap_or_else(|_| panic!("{file} читается"))
     };
-    let gui = source("gui.rs");
+    let gui = source("gui/mod.rs");
 
     // Полосу разделов и раскрывашку рисует один компонент на весь проект (`dropdown.rs`):
     // меню панелей и меню окон `F3`/`F4`. Правила сетки — на нём.
@@ -261,7 +278,7 @@ fn the_menu_lives_on_the_panel_grid() {
         dropdown.contains(".h(px(ROW_HEIGHT))"),
         "строка меню должна быть высотой со строку панели (`h(px(ROW_HEIGHT))`)"
     );
-    // Именно вызов, иначе правило срабатывает на комментарий, где `h_full()`
+    // РРјРµРЅРЅРѕ РІС‹Р·РѕРІ, РёРЅР°С‡Рµ РїСЂР°РІРёР»Рѕ СЃСЂР°Р±Р°С‚С‹РІР°РµС‚ РЅР° РєРѕРјРјРµРЅС‚Р°СЂРёР№, РіРґРµ `h_full()`
     // вспомянут как то, что убрали.
     assert!(
         !dropdown.contains(".h_full()"),
@@ -312,7 +329,7 @@ fn the_window_menus_are_the_same_dropdown_as_the_panels() {
         fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(file))
             .unwrap_or_else(|_| panic!("{file} читается"))
     };
-    let windows = source("windows.rs");
+    let windows = [source("windows/mod.rs"), source("windows/viewer.rs"), source("windows/editor.rs")].join("\n");
     assert!(
         windows.contains("use crate::dropdown::{dropdown, menu_bar};"),
         "окна должны рисовать полосу и раскрывашку общим модулем `dropdown`"
@@ -337,7 +354,9 @@ fn the_window_menus_are_the_same_dropdown_as_the_panels() {
         "меню окна вызывается ровно из просмотра и из правки"
     );
     assert!(
-        windows.contains("menu_open") && windows.contains(".child(menu_bar)"),
+        windows.contains("menu_open")
+            && (windows.contains(".child(menu_bar)")
+                || windows.contains(".children((!reading).then_some(menu_bar))")),
         "полоса разделов — в потоке, раскрывашка — поверх содержимого"
     );
 }
@@ -420,8 +439,8 @@ fn dialogs_controls_and_buttons_come_strictly_from_gpui_kit_and_theme() {
         );
     }
 
-    let gui = read("gui.rs");
-    let windows = read("windows.rs");
+    let gui = read("gui/mod.rs");
+    let windows = [read("windows/mod.rs"), read("windows/viewer.rs"), read("windows/editor.rs")].join("\n");
     assert!(
         gui.contains("dialog_layer(")
             && gui.contains("theme_icon_button(")
@@ -439,7 +458,7 @@ fn dialogs_controls_and_buttons_come_strictly_from_gpui_kit_and_theme() {
             .strip_prefix(&root)
             .unwrap_or(&path)
             .display()
-            .to_string();
+            .to_string().replace('\\', "/");
         let source = fs::read_to_string(&path).expect("исходник читается");
         let mut mouse_downs = 0usize;
 
@@ -471,10 +490,14 @@ fn dialogs_controls_and_buttons_come_strictly_from_gpui_kit_and_theme() {
         let allowed_mouse_downs = match name.as_str() {
             "dialog.rs" => 3,   // фокус поля формы, строка Pick/Outline, фокус поля даты
             "dropdown.rs" => 3, // раздел, строка меню и подложка закрытия по клику вне
-            "gui.rs" => 1,      // только список файлов панели (нижняя полоса F1..F10 — штатный Button)
+            // Список файлов, трек прокрутки, заголовки колонок и разделитель панелей.
+            // Заголовки — семантические столбцы, разделитель — ручка размера; кнопок из div нет.
+            "gui/mod.rs" => 5,
             // Холсты текста: строки редактора, строки просмотра (выделение мышью 1x/2x/3x
-            // в `F3`, заход 59), строка палитры HEX-цветов и общий трек F3/F4.
-            "windows.rs" => 4,
+            // в `F3`, заход 59), строка палитры HEX-цветов, общий трек F3/F4 и строка
+            // колонки оглавления (заход 119) — это список заголовков, а не кнопка: она
+            // ведёт окно на строку той же дверью модели, что `view goto`.
+            "windows/mod.rs" | "windows/viewer.rs" | "windows/editor.rs" => 5,
             _ => 0,
         };
         if mouse_downs > allowed_mouse_downs {
@@ -516,8 +539,7 @@ fn child_windows_center_on_parent_not_primary_display() {
             path.display()
         );
     }
-    let windows = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/windows.rs"))
-        .expect("windows.rs читается");
+    let windows = read_windows();
     assert!(
         windows.contains("centered_in_parent(") && windows.contains("ParentWindow"),
         "windows.rs обязан считать место `F3`/`F4` от рамки и монитора родительского окна"
@@ -597,7 +619,7 @@ fn all_buttons_have_strict_fixed_equal_width_centered_label_and_never_expand() {
         );
     }
 
-    // 3. Иконочная кнопка: фиксированный размер и центрирование.
+    // 3. РРєРѕРЅРѕС‡РЅР°СЏ РєРЅРѕРїРєР°: С„РёРєСЃРёСЂРѕРІР°РЅРЅС‹Р№ СЂР°Р·РјРµСЂ Рё С†РµРЅС‚СЂРёСЂРѕРІР°РЅРёРµ.
     let icon_btn = fn_body(&dialog, "pub(crate) fn theme_icon_button(");
     for required in [
         "Button::new(",
@@ -662,7 +684,7 @@ fn all_buttons_have_strict_fixed_equal_width_centered_label_and_never_expand() {
             .strip_prefix(&root)
             .unwrap_or(&path)
             .display()
-            .to_string();
+            .to_string().replace('\\', "/");
         let source = fs::read_to_string(&path).expect("исходник читается");
 
         for (index, line) in source.lines().enumerate() {
@@ -714,7 +736,7 @@ fn all_buttons_have_strict_fixed_equal_width_centered_label_and_never_expand() {
         "`theme_flex_button` разрешён ровно в одном месте (нижняя панель F1..F10), найдено: {flex_usages:?}"
     );
     assert!(
-        flex_usages[0].starts_with("gui.rs:") && flex_usages[0].contains("fbar-"),
+        flex_usages[0].starts_with("gui/mod.rs:") && flex_usages[0].contains("fbar-"),
         "`theme_flex_button` разрешён только для нижней панели `fbar-*` в `gui.rs`, найдено: {}",
         flex_usages[0]
     );
@@ -722,7 +744,7 @@ fn all_buttons_have_strict_fixed_equal_width_centered_label_and_never_expand() {
 
 #[test]
 fn quick_view_is_drawn_inside_the_inactive_pane_and_not_as_a_third_column() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/gui.rs");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/gui/mod.rs");
     let source = fs::read_to_string(&path).expect("исходник окна читается");
 
     let start = source.find("let panes = div()").expect("раскладка панелей");
@@ -775,7 +797,7 @@ fn icon_buttons_are_32px_and_every_toolbar_button_carries_a_model_tooltip() {
     }
 
     // 2. Тулбар: штатные иконочные кнопки, высота полосы — из той же сетки, подсказка из модели.
-    let gui = read("gui.rs");
+    let gui = read("gui/mod.rs");
     let toolbar = fn_body(&gui, "fn toolbar(&self");
     assert!(
         toolbar.contains("theme_icon_button("),
@@ -810,7 +832,7 @@ fn icon_buttons_are_32px_and_every_toolbar_button_carries_a_model_tooltip() {
     );
 
     // 4. Шапки окон `F3`/`F4` держат кнопку 32 px: своя высота полосы, а не прежние 26.
-    let windows = read("windows.rs");
+    let windows = [read("windows/mod.rs"), read("windows/viewer.rs"), read("windows/editor.rs")].join("\n");
     assert!(
         windows.contains("const CHROME_BAR_HEIGHT: f32 = 36.0;")
             && fn_body(&windows, "fn chrome_bar(").contains("CHROME_BAR_HEIGHT"),
@@ -831,10 +853,10 @@ fn icon_buttons_are_32px_and_every_toolbar_button_carries_a_model_tooltip() {
 /// из модели уже раскрытыми (`markdown::render`), и окно рисует их как обычный текст.
 #[test]
 fn text_and_markdown_share_one_line_component_with_caret_and_selection() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/windows.rs");
-    let windows = fs::read_to_string(&path).expect("windows.rs читается");
 
-    // Имя компонента в тексте правила упоминается (объяснение) — ищем вызов и импорт.
+    let windows = read_windows();
+
+    // РРјСЏ РєРѕРјРїРѕРЅРµРЅС‚Р° РІ С‚РµРєСЃС‚Рµ РїСЂР°РІРёР»Р° СѓРїРѕРјРёРЅР°РµС‚СЃСЏ (РѕР±СЉСЏСЃРЅРµРЅРёРµ) вЂ” РёС‰РµРј РІС‹Р·РѕРІ Рё РёРјРїРѕСЂС‚.
     assert!(
         !windows.contains("TextView::") && !windows.contains("component::text::TextView"),
         "текст окна рисует `text_line`, а не компонент `TextView`: у компонента свои кегли и нет выделения"
@@ -877,8 +899,7 @@ fn dropdown_backdrop_blocks_input_and_closes_the_menu() {
 /// Это проверка подключения по исходнику, а не доказательство доставки событий в окне.
 #[test]
 fn text_scrollbars_use_measured_tracks_and_separate_window_drags() {
-    let windows = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/windows.rs"))
-        .expect("windows.rs читается");
+    let windows = read_windows();
     assert!(windows.contains(".on_children_prepainted("));
     assert!(windows.contains("ScrollTrack::new("));
     assert!(windows.contains("viewer-scrollbar") && windows.contains("editor-scrollbar"));

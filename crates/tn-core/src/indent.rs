@@ -129,6 +129,26 @@ fn map_removed(position: usize, removals: &[Range<usize>]) -> usize {
     position - removed
 }
 
+/// Шаг отступа правки `F4`: `Tab` вставляет столько пробелов, `Shift+Tab` срезает столько же.
+/// Одно число на модель и на направляющие вложенности (`FM-49`), чтобы они не расходились.
+pub const TAB_SIZE: usize = 4;
+
+/// Уровень вложенности строки по её ведущим пробелам: таб и `tab_size` пробелов — шаг.
+/// Считает модель, а не окно: направляющие в `F4` и отступы в правке должны совпадать
+/// (`FM-49`).
+pub fn depth(line: &str, tab_size: usize) -> usize {
+    let step = tab_size.max(1);
+    let mut spaces = 0usize;
+    for ch in line.chars() {
+        match ch {
+            ' ' => spaces += 1,
+            '\t' => spaces += step,
+            _ => break,
+        }
+    }
+    spaces / step
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,5 +180,15 @@ mod tests {
     #[test]
     fn outdenting_a_clean_line_changes_nothing() {
         assert!(outdent_lines("one\ntwo", 0..3, 4).is_none());
+    }
+
+    #[test]
+    fn depth_counts_tabs_and_groups_of_spaces() {
+        assert_eq!(depth("", 4), 0);
+        assert_eq!(depth("foo", 4), 0);
+        assert_eq!(depth("    foo", 4), 1);
+        assert_eq!(depth("\tfoo", 4), 1);
+        assert_eq!(depth("\t\t  foo", 4), 2);
+        assert_eq!(depth("      foo", 4), 1);
     }
 }

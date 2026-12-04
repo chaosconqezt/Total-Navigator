@@ -479,3 +479,163 @@ fn command_output_is_capped_so_a_chatty_command_does_not_decide_our_memory() {
     assert_eq!(shown, crate::compare::COMMAND_OUTPUT_CAP, "удержан ровно потолок, не больше");
     assert!(output.len() < crate::compare::COMMAND_OUTPUT_CAP + 256, "хвост не удержан: {}", output.len());
 }
+
+// ---- FM-51: панели, вкладки и фильтр — модель под мышь ------------------------
+
+/// Доля панелей — состояние модели: её видит `state`, её тянет мышь, и за пределы
+/// `0.2..=0.8` она не выходит **отказом**, а не подрезкой: подрезанное число соврало бы
+/// про жест.
+#[test]
+fn the_panel_split_is_model_state_and_refuses_the_edges() {
+    let dir = work_dir("split");
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    assert_eq!(shell.layout().split, PANEL_SPLIT_EQUAL, "по умолчанию поровну");
+    assert!(matches!(shell.set_panel_split(0.7), Outcome::Done));
+    assert_eq!(shell.layout().split, 0.7);
+    assert!(!shell.layout().equal, "сдвинутая граница — уже не «поровну»");
+
+    // Края: 0.1 и 0.95 — отказ с тем же числом, что просили.
+    match shell.set_panel_split(0.1) {
+        Outcome::Error(text) => assert!(text.starts_with("split-out-of-range: 0.10"), "{text}"),
+        other => panic!("ожидался отказ: {other:?}"),
+    }
+    assert_eq!(shell.layout().split, 0.7, "отказ не двигает долю");
+    // Границы включены: 0.2 и 0.8 — законные.
+    assert!(matches!(shell.set_panel_split(PANEL_SPLIT_MIN), Outcome::Done));
+    assert!(matches!(shell.set_panel_split(PANEL_SPLIT_MAX), Outcome::Done));
+
+    // «Поровну» из меню — это и флаг, и само число: окно и `state` читают одно.
+    assert!(matches!(
+        shell.dispatch(Command::PanelsEqualSize),
+        Outcome::Done
+    ));
+    assert_eq!(shell.layout().split, PANEL_SPLIT_EQUAL);
+    assert!(shell.layout().equal);
+}
+
+/// Клик по заголовку колонки: другой столбец — по возрастанию, тот же — переворот.
+/// Правило живёт в `Pane::set_sort_key`, поэтому окно и `Ctrl+F3..F6` не могут разойтись.
+#[test]
+fn clicking_the_same_column_twice_flips_the_order() {
+    let dir = work_dir("sort-column");
+    std::fs::write(dir.join("b.txt"), b"22222").expect("файл");
+    std::fs::write(dir.join("a.txt"), b"1").expect("файл");
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    shell.settle_scans();
+    // Имя — по возрастанию (умолчание панели): первый клик по «Размеру» ставит размер.
+    assert!(matches!(
+        shell.sort_column(Side::Left, SortKey::Size),
+        Outcome::Done
+    ));
+    let sort = shell.pane(Side::Left).sort();
+    assert_eq!(sort.key, SortKey::Size);
+    assert!(sort.ascending, "другая колонка — по возрастанию");
+    // Повторный клик по той же — переворот.
+    assert!(matches!(
+        shell.sort_column(Side::Left, SortKey::Size),
+        Outcome::Done
+    ));
+    assert!(!shell.pane(Side::Left).sort().ascending, "тот же столбец — переворот");
+    // Соседняя колонка начинает с возрастания, а не с унаследованного направления.
+    assert!(matches!(
+        shell.sort_column(Side::Left, SortKey::Name),
+        Outcome::Done
+    ));
+    assert!(shell.pane(Side::Left).sort().ascending);
+}
+
+/// Вкладки мышью: клик выбирает, перетаскивание переставляет, активная едет вместе с
+/// вкладкой. Номеров нет — отказ, а не «ближайшая».
+#[test]
+fn tabs_are_selected_and_moved_like_a_mouse_drag() {
+    let dir = work_dir("tabs-mouse");
+    for name in ["one", "two", "three"] {
+        std::fs::create_dir_all(dir.join(name)).expect("каталог");
+    }
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    for name in ["one", "two", "three"] {
+        shell.tabs_mut(Side::Left).open(dir.join(name));
+    }
+    assert_eq!(shell.tabs(Side::Left).count(), 4, "корень и три вкладки");
+
+    // Клик по первой вкладке — она активна.
+    assert!(matches!(shell.tab_select(Side::Left, 0), Outcome::Done));
+    assert_eq!(shell.tabs(Side::Left).active_index(), 0);
+    assert_eq!(
+        shell.pane(Side::Left).location(),
+        dir.as_path(),
+        "нулевая вкладка — корневой каталог"
+    );
+    // Номера нет — отказ.
+    assert_eq!(
+        shell.tab_select(Side::Left, 9),
+        Outcome::Error("no-tab: 9".to_string())
+    );
+
+    // Перетаскивание: вкладка 0 на место 2 — она же и активна (работаешь в той, что тянул).
+    assert!(matches!(shell.tab_move(Side::Left, 0, 2), Outcome::Done));
+    assert_eq!(shell.tabs(Side::Left).active_index(), 2);
+    assert_eq!(
+        shell.pane(Side::Left).location(),
+        dir.as_path(),
+        "вкладка переехала вместе с каталогом"
+    );
+    // Перестановка неактивной не уводит курсор с текущей.
+    assert!(matches!(shell.tab_select(Side::Left, 0), Outcome::Done));
+    assert!(matches!(shell.tab_move(Side::Left, 2, 3), Outcome::Done));
+    assert_eq!(shell.tabs(Side::Left).active_index(), 0, "активная осталась");
+    assert_eq!(
+        shell.tab_move(Side::Left, 0, 9),
+        Outcome::Error("no-tab: 0 -> 9".to_string())
+    );
+}
+
+/// Drop-путь открывает обычный диалог F5/F6 и подставляет каталог назначения;
+/// он не запускает файловую операцию в обход подтверждений и конфликтов.
+#[test]
+fn panel_drop_uses_the_existing_transfer_dialog() {
+    let dir = work_dir("panel-drop-dialog");
+    let destination = dir.join("destination folder");
+    std::fs::create_dir_all(&destination).expect("каталог назначения");
+    let source = dir.join("source.txt");
+    std::fs::write(&source, b"payload").expect("источник");
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    shell.settle_scans();
+    let row = shell.pane(Side::Left).rows().iter()
+        .position(|entry| entry.path() == source.as_path())
+        .expect("строка источника");
+    assert!(matches!(
+        shell.panel_drop_transfer(Side::Left, row, &destination, true),
+        Outcome::Question(_)
+    ));
+    let dialog = shell.dialog().expect("обычный диалог передачи");
+    assert_eq!(dialog.title, "Копировать");
+    assert_eq!(dialog.text, destination.to_string_lossy().as_ref());
+}
+
+/// «Показано N из M»: строка `..` не запись каталога, иначе при включённом фильтре
+/// пустая панель показывала бы `1 из 1`.
+#[test]
+fn the_filter_counts_what_is_shown_and_what_is_there() {
+    let dir = work_dir("filter-counts");
+    for name in ["a.txt", "b.txt", "c.log"] {
+        std::fs::write(dir.join(name), b"x").expect("файл");
+    }
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    shell.settle_scans();
+    let (shown, total) = shell.pane(Side::Left).counts();
+    assert_eq!((shown, total), (3, 3), "без фильтра показано всё");
+    assert!(matches!(shell.set_filter("*.txt"), Outcome::Done));
+    let (shown, total) = shell.pane(Side::Left).counts();
+    assert_eq!((shown, total), (2, 3), "фильтр сузил список, `..` не считается");
+    assert!(matches!(shell.set_filter("*.png"), Outcome::Done));
+    assert_eq!(
+        shell.pane(Side::Left).counts(),
+        (0, 3),
+        "пустая панель честно говорит «0 из 3»"
+    );
+    shell.dispatch_switch(Side::Right);
+    assert!(matches!(shell.clear_filter(Side::Left), Outcome::Done));
+    assert_eq!(shell.pane(Side::Left).filter(), "", "крестик сбрасывает указанную панель, не активную");
+    assert_eq!(shell.pane(Side::Left).counts(), (3, 3));
+}

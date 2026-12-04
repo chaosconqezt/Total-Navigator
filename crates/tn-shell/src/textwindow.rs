@@ -35,6 +35,25 @@ pub(crate) struct TextWindow {
 }
 
 impl Shell {
+    /// Кнопку мыши отпустили: протяжка в текстовом окне кончилась — у того окна, где она была.
+    /// `true` — протяжка действительно шла (`FM-49`, п. 3).
+    pub fn text_drag_end(&mut self) -> bool {
+        let mut was = false;
+        if let Some(viewer) = self.viewer.as_mut() {
+            was |= viewer.end_drag();
+        }
+        if let Some(editor) = self.editor.as_mut() {
+            was |= editor.end_drag();
+        }
+        was
+    }
+
+    /// Тянем выделение мышью в текстовом окне прямо сейчас.
+    pub fn text_dragging(&self) -> bool {
+        self.viewer.as_ref().is_some_and(|viewer| viewer.dragging())
+            || self.editor.as_ref().is_some_and(|editor| editor.dragging())
+    }
+
     /// Снимок шапки и футера окна текста: одна модель для окна, протокола и `state` (`F4-19`).
     ///
     /// Поля берутся из своего источника у каждого окна, но наружу отдаются одинаково: заголовок,

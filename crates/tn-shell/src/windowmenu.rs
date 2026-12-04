@@ -347,27 +347,29 @@ impl Shell {
         // Меню сворачивается до выполнения пункта: `Esc` пункта «Выход» идёт в окно, а не в меню.
         self.window_menu_shown[kind.index()] = false;
         self.window_menu_item[kind.index()] = None;
-        match *entry {
+        self.with_dialog_owner(crate::DialogOwner::Window(kind), |this| match *entry {
             // Клавиша — та же дверь, что у человека: никакой второй логики.
-            WindowEntry::Key { chord, .. } => self.press(chord),
-            WindowEntry::Action { id, .. } => self.window_action_for(kind, id),
+            WindowEntry::Key { chord, .. } => this.press_in(kind, chord),
+            WindowEntry::Action { id, .. } => this.window_action_for(kind, id),
             // Пункт-состояние только показывает: нажимать в нём нечего.
             WindowEntry::State { .. } => Outcome::Done,
             // Переключатель — та же клавиша, что у человека; отметку подпись возьмёт при показе.
-            WindowEntry::Toggle { chord, .. } => self.press(chord),
+            WindowEntry::Toggle { chord, .. } => this.press_in(kind, chord),
             // «Один из нескольких» — дверь протокола; отметку подпись берёт из состояния.
-            WindowEntry::Radio { id, .. } => self.window_action(id),
+            WindowEntry::Radio { id, .. } => this.window_action(id),
             WindowEntry::Missing { label, .. } => {
                 Outcome::Error(format!("menu-missing: {label}"))
             }
             WindowEntry::Separator => Outcome::Error("menu-separator".to_string()),
-        }
+        })
     }
 
     /// Включён ли переключатель меню окна: одно состояние с окном, без второй копии.
     fn window_toggle_on(&self, kind: WindowKind, id: &str) -> bool {
         match (kind, id) {
             (_, "wrap") => self.text_wrap,
+            // `FM-50`: `✓` у «Режима чтения» — то же состояние, что рисует окно.
+            (_, "reading") => self.reading_mode,
             (WindowKind::Viewer, "follow") => self.viewer_follow,
             (WindowKind::Viewer, "ansi") => self.viewer_ansi_enabled(),
             (WindowKind::Viewer, "raw") => self.viewer_raw_enabled(),

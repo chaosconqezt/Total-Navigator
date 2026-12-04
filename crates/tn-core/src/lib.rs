@@ -29,6 +29,7 @@ pub mod preview;
 pub mod sort;
 pub mod stats;
 pub mod textwin;
+pub mod tree;
 pub mod units;
 pub mod toml_check;
 pub mod toolbar;

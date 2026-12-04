@@ -22,6 +22,7 @@ mod recovery;
 mod panel;
 mod search;
 mod thumbs;
+mod tree;
 mod view;
 
 use super::*;

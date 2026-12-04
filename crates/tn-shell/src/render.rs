@@ -117,6 +117,8 @@ impl Shell {
         // Список поиска — не каталог (`FM-69`): шапка называет это словом, без новых цветов.
         let virtual_mark = if self.search_panel[side.index()].is_some() {
             "  [список поиска]"
+        } else if pane.tree_mode() {
+            "  [дерево каталогов]"
         } else {
             ""
         };
@@ -130,6 +132,9 @@ impl Shell {
 
     pub(crate) fn render_pane(&self, side: Side, sizes: bool) -> String {
         let pane = self.pane(side);
+        if pane.tree_mode() {
+            return self.render_tree_pane(side);
+        }
         // «Краткий» — только имена: колонки размера и даты прячутся, даже если
         // протокол спросил `screen --sizes`. Флаг включает колонки только в
         // подробном режиме.
@@ -185,18 +190,50 @@ impl Shell {
         out
     }
 
+    fn render_tree_pane(&self, side: Side) -> String {
+        let tree = self.pane(side).directory_tree();
+        let rows = tree.visible_rows();
+        let Some(selected) = rows.iter().position(|row| row.selected) else {
+            return String::new();
+        };
+        let start = selected.saturating_sub(RENDER_WINDOW / 2);
+        let end = (start + RENDER_WINDOW).min(rows.len());
+        let mut out = String::new();
+        if start > 0 {
+            out.push_str("   ...\n");
+        }
+        for (index, row) in rows.iter().enumerate().take(end).skip(start) {
+            let cursor = if row.selected { '>' } else { ' ' };
+            let twisty = if !row.expandable { ' ' } else if row.expanded { 'v' } else { '>' };
+            let current = if row.current { '*' } else { ' ' };
+            let name = row.path.file_name().unwrap_or(row.path.as_os_str()).to_string_lossy();
+            out.push_str(&format!(
+                "{cursor}{number:>4} {indent}{twisty}{current} {name}\n",
+                number = index + 1,
+                indent = "  ".repeat(row.depth),
+            ));
+        }
+        if end < rows.len() {
+            out.push_str("   ...\n");
+        }
+        out
+    }
+
     pub(crate) fn status(&self) -> String {
         let pane = self.pane(self.active);
-        let position = if pane.rows().is_empty() {
-            0
+        let (position, total) = if pane.tree_mode() {
+            let rows = pane.directory_tree().visible_rows();
+            let position = rows.iter().position(|row| row.selected).map_or(0, |index| index + 1);
+            (position, rows.len())
         } else {
-            pane.cursor() + 1
+            let position = if pane.rows().is_empty() { 0 } else { pane.cursor() + 1 };
+            (position, pane.rows().len())
         };
         let tabs = self.tabs(self.active);
         let mut status = format!(
             "status: {side} {position}/{total} · marks {marks} ({size}) · jobs {jobs} · tabs {tab}/{count}",
             side = self.active.id(),
-            total = pane.rows().len(),
+            total = total,
             marks = pane.marked_count(),
             size = human_size(pane.marked_bytes()),
             jobs = self.open_jobs(),

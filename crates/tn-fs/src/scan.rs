@@ -77,6 +77,29 @@ fn entry_of(item: &std::fs::DirEntry) -> Option<FileEntry> {
     ))
 }
 
+/// Прочитать только непосредственные каталоги родителя — для одного узла дерева.
+/// Выполняется вызывающей оболочкой через фоновый пул, не из рендера.
+pub fn scan_child_directories(path: &Path) -> Result<Vec<PathBuf>, FsError> {
+    let read = std::fs::read_dir(path).map_err(|error| FsError::from_io(&error, path))?;
+    let mut directories = Vec::new();
+    for item in read {
+        let item = item.map_err(|error| FsError::from_io(&error, path))?;
+        let entry_path = item.path();
+        // Follow directory symlinks consistently with panel navigation; tree state
+        // tracks paths, while cycle protection is unnecessary because only one level
+        // is read per expansion.
+        if std::fs::metadata(&entry_path)
+            .or_else(|_| item.metadata())
+            .is_ok_and(|metadata| metadata.is_dir())
+        {
+            directories.push(entry_path);
+        }
+    }
+    directories.sort();
+    directories.dedup();
+    Ok(directories)
+}
+
 /// Предел вложенности обхода ветки: глубже — пропуск, но **сказанный** вслух:
 /// каталог попадает в `BranchScan::failed`, а не исчезает из списка молча.
 pub const MAX_BRANCH_DEPTH: usize = 32;

@@ -72,6 +72,15 @@ pub struct Editor {
     problem_return: Option<(usize, usize)>,
     /// Пустой новый буфер («Без имени»), ещё не привязанный к файлу на диске.
     unnamed: bool,
+    /// Слово под выделением и его вхождения (`FM-49`): футеру — счётчик, тексту — подсветка.
+    word: Option<String>,
+    word_matches: Vec<(usize, usize)>,
+    /// Пара скобок под кареткой. Ищется только когда каретка рядом со скобкой: иначе весь
+    /// текст собирался бы на каждое движение.
+    bracket: Option<tn_core::brackets::BracketMatch>,
+    /// Тянем выделение мышью — тот же флаг, что у просмотра: автопрокрутка без него не знает,
+    /// чья это протяжка.
+    dragging: bool,
 }
 
 /// Кнопка полосы окна правки `F4`, обогащённая состоянием модели (`FM-42` / `F4-18`).
@@ -190,6 +199,144 @@ impl Editor {
     /// Строка файла, на которой в gutter стоит маркер ошибки.
     pub fn error_line(&self) -> Option<usize> {
         self.check.error_line()
+    }
+
+    /// Слово под выделением: только если выделено ровно слово (`FM-49`).
+    pub fn selected_word(&self) -> Option<&str> {
+        self.word.as_deref()
+    }
+
+    /// Вхождения этого слова в буфер — `(строка, колонка)` с нуля.
+    pub fn word_matches(&self) -> &[(usize, usize)] {
+        &self.word_matches
+    }
+
+    /// Подпись счётчика для футера: `слово foo: 3`.
+    pub fn word_label(&self) -> Option<String> {
+        let word = self.word.as_deref()?;
+        Some(tn_core::textwin::word_label(word, self.word_matches.len()))
+    }
+
+    /// Строки для рисок на треке: совпадения поиска без повторов. Строку ошибки проверки
+    /// окно берёт у `error_line` — это разные вещи, и на треке они разного цвета.
+    pub fn track_lines(&self) -> Vec<usize> {
+        tn_core::textwin::track_lines(&self.matches)
+    }
+
+    /// Уровни вложенности видимых строк — направляющие в поле текста (`FM-49`, п. 5).
+    /// Считает модель по `indent::depth`, окно только рисует линии.
+    pub fn indent_levels(&self, visible: usize) -> Vec<usize> {
+        let top = self.window_top(visible.max(1));
+        (top..(top + visible.max(1)))
+            .map(|row| {
+                self.buffer
+                    .line(row)
+                    .map(|line| tn_core::indent::depth(line, tn_core::indent::TAB_SIZE))
+                    .unwrap_or(0)
+            })
+            .collect()
+    }
+
+    /// Пара скобок под кареткой — `((строка, колонка) открывающей, (…) закрывающей)`.
+    /// `None` — каретка не рядом со скобкой или пары нет.
+    pub fn bracket_pair(&self) -> Option<((usize, usize), (usize, usize))> {
+        let pair = self.bracket.as_ref()?;
+        let text = self.buffer.text();
+        let open = tn_core::textwin::char_position(&text, pair.open.start);
+        let close = tn_core::textwin::char_position(&text, pair.close.start);
+        Some((open, close))
+    }
+
+    /// Пересчитать слово и его вхождения. Дорого только при смене слова.
+    pub fn refresh_word_matches(&mut self) {
+        let word = self
+            .buffer
+            .selected_text()
+            .as_deref()
+            .and_then(tn_core::textwin::selected_word)
+            .map(str::to_string);
+        if word == self.word {
+            return;
+        }
+        self.word_matches = match word.as_deref() {
+            Some(word) => tn_core::textwin::match_positions(self.buffer.lines(), word),
+            None => Vec::new(),
+        };
+        self.word = word;
+    }
+
+    /// Пересчитать пару скобок: весь текст собирается только если каретка стоит рядом
+    /// со скобкой — иначе это была бы работа на каждое движение стрелкой.
+    pub fn refresh_bracket(&mut self) {
+        let (row, col) = self.buffer.cursor();
+        let Some(line) = self.buffer.line(row) else {
+            self.bracket = None;
+            return;
+        };
+        let chars: Vec<char> = line.chars().collect();
+        let near = chars
+            .get(col)
+            .copied()
+            .or_else(|| col.checked_sub(1).and_then(|index| chars.get(index).copied()));
+        let is_bracket = matches!(near, Some('(' | ')' | '[' | ']' | '{' | '}'));
+        if !is_bracket {
+            self.bracket = None;
+            return;
+        }
+        let text = self.buffer.text();
+        let caret = tn_core::textwin::byte_offset(self.buffer.lines(), row, col);
+        self.bracket = tn_core::brackets::find_match(&text, caret);
+    }
+
+    /// Нажатие в тексте начинает протяжку.
+    pub fn begin_drag(&mut self) {
+        self.dragging = true;
+    }
+
+    /// Кнопка отпущена — протяжка кончилась. `true` — она была.
+    pub fn end_drag(&mut self) -> bool {
+        let was = self.dragging;
+        self.dragging = false;
+        was
+    }
+
+    pub fn dragging(&self) -> bool {
+        self.dragging
+    }
+
+    /// Протяжка ушла за верхний (`direction < 0`) или нижний край: окно едет на строку,
+    /// каретка дотягивает выделение до крайней видимой строки (`FM-49`, п. 3).
+    /// `false` — тянуть нечего: окно уже у края, каретки нет или это не протяжка.
+    pub fn pointer_drag_overflow(
+        &mut self,
+        direction: isize,
+        visible: usize,
+        granularity: tn_core::edit::Granularity,
+    ) -> bool {
+        if !self.dragging {
+            return false;
+        }
+        let visible = visible.max(1);
+        let last = self.buffer.line_count().saturating_sub(1);
+        let old = self.window.scroll();
+        let next = tn_core::textwin::clamp_scroll(old, direction.signum(), self.max_scroll(visible));
+        if next == old {
+            return false;
+        }
+        self.window.set_scroll(next);
+        let row = if direction < 0 {
+            next
+        } else {
+            (next + visible - 1).min(last)
+        };
+        let width = self
+            .buffer
+            .line(row)
+            .map(|line| line.chars().count())
+            .unwrap_or(0);
+        let col = self.buffer.cursor().1.min(width);
+        self.buffer.pointer_drag(row, col, granularity);
+        true
     }
 
     /// Сколько строк можно прокрутить: последняя строка остаётся на экране.
@@ -360,6 +507,10 @@ impl Editor {
 
     /// Каретка всегда в поле зрения: окно подтягивается к ней, а не наоборот.
     fn follow_cursor(&mut self, visible: usize) {
+        // Всё, что зависит от выделения и каретки, живёт при них: слово для футера и пара
+        // скобок не пересчитываются в кадре и не считаются второй раз в окне (`FM-49`).
+        self.refresh_word_matches();
+        self.refresh_bracket();
         let visible = visible.max(1);
         let cursor_row = self.buffer.cursor().0;
         let count = self.buffer.line_count();
@@ -528,9 +679,11 @@ impl Shell {
                     last_check: Instant::now(),
                     problem_return: None,
                     unnamed: false,
+                    word: None,
+                    word_matches: Vec::new(),
+                    bracket: None,
+                    dragging: false,
                 });
-                self.viewer = None;
-                let _ = self.window_menu_close(tn_core::winmenu::WindowKind::Viewer);
                 self.refresh_editor_check();
                 self.refresh_editor_colors();
                 Outcome::Done
@@ -684,7 +837,9 @@ impl Shell {
         else {
             return Outcome::Error("no-such-color".to_string());
         };
-        self.dialog_open(tn_core::dialog::Dialog::color_replace(&color))
+        self.with_dialog_owner(DialogOwner::Window(tn_core::winmenu::WindowKind::Editor), |this| {
+            this.dialog_open(tn_core::dialog::Dialog::color_replace(&color))
+        })
     }
 
     /// Заменить цвет во всём файле (диалог палитры). Возвращает число замен.
@@ -828,6 +983,8 @@ impl Shell {
         // Якорь ставится заново, а не берётся от прошлого выделения: иначе второй
         // клик после протяжки тянул бы выделение от старой точки.
         editor.buffer.pointer_down(row, col, granularity);
+        // Клик — начало протяжки: автопрокрутка за краем опирается на это состояние (`FM-49`).
+        editor.begin_drag();
         editor.follow_cursor(visible);
         Outcome::Done
     }
@@ -843,6 +1000,51 @@ impl Shell {
         };
         editor.buffer.pointer_drag(row, col, granularity);
         editor.follow_cursor(visible);
+        Outcome::Done
+    }
+
+    /// Слово под выделением и его вхождения — футеру и `state` (`FM-49`).
+    pub fn editor_word(&self) -> Option<(String, Vec<(usize, usize)>)> {
+        let editor = self.editor.as_ref()?;
+        let word = editor.selected_word()?.to_string();
+        Some((word, editor.word_matches().to_vec()))
+    }
+
+    /// Строки для рисок на треке правки: совпадения поиска без повторов.
+    pub fn editor_track_lines(&self) -> Vec<usize> {
+        self.editor
+            .as_ref()
+            .map(|editor| editor.track_lines())
+            .unwrap_or_default()
+    }
+
+    /// Уровни вложенности видимых строк — направляющие отступов в поле текста.
+    pub fn editor_indent_levels(&self) -> Vec<usize> {
+        let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Editor);
+        self.editor
+            .as_ref()
+            .map(|editor| editor.indent_levels(visible))
+            .unwrap_or_default()
+    }
+
+    /// Пара скобок под кареткой — для подсветки в окне (`FM-49`, п. 5).
+    pub fn editor_bracket_pair(&self) -> Option<((usize, usize), (usize, usize))> {
+        self.editor.as_ref()?.bracket_pair()
+    }
+
+    /// Протяжка ушла за край окна правки: прокрутить и дотянуть выделение (`FM-49`, п. 3).
+    pub fn editor_auto_scroll(&mut self, direction: isize) -> Outcome {
+        let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Editor);
+        let granularity = self.text_granularity;
+        let Some(editor) = self.editor.as_mut() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        if !editor.dragging() {
+            return Outcome::Error("not-dragging".to_string());
+        }
+        if !editor.pointer_drag_overflow(direction, visible, granularity) {
+            return Outcome::Error("no-scroll".to_string());
+        }
         Outcome::Done
     }
 
@@ -1073,7 +1275,10 @@ impl Shell {
         self.editor_intent = Some(EditorIntent::Close);
         if editor.is_dirty() {
             let question = Dialog::editor_save(&self.editor_file_name());
-            return self.dialog_open(question);
+            return self.with_dialog_owner(
+                DialogOwner::Window(tn_core::winmenu::WindowKind::Editor),
+                |this| this.dialog_open(question),
+            );
         }
         self.editor_intent = None;
         self.close_editor_now()
@@ -1453,6 +1658,10 @@ impl Shell {
                     last_check: Instant::now(),
                     problem_return: None,
                     unnamed: false,
+                    word: None,
+                    word_matches: Vec::new(),
+                    bracket: None,
+                    dragging: false,
                 });
                 if let Some(editor) = self.editor.as_mut() {
                     editor.buffer.set_cursor(cursor.0, cursor.1);
@@ -1662,13 +1871,13 @@ impl Shell {
                 Outcome::Done
             }
             "tab" => {
-                if editor.buffer.indent("    ") {
+                if editor.buffer.indent(&" ".repeat(tn_core::indent::TAB_SIZE)) {
                     editor.check_pending = true;
                 }
                 Outcome::Done
             }
             "shift-tab" => {
-                if editor.buffer.outdent(4) {
+                if editor.buffer.outdent(tn_core::indent::TAB_SIZE) {
                     editor.check_pending = true;
                 }
                 Outcome::Done
@@ -1956,6 +2165,10 @@ impl Shell {
             last_check: Instant::now(),
             problem_return: None,
             unnamed: true,
+            word: None,
+            word_matches: Vec::new(),
+            bracket: None,
+            dragging: false,
         });
         Outcome::Done
     }
@@ -2094,9 +2307,10 @@ impl Shell {
                     match button.id {
                         "new" | "open" | "find" | "replace" | "specials" => editor.is_some(),
                         "reload" => editor.is_some_and(|editor| !editor.unnamed),
-                        "save" | "saveas" => editor.is_some_and(|editor| {
+                        "save" => editor.is_some_and(|editor| {
                             editor.is_dirty() && !editor.window.truncated() && !editor.readonly
                         }),
+                        "saveas" => editor.is_some(),
                         "prev" => self.editor_can_step(-1),
                         "next" => self.editor_can_step(1),
                         "cut" | "delete" => writable && has_selection,
@@ -2161,7 +2375,10 @@ impl Shell {
                 self.press_in(tn_core::winmenu::WindowKind::Editor, chord)
             }
             tn_core::toolbar::ButtonKind::Action { door } => {
-                self.window_action_for(tn_core::winmenu::WindowKind::Editor, door)
+                self.with_dialog_owner(
+                    DialogOwner::Window(tn_core::winmenu::WindowKind::Editor),
+                    |this| this.window_action_for(tn_core::winmenu::WindowKind::Editor, door),
+                )
             }
             tn_core::toolbar::ButtonKind::Toggle { id: "specials" } => self.specials_toggle(),
             tn_core::toolbar::ButtonKind::Toggle { id: other } => {
@@ -3910,4 +4127,58 @@ mod tests {
         assert!(matches!(shell.editor_toolbar_press("save"), Outcome::Question(_)));
         let _ = std::fs::remove_dir_all(&dir);
     }
+    /// `FM-49`, п. 6: двойной клик в правке считает вхождения слова — как в просмотре.
+    #[test]
+    fn a_double_click_in_the_editor_counts_the_word_occurrences() {
+        let (mut shell, _) = shell_with_editor("editor-word", b"foo bar\nfoo\n");
+        assert_eq!(shell.editor_pointer_click(0, 1, 2), Outcome::Done);
+        let (word, matches) = shell.editor_word().expect("слово под выделением");
+        assert_eq!(word, "foo");
+        assert_eq!(matches.len(), 2, "{matches:?}");
+        assert!(
+            shell.state_json().contains("\"label\":\"слово foo: 2\""),
+            "{}",
+            shell.state_json()
+        );
+    }
+
+    /// `FM-49`, п. 5: пара скобок под кареткой и уровни вложенности видимых строк.
+    #[test]
+    fn the_editor_reports_the_bracket_pair_and_indent_levels() {
+        let (mut shell, _) =
+            shell_with_editor("editor-brackets", b"fn main() {\n    call(a, b);\n}\n");
+        assert_eq!(shell.editor_pointer_click(0, 7, 1), Outcome::Done, "каретка на `(`");
+        let (open, close) = shell.editor_bracket_pair().expect("пара скобок");
+        assert_eq!(open, (0, 7));
+        assert_eq!(close, (0, 8));
+        let levels = shell.editor_indent_levels();
+        assert_eq!(levels.get(0), Some(&0), "{levels:?}");
+        assert_eq!(levels.get(1), Some(&1), "строка внутри скобок");
+        assert_eq!(levels.get(2), Some(&0));
+        // Каретка не рядом со скобкой — подсветки нет, и текст зря не собирается.
+        assert_eq!(shell.editor_pointer_click(1, 2, 1), Outcome::Done);
+        assert!(shell.editor_bracket_pair().is_none());
+    }
+
+    /// `FM-49`, п. 3: протяжка за нижний край прокручивает окно правки и тянет выделение.
+    #[test]
+    fn dragging_past_the_edge_scrolls_the_editor() {
+        let text = (0..40)
+            .map(|n| format!("line {n}\n"))
+            .collect::<String>();
+        let (mut shell, _) = shell_with_editor("editor-drag-edge", text.as_bytes());
+        shell.set_text_rows(tn_core::winmenu::WindowKind::Editor, Some(10));
+        assert_eq!(
+            shell.editor_auto_scroll(1),
+            Outcome::Error("not-dragging".to_string())
+        );
+        assert_eq!(shell.editor_pointer_click(0, 0, 1), Outcome::Done, "нажали");
+        assert_eq!(shell.editor_auto_scroll(1), Outcome::Done);
+        let editor = shell.editor().expect("правка");
+        assert_eq!(editor.scroll(), 1, "окно сдвинулось на строку");
+        assert_eq!(editor.cursor().0, 10, "каретка на последней видимой строке");
+        assert!(shell.editor_selection().is_some(), "выделение растянулось");
+        assert!(shell.text_drag_end(), "кнопку отпустили");
+    }
+
 }

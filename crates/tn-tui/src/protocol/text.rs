@@ -350,6 +350,19 @@ pub(super) fn handle(
                     let _ = write!(out, "{}", shell.viewer_outline_text());
                     report(&mut out, Outcome::Done);
                 }
+                // Оглавление колонкой (`FM-49`, п. 9): то же состояние, что у кнопки в шапке
+                // окна. Без слова — переключить, со словом — поставить явно.
+                "outline-column" => {
+                    let outcome = match arg {
+                        "" | "toggle" => shell.toggle_outline_column(),
+                        "on" => shell.viewer_outline_column_set(true),
+                        "off" => shell.viewer_outline_column_set(false),
+                        _ => Outcome::Error(
+                            "usage: view outline-column [on|off|toggle]".to_string(),
+                        ),
+                    };
+                    report(&mut out, outcome);
+                }
                 "stats" => {
                     let _ = writeln!(out, "{}", shell.viewer_stats_text());
                     report(&mut out, Outcome::Done);
@@ -470,6 +483,28 @@ pub(super) fn handle(
                 // (без сессии — `no-clipboard`).
                 "copy" => report(&mut out, shell.viewer_copy_text()),
                 // Каретка просмотра (`F6`, как в Lister): без неё выделять нечего.
+                // Бумага окон `F3`/`F4` (`FM-50`): без слова — по кругу, как клавиша.
+                "paper" => {
+                    let outcome = match arg {
+                        "" => shell.cycle_text_paper(),
+                        name => match tn_core::textwin::TextPaper::parse(name) {
+                            Some(paper) => shell.set_text_paper(paper),
+                            None => Outcome::Error(format!(
+                                "usage: view paper [system|dark|light] (не {name})"
+                            )),
+                        },
+                    };
+                    report(&mut out, outcome);
+                }
+                // Режим чтения: узкая колонка и воздух (`F11` в окне).
+                "reading" => match arg {
+                    "on" => report(&mut out, shell.set_reading_mode(true)),
+                    "off" => report(&mut out, shell.set_reading_mode(false)),
+                    "" | "toggle" => report(&mut out, shell.toggle_reading_mode()),
+                    other => {
+                        let _ = writeln!(out, "error: usage: view reading on|off|toggle (не {other})");
+                    }
+                },
                 "cursor" => match arg {
                     "on" => report(&mut out, shell.viewer_set_cursor(true)),
                     "off" => report(&mut out, shell.viewer_set_cursor(false)),
@@ -520,7 +555,7 @@ pub(super) fn handle(
                 _ => report(
                     &mut out,
                     Outcome::Error(
-                        "usage: view [open <путь>|close|next|prev|problem|next-file|prev-file|goto <строка>|heading <номер|текст>|outline|stats|search <текст>|help [markdown|keys]|encoding [имя|auto]|mode [auto|text|binary|hex|image|html]|specials on|off|toggle|copy|switch-file|save|save-as <путь>|ansi on|off|toggle|raw on|off|toggle|reload|follow on|off|toggle|watch|menu [open <номер>|раздел <номер>]]"
+                        "usage: view [open <путь>|close|next|prev|problem|next-file|prev-file|goto <строка>|heading <номер|текст>|outline|outline-column [on|off|toggle]|paper [system|dark|light]|reading on|off|toggle|stats|search <текст>|help [markdown|keys]|encoding [имя|auto]|mode [auto|text|binary|hex|image|html]|specials on|off|toggle|copy|switch-file|save|save-as <путь>|ansi on|off|toggle|raw on|off|toggle|reload|follow on|off|toggle|watch|menu [open <номер>|раздел <номер>]]"
                             .to_string(),
                     ),
                 ),

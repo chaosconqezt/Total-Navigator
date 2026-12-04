@@ -339,6 +339,11 @@ pub const NOT_IN_MENU: &[(&str, &str)] = &[
     ("clear_filter", "Escape: снятие нашего быстрого фильтра, в меню TC такого пункта нет"),
     ("go_to_other_pane", "Ctrl+I: переход в каталог другой панели — у TC для этого пункты «Открыть каталог в левой/правой панели»"),
     ("toggle_mark", "Insert: отметка клавишей; пункта «Отметить/снять» в меню TC нет"),
+    // `FM-50`: обе функции наши — в TC нет ни режима чтения, ни бумаги окна. Пункты стоят в
+    // разделе «Вид» **меню окон** `F3`/`F4` (`winmenu::WindowEntry::Toggle/Key`), а главное меню
+    // остаётся картой TC (I14), поэтому места в нём им нет.
+    ("toggle_reading_mode", "F11 в окнах F3/F4: пункт — в разделе «Вид» меню окна, в TC такой функции нет"),
+    ("cycle_text_paper", "Ctrl+Shift+D в окнах F3/F4: пункт — в разделе «Вид» меню окна, в TC такой функции нет"),
     ("mark_up_extend", "Shift+Up: диапазон стрелками, в меню TC такого пункта нет"),
     ("mark_down_extend", "Shift+Down: диапазон стрелками, в меню TC такого пункта нет"),
     // Отстойник (round 50): пункты, которых на скриншоте меню TC нет, но команды
@@ -471,7 +476,7 @@ pub fn title(command: Command) -> &'static str {
         Command::Paste => "Вставить из буфера в текущий каталог",
         Command::Quit => "Выход",
         Command::ToggleMark => "Отметить / снять",
-        Command::ToggleMarkStay => "Отметить (без сдвига)",
+        Command::ToggleMarkStay => "Отметить и посчитать",
         Command::MarkMask => "Выделить группу…",
         Command::UnmarkMask => "Снять выделение группы…",
         Command::InvertMarks => "Инвертировать выделение",
@@ -626,6 +631,8 @@ pub fn title(command: Command) -> &'static str {
         Command::ZoomOut => "Мельче",
         Command::ZoomReset => "Кегль 100 %",
         Command::ToggleWrap => "Перенос строк",
+        Command::ToggleReadingMode => "Режим чтения",
+        Command::CycleTextPaper => "Бумага окон",
         Command::EditorNew => "Новый файл в правке",
     }
 }

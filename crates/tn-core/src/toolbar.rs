@@ -187,7 +187,7 @@ pub const EDITOR_BUTTONS: &[Button] = &[
         id: "comment",
         group: "comment",
         title: "Закомментировать",
-        icon: "message-square",
+        icon: "asterisk",
         kind: ButtonKind::Action {
             door: "transform comment-add",
         },
@@ -196,7 +196,7 @@ pub const EDITOR_BUTTONS: &[Button] = &[
         id: "uncomment",
         group: "comment",
         title: "Раскомментировать",
-        icon: "minus",
+        icon: "dash",
         kind: ButtonKind::Action {
             door: "transform uncomment",
         },

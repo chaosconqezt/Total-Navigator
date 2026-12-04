@@ -564,8 +564,9 @@ impl Render for ViewerWindow {
             .shortcut_label(Command::ToggleWrap)
             .unwrap_or_else(|| "Alt+Z".to_string());
         // `F5` в окне — перечитывание; в общей карте `F5` — копия, поэтому подпись
-        // спрашивается у модели, а не берётся из карты панелей.
-        let refresh_key = shell.text_window_key(Command::Refresh, "f5");
+        // спрашивается у модели окна и с командой окна, а не с панельной `Refresh`
+        // (её первая привязка — `Ctrl+R`, и подпись врала бы; `FM-59`, п. 5).
+        let refresh_key = shell.text_window_key(Command::ReloadViewer, "f5");
         let refresh_label = refresh_key.as_deref().unwrap_or("F5");
         let hint = format!("{find_key} поиск · {wrap_key} перенос · {raw_hint}{refresh_label} перечитать");
 

@@ -614,9 +614,10 @@ impl Render for EditorWindow {
             .unwrap_or((0, None));
         // Слово из двойного клика — в сведения футера, как у просмотра.
         let word_fact = shell.editor().and_then(|editor| editor.word_label());
-        // `Ctrl+R` в карте панелей — «перечитать», а в окне правки эта же клавиша
-        // переключает «только чтение». Подпись спрашиваем у модели окна (`FM-59`).
-        let refresh_key = shell.text_window_key(Command::Refresh, "f5");
+        // Перечитывание в окне правки — `F5`; в общей карте `F5` — это копия, а
+        // `Ctrl+R` (`Refresh`) здесь переключает «только чтение». Поэтому подпись
+        // спрашивается у модели окна и с командой окна (`FM-59`, п. 5).
+        let refresh_key = shell.text_window_key(Command::ReloadEditor, "f5");
         let (cursor_row, cursor_col, total, editor_size) = match shell.editor() {
             Some(editor) => {
                 let (row, col) = editor.cursor();

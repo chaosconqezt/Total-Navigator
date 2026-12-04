@@ -1596,3 +1596,67 @@ fn the_smoke_doc_does_not_promise_a_stale_number_of_checks() {
         stale.join("; ")
     );
 }
+
+/// **Таблица приёмки движка называет каждый тест `tn-fs/tests/ops.rs`.**
+///
+/// `FS-SAFETY.md` §9 называет себя приёмкой движка, а отставала от файла: при 22 тестах
+/// в таблице было 10, и двенадцать защит — «нет прав не значит свободно», порча того же
+/// размера, права `0555` при копировании — в документе не значились вовсе. Защита,
+/// которую не назвали, не считается обещанной: её снимут и не заметят.
+///
+/// Правило читает **имена** из файла и имена из таблицы. Мутация, которая краснеет:
+/// новый `#[test]` без строки в §9.
+#[test]
+fn the_safety_table_names_every_test() {
+    let source = read("crates/tn-fs/tests/ops.rs");
+    let doc = read("docs/FS-SAFETY.md");
+
+    // Тесты — только на верхнем уровне файла: у вложенных `mod` своё дело.
+    let mut tests = Vec::new();
+    let mut lines = source.lines().peekable();
+    while let Some(line) = lines.next() {
+        if line.trim() != "#[test]" {
+            continue;
+        }
+        // Ближайшая строка `fn` после `#[test]`: между ними бывают атрибуты.
+        for next in lines.by_ref() {
+            let trimmed = next.trim_start();
+            if let Some(name) = trimmed.strip_prefix("fn ") {
+                let name = name.split('(').next().unwrap_or("").trim();
+                tests.push(name.to_string());
+                break;
+            }
+            if !trimmed.starts_with('#') && !trimmed.starts_with("//") {
+                break;
+            }
+        }
+    }
+    assert!(
+        tests.len() > 15,
+        "разбор `ops.rs` сломался: нашлось {} тестов",
+        tests.len()
+    );
+
+    // Границы §9: от заголовка до следующего раздела.
+    let start = doc
+        .find("## 9. Что обязано быть покрыто тестами")
+        .expect("в FS-SAFETY есть §9");
+    let rest = &doc[start..];
+    let end = rest[3..].find("\n## ").map(|i| i + 3).unwrap_or(rest.len());
+    let section = &rest[..end];
+
+    let missing: Vec<&String> = tests
+        .iter()
+        .filter(|test| !section.contains(&format!("`{test}`")) && !section.contains(test.as_str()))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "в `ops.rs` есть тесты, которых нет в таблице §9 `FS-SAFETY.md`: {}\n\
+         Таблица — приёмка движка: неназванная защита не обещана и её снимут молча.",
+        missing
+            .iter()
+            .map(|test| test.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+}

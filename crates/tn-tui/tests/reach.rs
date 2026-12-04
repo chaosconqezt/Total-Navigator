@@ -242,3 +242,274 @@ fn the_default_key_map_does_not_bind_one_chord_twice() {
         duplicates.join("\n")
     );
 }
+
+/// **Дверь, у которой нет ни `Command`, ни места в списке «только чтение» — красный тест.**
+///
+/// Это тот сторож, которого не хватало: `KEEP` выше — список, написанный руками, и новая
+/// дверь в него не попадёт. Заходы 134–135 протащили пять таких дверей именно так: сторож
+/// молчал, потому что его список не знал о них.
+///
+/// ## Почему не «у каждой двери есть `Command`»
+///
+/// Дверь не обязана иметь команду. Часть дверей — **чтение состояния** (`dialog`, `screen`,
+/// `state`, `status`, `stats`, `bottombar`, `colors`, `frame`): команда «покажи мне JSON»
+/// человеку в меню не нужна, у него есть глаза. Часть — **вторая форма** уже существующего
+/// действия (`delete` и есть `F8`, `mkdir` — `F7`, `rename` — `F6`).
+///
+/// Поэтому правило: дверь либо имеет `Command` (и её дальше держит `KEEP`), либо названа
+/// в `READ_ONLY` с причиной. Новый экран без команды обязан попасть в один из двух списков
+/// — и это уже проверяется, а не помнится.
+const READ_ONLY: &[(&str, &str)] = &[
+    ("answer", "ответ на диалог кнопкой"),
+    ("bottombar", "нижняя строка клавиш"),
+    ("cd", "переход по пути; в окне — набор в шапке панели"),
+    ("clean-parts", "уборка остатков; в окне — `Command::CleanParts`"),
+    ("click", "клик мышью: событие ввода"),
+    ("cmdline", "командная строка: ввод `>` у окна, запуск — `enter`"),
+    ("colors", "палитра HEX редактора"),
+    ("copy", "копирование в буфер; в окне — `Ctrl+C`"),
+    ("cursor", "позиция курсора"),
+    ("date", "дата строки свойств"),
+    ("delete", "удаление; в окне — `F8` и диалог подтверждения"),
+    ("dialog", "открытый диалог как текст"),
+    ("dupes", "запуск поиска одинаковых; в окне — `Command::FindDuplicates`"),
+    ("dupes-remove", "удаление по отчёту дубликатов остановлено намеренно"),
+    ("edit", "правка текста подкомандами; в окне — `F4`"),
+    ("editor", "окно правки подкомандами; в окне — `F4`"),
+    ("field", "фокус поля формы"),
+    ("filter", "быстрый фильтр"),
+    ("frame", "окно в рамке фиксированной ширины"),
+    ("hidden", "скрыть неактивную панель"),
+    ("history-list", "история каталогов списком; в окне — `Command::HistoryList`"),
+    ("job", "отмена задачи по номеру"),
+    ("key", "нажатие клавиши: это и есть дверь окна"),
+    ("keys", "экран настройки клавиш: чтение и запись по подкомандам"),
+    ("menu", "меню как данные"),
+    ("mkdir", "новый каталог; в окне — `F7` и форма имени"),
+    ("move", "перенос; в окне — `F6` после отметки"),
+    ("palette", "палитра команд: чтение и запуск по подкомандам"),
+    ("panel", "активная панель"),
+    ("paper", "бумага окна; в окне — пункт «Вид»"),
+    ("parts", "остатки операций текстом; в окне — `Command::LeftoverParts`"),
+    ("paste", "вставка; в окне — `Command::Paste`"),
+    ("pause", "приостановить очередь"),
+    ("poll", "опросить каталоги: окно делает это каждый кадр"),
+    ("quick", "быстрый просмотр; в окне — `Ctrl+Q`"),
+    ("quit", "выход; в окне — закрыть окно"),
+    ("recolor", "замена HEX-цвета в редакторе"),
+    ("recovery", "журнал аварии подкомандами; в окне — `Command::Recovery`"),
+    ("rename", "переименование; в окне — `F6` и форма имени"),
+    ("resume", "продолжить очередь"),
+    ("rows", "высота окна в строках"),
+    ("screen", "экран панелей текстом"),
+    ("scroll", "доля прокрутки панели"),
+    ("search", "форма и подкоманды поиска; в окне — `Command::SearchFiles`"),
+    ("snapshot", "снимок каталога подкомандами; в окне — `Command::DirSnapshot`"),
+    ("sort", "сортировка по имени"),
+    ("sort-column", "выбор колонки сортировки"),
+    ("spoken", "текст для диктора"),
+    ("state", "состояние машиной"),
+    ("stats", "счётчики"),
+    ("status", "короткая строка состояния"),
+    ("terminal", "открыть терминал; в окне — `Command::OpenTerminalHere`"),
+    ("toggle", "галочка строки свойств"),
+    ("touch", "новый файл; в окне — `Shift+F4`"),
+    ("trash-list", "корзина списком; в окне — `Command::TrashList`"),
+    ("trash-restore", "возврат из корзины; в окне — `PickAction::TrashRestore`"),
+    ("type", "набор в активное поле"),
+    ("unfilter", "снять фильтр"),
+    ("verify", "режим проверки; в окне — `Command::CycleVerify`"),
+    ("view", "просмотр подкомандами; в окне — `F3`"),
+    ("wait", "дождаться задач: у человека окно ждёт само"),
+    ("wheel", "колесо мыши: событие ввода"),
+];
+
+#[test]
+fn every_door_has_a_command_or_is_declared_read_only() {
+    let mut sources: Vec<std::path::PathBuf> = Vec::new();
+    let mut stack = vec![root().join("crates/tn-tui/src")];
+    while let Some(path) = stack.pop() {
+        if path.is_dir() {
+            for child in std::fs::read_dir(&path).unwrap() {
+                stack.push(child.unwrap().path());
+            }
+            continue;
+        }
+        if path.extension().is_some_and(|ext| ext == "rs") {
+            sources.push(path);
+        }
+    }
+
+    // Имена дверей: восемь пробелов, один литерал **или несколько через `|`**
+    // (`"mark" | "unmark" => {`) — иначе вторая дверь пары не проверяется вовсе.
+    let mut doors: BTreeSet<String> = BTreeSet::new();
+    let mut branches: Vec<(Vec<String>, String)> = Vec::new(); // имена ветки и её тело
+    for path in &sources {
+        let text = fs::read_to_string(path).unwrap_or_default();
+        let mut current: Option<(Vec<String>, Vec<String>)> = None;
+        let mut inside_match = false;
+        for line in text.lines() {
+            let trimmed = line.trim_start();
+            // Внешний `match command {` — тот, что на отступе четыре; у него ветки на восемь.
+            if trimmed == "match command {" {
+                inside_match = true;
+                continue;
+            }
+            if !inside_match {
+                continue;
+            }
+            // Закрытие внешнего `match`: `}` ровно на отступе четыре (ветки — на восемь).
+            if line == "    }" {
+                if let Some((names, body)) = current.take() {
+                    branches.push((names, body.join("\n")));
+                }
+                inside_match = false;
+                continue;
+            }
+            let indent = line.len() - trimmed.len();
+            // Новая ветка — ровно восемь пробелов (подкоманды глубже — их тело принадлежит ветке).
+            if indent == 8 && trimmed.contains("=>") {
+                if let Some((names, body)) = current.take() {
+                    branches.push((names, body.join("\n")));
+                }
+                let arms = trimmed.split("=>").next().unwrap_or("");
+                let names: Vec<String> = arms
+                    .split('|')
+                    .filter_map(|part| {
+                        part.trim()
+                            .strip_prefix('"')
+                            .and_then(|p| p.strip_suffix('"'))
+                            .filter(|name| {
+                                !name.is_empty()
+                                    && name.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+                            })
+                            .map(str::to_string)
+                    })
+                    .collect();
+                let body = trimmed.split_once("=>").map(|(_, rest)| vec![rest.to_string()]);
+                current = Some((names, body.unwrap_or_default()));
+                continue;
+            }
+            if let Some((_, body)) = &mut current {
+                body.push(line.to_string());
+            }
+        }
+        if let Some((names, body)) = current.take() {
+            branches.push((names, body.join("\n")));
+        }
+    }
+    for (names, _) in &branches {
+        for name in names {
+            doors.insert(name.clone());
+        }
+    }
+    assert!(
+        doors.len() > 70,
+        "разбор дверей сломался: нашлось {} — ожидалось больше семидесяти",
+        doors.len()
+    );
+
+    // Двери, у которых в теле есть `Command`: их дальше держит `KEEP`.
+    let with_command: BTreeSet<String> = branches
+        .iter()
+        .filter(|(_, body)| body.contains("Command::"))
+        .flat_map(|(names, _)| names.iter().cloned())
+        .collect();
+
+    let explained: BTreeSet<&str> = READ_ONLY.iter().map(|(door, _)| *door).collect();
+
+    // Запись без двери — ложь: список говорит «этой дороге объяснение», а дороги нет.
+    // Так список гниёт: дверь переименовали, запись осталась, и сторож спит.
+    let ghosts: Vec<&str> = READ_ONLY
+        .iter()
+        .map(|(door, _)| *door)
+        .filter(|door| !doors.contains(*door))
+        .collect();
+    assert!(
+        ghosts.is_empty(),
+        "в `READ_ONLY` есть записи о дверях, которых нет: {ghosts:?}\n\
+         Либо дверь переименовали — поправьте запись, либо её удалили — уберите строку."
+    );
+
+    // У двери есть `Command` и запись в `READ_ONLY` — противоречие: `READ_ONLY` значит
+    // «окну эта дверь не нужна», а `Command` значит «нужна».
+    let both: Vec<&str> = READ_ONLY
+        .iter()
+        .map(|(door, _)| *door)
+        .filter(|door| with_command.contains(*door))
+        .collect();
+    assert!(
+        both.is_empty(),
+        "у этих дверей ЕСТЬ `Command`, но они записаны в `READ_ONLY`: {both:?}\n\
+         `READ_ONLY` — для дверей без команды. Уберите строку: дверь уже держит `KEEP`."
+    );
+    let mut unexplained: Vec<&String> = doors
+        .iter()
+        .filter(|door| !with_command.contains(*door) && !explained.contains(door.as_str()))
+        .collect();
+    unexplained.sort();
+    // **Третья проверка — самая важная.** Причина вида «в окне — `Command::Paste`» — это
+    // обещание, а не отписка. Оно проверяется здесь, иначе `READ_ONLY` станет отговоркой:
+    // напиши «в окне — `Command::Чтототам`», и сторож спит дальше.
+    //
+    // Обещание держится на трёх вещах, и все три проверяемы текстом:
+    //   1. команда существует (`command.rs`) — иначе это опечатка, а не вход;
+    //   2. команда разбирается (`dispatch.rs`) — иначе пункт меню нажимается в пустоту;
+    //   3. у неё есть **хотя бы один** вход из окна: клавиша (`keys.rs`) или пункт меню.
+    //
+    // Про «хотя бы один»: `CleanParts` и `OpenTerminalHere` живут только в меню — и это
+    // законный вход, меню тоже нажимается. Требовать оба значило бы держать тест красным
+    // на здоровом коде, а такой тест выключают первым.
+    let keys = read("crates/tn-core/src/keys.rs");
+    let menu = read("crates/tn-core/src/menu.rs");
+    let dispatch = read("crates/tn-shell/src/dispatch.rs");
+    let commands = read("crates/tn-core/src/command.rs");
+    let mut broken: Vec<String> = Vec::new();
+    for (door, reason) in READ_ONLY {
+        for named in reason
+            .split("`Command::")
+            .skip(1)
+            .filter_map(|tail| tail.split('`').next())
+            .filter(|named| !named.is_empty())
+        {
+            let spelled = format!("Command::{named}");
+            let mut missing: Vec<&str> = Vec::new();
+            if !commands.contains(&spelled) {
+                missing.push("нет такой команды в `command.rs`");
+            } else {
+                if !dispatch.contains(&format!("{spelled} =>")) {
+                    missing.push("не разбирается в `dispatch.rs`");
+                }
+                // Внимание: искать в `menu.rs` просто `Command::X` нельзя — там есть
+                // функция подписей `Command::X => "…"`, и она упоминает **каждую** команду.
+                // Такая проверка проходила бы всегда. Пункт меню — это `MenuEntry::Item`.
+                let bound = keys
+                    .lines()
+                    .any(|line| line.contains("bind(") && line.contains(&spelled));
+                let listed = menu.contains(&format!("MenuEntry::Item({spelled})"));
+                if !bound && !listed {
+                    missing.push("нет ни клавиши, ни пункта меню");
+                }
+            }
+            if !missing.is_empty() {
+                broken.push(format!("дверь `{door}` → `{spelled}`: {}", missing.join(", ")));
+            }
+        }
+    }
+    assert!(
+        broken.is_empty(),
+        "обещания «в окне — эта команда» не выполняются:\n  {}\n\
+         Причина в `READ_ONLY` — утверждение о мире, а не отписка. Названная команда обязана\n\
+         существовать, разбираться и иметь вход из окна (клавишу или пункт меню).",
+        broken.join("\n  ")
+    );
+
+    assert!(
+        unexplained.is_empty(),
+        "двери есть, а `Command` у них нет и места в `READ_ONLY` тоже: {unexplained:?}\n\
+         Так появлялись «экраны без команды» (заходы 134–137): дверь есть, окно про неё не знает.\n\
+         Два выхода: завести команду с клавишей и пунктом меню — или назвать дверь в `READ_ONLY`\n\
+         с причиной, **почему окну она не нужна** (чтение состояния, вторая форма уже существующего\n\
+         действия, событие ввода)."
+    );
+}

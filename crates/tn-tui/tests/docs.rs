@@ -758,7 +758,10 @@ fn docs_to_check() -> Vec<PathBuf> {
     paths
 }
 
-/// Пути `crates/…` из строки: `{a,b}` раскрывается, хвостовая пунктуация снимается.
+/// Пути модулей из строки: `crates/tn-…`, а также голый `tn-…/src/….rs` — документы пишут
+/// «в `tn-fs/src/textfile.rs`» не реже, чем полный путь, и голый путь был невидим проверке
+/// (заход 127: 236 таких адресов в документах, сторож видел только те, что с `crates/`).
+/// `{a,b}` раскрывается, хвостовая пунктуация снимается.
 fn crate_paths(line: &str) -> Vec<String> {
     let mut found = Vec::new();
     let mut rest = line;
@@ -791,6 +794,13 @@ fn crate_paths(line: &str) -> Vec<String> {
             _ => found.push(token),
         }
     }
+    // Голые пути `tn-…/src/….rs`: берём слова строки, отделяя пунктуацию.
+    for word in line.split(|c: char| c.is_whitespace() || matches!(c, '`' | '(' | ')' | ',' | ';')) {
+        let word = word.trim_matches(|c: char| matches!(c, '`' | '*' | '|' | '\'' | '"' | ':' | '.'));
+        if word.starts_with("tn-") && word.contains("/src/") && word.ends_with(".rs") {
+            found.push(word.to_string());
+        }
+    }
     found
 }
 
@@ -810,9 +820,24 @@ fn every_crate_path_in_the_docs_exists() {
             .unwrap_or(&path)
             .display()
             .to_string();
+        // Живой документ говорит, что есть; журнал — что было; планы и карточки — что будет.
+        // Поэтому голый путь (`tn-fs/src/textfile.rs`) сверяется только с живым документом:
+        // `JOURNAL` хранит удалённые файлы (`tn-fs/src/text.rs`), а `roadmap`/`tasks` называют
+        // ещё не созданные (`tn-core/src/syntax.rs`, F4-14). Полный путь `crates/…` — как раньше.
+        let is_live = (name.starts_with("docs/") && !name.ends_with("JOURNAL.md"))
+            || name == "AGENTS.md";
         for line in source.lines() {
             for candidate in crate_paths(line) {
-                let owner = candidate
+                if candidate.starts_with("tn-") && !is_live {
+                    continue;
+                }
+                // Голый `tn-…/src/….rs` живёт в `crates/`.
+                let full = if candidate.starts_with("tn-") {
+                    format!("crates/{candidate}")
+                } else {
+                    candidate.clone()
+                };
+                let owner = full
                     .strip_prefix("crates/")
                     .unwrap_or("")
                     .split('/')
@@ -824,8 +849,8 @@ fn every_crate_path_in_the_docs_exists() {
                 if !owner.starts_with("tn-") {
                     continue;
                 }
-                if !root().join(&candidate).exists() {
-                    missing.push(format!("{name}: {candidate}"));
+                if !root().join(&full).exists() {
+                    missing.push(format!("{name}: {full}"));
                 }
             }
         }
@@ -1714,5 +1739,114 @@ fn the_number_of_ops_tests_is_the_same_in_every_document() {
         "документ называет не то число тестов `ops.rs`: {}\n\
          Счёт называет файл: одна правка в `ops.rs` — и все документы за ней.",
         stale.join("; ")
+    );
+}
+
+/// **Реестр переноса называет только то, что есть в дереве.**
+///
+/// `PORT.md` — не история, а **вход в работу**: по нему решают, что ещё брать из первой
+/// версии. Заход 127 нашёл там два вида лжи. Первый: путь или символ, которого в дереве
+/// нет — `write_bytes_atomically` переименовали в `_checked`, когда появилась сверка
+/// (`FM-60`), а реестр продолжал звать старое имя. Второй, опаснее: §2 «переносить
+/// дальше» перечислял P0–P4, а в архиве сверки все пять помечены «сделано» — человек
+/// пошёл бы переносить то, что уже работает, и сделал бы вторую правду (I16).
+///
+/// Правило проверяет обе стороны: путь из `crates/…` существует, а `fn name` из текста
+/// находится в исходниках.
+#[test]
+fn the_port_registry_only_names_things_that_exist() {
+    let doc = read("docs/PORT.md");
+    let mut source = String::new();
+    collect_sources(&root().join("crates"), &mut source);
+
+    // 1. Пути: документ пишет наш путь без `crates/` (`tn-fs/src/textfile.rs`), путь первой
+    // версии — `fm-…`; проверяются только наши: `tn-<crate>/src/…`. Файл обязан быть
+    // назван: `tn-fs/src/…` — обещание без имени, а не проверяемое утверждение.
+    let mut missing_paths = Vec::new();
+    for line in doc.lines() {
+        for piece in line.split('`').skip(1).step_by(2) {
+            let path = piece.trim();
+            let Some(rest) = path.strip_prefix("tn-") else {
+                continue;
+            };
+            if !rest.contains("/src/") {
+                continue;
+            }
+            if !path.ends_with(".rs") {
+                missing_paths.push(format!("{path} (нет имени файла)"));
+                continue;
+            }
+            let candidate = format!("crates/{path}");
+            if !root().join(&candidate).is_file() {
+                missing_paths.push(candidate);
+            }
+        }
+    }
+    assert!(
+        missing_paths.is_empty(),
+        "`PORT.md` называет пути, которых нет в дереве: {}\n\
+         Путь переехал или файл переименован — реестр обязан знать новое имя.",
+        missing_paths.join(", ")
+    );
+
+    // 2. Функции: имя в кавычках, похожее на функцию (`write_bytes_atomically_checked`,
+    // `scan_branch`, `viewer_image`) или на метод (`Pane::summary`), обязано найтись.
+    // Именно на этом реестр соврал: `write_bytes_atomically` переименовали, а имя осталось.
+    //
+    // Имя первой версии (`validate_name` → `names::check_name`) — не ложь, а объяснение
+    // замены: такие куски стоят в строке со стрелкой «→», и строка это говорит вслух.
+    let mut missing_fns = Vec::new();
+    for line in doc.lines() {
+        let explains_replacement = line.contains('→');
+        for piece in line.split('`').skip(1).step_by(2) {
+            if explains_replacement {
+                continue;
+            }
+            let piece = piece.trim();
+            // Метод: `Pane::summary` — проверяем последнее звено.
+            let name = piece.rsplit("::").next().unwrap_or(piece);
+            // Только «функциональные» имена: нижний регистр с подчёркиваниями.
+            // `FM-60`, пути и имена файлов отсеиваются сами.
+            let looks_like_fn = name.len() > 6
+                && name.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                && name.contains('_');
+            if !looks_like_fn {
+                continue;
+            }
+            // Зависимость (`serde_json`) — не функция. Случай назван, а не угадан.
+            if ["serde_json", "crc32fast", "toml", "notify", "gpui-kit"].contains(&name) {
+                continue;
+            }
+            // Имя живёт в `fn name` или в вызове `name(` — и граница слова обязательна:
+            // `fn write_bytes_atomically` входит в `fn write_bytes_atomically_checked`,
+            // и проверка «содержит» пропускала бы переименование, ради которого он и написан.
+            let defined = source.contains(&format!("fn {name}("))
+                || source.contains(&format!("fn {name}<"))
+                || source.contains(&format!("fn {name}\n"))
+                || source.contains(&format!("fn {name} "));
+            let called = source.contains(&format!("{name}("));
+            if !defined && !called {
+                missing_fns.push(piece.to_string());
+            }
+        }
+    }
+    assert!(
+        missing_fns.is_empty(),
+        "`PORT.md` называет функции или методы, которых нет: {}\n\
+         Имя переименовали — реестр обязан знать новое (так пропало `write_bytes_atomically`).",
+        missing_fns.join(", ")
+    );
+
+    // 3. §2 не обещает «переносить дальше» то, что архив называет сделанным.
+    let backlog = read("archive/port-backlog.md");
+    let done = backlog.matches("**сделано").count();
+    let promised = doc.matches("| P").count();
+    assert!(
+        !(promised > 0 && done >= 5 && !doc.contains("Очередь пуста")),
+        "`PORT.md` §2 перечисляет пункты переноса, а архив говорит, что сделано {done}:\n\
+         реестр обязан показывать сделанное, а не очередь, которой нет (I16: одна правда)."
     );
 }

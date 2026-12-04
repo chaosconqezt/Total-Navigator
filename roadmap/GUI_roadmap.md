@@ -34,8 +34,8 @@
 - [~] **FM-49** окна `F3`/`F4` — мышь в полосе прокрутки, маркеры и вид текста — `tasks/fm-049-f3-f4-mysh-polosa-i-vid.md`
 - [~] **FM-51** панели, вкладки и фильтр — мышь там, где её ждут — `tasks/fm-051-paneli-mysh-vkladki-i-filtry.md`
 - [~] **FM-52** диалоги, история ввода и нижняя панель — `tasks/fm-052-dialogi-istoriya-i-nizhnyaya-panel.md`
-- [ ] **FM-59** окно — паритет с протоколом, фокус и масштаб — `tasks/fm-059-okno-paritet-i-dostupnost.md`
-- [ ] **FM-68** менеджер очереди операций — экран, повтор, перестановка — `tasks/fm-068-menedzher-ocheredi.md`
+- [~] **FM-59** окно — паритет с протоколом, фокус и масштаб — `tasks/fm-059-okno-paritet-i-dostupnost.md`
+- [~] **FM-68** менеджер очереди операций — экран, повтор, перестановка — `tasks/fm-068-menedzher-ocheredi.md`
 
 ### Просмотр `F3`
 

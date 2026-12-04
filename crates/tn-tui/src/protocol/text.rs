@@ -55,6 +55,63 @@ pub(super) fn handle(
                 let _ = writeln!(out, "error: usage: quick [on|off|toggle|wait]");
             }
         },
+        // Бумага окон `F3`/`F4` (`FM-59`): одна дверь без приставки окна — без слова
+        // по кругу, со словом явно. Раньше её знал только `view paper`, и паритетный
+        // сценарий на правку шёл через чужое имя.
+        "paper" => {
+            let outcome = match rest {
+                "" | "toggle" => shell.cycle_text_paper(),
+                name => match tn_core::textwin::TextPaper::parse(name) {
+                    Some(paper) => shell.set_text_paper(paper),
+                    None => Outcome::Error(format!(
+                        "usage: paper [system|dark|light] (не {name})"
+                    )),
+                },
+            };
+            report(&mut out, outcome);
+        }
+        // Высота окна числом (`FM-59`): окно сообщает модели, сколько строк видно, —
+        // что в окне делает `set_viewer_rows`/`set_window_rows`, то здесь делает `rows`.
+        // Без числа — сколько строк сейчас видит модель. Панели — `panel`;
+        // окно текста — `viewer`/`editor`.
+        "rows" => {
+            let mut parts = rest.split_whitespace();
+            let kind = parts.next().unwrap_or("");
+            let count = parts.next().and_then(|count| count.parse::<usize>().ok());
+            match (kind, count) {
+                ("panel", Some(rows)) if (1..=500).contains(&rows) => {
+                    shell.set_window_rows(rows);
+                    report(&mut out, Outcome::Done);
+                }
+                ("viewer", Some(rows)) if (1..=500).contains(&rows) => {
+                    shell.set_viewer_rows(Some(rows));
+                    report(&mut out, Outcome::Done);
+                }
+                ("editor", Some(rows)) if (1..=500).contains(&rows) => {
+                    shell.set_text_rows(tn_core::winmenu::WindowKind::Editor, Some(rows));
+                    report(&mut out, Outcome::Done);
+                }
+                ("panel", None) => {
+                    let _ = writeln!(out, "{}", shell.window_rows());
+                    report(&mut out, Outcome::Done);
+                }
+                ("viewer", None) => {
+                    let _ = writeln!(out, "{}", shell.viewer_capacity());
+                    report(&mut out, Outcome::Done);
+                }
+                ("editor", None) => {
+                    let _ = writeln!(
+                        out,
+                        "{}",
+                        shell.text_capacity(tn_core::winmenu::WindowKind::Editor)
+                    );
+                    report(&mut out, Outcome::Done);
+                }
+                _ => {
+                    let _ = writeln!(out, "error: usage: rows panel|viewer|editor [строк 1..500]");
+                }
+            }
+        }
         // Эскизы: режим вида панели и то, что уже посчитано.
         "thumbs" => match rest {
             "" => {
@@ -138,7 +195,14 @@ pub(super) fn handle(
                     match direction {
                         "up" => shell.editor_scroll(-count),
                         "down" => shell.editor_scroll(count),
-                        other => Outcome::Error(format!("bad-scroll: {other}")),
+                        // Доля хода полосы, 0…1: мышью окно ставит верхнюю строку так же,
+                        // и `state.text.editor.top` обязан меняться одинаково.
+                        share => match share.parse::<f64>() {
+                            Ok(fraction) if (0.0..=1.0).contains(&fraction) => {
+                                shell.editor_scroll_fraction(fraction)
+                            }
+                            _ => Outcome::Error(format!("bad-scroll: {share}")),
+                        },
                     }
                 }
                 // Буфер обмена в правке: текст, а не файлы. `copy` без
@@ -232,9 +296,111 @@ pub(super) fn handle(
                         Outcome::Error("usage: editor toolbar [press <id>]".to_string())
                     }
                 }
+                // Видимые строки правки с номером строки файла (`FM-59`): по ним агент
+                // адресует мышь и проверяет, что окно и протокол считают строку одинаково.
+                // Продолжение перенесённой строки печатается без номера — `-`.
+                "rows" => {
+                    let rows = shell.editor_row_list();
+                    for (index, (line, text)) in rows.iter().enumerate() {
+                        match line {
+                            Some(line) => {
+                                let _ = writeln!(out, "{:>2}\t{line}\t{text}", index + 1);
+                            }
+                            None => {
+                                let _ = writeln!(out, "{:>2}\t-\t{text}", index + 1);
+                            }
+                        }
+                    }
+                    Outcome::Done
+                }
+                // Мышь в тексте правки — та же дверь, что у окна (`FM-49`, `FM-59`):
+                // `1` клик — каретка, `2` — слово, `3` — строка; номер строки окна
+                // один к одному с `editor rows`.
+                "click" => {
+                    let mut parts = arg.split_whitespace();
+                    // Строка — с единицы, как у `click left|right <строка>` панелей
+                    // и у номеров в `view rows`/`editor rows`; модель ждёт с нуля.
+                    let row = parts.next().and_then(|row| row.parse::<usize>().ok());
+                    let col = parts
+                        .next()
+                        .and_then(|col| col.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let clicks = parts
+                        .next()
+                        .and_then(|clicks| clicks.parse::<usize>().ok())
+                        .unwrap_or(1);
+                    match row {
+                        Some(row) if row >= 1 => {
+                            shell.editor_pointer_click(row - 1, col, clicks)
+                        }
+                        _ => Outcome::Error(
+                            "usage: editor click <строка с 1> [колонка] [кликов]".to_string(),
+                        ),
+                    }
+                }
+                // Протяжка мышью: каретка за точкой, якорь на месте нажатия.
+                "drag" => {
+                    let mut parts = arg.split_whitespace();
+                    let row = parts.next().and_then(|row| row.parse::<usize>().ok());
+                    let col = parts
+                        .next()
+                        .and_then(|col| col.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    match row {
+                        Some(row) if row >= 1 => shell.editor_pointer_drag(row - 1, col),
+                        _ => Outcome::Error(
+                            "usage: editor drag <строка с 1> [колонка]".to_string(),
+                        ),
+                    }
+                }
+                // Отпустили кнопку: протяжка кончилась у того окна, где она шла (`FM-49`, п. 3).
+                "drag-end" => {
+                    let was = shell.text_drag_end();
+                    if was {
+                        Outcome::Done
+                    } else {
+                        Outcome::Error("not-dragging".to_string())
+                    }
+                }
+                // Протяжка ушла за край окна: прокрутить на строку и дотянуть выделение.
+                "auto-scroll" => match arg {
+                    "up" => shell.editor_auto_scroll(-1),
+                    "down" => shell.editor_auto_scroll(1),
+                    other => Outcome::Error(format!("usage: editor auto-scroll up|down (не {other})")),
+                },
+                // Пара скобок под кареткой: строки и колонки обеих — то, что красит окно
+                // (`FM-49`, п. 5). `none` — пары нет, это не ошибка.
+                "pair" => {
+                    match shell.editor_bracket_pair() {
+                        Some(((row1, col1), (row2, col2))) => {
+                            let _ = writeln!(out, "{row1} {col1} {row2} {col2}");
+                        }
+                        None => {
+                            let _ = writeln!(out, "none");
+                        }
+                    }
+                    Outcome::Done
+                }
+                // Уровни вложенности видимых строк — направляющие отступов в поле текста.
+                "indent" => {
+                    let levels = shell.editor_indent_levels();
+                    let text = levels
+                        .iter()
+                        .map(|level| level.to_string())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let _ = writeln!(out, "{text}");
+                    Outcome::Done
+                }
+                // Цвет палитры по номеру: открыть диалог замены всех вхождений — то же,
+                // что клик по строке палитры HEX в окне.
+                "pick" => match arg.parse::<usize>() {
+                    Ok(index) => shell.editor_pick_color(index),
+                    Err(_) => Outcome::Error(format!("bad-color-index: {arg}")),
+                },
                 // Отказ — той же формы, что у `view`: агент видит, что можно.
                 _ => Outcome::Error(
-                    "usage: editor [reload|reload-force|save|save-as <путь>|overwrite|goto <строка>|cols <знаков>|left|right [знаков]|specials on|off|toggle|scroll up|down [строк]|encoding <метка>|encoding-next|eol <метка>|toggle-eol|copy|cut|paste|select all|clear|readonly on|off|toggle|ignore-change|watch]"
+                    "usage: editor [reload|reload-force|save|save-as <путь>|overwrite|goto <строка>|cols <знаков>|left|right [знаков]|specials on|off|toggle|scroll up|down [строк]|<доля 0…1>|encoding <метка>|encoding-next|eol <метка>|toggle-eol|copy|cut|paste|select all|clear|readonly on|off|toggle|ignore-change|watch|rows|click <строка> [колонка] [кликов]|drag <строка> [колонка]|drag-end|auto-scroll up|down|pair|indent|pick <номер цвета>|toolbar [press <id>]|menu [open <номер>|close|раздел <номер>]|new|step-file <next|prev>]"
                         .to_string(),
                 ),
             };
@@ -243,6 +409,15 @@ pub(super) fn handle(
         "edit" => match rest {
             "" => {
                 let _ = write!(out, "{}", shell.render_editor());
+            }
+            // Режим окна замены (`FM-67`): без аргумента печатает, с аргументом переключает —
+            // как `verify` у копии. Глагол один, чтобы агент не держал в голове два имени.
+            "replace-regex" => {
+                let _ = writeln!(
+                    out,
+                    "replace-regex: {}",
+                    shell.editor_replace_regex_text()
+                );
             }
             "save" => report(&mut out, shell.editor_save()),
             "close" => report(&mut out, shell.editor_close()),
@@ -256,13 +431,41 @@ pub(super) fn handle(
             // Поиск и замена — те же двери, что у `Ctrl+F`/`F3`/`Ctrl+Shift+F`.
             "next" => report(&mut out, shell.editor_next_match(1)),
             "prev" => report(&mut out, shell.editor_next_match(-1)),
+            other => match other.strip_prefix("replace-regex ") {
+                Some(arg) => report(&mut out, shell.editor_replace_regex_mode(arg)),
+                None => match other.strip_prefix("regex-count ") {
+                // Сколько замен сделает выражение — без правки (`FM-67`). Битое выражение —
+                // ошибка словами, а не `matches: 0`: ноль читался бы как «в файле такого нет».
+                Some(pattern) => match shell.editor_regex_count(pattern.trim()) {
+                    Some(count) => {
+                        let _ = writeln!(out, "matches: {count}");
+                    }
+                    None => {
+                        let _ = writeln!(out, "error: bad-regex");
+                    }
+                },
+            },
             other => match other.strip_prefix("open ") {
                 Some(path) => report(&mut out, shell.open_edit_path(Path::new(path.trim()))),
                 None => match other.strip_prefix("type ") {
                     Some(text) => report(&mut out, shell.editor_type(text)),
                     None => match other.strip_prefix("search ") {
                         Some(query) => report(&mut out, shell.editor_search(query.trim())),
-                        None => match other.strip_prefix("replace ") {
+                        None => match other.strip_prefix("replace-regex ") {
+                            // Образец отделён пробелом: `$1` внутри образца пробелов не боится.
+                            Some(pair) => match pair.split_once(' ') {
+                                Some((pattern, template)) => report(
+                                    &mut out,
+                                    shell.editor_replace_regex(pattern.trim(), template, false),
+                                ),
+                                None => {
+                                    let _ = writeln!(
+                                        out,
+                                        "error: usage: edit replace-regex <выражение> <образец>"
+                                    );
+                                }
+                            },
+                            None => match other.strip_prefix("replace ") {
                             // `найти<пробел>на что` — разделитель один: оба куска
                             // с пробелами агент передаёт как есть.
                             Some(rest) => match rest.split_once(' ') {
@@ -284,7 +487,9 @@ pub(super) fn handle(
                                 );
                             }
                         },
+                        },
                     }
+                },
                 },
             },
         },
@@ -547,6 +752,94 @@ pub(super) fn handle(
                         let _ = writeln!(out, "error: bad-specials: {other}");
                     }
                 },
+                // Видимые строки просмотра с номером строки файла (`FM-59`): у hex —
+                // смещение. Продолжение перенесённой строки и служебные строки — `-`.
+                "rows" => {
+                    let rows = shell.viewer_row_list();
+                    for (index, (line, text)) in rows.iter().enumerate() {
+                        match line {
+                            Some(line) => {
+                                let _ = writeln!(out, "{:>2}\t{line}\t{text}", index + 1);
+                            }
+                            None => {
+                                let _ = writeln!(out, "{:>2}\t-\t{text}", index + 1);
+                            }
+                        }
+                    }
+                    Outcome::Done
+                }
+                // Мышь в тексте просмотра — одна дверь с окном (`FM-49`, `FM-59`):
+                // `1` клик — каретка, `2` — слово (его вхождения видны в `state.viewer.word`),
+                // `3` — логическая строка. При включённом переносе отказ `wrap-on`, как у окна.
+                "click" => {
+                    let mut parts = arg.split_whitespace();
+                    // Строка — с единицы, как у `click left|right <строка>` и `view rows`.
+                    let row = parts.next().and_then(|row| row.parse::<usize>().ok());
+                    let col = parts
+                        .next()
+                        .and_then(|col| col.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let clicks = parts
+                        .next()
+                        .and_then(|clicks| clicks.parse::<usize>().ok())
+                        .unwrap_or(1);
+                    match row {
+                        Some(row) if row >= 1 => {
+                            shell.viewer_pointer_click(row - 1, col, clicks)
+                        }
+                        _ => Outcome::Error(
+                            "usage: view click <строка с 1> [колонка] [кликов]".to_string(),
+                        ),
+                    }
+                }
+                "drag" => {
+                    let mut parts = arg.split_whitespace();
+                    let row = parts.next().and_then(|row| row.parse::<usize>().ok());
+                    let col = parts
+                        .next()
+                        .and_then(|col| col.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    match row {
+                        Some(row) if row >= 1 => shell.viewer_pointer_drag(row - 1, col),
+                        _ => Outcome::Error(
+                            "usage: view drag <строка с 1> [колонка]".to_string(),
+                        ),
+                    }
+                }
+                "drag-end" => {
+                    let was = shell.text_drag_end();
+                    if was {
+                        Outcome::Done
+                    } else {
+                        Outcome::Error("not-dragging".to_string())
+                    }
+                }
+                // Листание просмотра: у окна это колесо и полоса. Строки — как у правки,
+                // доля 0…1 — как у полосы; без этого мышью и `key` достигалось,
+                // а текстом проверить было нельзя.
+                "scroll" => {
+                    let mut parts = arg.split_whitespace();
+                    let direction = parts.next().unwrap_or("");
+                    let count = parts
+                        .next()
+                        .and_then(|count| count.parse::<isize>().ok())
+                        .map_or(3, |count| count.abs().max(1));
+                    match direction {
+                        "up" => shell.viewer_scroll(-count),
+                        "down" => shell.viewer_scroll(count),
+                        share => match share.parse::<f64>() {
+                            Ok(fraction) if (0.0..=1.0).contains(&fraction) => {
+                                shell.viewer_scroll_fraction(fraction)
+                            }
+                            _ => Outcome::Error(format!("bad-scroll: {share}")),
+                        },
+                    }
+                }
+                "auto-scroll" => match arg {
+                    "up" => shell.viewer_auto_scroll(-1),
+                    "down" => shell.viewer_auto_scroll(1),
+                    other => Outcome::Error(format!("usage: view auto-scroll up|down (не {other})")),
+                },
                 // Путь и запрос берутся из `arg`: в них бывают пробелы.
                 "open" if !arg.is_empty() => {
                     report(&mut out, shell.open_view_path(Path::new(arg)))
@@ -555,7 +848,7 @@ pub(super) fn handle(
                 _ => report(
                     &mut out,
                     Outcome::Error(
-                        "usage: view [open <путь>|close|next|prev|problem|next-file|prev-file|goto <строка>|heading <номер|текст>|outline|outline-column [on|off|toggle]|paper [system|dark|light]|reading on|off|toggle|stats|search <текст>|help [markdown|keys]|encoding [имя|auto]|mode [auto|text|binary|hex|image|html]|specials on|off|toggle|copy|switch-file|save|save-as <путь>|ansi on|off|toggle|raw on|off|toggle|reload|follow on|off|toggle|watch|menu [open <номер>|раздел <номер>]]"
+                        "usage: view [open <путь>|close|next|prev|problem|next-file|prev-file|goto <строка>|heading <номер|текст>|outline|outline-column [on|off|toggle]|paper [system|dark|light]|reading on|off|toggle|stats|search <текст>|help [markdown|keys]|encoding [имя|auto]|mode [auto|text|binary|hex|image|html]|specials on|off|toggle|copy|switch-file|save|save-as <путь>|ansi on|off|toggle|raw on|off|toggle|reload|follow on|off|toggle|watch|rows|click <строка> [колонка] [кликов]|drag <строка> [колонка]|drag-end|scroll up|down [строк]|<доля>|auto-scroll up|down|menu [open <номер>|раздел <номер>]]"
                             .to_string(),
                     ),
                 ),

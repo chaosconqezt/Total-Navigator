@@ -302,6 +302,11 @@ impl Shell {
                         .map(|thumb| thumb.label()),
                     size: if entry.is_dir() {
                         match self.measured.get(entry.path()) {
+                            // Неполный счёт помечен вопросом: число есть, но оно занижено,
+                            // и «≥» честнее, чем молчаливая точность (`FM-64D`).
+                            Some(bytes) if self.measured_partial.contains(entry.path()) => {
+                                format!("≥{}", human_size(*bytes))
+                            }
                             Some(bytes) => human_size(*bytes),
                             None => "<dir>".to_string(),
                         }

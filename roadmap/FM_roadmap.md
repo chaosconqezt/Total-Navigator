@@ -35,41 +35,39 @@
 - [~] **FM-89** очередь — не тот источник, вытесненные вопросы и буфер обмена — `tasks/fm-089-ochered-istochnik-voprosy-bufer.md`
 - [~] **FM-91** безопасный перенос каталогов и публикация без жёстких ссылок — `tasks/fm-091-atomarnyy-perenos-bez-zameny.md`
 - [ ] **FM-94** корзина и возврат на Windows — `tasks/fm-094-korzina-i-vozvrat-na-windows.md` · ждёт FM-93
-- [~] **FM-60** проверка копии после записи — «скопировано» значит «проверено» — `tasks/fm-060-proverka-kopii-posle-zapisi.md`
-- [~] **FM-62** восстановление после аварийного завершения — отчёт и явные действия — `tasks/fm-062-vosstanovlenie-posle-avarii.md`
-- [ ] **FM-64** план операции — что произойдёт, до первого байта — `tasks/fm-064-plan-operacii-bez-zapisi.md`
-- [ ] **FM-68** менеджер очереди операций — экран, повтор, перестановка — `tasks/fm-068-menedzher-ocheredi.md`
-- [ ] **FM-81** хранилище восстановления — безопасное удаление и возврат с просмотром — `tasks/fm-081-hranilishche-vosstanovleniya.md`
+- [~] **FM-64** план операции — что произойдёт, до первого байта — `tasks/fm-064-plan-operacii-bez-zapisi.md`
+- [~] **FM-68** менеджер очереди операций — экран, повтор, перестановка — `tasks/fm-068-menedzher-ocheredi.md`
+- [~] **FM-81** хранилище восстановления — безопасное удаление и возврат с просмотром — `tasks/fm-081-hranilishche-vosstanovleniya.md`
 - [ ] **FM-83** отмена с планом — по одному сценарию, а не стек — `tasks/fm-083-otmena-s-planom-po-scenariyu.md` · ждёт FM-81
 - [ ] **FM-87** очередь чтения отдельно от операций, обход размера с отменой — `tasks/fm-087-ochered-chteniya-otdelno.md`
 
 ### надёжность
 
-- [ ] **FM-59** окно — паритет с протоколом, фокус и масштаб — `tasks/fm-059-okno-paritet-i-dostupnost.md`
+- [~] **FM-95** дверь протокола без входа из окна — `tasks/fm-095-dver-protokola-bez-vhoda-iz-okna.md`
+- [~] **FM-97** экран без команды — корзина, авария, остатки, дубликаты — `tasks/fm-097-ekran-bez-komandy.md`
+- [~] **FM-59** окно — паритет с протоколом, фокус и масштаб — `tasks/fm-059-okno-paritet-i-dostupnost.md`
 
 ### поиск
 
-- [~] **FM-61** поиск одинаковых файлов по содержимому — отчёт, а не удаление — `tasks/fm-061-poisk-odinakovyh-failov.md`
-- [ ] **FM-67** регулярные выражения в поиске и замене — с числом до замены — `tasks/fm-067-regex-v-poiske-i-zamene.md`
+- [~] **FM-67** регулярные выражения в поиске и замене — с числом до замены — `tasks/fm-067-regex-v-poiske-i-zamene.md`
 - [ ] **FM-70** замена текста сразу в нескольких файлах — `tasks/fm-070-zamena-v-neskolkih-failah.md` · ждёт FM-64, FM-67
-- [ ] **FM-71** снимок каталога и сравнение со временем — `tasks/fm-071-snimok-kataloga-so-vremenem.md`
+- [~] **FM-71** снимок каталога и сравнение со временем — `tasks/fm-071-snimok-kataloga-so-vremenem.md`
 
 ### панели
 
 - [~] **FM-35** дерево каталогов в панели — `tasks/fm-035-derevo-katalogov.md`
 - [~] **FM-51** панели, вкладки и фильтр — мышь там, где её ждут — `tasks/fm-051-paneli-mysh-vkladki-i-filtry.md`
-- [ ] **FM-63** отметка по свойствам — выборка условиями, число до действия — `tasks/fm-063-otmetka-po-svoystvam.md`
+- [~] **FM-63** отметка по свойствам — выборка условиями, число до действия — `tasks/fm-063-otmetka-po-svoystvam.md`
 
 ### окна
 
-- [ ] **F3-05** PagedFile: дописывание продолжает индекс, подмена файла даёт changed-on-disk — `tasks/f3-005-pagedfile-dopisyvanie-prodolzhaet-indeks.md`
 - [~] **F4-20** полосы панелей, шапка `F4`, подсветка строки, каретка — `tasks/f4-020-polosa-paneley-shapka-podsvetka-karetka.md`
 - [~] **FM-88** окно — ввод символов, фокус, слои и вёрстка (аудит GUI 03.12) — `tasks/fm-088-vvod-fokus-sloi-i-verstka-gui.md`
 - [~] **FM-49** окна `F3`/`F4` — мышь в полосе прокрутки, маркеры и вид текста — `tasks/fm-049-f3-f4-mysh-polosa-i-vid.md`
 
 ### редактор
 
-- [ ] **FM-66** прямоугольное выделение в `F4` — блок по строкам и колонкам — `tasks/fm-066-blok-vydelenie-f4.md`
+- [~] **FM-66** прямоугольное выделение в `F4` — блок по строкам и колонкам — `tasks/fm-066-blok-vydelenie-f4.md`
 - [ ] **F4-14** подсветка синтаксиса — `tn-core/src/syntax.rs` — `tasks/f4-014-podsvetka-sintaksisa.md`
 
 ### диалоги

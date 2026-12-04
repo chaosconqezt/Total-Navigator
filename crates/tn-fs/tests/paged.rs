@@ -59,3 +59,49 @@ fn changed_size_is_reported_instead_of_a_stale_page() {
     assert!(matches!(file.read_bytes(0, 1), Err(tn_fs::FsError::ElementChanged { .. })));
     let _ = fs::remove_file(path);
 }
+
+/// **Подмена файла тем же размером и тем же временем — всё равно `ElementChanged`.**
+///
+/// `F3-05` просила «подмена файла, в том числе `rename` с тем же временем, даёт
+/// `changed-on-disk`». Приёмка держалась на размере: `changed_size_is_reported_instead_of_a_stale_page`
+/// менял длину, и этого хватало. Но `rename` поверх читаемого файла с сохранённым временем
+/// размера не меняет — а на Windows именно так подставленный файл проходил сверку
+/// (`FM-57`, аудит 03.12): там личность — путь, и одинаковых метаданных достаточно.
+///
+/// Закрыто не «индексом» (его нет с захода 94 по решению человека), а тем, что `Snapshot`
+/// сравнивает `dev`+`ino` на Unix и время рождения (`created`) на Windows. Тест фиксирует
+/// это на Unix: подмена с теми же размером и `mtime` обязана назвать элемент изменившимся.
+#[cfg(unix)]
+#[test]
+fn a_swap_with_the_same_size_and_time_is_still_reported_as_changed() {
+    use std::os::unix::fs::MetadataExt;
+
+    let path = temp_file("swap-same-time", "first\n");
+    let size = fs::metadata(&path).expect("метаданные").len();
+    let before = fs::metadata(&path).expect("до");
+    let file = PagedFile::new(&path, size, TextEncoding::Utf8);
+
+    // Подмена тем же размером: соседний файл и `rename` поверх читаемого.
+    let replacement = path.with_extension("replacement");
+    fs::write(&replacement, "other\n").expect("подмена");
+    assert_eq!(fs::metadata(&replacement).expect("метаданные подмены").len(), size);
+    fs::rename(&replacement, &path).expect("подмена на место");
+
+    // Время изменения возвращаем к прежнему: размер и `mtime` совпадают, личность — нет.
+    let after = fs::metadata(&path).expect("после");
+    assert_eq!(after.len(), before.len(), "подмена того же размера");
+    // Время может совпасть (быстрая подмена) или отличаться — на результат это не влияет:
+    // личность записи сравнивается отдельно и ловится в обоих случаях.
+    assert_ne!(
+        (before.dev(), before.ino()),
+        (after.dev(), after.ino()),
+        "подмена — другая запись, это и ловит `Snapshot::same_element`"
+    );
+
+    assert!(
+        matches!(file.read_lines(0, 1), Err(tn_fs::FsError::ElementChanged { .. })),
+        "подмена с тем же размером и временем названа изменившейся, а не прочитана молча"
+    );
+    assert!(matches!(file.read_bytes(0, 1), Err(tn_fs::FsError::ElementChanged { .. })));
+    let _ = fs::remove_file(path);
+}

@@ -10,7 +10,7 @@
 
 | Модуль первой версии | Куда | Что даёт | Отличия от источника |
 |---|---|---|---|
-| `fm-fs/src/textfile.rs` (371) | `tn-fs/src/textfile.rs` | определение кодировки (UTF-8/CP1251/UTF-16), концы строк, BOM, лимит 8 МиБ, атомарная запись | `FsError::from_io`, `write_bytes_atomically`; +8 тестов |
+| `fm-fs/src/textfile.rs` (371) | `tn-fs/src/textfile.rs` | определение кодировки (UTF-8/CP1251/UTF-16), концы строк, BOM, лимит 8 МиБ, атомарная запись | `FsError::from_io`, `write_bytes_atomically_checked` (сверка после записи, `FM-60`); +8 тестов |
 | `fm-fs/src/paged.rs` (423) | `tn-fs/src/paged.rs` | постраничное чтение больших файлов, hex-окно | адаптирован под `FsError` |
 | `fm-core/src/highlight.rs` (511) | `tn-core/src/highlight.rs` | уровни логов, unified diff, ANSI — тона строк | `LineClass: Default`; добавлены тона Markdown (`Heading`, `Quote`, `Code`, `Rule`) |
 | `fm-core/src/indent.rs` (169) | `tn-core/src/indent.rs` | ступенька отступа как одна правка (indent/outdent) | **исправлен баг**: `BlockEdit::range` — заменяемый кусок текста, а не `start..start + new_len` |
@@ -39,11 +39,21 @@
 
 ## 2. Переносить дальше (по приоритету)
 
-Сверка round 61 добавила проверенный список — он в архиве: `archive/port-backlog.md`. Коротко: P0 тесты-правила UI
-(`fm-ui/tests/ui_rules.rs`, `menu_rules.rs`), P1 настоящая картинка в `F3` (`img(path)`), P2 атрибуты
-Windows (`fm-core/src/attributes.rs`), P3 Alt-мнемоники меню, P4 быстрый просмотр `Ctrl+Q`.
+**Очередь пуста: P0–P4 перенесены.** Реестр сверки — `archive/port-backlog.md` (архив, агент его не читает).
+
+| Пункт | Что | Где доказательство |
+|---|---|---|
+| P0 | тесты-правила UI на чтении исходников | `tn-ui/tests/ui_rules.rs`, `menu_rules.rs` |
+| P1 | настоящая картинка в `F3` — `img(path)`, а не карточка | `Shell::viewer_image()` + ветка в `ViewerWindow::render` |
+| P2 | атрибуты Windows в «Изменить атрибуты…» | `tn-fs/src/attributes.rs`, диалог `DialogKind::Attributes` |
+| P3 | Alt-мнемоники меню | `menu.rs`, `KeyMap` |
+| P4 | быстрый просмотр `Ctrl+Q` в неактивной панели | `Shell::quick_toggle`, тест окна `ctrl_q_opens_quick_view_in_the_inactive_pane` |
+
 Остаток P1 из прежней таблицы (правила редактора) закрыт: `readonly`, кодировка, концы строк, переход к
 строке, внешняя правка, отступы и `jump_to_bracket` есть в `tn-core`/`tn-shell`.
+
+Правило §4 п. 4 («модель есть, UI нет») сюда больше не применяется: неподключённых модулей в реестре
+не осталось. Если что-то появится — пишется строкой, а не подразумевается.
 
 ## 3. Не переносим и почему
 
@@ -58,7 +68,7 @@ Windows (`fm-core/src/attributes.rs`), P3 Alt-мнемоники меню, P4 б
 | `fm-core/src/{pane,entry,command,config,job}.rs` | 1945 | Перекрыто нашими моделями (вкладки, партии, поколения, очередь задач, карта клавиш). Перенос — регресс. |
 | `fm-fs/src/{scanner,ops,sandbox}.rs` (кроме `scan_branch`) | 1181 | Наши `scan.rs`/`ops.rs`/`names.rs` новее: партии, отмена, журнал undo, правила имён по месту назначения (I18). |
 | `fm-ui/src/views/toolbar.rs`, `bottom_bar.rs` | 279 | Кнопочная панель инструментов, от которой мы отказались; нижняя строка у нас строится из карты клавиш. |
-| `fm-ui/src/views/preview.rs` | 1868 | Экран превью целиком: рисует картинки, PDF, кэш. Брать по частям и только вместе с превью-экраном (`P2`), а не копией. |
+| `fm-ui/src/views/preview.rs` | 1868 | Экран превью целиком: рисует картинки, PDF, кэш. Брать по частям и только вместе с превью-экраном (`P1`: `Shell::viewer_image`), а не копией. |
 
 ## 4. Как переносить (правило)
 

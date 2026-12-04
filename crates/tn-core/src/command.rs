@@ -37,6 +37,9 @@ pub enum Command {
     PanelsEqualSize,
     /// «Скрыть неактивную панель» (переключатель).
     HideInactivePane,
+    /// Дерево каталогов в активной панели (`FM-35`). Вход — или `Ctrl+F8`, или иконка
+    /// в шапке панели: обе дороги в `toggle_directory_tree`, окно и протокол видят одно.
+    DirectoryTree,
     /// «Синхронная смена каталогов в панелях» (переключатель).
     SyncDirs,
     /// «Включить слежение за каталогами» (переключатель).
@@ -249,6 +252,18 @@ pub enum Command {
     CommandPalette,
     KeySettings,
     CleanParts,
+    /// Корзина: что в ней лежит и возврат на место (`FM-92`, `FM-95`).
+    ///
+    /// Дверь `trash-list` и `trash-restore` были первыми (I16) — и единственными: в меню
+    /// не было ни следа корзины, а `F8` кладёт туда файлы. Человек не мог оттуда ничего
+    /// достать без протокола.
+    TrashList,
+    /// Остатки прерванных операций: `.tn-part` в текущем каталоге (`FM-62`, `FM-95`).
+    LeftoverParts,
+    /// Возврат после аварии по журналу (`FM-62`, `FM-95`): что не закончилось и вернуть ли.
+    Recovery,
+    /// Поиск одинаковых файлов (`FM-61`, `FM-95`): отчёт группами, копии — рукой.
+    FindDuplicates,
     DirSize,
     /// Поиск файлов по маске и содержимому (`Alt+F7`).
     SearchFiles,
@@ -258,6 +273,28 @@ pub enum Command {
     SearchSaveQuery,
     /// Список сохранённых запросов: запуск, удаление, переименование (`Alt+Shift+F7`).
     SearchQueries,
+    /// Режим шаблона в форме поиска файлов: подстрока или выражение (`FM-67`, `FM-95`).
+    ///
+    /// Дверь `search regex on|off` была первой (I16), а окно до захода 136 включать режим
+    /// не умело — форма показывала три поля без переключателя. Теперь режим — четвёртое
+    /// поле формы, и читается оно моделью, а не рендером: окно и TUI видят одно и то же.
+    ToggleSearchRegex,
+    /// Режим окна замены (`FM-67`, `FM-95`): подстрока или выражение.
+    ///
+    /// Открыть окно замены `Ctrl+Shift+F` мог, а переключить режим из окна — нет: режим
+    /// меняла только дверь `edit replace-regex`. Команда ставит его из меню окна правки.
+    ToggleReplaceRegex,
+    /// Проверка копии после записи по кругу (`FM-95`): `off → size → crc32 → sha256`.
+    ///
+    /// Режим был только дверью `verify off|size|crc32|sha256` и полем `state.transfer.verify`:
+    /// человек видел его в отчёте, а включить из окна не мог. Команда двигает на шаг и
+    /// пишет выбор туда же, куда дверь, — в `jobs`.
+    CycleVerify,
+    /// Снимок каталога активной панели (`FM-71`, `FM-95`): снять и сравнить с прошлым.
+    ///
+    /// Девять дверей `snapshot` были первыми (I16), а из окна не было ни одной: результат
+    /// и сравнение рисовались, но открыть их было нечем. Команда снимает и сравнивает.
+    DirSnapshot,
     MarkUpExtend,
     MarkDownExtend,
     MenuOpen,
@@ -307,7 +344,7 @@ impl Command {
         Command::ReverseSort,
         Command::OpenInLeft,
         Command::CompareDirs, Command::CompareDirsRecursive, Command::CompareDirsHideSame, Command::SaveSelectionFile, Command::SaveSelectionFileAnsi, Command::LoadSelectionFile, Command::LoadSelectionClipboard, Command::ClipboardNames, Command::ClipboardNamesPaths, Command::ClipboardNamesUnc, Command::ClipboardSourcePath, Command::ClipboardTargetPath, Command::ColumnsSave, Command::ColumnsSaveAnsi, Command::ColumnsCopy, Command::ColumnsCopyPaths, Command::ColumnsCopyUnc, Command::OpenTerminalHere, Command::CommandLinePath, Command::CommandLinePrev, Command::CommandLineNext, Command::CommandLineClear, Command::CommandLineRun, Command::CommandLineConsole,
-        Command::ActivateLeft, Command::ActivateRight, Command::PanelsStacked, Command::PanelsEqualSize, Command::HideInactivePane, Command::SyncDirs, Command::WatchDirs, Command::HistoryList, Command::HistoryListAll, Command::Favorites, Command::NextDrive, Command::PrevDrive, Command::DrivesLeft, Command::DrivesRight, Command::EditPath, Command::NavChains, Command::LockTab, Command::PartialLockTab, Command::NewTabBackground, Command::BranchSelected, Command::FilterAll, Command::FilterPrograms, Command::FilterImages, Command::FilterDialog, Command::ExcludeList, Command::DirSizesAll, Command::OpenUnderCursor,
+        Command::ActivateLeft, Command::ActivateRight, Command::PanelsStacked, Command::PanelsEqualSize, Command::HideInactivePane, Command::DirectoryTree, Command::SyncDirs, Command::WatchDirs, Command::HistoryList, Command::HistoryListAll, Command::Favorites, Command::NextDrive, Command::PrevDrive, Command::DrivesLeft, Command::DrivesRight, Command::EditPath, Command::NavChains, Command::LockTab, Command::PartialLockTab, Command::NewTabBackground, Command::BranchSelected, Command::FilterAll, Command::FilterPrograms, Command::FilterImages, Command::FilterDialog, Command::ExcludeList, Command::DirSizesAll, Command::OpenUnderCursor,
 
         Command::OpenInRight,
         Command::GoToOtherPane,
@@ -381,6 +418,10 @@ impl Command {
         Command::CommandPalette,
         Command::KeySettings,
         Command::CleanParts,
+        Command::TrashList,
+        Command::LeftoverParts,
+        Command::Recovery,
+        Command::FindDuplicates,
         Command::DirSize,
         Command::SearchFiles,
         Command::SearchToPanel,
@@ -411,6 +452,10 @@ impl Command {
         Command::ToggleReadingMode,
         Command::CycleTextPaper,
         Command::EditorNew,
+        Command::ToggleSearchRegex,
+        Command::ToggleReplaceRegex,
+        Command::CycleVerify,
+        Command::DirSnapshot,
     ];
 
     /// Стабильный идентификатор для конфига, протокола и тестов.
@@ -473,6 +518,7 @@ impl Command {
             Command::PanelsStacked => "panels_stacked",
             Command::PanelsEqualSize => "panels_equal_size",
             Command::HideInactivePane => "hide_inactive_pane",
+            Command::DirectoryTree => "directory_tree",
             Command::SyncDirs => "sync_dirs",
             Command::WatchDirs => "watch_dirs",
             Command::HistoryList => "history_list",
@@ -568,6 +614,10 @@ impl Command {
             Command::CommandPalette => "command_palette",
             Command::KeySettings => "key_settings",
             Command::CleanParts => "clean_parts",
+            Command::TrashList => "trash_list",
+            Command::LeftoverParts => "leftover_parts",
+            Command::Recovery => "recovery",
+            Command::FindDuplicates => "find_duplicates",
             Command::DirSize => "dir_size",
             Command::SearchFiles => "search_files",
             Command::SearchToPanel => "search_to_panel",
@@ -598,6 +648,10 @@ impl Command {
             Command::ToggleReadingMode => "toggle_reading_mode",
             Command::CycleTextPaper => "cycle_text_paper",
             Command::EditorNew => "editor_new",
+            Command::ToggleSearchRegex => "toggle_search_regex",
+            Command::ToggleReplaceRegex => "toggle_replace_regex",
+            Command::CycleVerify => "cycle_verify",
+            Command::DirSnapshot => "dir_snapshot",
         }
     }
 

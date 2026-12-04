@@ -758,7 +758,10 @@ fn docs_to_check() -> Vec<PathBuf> {
     paths
 }
 
-/// Пути `crates/…` из строки: `{a,b}` раскрывается, хвостовая пунктуация снимается.
+/// Пути модулей из строки: `crates/tn-…`, а также голый `tn-…/src/….rs` — документы пишут
+/// «в `tn-fs/src/textfile.rs`» не реже, чем полный путь, и голый путь был невидим проверке
+/// (заход 127: 236 таких адресов в документах, сторож видел только те, что с `crates/`).
+/// `{a,b}` раскрывается, хвостовая пунктуация снимается.
 fn crate_paths(line: &str) -> Vec<String> {
     let mut found = Vec::new();
     let mut rest = line;
@@ -791,6 +794,13 @@ fn crate_paths(line: &str) -> Vec<String> {
             _ => found.push(token),
         }
     }
+    // Голые пути `tn-…/src/….rs`: берём слова строки, отделяя пунктуацию.
+    for word in line.split(|c: char| c.is_whitespace() || matches!(c, '`' | '(' | ')' | ',' | ';')) {
+        let word = word.trim_matches(|c: char| matches!(c, '`' | '*' | '|' | '\'' | '"' | ':' | '.'));
+        if word.starts_with("tn-") && word.contains("/src/") && word.ends_with(".rs") {
+            found.push(word.to_string());
+        }
+    }
     found
 }
 
@@ -810,9 +820,24 @@ fn every_crate_path_in_the_docs_exists() {
             .unwrap_or(&path)
             .display()
             .to_string();
+        // Живой документ говорит, что есть; журнал — что было; планы и карточки — что будет.
+        // Поэтому голый путь (`tn-fs/src/textfile.rs`) сверяется только с живым документом:
+        // `JOURNAL` хранит удалённые файлы (`tn-fs/src/text.rs`), а `roadmap`/`tasks` называют
+        // ещё не созданные (`tn-core/src/syntax.rs`, F4-14). Полный путь `crates/…` — как раньше.
+        let is_live = (name.starts_with("docs/") && !name.ends_with("JOURNAL.md"))
+            || name == "AGENTS.md";
         for line in source.lines() {
             for candidate in crate_paths(line) {
-                let owner = candidate
+                if candidate.starts_with("tn-") && !is_live {
+                    continue;
+                }
+                // Голый `tn-…/src/….rs` живёт в `crates/`.
+                let full = if candidate.starts_with("tn-") {
+                    format!("crates/{candidate}")
+                } else {
+                    candidate.clone()
+                };
+                let owner = full
                     .strip_prefix("crates/")
                     .unwrap_or("")
                     .split('/')
@@ -824,8 +849,8 @@ fn every_crate_path_in_the_docs_exists() {
                 if !owner.starts_with("tn-") {
                     continue;
                 }
-                if !root().join(&candidate).exists() {
-                    missing.push(format!("{name}: {candidate}"));
+                if !root().join(&full).exists() {
+                    missing.push(format!("{name}: {full}"));
                 }
             }
         }
@@ -1010,5 +1035,1147 @@ fn a_carded_file_in_the_archive_is_closed() {
         "в archive/ лежит незакрытая карточка: {}\n\
          Переоткрытие — вернуть файл в tasks/ со статусом `[ ]` и строкой `**Переоткрыта:**`.",
         loose.join(", ")
+    );
+}
+
+// --------------------------------------------------- клавиши меню окна и `KEYS.md`
+//
+// `FM-59`, п. 2: «у каждого пункта меню с клавишей она есть в `KEYS.md`». До этого
+// теста связь держалась на памяти: движок меню окна (chord в `tn_core::winmenu`)
+// и карта клавиш (`tn_core::keys`) жили отдельно от документа, и пункт с клавишей,
+// которой в `KEYS.md` нет, никто не ловил.
+//
+// Формат документа — **строчные через `+`**: `alt+up`, `ctrl+/`, `ctrl+=`, `shift+n`.
+// Машинная запись карты — дефисы: `alt-up`, `ctrl-/`. Мост между ними — одна
+// функция (`chord_as_written_in_the_key_map`), чтобы формат документа не
+// расползался по тесту.
+
+/// Тело функции `fn <signature>` от `{` до парной `}` — тот же приём, что в `ui_rules`.
+fn fn_body<'a>(source: &'a str, signature: &str) -> &'a str {
+    let start = source
+        .find(signature)
+        .unwrap_or_else(|| panic!("не найдена сигнатура `{signature}`"));
+    let rest = &source[start..];
+    let open = rest
+        .find('{')
+        .unwrap_or_else(|| panic!("у `{signature}` нет тела"));
+    let mut depth = 0usize;
+    for (offset, ch) in rest[open..].char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &rest[open..=open + offset];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("незакрытое тело функции `{signature}`");
+}
+
+/// Машинная запись → вид документа: `ctrl-shift-m` → `ctrl+shift+m`, `ctrl--` → `ctrl+-`,
+/// `escape` → `escape`, `f5` → `f5`. Всё строчными: `KEYS.md` пишет так.
+fn chord_as_written_in_the_key_map(chord: &str) -> String {
+    chord.replace("--", "-minus").split('-').collect::<Vec<_>>().join("+").replace("minus", "-")
+}
+
+/// Клавиши пунктов меню окна: только машинная запись сочетания (`ctrl-f`, `f5`).
+/// Подписи без дефиса (`A`, `n`, `F`) и номера режимов (`1`…`5`), нумерация чужих
+/// инструментов (`(1253)`; в исходнике это `chord: "(1253)"`, но скобки отрезаны
+/// до разбора) и двери (`transform sort`, с пробелом) — не карта.
+fn window_menu_chords(menu: &str) -> std::collections::BTreeSet<String> {
+    let mut chords = std::collections::BTreeSet::new();
+    for piece in menu.split("chord:").skip(1) {
+        let Some(text) = piece.trim_start().strip_prefix('"') else {
+            continue;
+        };
+        let Some(end) = text.find('"') else { continue };
+        let chord = &text[..end];
+        if chord.contains(' ') || chord.starts_with('(') || chord.is_empty() {
+            continue;
+        }
+        if !chord.contains('-') && chord.chars().count() <= 1 {
+            continue;
+        }
+        chords.insert(chord.to_string());
+    }
+    chords
+}
+
+#[test]
+fn every_window_menu_key_is_written_in_the_key_map_document() {
+    let menu = read("crates/tn-core/src/winmenu.rs");
+    let keys_doc = read("docs/KEYS.md").to_lowercase();
+    let chords = window_menu_chords(&menu);
+    assert!(
+        chords.len() > 20,
+        "разбор меню окна сломался: нашлось {} клавиш, ожидалось больше двадцати",
+        chords.len()
+    );
+
+    // Подпись вида `Ctrl+F` в документе тоже считается — там, где таблица ведёт
+    // человеком, а не картой (§7а и выше).
+    let mut missing = Vec::new();
+    for chord in &chords {
+        let written = chord_as_written_in_the_key_map(chord);
+        let human = written
+            .split('+')
+            .map(|part| match part {
+                "ctrl" => "Ctrl".to_string(),
+                "alt" => "Alt".to_string(),
+                "shift" => "Shift".to_string(),
+                other => other.to_ascii_uppercase(),
+            })
+            .collect::<Vec<_>>()
+            .join("+");
+        // Документ знает оба вида: дефисы в таблицах-картах (`ctrl-shift-a`) и
+        // `+` в тексте раздела окна (`ctrl+shift+a`).
+        let dashed = chord.to_lowercase();
+        if !keys_doc.contains(&written)
+            && !keys_doc.contains(&human.to_lowercase())
+            && !keys_doc.contains(&dashed)
+        {
+            missing.push(format!("{chord} ({written})"));
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "пункт меню окна обещает клавишу, которой нет в `docs/KEYS.md`: {}\n\
+         Клавиша меню и карта клавиш обязаны совпадать (`FM-59`, п. 2): \
+         либо клавиша в карту и документ, либо пункт без клавиши.",
+        missing.join(", ")
+    );
+}
+
+/// Обратная сторона: команда, у которой в карте есть клавиша, обязана быть
+/// записана в `KEYS.md`. Иначе карта молча разойдётся с документом, по которому
+/// человек ищет клавишу.
+#[test]
+fn every_bound_command_is_written_in_the_key_map_document() {
+    let source = read("crates/tn-core/src/keys.rs");
+    let keys_doc = read("docs/KEYS.md").to_lowercase();
+    // Привязки — одна функция-список: `default_bindings`, её и разбираем.
+    let map = fn_body(&source, "fn default_bindings()");
+    let mut missing = Vec::new();
+    let mut seen = 0usize;
+    for line in map.lines() {
+        let Some(rest) = line.split("bind(").nth(1) else {
+            continue;
+        };
+        let Some(chord) = rest.trim_start().strip_prefix('"').and_then(|r| r.split('"').next())
+        else {
+            continue;
+        };
+        let Some(command) = rest.split("Command::").nth(1) else {
+            continue;
+        };
+        let command = command
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .next()
+            .unwrap_or("");
+        if command.is_empty() {
+            continue;
+        }
+        seen += 1;
+        let written = chord_as_written_in_the_key_map(chord);
+        // Команда названа словом (`Refresh`) или клавишей в документе (`ctrl+r`).
+        if !keys_doc.contains(&command.to_lowercase()) && !keys_doc.contains(&written) {
+            missing.push(format!("{chord} → {command}"));
+        }
+    }
+    assert!(seen > 50, "разбор карты клавиш сломался: {seen} привязок");
+    // Документ пишет серии диапазоном: `ctrl-1`…`ctrl-4` — одна запись на четыре
+    // привязки. Тест обязан понимать серию, иначе он требует расписывать каждый
+    // алиас отдельной строкой (а документ этого не делает намеренно, §4).
+    let in_series = |chord: &str| -> bool {
+        let Some((prefix, last)) = chord.rsplit_once('-') else {
+            return false;
+        };
+        let Ok(last) = last.parse::<u32>() else {
+            return false;
+        };
+        for first in 1..=last {
+            let series = format!("`{prefix}-{first}`…`{prefix}-");
+            if let Some(at) = keys_doc.find(&series) {
+                let tail = &keys_doc[at + series.len()..];
+                let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
+                if digits.parse::<u32>().is_ok_and(|end| end >= last) {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    let ranged: Vec<String> = missing
+        .into_iter()
+        .filter(|entry| {
+            let Some((chord, _)) = entry.split_once(" → ") else {
+                return true;
+            };
+            !in_series(chord)
+        })
+        .collect();
+    assert!(
+        ranged.is_empty(),
+        "клавиша привязана, но не названа в `docs/KEYS.md`: {}\n\
+         Карта (`crates/tn-core/src/keys.rs`) и документ — один источник истины (`FM-59`, п. 2).",
+        ranged.join(", ")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Неверная кодировка текста: мохибейк
+// ---------------------------------------------------------------------------
+
+/// **Мохибейк: русский текст, дважды перекодированный, читается как «РєРЅРѕРїРєР°».**
+///
+/// Появляется, когда utf-8 текст один раз перекодировали в cp1251 и снова прочитали
+/// как utf-8. Внешне — «просто странные буквы», но последствие серьёзное: русский
+/// `grep` по такому файлу ничего не находит, а поиск по документации и коду молча врёт.
+/// В заходе 123 так нашлись 18 строк в `tn-ui`, которых не видел ни один поиск.
+///
+/// Тест ничего не чинит — он **не даёт появиться снова**.
+#[test]
+fn no_file_carries_cp1251_double_encoded_russian_text() {
+    let mut broken: Vec<String> = Vec::new();
+    let mut checked = 0usize;
+    for path in source_files() {
+        let Ok(text) = fs::read_to_string(&path) else {
+            // Не-utf-8 файл: его читает другой сторож, здесь он не «мохибейк».
+            continue;
+        };
+        checked += 1;
+        for (line, content) in text.lines().enumerate() {
+            if let Some(recovered) = unmojibake(content) {
+                let shown = path.strip_prefix(root()).unwrap_or(path.as_path());
+                broken.push(format!(
+                    "{}:{} — читалось бы как «{}»",
+                    shown.display(),
+                    line + 1,
+                    recovered.trim().chars().take(60).collect::<String>()
+                ));
+            }
+        }
+    }
+    assert!(checked > 100, "обход репозитория сломался: {checked} файлов");
+    assert!(
+        broken.is_empty(),
+        "русский текст дважды перекодирован (utf-8 → cp1251 → utf-8) — его не найдёт поиск:\n  {}\n\
+         Лечится обратным проходом: cp1251-байты → utf-8. Сторож — `FM-59`, заход 123.",
+        broken.join("\n  ")
+    );
+}
+
+/// Все текстовые файлы репозитория, которые стоит проверять: код, документы, карточки,
+/// скрипты. Каталоги сборки и `.git` пропускаются — там чужие байты.
+fn source_files() -> Vec<PathBuf> {
+    const SKIP: &[&str] = &[
+        ".git", "target", "node_modules", "archive", ".arena",
+    ];
+    const EXT: &[&str] = &["rs", "md", "toml", "sh", "py", "txt"];
+    let mut out = Vec::new();
+    let mut stack = vec![root()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if SKIP.contains(&name.as_str()) {
+                continue;
+            }
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let ok = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| EXT.contains(&ext));
+            if ok {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+/// Обратный проход «двойной перекодировки»: строка, которая **осмысленно** читается как
+/// cp1251-байты, записанные в utf-8. `None` — обычная строка.
+///
+/// Проверка нарочно строгая, чтобы не ругаться на нормальный текст: нужно минимум два
+/// знака «Р/С» (признак кириллицы, прочитанной как latin-1) и хотя бы два русских слова
+/// после восстановления.
+fn unmojibake(line: &str) -> Option<String> {
+    // Быстрый отсев: мохибейк почти всегда начинается с «Р»/«С» — это cp1251-байты
+    // `0xD0`/`0xD1`, с которых начинается любой двухбайтовый utf-8 кириллицы.
+    if line.matches(&['Р', 'С'][..]).count() < 2 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(line.len());
+    for ch in line.chars() {
+        // Каждый символ мохибейка — ровно один cp1251-байт: `Р` → 0xD0, `є` → 0xBA.
+        bytes.push(byte_for(ch)?);
+    }
+    let recovered = String::from_utf8(bytes).ok()?;
+    // Восстановление обязано дать **осмысленный русский текст**, а не мешанину:
+    // иначе каждая строка с латинскими «с» и «р» ложно считалась бы поломанной.
+    let letters = recovered.chars().filter(|ch| ch.is_alphabetic()).count();
+    let cyrillic = recovered
+        .chars()
+        .filter(|ch| ch.is_alphabetic() && !ch.is_ascii())
+        .count();
+    (letters >= 3 && cyrillic * 10 >= letters * 8).then_some(recovered)
+}
+
+/// Unicode → байт cp1251.
+///
+/// Обычный путь — обратное кодирование (`Р` → 0xD0). Если пары нет, но код меньше
+/// `0x100`, значит это и есть байт (`U+0098` — cp1251-байт `0x98`: у него нет
+/// Unicode-пары, и мохибейк сохраняет его числом).
+fn byte_for(ch: char) -> Option<u8> {
+    // Знаки cp1251, которые не покрываются ни ASCII, ни диапазонами А-Я/а-я.
+    // Таблица снята с самой таблицы cp1251 (`bytes([b]).decode("cp1251")`), а не
+    // набрана по памяти — в первой версии три кода стояли на чужих местах, и
+    // «кнопка» восстанавливалась как «кнозка».
+    const TABLE: &[(char, u8)] = &[
+        ('\u{0402}', 0x80), // Ђ
+        ('\u{0403}', 0x81), // Ѓ
+        ('\u{201A}', 0x82), // ‚
+        ('\u{0453}', 0x83), // ѓ
+        ('\u{201E}', 0x84), // „
+        ('\u{2026}', 0x85), // …
+        ('\u{2020}', 0x86), // †
+        ('\u{2021}', 0x87), // ‡
+        ('\u{20AC}', 0x88), // €
+        ('\u{2030}', 0x89), // ‰
+        ('\u{0409}', 0x8A), // Љ
+        ('\u{2039}', 0x8B), // ‹
+        ('\u{040A}', 0x8C), // Њ
+        ('\u{040C}', 0x8D), // Ќ
+        ('\u{040B}', 0x8E), // Ћ
+        ('\u{040F}', 0x8F), // Џ
+        ('\u{0452}', 0x90), // ђ
+        ('\u{2018}', 0x91), // ‘
+        ('\u{2019}', 0x92), // ’
+        ('\u{201C}', 0x93), // “
+        ('\u{201D}', 0x94), // ”
+        ('\u{2022}', 0x95), // •
+        ('\u{2013}', 0x96), // –
+        ('\u{2014}', 0x97), // —
+        ('\u{2122}', 0x99), // ™
+        ('\u{0459}', 0x9A), // љ
+        ('\u{203A}', 0x9B), // ›
+        ('\u{045A}', 0x9C), // њ
+        ('\u{045C}', 0x9D), // ќ
+        ('\u{045B}', 0x9E), // ћ
+        ('\u{045F}', 0x9F), // џ
+        ('\u{040E}', 0xA1), // Ў
+        ('\u{045E}', 0xA2), // ў
+        ('\u{0408}', 0xA3), // Ј
+        ('\u{0490}', 0xA5), // Ґ
+        ('\u{0401}', 0xA8), // Ё
+        ('\u{0404}', 0xAA), // Є
+        ('\u{0407}', 0xAF), // Ї
+        ('\u{0406}', 0xB2), // І
+        ('\u{0456}', 0xB3), // і
+        ('\u{0491}', 0xB4), // ґ
+        ('\u{0451}', 0xB8), // ё
+        ('\u{2116}', 0xB9), // №
+        ('\u{0454}', 0xBA), // є
+        ('\u{0458}', 0xBC), // ј
+        ('\u{0405}', 0xBD), // Ѕ
+        ('\u{0455}', 0xBE), // ѕ
+        ('\u{0457}', 0xBF), // ї
+    ];
+    if let Some((_, byte)) = TABLE.iter().find(|(known, _)| *known == ch) {
+        return Some(*byte);
+    }
+    let code = ch as u32;
+    // Обычная кириллица и ASCII: cp1251-байт считается по таблице диапазонов.
+    match ch {
+        '\u{0410}'..='\u{042F}' => Some(0xC0 + (code - 0x0410) as u8), // А-Я
+        '\u{0430}'..='\u{044F}' => Some(0xE0 + (code - 0x0430) as u8), // а-я
+        'Ё' => Some(0xA8),
+        'ё' => Some(0xB8),
+        _ if code < 0x100 => Some(code as u8),
+        _ => None,
+    }
+}
+
+/// **Сторож проверяет сам себя.** Без этого он мог бы «зеленеть», ничего не находя:
+/// первая версия таблицы ставила `п` на чужой байт и восстанавливала «кнозка».
+#[test]
+fn the_mojibake_detector_finds_and_recovers_a_planted_line() {
+    // «Иконка кнопки тулбара правки» своими utf-8 байтами, прочитанными как cp1251.
+    let broken = "\u{0420}\u{0098}\u{0420}\u{0454}\u{0420}\u{0455}\u{0420}\u{0405}\u{0420}\u{0454}\u{0420}\u{00B0}\u{0020}\u{0420}\u{0454}\u{0420}\u{0405}\u{0420}\u{0455}\u{0420}\u{0457}\u{0420}\u{0454}\u{0420}\u{0451}";
+    assert_eq!(
+        unmojibake(broken).as_deref(),
+        Some("Иконка кнопки"),
+        "детектор обязан восстановить смысл, а не просто «что-то»"
+    );
+    // Нормальные строки не должны считаться поломанными: иначе сторож бесполезен,
+    // его отключат, и настоящий мохибейк проедет вместе с ним.
+    for fine in [
+        "/// Иконка кнопки тулбара правки из набора темы.",
+        "    let cursors = rows.iter().map(|row| row.cursor).collect();",
+        "| Снять всё выделение | `ctrl-shift-a` | TC | M3 |",
+    ] {
+        assert_eq!(unmojibake(fine), None, "нормальная строка: {fine}");
+    }
+}
+
+/// **`FM-59`, дыра 4: у каждого пункта меню есть клавиша, и она записана в `KEYS.md`.**
+///
+/// Меню панелей рисуется из карты (`KeyMap::primary_label` → `menu::render_view`), поэтому
+/// подпись и поведение врать не могут по отдельности — но могут разойтись с **документом**:
+/// человек ищет клавишу в `KEYS.md`, а меню показывает другую. Тест сверяет обе стороны, и
+/// заодно требует, чтобы пункт без привязки честно рисовался без клавиши, а не с пустотой.
+#[test]
+fn every_panel_menu_key_is_written_in_the_key_map_document() {
+    use tn_core::keys::KeyMap;
+    use tn_core::menu::{self, MenuEntry};
+
+    let map = KeyMap::default_map();
+    let keys_doc = read("docs/KEYS.md").to_lowercase();
+
+    // Каждая подпись, которую меню способно показать, обязана быть в документе.
+    let mut missing = Vec::new();
+    let mut with_keys = 0usize;
+    let mut without_keys = 0usize;
+    for command in menu_commands() {
+        match map.primary_label(command) {
+            Some(label) => {
+                with_keys += 1;
+                // `ctrl-\` в документе пишется машинной записью — трогать его не надо,
+                // а в подписи он же с плюсом. Сравниваем обе формы.
+                let written = chord_as_written_in_the_key_map(&label.to_lowercase());
+                let human = written
+                    .split('+')
+                    .map(|part| match part {
+                        "ctrl" => "Ctrl".to_string(),
+                        "alt" => "Alt".to_string(),
+                        "shift" => "Shift".to_string(),
+                        other => other.to_ascii_uppercase(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("+")
+                    .to_lowercase();
+                // Документ знает обе записи: машинную (`ctrl-shift-a`) и подпись (`Ctrl+Shift+A`).
+                // Обратный слэш (`Ctrl+\`) пишется одинаково в обеих — без особого случая.
+                if !keys_doc.contains(&written) && !keys_doc.contains(&human) {
+                    missing.push(format!("{} ({label})", menu::title(command)));
+                }
+            }
+            None => without_keys += 1,
+        }
+    }
+    assert!(
+        with_keys > 20,
+        "у главного меню почти не осталось клавиш: {with_keys} — карта сломалась"
+    );
+    assert!(
+        missing.is_empty(),
+        "пункт меню подписан клавишей, которой нет в `docs/KEYS.md`: {}\n\
+         Подпись меню и документ обязаны совпадать (`FM-59`, дыра 4).",
+        missing.join(", ")
+    );
+
+    // Пункт без клавиши рисуется без клавиши — не с пустой скобкой и не с чужим текстом:
+    // «меню обещает клавишу, которой нет» начинается ровно с такой строки.
+    let no_key = menu_commands()
+        .into_iter()
+        .find(|command| map.primary_label(*command).is_none())
+        .expect("в меню есть пункты без клавиши — иначе проверка ниже пустая");
+    let mut drawn = None;
+    for section in 0..menu::SECTIONS.len() {
+        for line in menu::render_view(&map, section, usize::MAX) {
+            if line.title == menu::title(no_key) && !line.header {
+                drawn = Some(line.key.clone());
+            }
+        }
+    }
+    assert_eq!(
+        drawn,
+        Some(None),
+        "пункт без привязки нарисован без клавиши: {:?}",
+        menu::title(no_key)
+    );
+    assert!(without_keys > 0, "такие пункты в меню есть: {without_keys}");
+}
+
+/// Все команды, которые главное меню показывает пунктами (без заголовков разделов).
+fn menu_commands() -> Vec<tn_core::command::Command> {
+    use tn_core::menu::{MenuEntry, SECTIONS};
+    let mut out = Vec::new();
+    for section in SECTIONS {
+        for entry in section.entries {
+            if let MenuEntry::Item(command) = entry {
+                out.push(*command);
+            }
+        }
+    }
+    out
+}
+
+/// **Обратная сторона предыдущего правила: дверь протокола обязана быть в `HEADLESS.md`.**
+///
+/// Сторож выше ловит документ, обещающий удалённую команду. Этот — код, который
+/// завёл дверь и промолчал: агент про такую дверь не узнает никогда, потому что
+/// читает он документ, а не исходник. Именно так пропала `spoken` (`FM-59`, дыра 5):
+/// дверь написана, тест есть, а в документе её нет.
+///
+/// Смотрим только **верхний уровень** `match command` (`cd`, `state`, `spoken`…):
+/// подкоманды (`view auto-scroll`, `menu next-section`) живут внутри своих строк и
+/// проверяются предыдущим правилом со стороны документа.
+#[test]
+fn every_protocol_door_in_the_code_is_written_in_the_docs() {
+    let doc = read("docs/HEADLESS.md");
+    let mut source = String::new();
+    collect_sources(&root().join("crates/tn-tui/src"), &mut source);
+
+    // Верхний уровень: восемь пробелов отступа и строковый литерал перед `=>`.
+    // Глубина важна: подкоманды сидят глубже, и их сюда пускать нельзя.
+    let mut doors: BTreeSet<String> = BTreeSet::new();
+    for line in source.lines() {
+        let Some(rest) = line.strip_prefix("        \"") else {
+            continue;
+        };
+        let Some(close) = rest.find('"') else {
+            continue;
+        };
+        let door = &rest[..close];
+        // Дверь — слово: в подкомандах тоже бывают литералы, но с отступом глубже.
+        if door.is_empty() || !door.chars().all(|c| c.is_ascii_lowercase() || c == '-') {
+            continue;
+        }
+        if line.contains("=>") {
+            doors.insert(door.to_string());
+        }
+    }
+    assert!(
+        doors.len() > 50,
+        "разбор дверей сломался: нашлось {} — ожидалось больше полусотни",
+        doors.len()
+    );
+
+    let missing: Vec<String> = doors
+        .iter()
+        .filter(|door| !doc.contains(&format!("`{door}")))
+        .cloned()
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "дверь протокола есть в коде, но её нет в `docs/HEADLESS.md`: {}\n\
+         Агент читает документ, а не исходник: неописанная дверь для него не существует (`FM-59`).",
+        missing.join(", ")
+    );
+}
+
+/// **`SMOKE.md` не называет числа проверок, которое устареет после первой правки.**
+///
+/// Повод: документ дважды обещал «39 сценариев», а `scripts/smoke.sh` к заходу 127
+/// делал 279 проверок — журнал захода 121 писал «smoke 277/0». Число в прозе живёт
+/// своей жизнью и врёт молча: человек читает «39», видит 279 строк «ок» и не знает,
+/// чему верить. Правило простое: **счёт принадлежит скрипту**, документ говорит
+/// «проверки» и не подставляет арифметику.
+#[test]
+fn the_smoke_doc_does_not_promise_a_stale_number_of_checks() {
+    let doc = read("docs/SMOKE.md");
+    let script = read("scripts/smoke.sh");
+
+    // В самом деле ли в скрипте столько проверок — иначе правило охраняет пустоту.
+    let checks = script.matches("expect '").count() + script.matches("expect_not '").count();
+    assert!(
+        checks > 100,
+        "разбор `smoke.sh` сломался: нашлось {checks} проверок"
+    );
+
+    // Ищем в прозе документа обещание числа проверок.
+    let mut stale = Vec::new();
+    for (number, line) in doc.lines().enumerate() {
+        let lower = line.to_lowercase();
+        if !(lower.contains("сценари") || lower.contains("проверок")) {
+            continue;
+        }
+        // «279 проверок», «39 сценариев» — число рядом со словом о проверках.
+        let words: Vec<&str> = lower.split_whitespace().collect();
+        for pair in words.windows(2) {
+            let (count, noun) = (pair[0].trim_matches(|c: char| !c.is_ascii_digit()), pair[1]);
+            if count.is_empty() || !count.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            if noun.starts_with("сценари") || noun.starts_with("проверок") {
+                stale.push(format!("строка {}: {line}", number + 1));
+            }
+        }
+    }
+    assert!(
+        stale.is_empty(),
+        "`docs/SMOKE.md` называет число проверок — оно устареет после первой правки скрипта \
+         (сейчас {checks}): {}\n\
+         Счёт живёт в `scripts/smoke.sh`; документ говорит «проверки протокола» без числа.",
+        stale.join("; ")
+    );
+}
+
+/// **Таблица приёмки движка называет каждый тест `tn-fs/tests/ops.rs`.**
+///
+/// `FS-SAFETY.md` §9 называет себя приёмкой движка, а отставала от файла: при 22 тестах
+/// в таблице было 10, и двенадцать защит — «нет прав не значит свободно», порча того же
+/// размера, права `0555` при копировании — в документе не значились вовсе. Защита,
+/// которую не назвали, не считается обещанной: её снимут и не заметят.
+///
+/// Правило читает **имена** из файла и имена из таблицы. Мутация, которая краснеет:
+/// новый `#[test]` без строки в §9.
+#[test]
+fn the_safety_table_names_every_test() {
+    let source = read("crates/tn-fs/tests/ops.rs");
+    let doc = read("docs/FS-SAFETY.md");
+
+    // Тесты — только на верхнем уровне файла: у вложенных `mod` своё дело.
+    let mut tests = Vec::new();
+    let mut lines = source.lines().peekable();
+    while let Some(line) = lines.next() {
+        if line.trim() != "#[test]" {
+            continue;
+        }
+        // Ближайшая строка `fn` после `#[test]`: между ними бывают атрибуты.
+        for next in lines.by_ref() {
+            let trimmed = next.trim_start();
+            if let Some(name) = trimmed.strip_prefix("fn ") {
+                let name = name.split('(').next().unwrap_or("").trim();
+                tests.push(name.to_string());
+                break;
+            }
+            if !trimmed.starts_with('#') && !trimmed.starts_with("//") {
+                break;
+            }
+        }
+    }
+    assert!(
+        tests.len() > 15,
+        "разбор `ops.rs` сломался: нашлось {} тестов",
+        tests.len()
+    );
+
+    // Границы §9: от заголовка до следующего раздела.
+    let start = doc
+        .find("## 9. Что обязано быть покрыто тестами")
+        .expect("в FS-SAFETY есть §9");
+    let rest = &doc[start..];
+    let end = rest[3..].find("\n## ").map(|i| i + 3).unwrap_or(rest.len());
+    let section = &rest[..end];
+
+    let missing: Vec<&String> = tests
+        .iter()
+        .filter(|test| !section.contains(&format!("`{test}`")) && !section.contains(test.as_str()))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "в `ops.rs` есть тесты, которых нет в таблице §9 `FS-SAFETY.md`: {}\n\
+         Таблица — приёмка движка: неназванная защита не обещана и её снимут молча.",
+        missing
+            .iter()
+            .map(|test| test.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+}
+
+/// **Число тестов `ops.rs` одно на все документы — или его нет вовсе.**
+///
+/// Заход 127 нашёл «11 тестов» в трёх местах (`FS-SAFETY.md` §9, `GAPS.md`, `INVARIANTS.md`)
+/// при 23 в файле, а `PLAN.md` ссылался на «11 тестов §9». Число, размноженное по
+/// документам, стареет в каждом по отдельности: один поправили, два забыли — и человек
+/// читает три разных ответа на вопрос «что проверяет движок».
+///
+/// Правило: если документ называет число рядом со словом «тест» и упоминает `ops.rs`,
+/// оно обязано совпасть с файлом. `PORT.md` не в счёте: там тесты **источника** PR,
+/// а не наши, и это названо в реестре исключений.
+#[test]
+fn the_number_of_ops_tests_is_the_same_in_every_document() {
+    let source = read("crates/tn-fs/tests/ops.rs");
+    let real = source.lines().filter(|line| line.trim() == "#[test]").count();
+    assert!(real > 15, "разбор `ops.rs` сломался: {real} тестов");
+
+    const EXEMPT: &[&str] = &["PORT.md", "JOURNAL.md", "PLAN-archive.md"];
+    let mut stale = Vec::new();
+    let docs = root().join("docs");
+    for entry in fs::read_dir(&docs).expect("docs/ читается").flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if path.extension().is_none_or(|ext| ext != "md") || EXEMPT.contains(&name.as_str()) {
+            continue;
+        }
+        let text = fs::read_to_string(&path).unwrap_or_default();
+        for (number, line) in text.lines().enumerate() {
+            // Интересует только строка, где число стоит рядом с «тест» И упомянут `ops.rs`.
+            if !line.contains("ops.rs") || !line.contains("тест") {
+                continue;
+            }
+            let words: Vec<&str> = line.split_whitespace().collect();
+            for pair in words.windows(2) {
+                let digits: String = pair[0].chars().filter(char::is_ascii_digit).collect();
+                if digits.is_empty() || !pair[1].starts_with("тест") {
+                    continue;
+                }
+                if digits.parse::<usize>().ok() != Some(real) {
+                    stale.push(format!(
+                        "{name}:{} — «{} {}» при {real} в файле",
+                        number + 1,
+                        digits,
+                        pair[1]
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        stale.is_empty(),
+        "документ называет не то число тестов `ops.rs`: {}\n\
+         Счёт называет файл: одна правка в `ops.rs` — и все документы за ней.",
+        stale.join("; ")
+    );
+}
+
+/// **Реестр переноса называет только то, что есть в дереве.**
+///
+/// `PORT.md` — не история, а **вход в работу**: по нему решают, что ещё брать из первой
+/// версии. Заход 127 нашёл там два вида лжи. Первый: путь или символ, которого в дереве
+/// нет — `write_bytes_atomically` переименовали в `_checked`, когда появилась сверка
+/// (`FM-60`), а реестр продолжал звать старое имя. Второй, опаснее: §2 «переносить
+/// дальше» перечислял P0–P4, а в архиве сверки все пять помечены «сделано» — человек
+/// пошёл бы переносить то, что уже работает, и сделал бы вторую правду (I16).
+///
+/// Правило проверяет обе стороны: путь из `crates/…` существует, а `fn name` из текста
+/// находится в исходниках.
+#[test]
+fn the_port_registry_only_names_things_that_exist() {
+    let doc = read("docs/PORT.md");
+    let mut source = String::new();
+    collect_sources(&root().join("crates"), &mut source);
+
+    // 1. Пути: документ пишет наш путь без `crates/` (`tn-fs/src/textfile.rs`), путь первой
+    // версии — `fm-…`; проверяются только наши: `tn-<crate>/src/…`. Файл обязан быть
+    // назван: `tn-fs/src/…` — обещание без имени, а не проверяемое утверждение.
+    let mut missing_paths = Vec::new();
+    for line in doc.lines() {
+        for piece in line.split('`').skip(1).step_by(2) {
+            let path = piece.trim();
+            let Some(rest) = path.strip_prefix("tn-") else {
+                continue;
+            };
+            if !rest.contains("/src/") {
+                continue;
+            }
+            if !path.ends_with(".rs") {
+                missing_paths.push(format!("{path} (нет имени файла)"));
+                continue;
+            }
+            let candidate = format!("crates/{path}");
+            if !root().join(&candidate).is_file() {
+                missing_paths.push(candidate);
+            }
+        }
+    }
+    assert!(
+        missing_paths.is_empty(),
+        "`PORT.md` называет пути, которых нет в дереве: {}\n\
+         Путь переехал или файл переименован — реестр обязан знать новое имя.",
+        missing_paths.join(", ")
+    );
+
+    // 2. Функции: имя в кавычках, похожее на функцию (`write_bytes_atomically_checked`,
+    // `scan_branch`, `viewer_image`) или на метод (`Pane::summary`), обязано найтись.
+    // Именно на этом реестр соврал: `write_bytes_atomically` переименовали, а имя осталось.
+    //
+    // Имя первой версии (`validate_name` → `names::check_name`) — не ложь, а объяснение
+    // замены: такие куски стоят в строке со стрелкой «→», и строка это говорит вслух.
+    let mut missing_fns = Vec::new();
+    for line in doc.lines() {
+        let explains_replacement = line.contains('→');
+        for piece in line.split('`').skip(1).step_by(2) {
+            if explains_replacement {
+                continue;
+            }
+            let piece = piece.trim();
+            // Метод: `Pane::summary` — проверяем последнее звено.
+            let name = piece.rsplit("::").next().unwrap_or(piece);
+            // Только «функциональные» имена: нижний регистр с подчёркиваниями.
+            // `FM-60`, пути и имена файлов отсеиваются сами.
+            let looks_like_fn = name.len() > 6
+                && name.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                && name.contains('_');
+            if !looks_like_fn {
+                continue;
+            }
+            // Зависимость (`serde_json`) — не функция. Случай назван, а не угадан.
+            if ["serde_json", "crc32fast", "toml", "notify", "gpui-kit"].contains(&name) {
+                continue;
+            }
+            // Имя живёт в `fn name` или в вызове `name(` — и граница слова обязательна:
+            // `fn write_bytes_atomically` входит в `fn write_bytes_atomically_checked`,
+            // и проверка «содержит» пропускала бы переименование, ради которого он и написан.
+            let defined = source.contains(&format!("fn {name}("))
+                || source.contains(&format!("fn {name}<"))
+                || source.contains(&format!("fn {name}\n"))
+                || source.contains(&format!("fn {name} "));
+            let called = source.contains(&format!("{name}("));
+            if !defined && !called {
+                missing_fns.push(piece.to_string());
+            }
+        }
+    }
+    assert!(
+        missing_fns.is_empty(),
+        "`PORT.md` называет функции или методы, которых нет: {}\n\
+         Имя переименовали — реестр обязан знать новое (так пропало `write_bytes_atomically`).",
+        missing_fns.join(", ")
+    );
+
+    // 3. §2 не обещает «переносить дальше» то, что архив называет сделанным.
+    let backlog = read("archive/port-backlog.md");
+    let done = backlog.matches("**сделано").count();
+    let promised = doc.matches("| P").count();
+    assert!(
+        !(promised > 0 && done >= 5 && !doc.contains("Очередь пуста")),
+        "`PORT.md` §2 перечисляет пункты переноса, а архив говорит, что сделано {done}:\n\
+         реестр обязан показывать сделанное, а не очередь, которой нет (I16: одна правда)."
+    );
+}
+
+/// **Живой `GAPS.md` не отстаёт от кода.**
+///
+/// `GAPS.md` — три вида строк, и проверять можно только средний. История закрытого (§1в–1к)
+/// и аудиты чужих прогонов — записи о том, что было: их не переписывают, `tn-fs/src/text.rs`
+/// там назван потому, что его удалили. А вот §1 «взято (работает)», §2 «в плане» и раздел
+/// про корзину — **обещания**: человек читает их как «так и есть».
+///
+/// Заход 128 нашёл в них три расхождения: палитра называлась «модель есть, панели нет (P2)»
+/// при подключённой полосе `color_strip`; закрытие предупреждения recovery (`FM-62`)
+/// числилось несделанным, хотя дверь `recovery dismiss` и диалог `confirm-recovery-dismiss`
+/// стоят в коде с заходом 85; абзац про корзину слал за юнит-тестом кодирования в
+/// `tests/trash.rs`, а он в `src/trashbin.rs`. Все три — одна болезнь: документ писали
+/// раньше, код догнал, а отметку не поставили (I16: одна правда).
+///
+/// Правило не судит историю: проверяются пути `crates/…rs`, голые `tn-…/src/…` и имена
+/// в бэктиках, похожие на функцию, — в живых разделах до `## 1в–1к`.
+#[test]
+fn the_live_part_of_gaps_only_promises_what_the_code_has() {
+    let doc = read("docs/GAPS.md");
+    let mut source = String::new();
+    collect_sources(&root().join("crates"), &mut source);
+
+    // Границы живого. Первая часть — реестр решений: §1, §1б, §2, §3, §4, §1л.
+    // Вторая — «Корзина: отправка и возврат сделаны»: это обещание «работает», хотя оно
+    // и стоит ниже исторического заголовка §1в–1к. История начинается там, где пошли
+    // отчёты о чужих прогонах и слияниях («Проверка по исходнику после отчёта PR #1–#4»,
+    // заходы 106–123): это записи о том, что было, их переписывать нельзя.
+    let registry_end = doc
+        .find("## 1в–1к. История закрытого и аудиты")
+        .expect("в GAPS есть раздел «1в–1к» — граница реестра");
+    let registry = &doc[..registry_end];
+    let basket_start = doc
+        .find("## Корзина: отправка и возврат сделаны")
+        .expect("в GAPS есть раздел про корзину");
+    let basket_rest = &doc[basket_start + 3..];
+    let basket_end = basket_start
+        + 3
+        + basket_rest.find("\n## ").map(|at| at + 1).unwrap_or(basket_rest.len());
+    let basket = &doc[basket_start..basket_end];
+    let live = format!("{registry}\n{basket}");
+    let live = live.as_str();
+
+    // §3 «Отвергнуто» — не обещания, а причины отказа: `uniform_list`, `Vault`, `FxHashMap`
+    // названы там ровно потому, что их нет. Проверять их на существование — читать «нет»
+    // как «есть». Вырезаем раздел целиком; остальное — живые обещания.
+    let (before_rejected, after) = live
+        .split_once("## 3. Отвергнуто")
+        .expect("в GAPS есть §3 «Отвергнуто»");
+    let refused_end = after.find("\n## ").unwrap_or(after.len());
+    let mut promised = String::from(before_rejected);
+    promised.push_str(&after[refused_end..]);
+    let live = promised.as_str();
+
+    // 1. Пути: `crates/…rs` и голый `tn-…/src/….rs` обязаны существовать.
+    let mut missing_paths = Vec::new();
+    for line in live.lines() {
+        for piece in line.split('`').skip(1).step_by(2) {
+            let path = piece.trim();
+            let candidate = if path.starts_with("crates/") && path.ends_with(".rs") {
+                path.to_string()
+            } else if path.starts_with("tn-") && path.contains("/src/") && path.ends_with(".rs") {
+                format!("crates/{path}")
+            } else {
+                continue;
+            };
+            if !root().join(&candidate).is_file() {
+                missing_paths.push(candidate);
+            }
+        }
+    }
+    assert!(
+        missing_paths.is_empty(),
+        "живой `GAPS.md` называет несуществующие пути: {}\n\
+         Файл переехал — обещание «вот где это лежит» стало ложным.",
+        missing_paths.join(", ")
+    );
+
+    // 2. Имена в бэктиках: похоже на функцию (`restore_one`, `trash_unavailable`) —
+    //    обязано найтись. Поля (`state.recovery`) и слова с точкой не считаются.
+    //
+    // §3 «Отвергнуто» и §1б «будет отдельный архиватор» называют то, чего нет **нарочно**
+    // (`uniform_list`, `viewer_panel`) — это не обещание. Поэтому строка со словами отказа
+    // пропускается целиком: проверять «нет» на правду нельзя, у него своя правда.
+    let dependencies = ["serde_json", "crc32fast", "md-5", "sha2", "arboard", "trash"];
+    let mut missing_fns = Vec::new();
+    for line in live.lines() {
+        // «Вместо `uniform_list`» и «отвергнуто» называют отсутствующее нарочно.
+        if [
+            "отвергнут",
+            "не делаем",
+            "брак",
+            "пропускаем",
+            "не срочно",
+            "вместо",
+            "был отвергнут",
+        ]
+            .iter()
+            .any(|word| line.contains(word))
+        {
+            continue;
+        }
+        for piece in line.split('`').skip(1).step_by(2) {
+            let piece = piece.trim();
+            let name = piece.rsplit("::").next().unwrap_or(piece);
+            let looks_like_fn = name.len() > 6
+                && name.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                && name.contains('_');
+            if !looks_like_fn || dependencies.contains(&name) {
+                continue;
+            }
+            // Поле (`state.recovery`, `files_total`) — не функция: имя пришло с точкой или
+            // нашлось как поле структуры. `модуль::имя` доказывается файлом `модуль.rs`.
+            let is_field = piece.contains('.') || source.contains(&format!(".{name} "));
+            if is_field {
+                continue;
+            }
+            // `модуль::имя` — проверяется ИМЯ, а не только модуль: иначе достаточно
+            // назвать несуществующую функцию рядом с существующим модулем
+            // (`trashbin::restore_the_one`) — и сторож молчит.
+            if let Some((module, _)) = piece.rsplit_once("::") {
+                let in_module = root().join(format!("crates/{module}/src")).is_dir()
+                    || root().join(format!("crates/tn-shell/src/{module}.rs")).is_file();
+                if in_module && source.contains(&format!("fn {name}(")) {
+                    continue;
+                }
+            }
+            // Граница слова обязательна: `fn restore_one` входит в `fn restore_one_checked`.
+            let defined = source.contains(&format!("fn {name}("))
+                || source.contains(&format!("fn {name}<"))
+                || source.contains(&format!("fn {name}\n"))
+                || source.contains(&format!("fn {name} "));
+            if !defined && !source.contains(&format!("{name}(")) {
+                missing_fns.push(piece.to_string());
+            }
+        }
+    }
+    assert!(
+        missing_fns.is_empty(),
+        "живой `GAPS.md` называет функции, которых нет: {}\n\
+         Имя переименовали — обещание «это работает» указывает в пустоту.",
+        missing_fns.join(", ")
+    );
+
+    // 3. Строка §2, объявившая пункт сделанным, обязана доказать это в коде:
+    //    рядом стоит дверь протокола или имя функции. Обратное тоже ловится —
+    //    «сделано» без доказательства и есть та ложь, ради которой правило.
+    let mut unproven = Vec::new();
+    for line in live.lines() {
+        if !line.contains("**сделано") {
+            continue;
+        }
+        // Доказательство — любой фрагмент строки, который нашёлся в исходниках:
+        // имя функции, поле, дверь протокола в кавычках или `модуль::имя`, чей файл есть
+        // (`tn-platform::terminal` — это `crates/tn-platform/src/terminal.rs`).
+        let proves = line.split('`').skip(1).step_by(2).any(|piece| {
+            let piece = piece.trim();
+            if piece.is_empty() {
+                return false;
+            }
+            if source.contains(piece)
+                || source.contains(&format!("{piece}("))
+                || source.contains(&format!("\"{piece}\""))
+            {
+                return true;
+            }
+            // `крейт::предмет`: проверяется предмет — `tn-platform::terminal` доказывается
+            // файлом `crates/tn-platform/src/terminal.rs`, а не тем, что крейт существует.
+            match piece.rsplit_once("::") {
+                Some((module, item)) => {
+                    root()
+                        .join(format!("crates/{module}/src/{item}.rs"))
+                        .is_file()
+                        || root()
+                            .join(format!("crates/{module}/src/{item}/mod.rs"))
+                            .is_file()
+                        || root()
+                            .join(format!("crates/tn-shell/src/{module}.rs"))
+                            .is_file()
+                }
+                None => false,
+            }
+        });
+        if !proves {
+            unproven.push(line.chars().take(90).collect::<String>());
+        }
+    }
+    assert!(
+        unproven.is_empty(),
+        "живой `GAPS.md` объявляет сделанным без доказательства в коде: {}\n\
+         «Сделано» — обещание; пусть рядом стоит имя, по которому его найдут.",
+        unproven.join(" | ")
+    );
+}
+
+/// **`allow(dead_code)` стоит с причиной, а не «на удачу».**
+///
+/// Заход 106 назвал правило: мёртвый код либо помечен настоящим `cfg` (его нет в сборке,
+/// где он не нужен), либо `allow` с объяснением рядом. Заход 129 нашёл два места, где
+/// правило ещё не выполнялось: `stage_directory_for_deletion` в `tn-fs/src/ops.rs` жил под
+/// голым `#[allow(dead_code)]`, хотя вызывали его **только тесты** — `cfg(all(linux,
+/// feature, test))` говорит то же самое, и компилятор это видит; у `Location`
+/// в `tn-fs/src/trashbin.rs` причина не была записана вовсе.
+///
+/// Правило проверяет второе: если `allow(dead_code)` стоит без платформенного `cfg_attr`
+/// (то есть глушит предупреждение на всех платформах) и рядом нет объяснения — это забытая
+/// строка. Объяснением считается абзац `///`/`//` прямо над атрибутом: он и есть причина.
+#[test]
+fn every_dead_code_excuse_is_written_down() {
+    let mut bare = Vec::new();
+    let crates = root().join("crates");
+    let mut files = Vec::new();
+    collect_rust_files(&crates, &mut files);
+    for path in files {
+        let Ok(source) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let name = path
+            .strip_prefix(root())
+            .unwrap_or(&path)
+            .display()
+            .to_string();
+        let lines: Vec<&str> = source.lines().collect();
+        for (number, line) in lines.iter().enumerate() {
+            // Только настоящий атрибут: он начинается с `#`. Упоминание в комментарии —
+            // объяснение, а не пометка (иначе сторож находил бы сам себя в документации).
+            let trimmed = line.trim_start();
+            if !(trimmed.starts_with("#[") || trimmed.starts_with("#!["))
+                || !trimmed.contains("allow(dead_code)")
+            {
+                continue;
+            }
+            // Платформенный вариант — уже с причиной по построению: атрибут говорит,
+            // на какой ОС код мёртв (`not(unix)`, `not(windows)`).
+            if line.contains("cfg_attr") {
+                continue;
+            }
+            // Иначе ищем объяснение в трёх строках выше — комментарий, а не пустота.
+            let evidence = lines[number.saturating_sub(3)..number]
+                .iter()
+                .any(|above| {
+                    let text = above.trim_start();
+                    (text.starts_with("//") || text.starts_with("///"))
+                        && text.chars().filter(|c| c.is_alphabetic()).count() > 25
+                });
+            if !evidence {
+                bare.push(format!("{name}:{}", number + 1));
+            }
+        }
+    }
+    assert!(
+        bare.is_empty(),
+        "`allow(dead_code)` без записанной причины: {}\n\
+         Мёртвый код либо уходит под настоящий `cfg` (его просто нет в такой сборке), либо\n\
+         `allow` объясняет, почему он жив (I26: линт — инвариант, а не привычка).",
+        bare.join(", ")
+    );
+}
+
+/// Все `.rs` под каталогом — рекурсивно, без каталога `.git`.
+fn collect_rust_files(dir: &Path, into: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rust_files(&path, into);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            into.push(path);
+        }
+    }
+}
+
+/// **Карточка, у которой есть раздел «Сделано (заход N)», не стоит в очереди молча.**
+///
+/// Заход 131 нашёл три такие: FM-60 (проверка копии, заход 100), FM-61 (одинаковые файлы,
+/// заход 103) и FM-62 (журнал и recovery, заход 97). Работа была сделана, приёмки `[x]`,
+/// а статус — `[~]`, и карточки висели в `tasks/` и в roadmap как незакрытые. Сторож
+/// `a_closed_card_leaves_the_queue` этого не видел: он смотрит только на `**Статус:** [x]`,
+/// а `[~]` — «в работе» — законный статус живой карточки.
+///
+/// Почему это дорого: очередь — основной ответ на вопрос «что делать дальше», и три
+/// пункта в ней были мнимыми: человек берёт карточку в работу и находит готовый код.
+///
+/// Правило: раздел `## Сделано (заход` — признание, что работа сделана. После него два
+/// честных пути: `[x]` и переезд в `archive/`, либо **явная причина**, почему карточка
+/// ещё жива (`[~]` и слова «осталось», «открыт», «долг», «не сделано»). Второй путь нужен:
+/// FM-61 закрыта по поиску, но её долг — двери удаления — живёт дальше.
+#[test]
+fn a_card_with_a_done_section_is_not_silently_open() {
+    let mut stuck = Vec::new();
+    for (id, (name, text)) in open_cards() {
+        if !text.contains("## Сделано (заход") {
+            continue;
+        }
+        // Настоящий статус — строка без обратных кавычек: `**Статус:** [x]`. Легенда над ней
+        // завёрнута в них (`\`**Статус:** [ ]\` — в очереди…`) и статусом не является.
+        let mark = text
+            .lines()
+            .find(|line| line.starts_with("**Статус:** ["))
+            .and_then(|line| line.trim_start_matches("**Статус:** [").chars().next())
+            .unwrap_or(' ');
+        if mark == 'x' {
+            // Место такой карточки — `archive/`; об этом скажет `a_closed_card_leaves_the_queue`.
+            continue;
+        }
+        // Живая карточка обязана объяснить, что осталось: без этого «сделано» и «в очереди» —
+        // две правды об одном (I16).
+        let lower = text.to_lowercase();
+        let explains = text.contains("**Статус:** [~]")
+            && ["осталось", "открыт", "долг", "не сделано", "ждёт"]
+                .iter()
+                .any(|word| lower.contains(word));
+        if !explains {
+            stuck.push(format!("{id} ({name}) — статус [{mark}]"));
+        }
+    }
+    assert!(
+        stuck.is_empty(),
+        "карточки с разделом «Сделано (заход)» числятся в очереди без причины: {}\n\
+         Работа сделана — карточка уезжает в `archive/` со `[x]` и строкой захода в журнале.\n\
+         Если остался долг, статус `[~]` обязан назвать его словами «осталось»/«долг»/«ждёт».",
+        stuck.join(", ")
     );
 }

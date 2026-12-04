@@ -289,7 +289,7 @@ fn the_menu_lives_on_the_panel_grid() {
         dropdown.contains(".h(ROW_HEIGHT)"),
         "строка меню должна быть высотой со строку панели (`h(ROW_HEIGHT)` из токена темы)"
     );
-    // РРјРµРЅРЅРѕ РІС‹Р·РѕРІ, РёРЅР°С‡Рµ РїСЂР°РІРёР»Рѕ СЃСЂР°Р±Р°С‚С‹РІР°РµС‚ РЅР° РєРѕРјРјРµРЅС‚Р°СЂРёР№, РіРґРµ `h_full()`
+    // Именно вызов, иначе правило срабатывает на комментарий, где `h_full()`
     // вспомянут как то, что убрали.
     assert!(
         !dropdown.contains(".h_full()"),
@@ -630,7 +630,7 @@ fn all_buttons_have_strict_fixed_equal_width_centered_label_and_never_expand() {
         );
     }
 
-    // 3. РРєРѕРЅРѕС‡РЅР°СЏ РєРЅРѕРїРєР°: С„РёРєСЃРёСЂРѕРІР°РЅРЅС‹Р№ СЂР°Р·РјРµСЂ Рё С†РµРЅС‚СЂРёСЂРѕРІР°РЅРёРµ.
+    // 3. Иконочная кнопка: фиксированный размер и центрирование.
     let icon_btn = fn_body(&dialog, "pub(crate) fn theme_icon_button(");
     for required in [
         "Button::new(",
@@ -886,7 +886,7 @@ fn text_and_markdown_share_one_line_component_with_caret_and_selection() {
 
     let windows = read_windows();
 
-    // РРјСЏ РєРѕРјРїРѕРЅРµРЅС‚Р° РІ С‚РµРєСЃС‚Рµ РїСЂР°РІРёР»Р° СѓРїРѕРјРёРЅР°РµС‚СЃСЏ (РѕР±СЉСЏСЃРЅРµРЅРёРµ) вЂ” РёС‰РµРј РІС‹Р·РѕРІ Рё РёРјРїРѕСЂС‚.
+    // Имя компонента в тексте правила упоминается (объяснение) — ищем вызов и импорт.
     assert!(
         !windows.contains("TextView::") && !windows.contains("component::text::TextView"),
         "текст окна рисует `text_line`, а не компонент `TextView`: у компонента свои кегли и нет выделения"
@@ -937,4 +937,74 @@ fn text_scrollbars_use_measured_tracks_and_separate_window_drags() {
     assert!(windows.contains("root.editor_scroll_fraction(fraction)"));
     assert_eq!(windows.matches("scroll_pointer_move(this, event,").count(), 2);
     assert_eq!(windows.matches("this.scroll_pointer.grab.get().is_none()").count(), 2);
+}
+
+/// **`FM-59`, дыра 3: в окнах текста нет клавиш, написанных строкой как привязка.**
+///
+/// Подпись клавиши в подсказке окна — договор с моделью: `Refresh` в общей карте
+/// значит «перечитать панель» и носит `Ctrl+R`, а в окне правки эта же клавиша
+/// переключает «только чтение», а перечитывание там `F5`.
+/// Поэтому окна спрашивают подпись у `Shell::text_window_key`, а литерал в
+/// `Some("Ctrl+…")` — это третий источник истины, который разъедется тихо.
+#[test]
+fn text_windows_take_shortcut_labels_from_the_model() {
+    let root = Path::new(env!(
+        "CARGO_MANIFEST_DIR"
+    ))
+    .join("src/windows");
+    for file in ["viewer.rs", "editor.rs"] {
+        let source = fs::read_to_string(root.join(file)).unwrap_or_else(|_| panic!("{file}"));
+        // Литеральная привязка в подсказке: `Some("Ctrl+…")`/`Some("F…")`.
+        for needle in ["Some(\"Ctrl+", "Some(\"F5\")", "Some(\"Alt+"] {
+            assert!(
+                !source.contains(needle),
+                "{file}: клавиша в подсказке написана строкой (`{needle}`) — \
+                 берите её у `text_window_key`/`shortcut_label` (FM-59)"
+            );
+        }
+        // И дверь модели действительно используется: иначе правило выше проходит
+        // «по пустоте», а окно снова начнёт печатать клавиши само.
+        assert!(
+            source.contains("text_window_key("),
+            "{file}: подпись клавиши не спрашивается у модели (`text_window_key`)"
+        );
+    }
+}
+
+/// **`FM-59`, дыра 6: при 150/200 % крупнее всё окно, а не только текст.**
+///
+/// Зум долго был числом, которое проверяли тестом модели: «стало 150». Разложку никто
+/// не спрашивал, а она врала: шапка, футер и тулбар брали высоту от системного кегля
+/// (`rem_size`) и от зума не зависели. При 200 % текст вырастал вдвое, полосы — нет,
+/// и окно теряло до трети места: «видно N строк» в модели не совпадало с глазами.
+///
+/// Тест читает исходник: высота полос текстового окна обязана умножаться на `zoom`.
+#[test]
+fn the_chrome_of_a_text_window_grows_with_the_zoom() {
+    let source = read_windows();
+
+    // Функция высоты полосы: `rem_size` есть, `zoom` есть — иначе полосы не растут.
+    let inside = slice(&source, "fn chrome_bar_px(", "\n}");
+    assert!(
+        inside.contains("rem_size"),
+        "высота полосы считается от кегля окна: {inside}"
+    );
+    assert!(
+        inside.contains("zoom.scale()"),
+        "и растёт вместе с текстом — иначе при 200 % она вдвое меньше строки: {inside}"
+    );
+
+    // Меню окна (`F10`) в тех же координатах, но своей высоты: оно не текст,
+    // и его расчёт назван отдельно — иначе его «починили» бы вместе с шапкой.
+    assert!(
+        source.contains("fn chrome_bar_px_system("),
+        "у меню окна свой расчёт высоты, без зума"
+    );
+
+    // Считалка видимых строк передаёт зум в высоту полосы: иначе правка выше — мёртвая.
+    let rows = slice(&source, "fn text_rows(", "let available");
+    assert!(
+        rows.contains("chrome_bar_px(window, zoom)"),
+        "считалка строк зовёт полосу с зумом: {rows}"
+    );
 }

@@ -89,6 +89,17 @@ pub(super) fn handle(
                 "cancel" => shell.search_cancel(),
                 "close" => shell.search_close(),
                 "content" => shell.search_start("", arg, true),
+                // `search content-regex <шаблон>` — то же, но выражением (`FM-67`).
+                "content-regex" => shell.search_content_regex(arg),
+                // `search regex [on|off|toggle]` — режим шаблона; без аргумента печатает текущий.
+                "regex" => {
+                    if arg.is_empty() {
+                        let _ = writeln!(out, "regex: {}", shell.search_regex_text());
+                        let _ = out.flush();
+                        return Some(Control::Continue);
+                    }
+                    shell.search_regex(arg)
+                }
                 "shallow" => shell.search_start(arg, "", false),
                 // `search panel` — попадания панелью; `search panel off` — снять список.
                 "panel" => match arg {
@@ -209,6 +220,70 @@ pub(super) fn handle(
                 }
             }
         },
+        // Снимок каталога (`FM-71`): снять, сравнить, посмотреть. Съёмка и сравнение —
+        // задачи очереди (обход дерева не в потоке окна), список и удаление — сразу.
+        "snapshot" => {
+            let (sub, arg) = match rest.split_once(' ') {
+                Some((sub, arg)) => (sub, arg.trim()),
+                None => (rest, ""),
+            };
+            match sub {
+                "" | "list" => {
+                    let _ = writeln!(out, "{}", shell.dirsnapshot_list());
+                    let _ = writeln!(out, "каталог: {}", shell.dirsnapshot_dir_text());
+                }
+                // `snapshot take [имя]` — снять каталог активной панели.
+                "take" => report(&mut out, shell.dirsnapshot_take(arg)),
+                // `snapshot overwrite <имя>` — перезаписать названный (явное действие).
+                "overwrite" => report(&mut out, shell.dirsnapshot_overwrite(arg)),
+                // `snapshot compare [имя] [content]` — сравнить с сохранённым.
+                "compare" => {
+                    let mut words = arg.split_whitespace();
+                    let name = words.next().unwrap_or("").to_string();
+                    let verify = words.any(|word| word == "content" || word == "содержимое");
+                    // Пустое имя — «последний снимок этого каталога», если он один.
+                    report(&mut out, shell.dirsnapshot_compare(&name, verify))
+                }
+                // `snapshot at <каталог> <имя>` — снять названный каталог (для агента).
+                "at" => match arg.split_once(' ') {
+                    Some((root, name)) => report(
+                        &mut out,
+                        shell.dirsnapshot_take_at(std::path::Path::new(root), name),
+                    ),
+                    None => {
+                        let _ = writeln!(out, "error: usage: snapshot at <каталог> <имя>");
+                    }
+                },
+                // `snapshot compare-at <каталог> <имя>` — сравнить названный каталог.
+                "compare-at" => match arg.split_once(' ') {
+                    Some((root, name)) => report(
+                        &mut out,
+                        shell.dirsnapshot_compare_at(std::path::Path::new(root), name, false),
+                    ),
+                    None => {
+                        let _ = writeln!(out, "error: usage: snapshot compare-at <каталог> <имя>");
+                    }
+                },
+                // `snapshot show` — текст последнего отчёта сравнения.
+                "show" => match shell.dirsnapshot_report() {
+                    Some((name, diff)) => {
+                        let _ = writeln!(out, "снимок: {name}");
+                        for line in diff.lines() {
+                            let _ = writeln!(out, "{line}");
+                        }
+                    }
+                    None => {
+                        let _ = writeln!(out, "snapshot: none");
+                    }
+                },
+                "close" => report(&mut out, shell.dirsnapshot_report_close()),
+                // `snapshot delete <имя>` — файл снимка, не данные человека.
+                "delete" | "drop" => report(&mut out, shell.dirsnapshot_delete(arg)),
+                other => {
+                    let _ = writeln!(out, "error: unknown-snapshot: {other}");
+                }
+            }
+        }
         // Одинаковые файлы (`FM-61`): поиск — задача в очереди, отчёт — в `state.dupes`.
         "dupes" => match rest.split_whitespace().next().unwrap_or("") {
             "" | "start" => report(

@@ -304,6 +304,21 @@ impl VerifyMode {
     pub fn on(self) -> bool {
         self != VerifyMode::Off
     }
+
+    /// Следующий режим по кругу: `off → size → size-crc32 → size-sha256 → off`.
+    ///
+    /// Порядок — цена проверки: сначала ничего, потом размер, потом размер с CRC, потом
+    /// размер с SHA-256. Перебор нужен, когда режим включают из окна клавишей, а не пишут
+    /// именем в протоколе (`FM-95`): одно нажатие двигает на один шаг, и человек видит,
+    /// что стало, а не угадывает имя у агента.
+    pub fn next(self) -> Self {
+        match self {
+            VerifyMode::Off => VerifyMode::Size,
+            VerifyMode::Size => VerifyMode::SizeCrc32,
+            VerifyMode::SizeCrc32 => VerifyMode::SizeSha256,
+            VerifyMode::SizeSha256 => VerifyMode::Off,
+        }
+    }
 }
 
 /// Что именно не сошлось при проверке копии: одно поле вместо свободного текста — по нему можно
@@ -1412,7 +1427,7 @@ fn one_entry_hooked(
         // Копия уже опубликована; честный частичный итог оставляет оба имени для человека.
         stop(&mut out, FsError::Io {
             path: Some(source.to_path_buf()),
-            message: format!("копия создана: {}; источник не удалён: безопасное завершение копирующего переноса недоступно; проверьте обе версии", target.display()),
+            message: format!("копия создана: {}; источник не удалён намеренно: безопасное удаление после копирования не гарантируется; проверьте копию и при необходимости удалите источник вручную", target.display()),
         });
         return Ok(out);
     }
@@ -2629,8 +2644,15 @@ pub fn trash_removal_unavailable() -> FsError {
 /// Эта функция не подключена к UI и не обещает защиту от враждебного процесса того же UID:
 /// и между проверкой источника и rename, и при последующем обходе остаются гонки имён.
 /// Каталог и исходный родитель должны быть доверенными; проверка прав не заменяет эту модель.
-#[cfg(all(target_os = "linux", feature = "experimental-linux-delete"))]
-#[allow(dead_code)]
+// Функция вызывается только тестами прототипа: с `allow(dead_code)` она жила бы и в сборке
+// без тестов, где её никто не зовёт, и `allow` прятал бы это от компилятора. `cfg` говорит
+// правду прямо: сборка без тестов её не содержит — там она мёртвая по определению.
+// Тот же приём, что у помощников удаления в заходе 106 (`cfg(any(not(linux), test))`).
+#[cfg(all(
+    target_os = "linux",
+    feature = "experimental-linux-delete",
+    test
+))]
 fn stage_directory_for_deletion(
     given: &Confirmed, control: &dyn Control, before_rename: impl FnOnce(),
 ) -> Result<OpReport, FsError> {
@@ -3201,33 +3223,94 @@ fn relocate_without_overwrite_with(path: &Path, target: &Path, is_dir: bool, ato
     })
 }
 
+/// Итог оценки объёма. `complete` — не украшение: «счёт неполон» бывает по двум причинам
+/// (отменили; часть дерева не читается), и обе дают заниженное число. Показывать такое число
+/// как итог — значит обещать то, чего не посчитали (`FM-87`, `FM-64D`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Measured {
+    pub files: usize,
+    pub bytes: u64,
+    /// Всё, что было на пути, посчитано: не отменили и не упёрлись в отказ чтения.
+    pub complete: bool,
+    /// Обход остановили отменой (а не отказом чтения): это разные ответы, и путать их нельзя —
+    /// отмену не переспрашивают, а на нечитаемое дерево можно продолжать с оговоркой.
+    pub cancelled: bool,
+}
+
+/// Оговорка к счёту, который неполон не по вине человека: часть дерева не читается.
+/// Слово одно на всех, кто его произносит, — чтобы «неполон» нельзя было потерять по дороге.
+pub const MEASURE_INCOMPLETE_NOTE: &str = "счёт размера неполон: часть дерева не читается";
+
 /// Сколько файлов и байт предстоит перенести: оценка объёма для прогресса.
+///
 /// Считается до старта и в том же потоке, что операция: обходить дерево в потоке интерфейса
 /// нельзя (I24). Символические ссылки не разворачиваются — копируем ссылку, а не её цель.
-pub fn measure(paths: &[PathBuf]) -> (usize, u64) {
-    fn walk(path: &Path, files: &mut usize, bytes: &mut u64) {
-        let Ok(metadata) = std::fs::symlink_metadata(path) else {
-            return;
-        };
-        if metadata.is_dir() {
-            let Ok(reader) = std::fs::read_dir(path) else {
+///
+/// `control` читается на каждом шаге: обход большого дерева — это работа, которую человек
+/// вправе остановить (`FM-64D`). Отмена не ошибка: в `Measured` остаётся то, что успели
+/// посчитать, а `complete = false` говорит, что это не итог.
+pub fn measure_with(paths: &[PathBuf], control: &dyn Control) -> Measured {
+    struct Walk<'a> {
+        control: &'a dyn Control,
+        cancelled: bool,
+        unreadable: bool,
+    }
+    impl Walk<'_> {
+        fn walk(&mut self, path: &Path, files: &mut usize, bytes: &mut u64) {
+            if self.cancelled || self.control.is_cancelled() {
+                self.cancelled = true;
+                return;
+            }
+            let Ok(metadata) = std::fs::symlink_metadata(path) else {
+                // Исчезнувший файл — норма (его могли убрать между выбором и счётом),
+                // а вот отказ на каталоге значит, что внутри осталось несчитанное.
                 return;
             };
-            for child in reader.flatten() {
-                walk(&child.path(), files, bytes);
+            if metadata.is_dir() {
+                let Ok(reader) = std::fs::read_dir(path) else {
+                    self.unreadable = true;
+                    return;
+                };
+                for child in reader.flatten() {
+                    self.walk(&child.path(), files, bytes);
+                }
+                return;
             }
-            return;
+            *files += 1;
+            *bytes += metadata.len();
         }
-        *files += 1;
-        *bytes += metadata.len();
     }
 
+    let mut walk = Walk {
+        control,
+        cancelled: false,
+        unreadable: false,
+    };
     let mut files = 0;
     let mut bytes = 0;
     for path in paths {
-        walk(path, &mut files, &mut bytes);
+        walk.walk(path, &mut files, &mut bytes);
     }
-    (files, bytes)
+    Measured {
+        files,
+        bytes,
+        complete: !walk.cancelled && !walk.unreadable,
+        cancelled: walk.cancelled,
+    }
+}
+
+/// Оценка объёма без отмены: тот же обход с пустым `Control`. Для мест, где счёт короткий
+/// и останавливать его нечем (свойства, тесты), — чтобы не плодить заглушки в каждом вызове.
+pub fn measure(paths: &[PathBuf]) -> (usize, u64) {
+    /// Некуда докладывать: отмены нет, прогресса нет.
+    struct Unstoppable;
+    impl Control for Unstoppable {
+        fn is_cancelled(&self) -> bool {
+            false
+        }
+    }
+    let measured = measure_with(paths, &Unstoppable);
+    (measured.files, measured.bytes)
 }
 
 /// Остатки прерванных операций в каталоге: `.tn-part-*` (`FS-SAFETY.md` §1.5).
@@ -3805,6 +3888,29 @@ mod tests {
         // Исчезнувший источник не мешает оценке остальных.
         let (files, bytes) = measure(&[dir.join("no-such-file"), dir.join("a.bin")]);
         assert_eq!((files, bytes), (1, 100));
+    }
+
+    #[test]
+    fn a_cancelled_count_says_it_is_incomplete_instead_of_pretending_to_be_a_total() {
+        let dir = temp_dir("measure-cancel");
+        std::fs::create_dir_all(dir.join("sub")).expect("каталог");
+        std::fs::write(dir.join("a.bin"), vec![0u8; 100]).expect("файл");
+        std::fs::write(dir.join("sub/b.bin"), vec![0u8; 250]).expect("файл");
+
+        // Считаем без отмены: всё прочитано, число — итог.
+        let clean = measure_with(std::slice::from_ref(&dir), &CancelToken::default());
+        assert_eq!((clean.files, clean.bytes), (2, 350));
+        assert!(clean.complete, "без отмены счёт полон");
+        assert!(!clean.cancelled, "и отменённым не считается");
+
+        // Считаем с уже нажатой отменой: обход не начинается, но число не выдаётся
+        // за итог — `complete = false` и `cancelled = true` (FM-64D).
+        let token = CancelToken::default();
+        token.cancel();
+        let stopped = measure_with(std::slice::from_ref(&dir), &token);
+        assert_eq!(stopped.files, 0);
+        assert!(!stopped.complete, "отменённый счёт не выдаётся за итог");
+        assert!(stopped.cancelled, "причина названа: это отмена, а не отказ чтения");
     }
 
     #[test]
@@ -5782,5 +5888,34 @@ mod identity_tests {
         let stamp = Some(SystemTime::UNIX_EPOCH);
         assert!(shot(stamp).same_element(&shot(stamp)));
         assert!(shot(None).same_element(&shot(None)));
+    }
+
+    /// **Перебор режима проверки по кругу** (`FM-95`): четыре шага возвращают к `off`.
+    ///
+    /// Правило одно и проверяется целиком: порядок — цена проверки, обратный проход
+    /// возможен (круга хватает), и `next` не теряет режим, который поставили дверью
+    /// `verify` словом. Если круг когда-нибудь разорвётся, клавиша из окна начнёт
+    /// молча застревать на одном режиме.
+    #[test]
+    fn the_verify_modes_walk_a_full_circle() {
+        let start = VerifyMode::Off;
+        let steps = [start.next(), start.next().next(), start.next().next().next()];
+        assert_eq!(steps[0], VerifyMode::Size);
+        assert_eq!(steps[1], VerifyMode::SizeCrc32);
+        assert_eq!(steps[2], VerifyMode::SizeSha256);
+        assert_eq!(
+            steps[2].next(),
+            VerifyMode::Off,
+            "четвёртый шаг возвращает к выключенной проверке"
+        );
+        // Каждая ступень названа так же, как её зовут дверь и `state`.
+        for mode in [start, steps[0], steps[1], steps[2]] {
+            assert_eq!(
+                VerifyMode::parse(mode.id()),
+                Some(mode),
+                "id «{}» разбирается обратно в тот же режим",
+                mode.id()
+            );
+        }
     }
 }

@@ -126,6 +126,14 @@ impl Shell {
         self.measured.get(path).copied()
     }
 
+    /// Посчитан ли размер каталога целиком. `Some(false)` — счёт оборвали или часть
+    /// дерева не читается: число есть, но оно занижено (`FM-64D`).
+    pub fn measured_complete(&self, path: &Path) -> Option<bool> {
+        self.measured
+            .contains_key(path)
+            .then(|| !self.measured_partial.contains(path))
+    }
+
     /// Идёт ли сейчас счёт размера — для строки состояния.
     pub fn measuring(&self) -> Option<&Path> {
         self.measuring.as_deref()

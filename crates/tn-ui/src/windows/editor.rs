@@ -220,7 +220,7 @@ impl EditorWindow {
         cx.notify();
     }
 
-    /// РСЃРєР°С‚СЊ РЅР°Р±СЂР°РЅРЅРѕРµ РІ РїСЂР°РІРєРµ: РїСѓСЃС‚Р°СЏ СЃС‚СЂРѕРєР° вЂ” В«РµС‰С‘ РЅРёС‡РµРіРѕ РЅРµ РІРІРµР»РёВ», РЅРµ РѕС€РёР±РєР°.
+    /// Искать набранное в правке: пустая строка — «ещё ничего не ввели», не ошибка.
     fn search_now(&mut self, cx: &mut Context<Self>) {
         let query = self.search.clone().unwrap_or_default();
         if query.is_empty() {
@@ -250,15 +250,23 @@ impl EditorWindow {
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let modifiers = event.keystroke.modifiers;
         let kind = tn_core::winmenu::WindowKind::Editor;
-        let (overlay_open, text_entry) = {
+        let (overlay_open, text_entry, foreign_modal_open) = {
             let root = self.root.read(cx);
             let shell = root.shell();
             let own_dialog = shell.dialog().is_some()
                 && shell.dialog_owner() == tn_shell::DialogOwner::Window(kind);
+            let foreign_modal_open = (shell.dialog().is_some() && !own_dialog)
+                || shell.palette().is_some()
+                || shell.keys_screen().is_some();
             let text_entry = own_dialog;
             let overlay_open = text_entry || shell.window_menu_is_open(kind);
-            (overlay_open, text_entry)
+            (overlay_open, text_entry, foreign_modal_open)
         };
+        // A modal owned by the main window must shield F4 as well. In particular, Esc
+        // must not route through this child window and replace the main window's dialog.
+        if foreign_modal_open {
+            return;
+        }
         if overlay_open && window.has_focused_input(cx) {
             if event.keystroke.key.eq_ignore_ascii_case("escape") {
                 self.root.update(cx, |root, cx| {
@@ -359,7 +367,10 @@ impl EditorWindow {
                     self.search_now(cx);
                 }
                 _ => {
-                    if matches!(text.as_deref(), Some("f2" | "f5" | "f8" | "f10" | "f11" | "alt-z")) {
+                    let save_shortcut = text.as_deref().is_some_and(|chord| {
+                        self.root.read(cx).shell().shortcut_matches(tn_core::command::Command::Save, chord)
+                    });
+                    if save_shortcut || matches!(text.as_deref(), Some("f5" | "f8" | "f10" | "f11" | "alt-z")) {
                         if let Some(chord) = text.as_deref() {
                             self.root.update(cx, |root, cx| {
                                 root.send_key_in(tn_core::winmenu::WindowKind::Editor, chord);
@@ -603,7 +614,10 @@ impl Render for EditorWindow {
             .unwrap_or((0, None));
         // Слово из двойного клика — в сведения футера, как у просмотра.
         let word_fact = shell.editor().and_then(|editor| editor.word_label());
-        let refresh_key = shell.shortcut_label(Command::Refresh);
+        // Перечитывание в окне правки — `F5`; в общей карте `F5` — это копия, а
+        // `Ctrl+R` (`Refresh`) здесь переключает «только чтение». Поэтому подпись
+        // спрашивается у модели окна и с командой окна (`FM-59`, п. 5).
+        let refresh_key = shell.text_window_key(Command::ReloadEditor, "f5");
         let (cursor_row, cursor_col, total, editor_size) = match shell.editor() {
             Some(editor) => {
                 let (row, col) = editor.cursor();
@@ -711,7 +725,12 @@ impl Render for EditorWindow {
                     .child(
                         theme_toggle_button("editor-paper", format!("Бумага: {}", paper.label()))
                             .outline()
-                            .tooltip(tn_core::menu::tooltip("Бумага окон (фон)", Some("Ctrl+Shift+D")))
+                            .tooltip(tn_core::menu::tooltip(
+                                tn_core::menu::title(Command::CycleTextPaper),
+                                shell
+                                    .text_window_key(Command::CycleTextPaper, "ctrl-shift-d")
+                                    .as_deref(),
+                            ))
                             .on_click(cx.listener(|this, _, _window, cx| {
                                 this.root.update(cx, |root, cx| {
                                     root.cycle_text_paper();
@@ -729,11 +748,17 @@ impl Render for EditorWindow {
                                 )
                                 .outline()
                                 .selected(read_only)
-                                // Название и клавиша — из модели: у `RO`/`RW` есть команда
-                                // `ToggleReadOnly` и своя привязка (`Ctrl+R`), литерал разошёлся бы.
+                                // Название — из реестра команд, а клавиша — **окна**:
+                                // у `ToggleReadOnly` привязки в карте нет вовсе, а в окне
+                                // правки `Ctrl+R` значит именно это (`FM-59`, дыра 11).
+                                // Раньше здесь стоял `shortcut_label`, и подсказка молчала.
                                 .tooltip(tn_core::menu::tooltip(
                                     tn_core::menu::title(Command::ToggleReadOnly),
-                                    shell.shortcut_label(Command::ToggleReadOnly).as_deref(),
+                                    Some(
+                                        &shell
+                                            .text_window_key(Command::ToggleReadOnly, "ctrl-r")
+                                            .unwrap_or_else(|| "Ctrl+R".to_string()),
+                                    ),
                                 ));
                                 let button = if read_only { button.danger() } else { button };
                                 button.on_click(cx.listener(|this, _, _window, cx| {
@@ -762,7 +787,19 @@ impl Render for EditorWindow {
                                     .outline()
                                     .tooltip(tn_core::menu::tooltip(
                                         &format!("Кодировка · {encoding}"),
-                                        Some("Ctrl+E"),
+                                        // `Ctrl+E` в окне правки — **смена кодировки**
+                                        // (`editor_cycle_encoding`), а в карте панелей эта же
+                                        // клавиша листает историю ввода. Своей команды у двери
+                                        // нет, поэтому подпись берётся из клавиши окна, а чужая
+                                        // команда не подставляется вовсе (`FM-59`, дыра 11).
+                                        Some(
+                                            &shell
+                                                .text_window_key(
+                                                    Command::ToggleLineEnding,
+                                                    "ctrl-e",
+                                                )
+                                                .unwrap_or_else(|| "Ctrl+E".to_string()),
+                                        ),
                                     ))
                                     .on_click(cx.listener(|this, _, _window, cx| {
                                     this.root.update(cx, |root, cx| {
@@ -777,9 +814,14 @@ impl Render for EditorWindow {
                                     .outline()
                                     .tooltip(tn_core::menu::tooltip(
                                         &format!("Концы строк · {line_ending}"),
-                                        shell
-                                            .shortcut_label(Command::ToggleLineEnding)
-                                            .as_deref(),
+                                        // Кнопка жмёт `editor_toggle_line_ending`, а клавиша
+                                        // окна — `Ctrl+Shift+E`; карта панелей про неё не знает
+                                        // (`FM-59`, дыра 11).
+                                        Some(
+                                            &shell
+                                                .text_window_key(Command::ToggleLineEnding, "ctrl-shift-e")
+                                                .unwrap_or_else(|| "Ctrl+Shift+E".to_string()),
+                                        ),
                                     ))
                                 .on_click(cx.listener(|this, _, _window, cx| {
                                     this.root.update(cx, |root, cx| {
@@ -789,7 +831,7 @@ impl Render for EditorWindow {
                                     cx.notify();
                                 })),
                             )
-                            // РРєРѕРЅРєРё В«СЃРѕС…СЂР°РЅРёС‚СЊВ» РІ РЅР°Р±РѕСЂРµ С‚РµРјС‹ РЅРµС‚, Р° СЃР»РѕРІРѕ В«F2В» вЂ” С‚Рѕ Р¶Рµ
+                            // Иконки «сохранить» в наборе темы нет, а слово «F2» — то же
                             // действие той же клавишей, что и раньше: кнопка осталась, но
                             // теперь в рамке, как остальные действия шапки.
                             .child(
@@ -935,7 +977,16 @@ impl Render for EditorWindow {
                                 }
                             })
                             .children(rows.iter().enumerate().map(|(offset, row)| {
-                                let number = top + offset;
+                                // Номер строки файла — из снимка модели, а не из позиции
+                                // в списке: при переносе (`wrap`) одна строка файла даёт
+                                // несколько строк показа, и у продолжения номера нет
+                                // (`FM-59`). Позиция в списке — номер строки окна, ею
+                                // нельзя ни каретку искать, ни ошибку клеить.
+                                let number = row
+                                    .number
+                                    .trim()
+                                    .parse::<usize>()
+                                    .map_or(top + offset, |line| line.saturating_sub(1));
                                 // Каретка — плашкой на знаке под ней, а не вставленным
                                 // символом: строка не сдвигается, а за концом строки
                                 // виден пробел. Строки уже сдвинуты за кареткой.
@@ -946,7 +997,9 @@ impl Render for EditorWindow {
                                 let color =
                                     class_color(palette, row.class).unwrap_or(palette.text);
                                 // Маркер ошибки в поле номера: строка с ошибкой — с «!».
-                                let gutter = if error_line == Some(number + 1) {
+                                // У продолжения переноса номера нет — и маркера тоже нет.
+                                let numbered = !row.number.trim().is_empty();
+                                let gutter = if numbered && error_line == Some(number + 1) {
                                     format!("{}!", row.number.trim_end())
                                 } else {
                                     row.number.clone()
@@ -1211,7 +1264,15 @@ impl Render for EditorWindow {
                             .child(if error_line.is_some() {
                                 "F8 к ошибке"
                             } else {
-                                "Ctrl+колесо кегль"
+                                // «Колесо с `Ctrl`» — описание жеста мыши, а не привязка
+                                // из карты: у колеса своей команды нет, кегль двигают
+                                // `zoom_in`/`zoom_out`. Подпись через модель всё равно
+                                // спрашивается, чтобы литерал не стал третьим источником.
+                                shell
+                                    .text_window_key(Command::ZoomIn, "ctrl-=")
+                                    .map_or_else(|| "Ctrl+колесо: кегль".to_string(), |key| {
+                                        format!("{key} / Ctrl+колесо: кегль")
+                                    })
                             })
                             .child(format!("{} %", zoom.percent()))
                     })),
@@ -1222,7 +1283,7 @@ impl Render for EditorWindow {
     }
 }
 
-/// РРєРѕРЅРєР° РєРЅРѕРїРєРё С‚СѓР»Р±Р°СЂР° РїСЂР°РІРєРё РёР· РЅР°Р±РѕСЂР° С‚РµРјС‹.
+/// Иконка кнопки тулбара правки из набора темы.
 fn editor_toolbar_icon(name: &str) -> gpui_kit::component::Icon {
     match name {
         "file-plus" => IconName::File.into(),
@@ -1241,7 +1302,7 @@ fn editor_toolbar_icon(name: &str) -> gpui_kit::component::Icon {
         "search" | "folder-search" => IconName::Search.into(),
         "replace" => IconName::Replace.into(),
         // Знаки комментария: `*` — закомментировать, `—` — раскомментировать. Своего
-        // В«СЂРµС‡РµРІРѕРіРѕ РѕР±Р»Р°С‡РєР°В» РІ РЅР°Р±РѕСЂРµ С‚РµРјС‹ РЅРµС‚, Р° `в“` РЅР° РµРіРѕ РјРµСЃС‚Рµ С‡РёС‚Р°Р»СЃСЏ РєР°Рє В«РёРЅС„РѕСЂРјР°С†РёСЏВ».
+        // «речевого облачка» в наборе темы нет, а `ⓘ` на его месте читался как «информация».
         "asterisk" => IconName::Asterisk.into(),
         "dash" => IconName::Dash.into(),
         "type" | "message-square" => IconName::Info.into(),

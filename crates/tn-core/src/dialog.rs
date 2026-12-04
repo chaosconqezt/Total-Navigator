@@ -8,12 +8,19 @@ pub const RENAME_FIELD_LABELS: [&str; 5] = ["Префикс", "Суффикс", 
 
 /// Поля формы замены в правке (`Ctrl+Shift+F`): что ищем и на что меняем.
 pub const REPLACE_FIELD_LABELS: [&str; 2] = ["Найти", "Заменить на"];
+/// Подписи полей окна замены по выражению (`FM-67`): режим назван в самой подписи.
+pub const REPLACE_REGEX_FIELD_LABELS: [&str; 2] = ["Выражение", "Заменить на ($1, ${имя})"];
 
-/// Поля формы поиска файлов (`Alt+F7`): маска, текст в содержимом, подкаталоги.
-pub const SEARCH_FIELD_LABELS: [&str; 3] = [
+/// Поля формы поиска файлов (`Alt+F7`): маска, текст в содержимом, подкаталоги, режим.
+///
+/// Четвёртое поле — режим шаблона (`FM-67`, `FM-95`): до захода 136 его включала только дверь
+/// `search regex on|off`, и человек в окне видел форму, где режим не переключить. Поле живёт
+/// в модели, поэтому окно и TUI показывают одно и то же — рендер про него не знает.
+pub const SEARCH_FIELD_LABELS: [&str; 4] = [
     "Маска (*.rs;*.toml)",
     "Текст в содержимом (пусто — только по маске)",
     "С подкаталогами (да/нет)",
+    "Шаблон — выражение (да/нет)",
 ];
 
 /// Что делает диалог имени.
@@ -908,9 +915,13 @@ impl Dialog {
         dialog
     }
 
-    /// Форма поиска файлов: маска, текст в содержимом, «с подкаталогами». Наследство TC:
-    /// `Alt+F7` открывает форму, а не сразу обход — иначе маску не задать.
-    pub fn search(root: &str, mask: &str) -> Self {
+    /// Форма поиска файлов: маска, текст в содержимом, «с подкаталогами», режим шаблона.
+    /// Наследство TC: `Alt+F7` открывает форму, а не сразу обход — иначе маску не задать.
+    ///
+    /// `regex` — режим из состояния оболочки (`state.search.regex`): форма показывает то,
+    /// что сработает, если нажать «Ок» без правки поля. Так окно не гадает о режиме по виду
+    /// шаблона, а человек видит режим до запуска, а не после.
+    pub fn search(root: &str, mask: &str, regex: bool) -> Self {
         let mut dialog = Self::build(
             DialogKind::Search,
             "Поиск файлов",
@@ -920,7 +931,12 @@ impl Dialog {
             Some(root.to_string()),
         );
         dialog.labels = &SEARCH_FIELD_LABELS;
-        dialog.fields = vec![mask.to_string(), String::new(), "да".to_string()];
+        dialog.fields = vec![
+            mask.to_string(),
+            String::new(),
+            "да".to_string(),
+            if regex { "да" } else { "нет" }.to_string(),
+        ];
         dialog
     }
 
@@ -1187,6 +1203,26 @@ impl Dialog {
         );
         dialog.labels = &REPLACE_FIELD_LABELS;
         dialog.fields = vec![find.to_string(), replace.to_string()];
+        dialog
+    }
+
+    /// То же окно замены, но первое поле — **регулярное выражение** (`FM-67`).
+    ///
+    /// Отдельный конструктор, а не флаг: подписи полей и подсказка обязаны назвать режим
+    /// словами, иначе человек, набравший `\d+` в обычном окне, ждёт совпадения по этим буквам.
+    /// Кнопка та же — поведение подтверждения не меняется.
+    pub fn replace_text_regex(pattern: &str, template: &str) -> Self {
+        let mut dialog = Self::build(
+            DialogKind::ReplaceText,
+            "Заменить в тексте — выражение",
+            "Enter — заменить все совпадения выражения; в «Заменить на» работают $1, ${имя}; Esc — отмена"
+                .to_string(),
+            pattern.to_string(),
+            vec![Choice::OverwriteAll, Choice::Cancel],
+            None,
+        );
+        dialog.labels = &REPLACE_REGEX_FIELD_LABELS;
+        dialog.fields = vec![pattern.to_string(), template.to_string()];
         dialog
     }
 
@@ -1549,9 +1585,28 @@ mod tests {
         assert_eq!(dialog.selection(), Some((0, 4)));
     }
 
+    /// **Режим шаблона виден в форме, а не только дверью протокола** (`FM-95`).
+    ///
+    /// Повод: `search regex on|off` был, а окно включать режим не умело. Четвёртое поле
+    /// показывает режим из состояния — значит человек видит, чем искать, до нажатия «Ок».
+    #[test]
+    fn the_search_form_names_the_template_mode_it_will_use() {
+        let off = Dialog::search("/tmp", "*.txt", false);
+        assert_eq!(off.field_labels().len(), 4);
+        assert_eq!(off.fields()[3], "нет", "по умолчанию шаблон — подстрока");
+
+        let on = Dialog::search("/tmp", "*.txt", true);
+        assert_eq!(on.fields()[3], "да", "режим из состояния показан, а не угадан");
+        // Поле — настоящее поле формы: `Tab` доходит до него, и оно меняется.
+        assert!(on.is_form());
+        let mut edited = on.clone();
+        assert!(edited.set_field_state(3, "нет".to_string(), 3, None));
+        assert_eq!(edited.fields()[3], "нет");
+    }
+
     #[test]
     fn form_input_updates_the_requested_field_without_clobbering_another() {
-        let mut dialog = Dialog::search("/tmp", "*.txt");
+        let mut dialog = Dialog::search("/tmp", "*.txt", false);
         assert!(dialog.set_field_state(1, "needle".to_string(), 3, Some((1, 4))));
         assert_eq!(dialog.fields()[1], "needle");
         assert_eq!(dialog.text, "*.txt", "неактивное поле не подменяет текст активного");

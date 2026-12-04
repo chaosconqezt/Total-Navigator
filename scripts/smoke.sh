@@ -385,6 +385,108 @@ quit
 expect 'правка открывается и пишется' 'ok' "$out"
 expect 'набранное на диске' 'Zстрока один' "$(cat "$LEFT/edit.txt")"
 
+# `FM-95`: режим замены переключается **из окна**, а не только дверью `edit replace-regex`.
+# Команда та же, что стоит пунктом в меню окна правки, и клавиша у неё — `Ctrl+Alt+R`.
+printf 'foo1 foo2\n' >"$LEFT/regex.txt"
+out=$(tn 'edit open '$LEFT'/regex.txt
+cmd toggle_replace_regex
+state
+quit
+')
+expect 'режим замены включён из окна' '"replace_regex":"on"' "$out"
+out=$(tn 'edit open '$LEFT'/regex.txt
+cmd toggle_replace_regex
+cmd toggle_replace_regex
+state
+quit
+')
+expect 'режим замены выключается тем же входом' '"replace_regex":"off"' "$out"
+
+# `FM-95`: снимок каталога доступен из окна — дверь `dir_snapshot` делает то же,
+# что `snapshot take`, а следующим нажатием — `snapshot compare`.
+fresh window-door
+out=$(tn 'cmd dir_snapshot
+wait
+state
+quit
+')
+expect 'снимок снят входом из окна' '"last":{"name":"left' "$out"
+# Файлы и байты — из снимка, а не из каталога: в `left` два пустых файла и скрытый.
+expect 'в снимке названы файлы' '"saved":true' "$out"
+out=$(tn 'cmd dir_snapshot
+wait
+cmd dir_snapshot
+wait
+state
+quit
+')
+expect 'второе нажатие сравнило с снимком' '"diff":{"name"' "$out"
+
+# `FM-95`: проверка копии (`FM-60`) двигается из окна по кругу — та же дверь, что `verify`.
+out=$(tn 'cmd cycle_verify
+state
+quit
+')
+expect 'проверка копии включена из окна' '"verify":"size"' "$out"
+out=$(tn 'cmd cycle_verify
+cmd cycle_verify
+cmd cycle_verify
+cmd cycle_verify
+state
+quit
+')
+expect 'четыре шага вернули проверку к off' '"verify":"off"' "$out"
+
+# `FM-97`: четыре экрана, у которых раньше была только дверь протокола. Команды те же,
+# что стоят пунктами в меню «Custom», и клавиши у них `Ctrl+Alt+L`/`O`/`I`/`F`.
+fresh screens
+out=$(tn 'cmd trash_list
+quit
+')
+expect 'корзина пуста — отказ, а не пустой список' 'error: trash-empty' "$out"
+out=$(tn 'cmd leftover_parts
+quit
+')
+expect 'нет остатков — отказ с именем' 'error: no-leftovers' "$out"
+out=$(tn 'cmd find_duplicates
+wait
+quit
+')
+expect 'одинаковые файлы ищутся из окна' 'ok' "$out"
+out=$(tn 'cmd recovery
+dialog
+quit
+')
+expect 'журнал аварии открывается отчётом' 'Возврат после аварии' "$out"
+
+# Дерево каталогов (`FM-35`): модель умела всё пять действий, протокол — ничего,
+# а в меню стояла заглушка «Дерево каталогов». Теперь дверь одна на `Ctrl+F8`,
+# пункт «Вид» и мышь.
+fresh tree
+out=$(tn 'tree
+screen
+quit
+')
+expect 'дерево включается дверью' 'ok' "$out"
+expect 'дерево видно в screen' 'sub' "$out"
+out=$(tn 'tree on
+tree on
+quit
+')
+expect 'tree on повторно — ok, а не выключение' 'ok' "$out"
+out=$(tn 'tree toggle /nope-nowhere
+quit
+')
+expect 'tree по несуществующему пути — отказ с именем' 'error: tree-node-not-found' "$out"
+out=$(tn 'tree enter
+quit
+')
+expect 'tree enter не падает без дерева' 'ok' "$out"
+out=$(tn 'cmd directory_tree
+quit
+')
+expect 'команда дерева разбирается' 'ok' "$out"
+
 # Выделение и буфер обмена в правке: текст, а не файлы. Буфер — в памяти, чтобы
 # проверка не трогала системный (то же, что делает агент в `tn-tui`).
 printf 'alpha beta\n' >"$LEFT/clip.txt"
@@ -1198,8 +1300,16 @@ out=$(tn 'search
 dialog
 quit
 ')
-expect 'форма поиска: три поля' 'Маска (*.rs;*.toml)' "$out"
+expect 'форма поиска: четыре поля' 'Маска (*.rs;*.toml)' "$out"
 expect 'форма поиска: поле содержимого' 'Текст в содержимом' "$out"
+expect 'форма поиска: режим шаблона виден' 'Шаблон — выражение (да/нет): нет' "$out"
+# `FM-95`: режим переключается из окна клавишей — и форма показывает его до запуска.
+out=$(tn 'cmd toggle_search_regex
+search
+dialog
+quit
+')
+expect 'переключатель режима дошёл до формы' 'Шаблон — выражение (да/нет): да' "$out"
 out=$(tn 'search *.rs
 wait
 key down

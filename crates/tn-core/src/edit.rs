@@ -499,6 +499,49 @@ impl Buffer {
         replaced
     }
 
+    /// Замена по регулярному выражению (`FM-67`), с `$1` в образце.
+    ///
+    /// Отдельно от [`replace_all`], а не флагом у неё: подстрока и выражение по-разному считают
+    /// совпадения (`.` в подстроке — точка, в выражении — любой символ), и «одна функция, два
+    /// смысла» — ровно тот вид неоднозначности, который чинили в заходе 133. Общее у них одно
+    /// и главное: **одна правка — один снимок**, поэтому `Ctrl+Z` возвращает всю замену шагом.
+    ///
+    /// Число замен считается по тем же строкам, по которым потом меняется текст: «показали 12 —
+    /// заменили 12». Образец разбирается движком (`$1`, `${name}`), а не подставляется вручную.
+    pub fn replace_all_regex(&mut self, pattern: &regex::Regex, template: &str) -> usize {
+        let mut replaced = 0usize;
+        let mut next: Vec<String> = Vec::with_capacity(self.lines.len());
+        for line in &self.lines {
+            let count = pattern.find_iter(line).count();
+            if count == 0 {
+                next.push(line.clone());
+                continue;
+            }
+            replaced += count;
+            next.push(
+                pattern
+                    .replace_all(line, template)
+                    .into_owned(),
+            );
+        }
+        if replaced == 0 {
+            return 0;
+        }
+        self.snapshot();
+        self.lines = next;
+        self.clamp_col();
+        self.touch();
+        replaced
+    }
+
+    /// Сколько раз выражение встретится — до правки, без изменения текста.
+    ///
+    /// Считается тем же обходом, что и [`replace_all_regex`]; расхождение между показанным и
+    /// заменённым было бы худшим из возможных — человек подтверждает число, а получает другое.
+    pub fn count_regex(&self, pattern: &regex::Regex) -> usize {
+        self.lines.iter().map(|line| pattern.find_iter(line).count()).sum()
+    }
+
     /// `Enter`: разделить строку в курсоре и сохранить отступ.
     /// Отступ прошлой строки переносится сам, а если строка открывает блок (`{`, `:`, `(`, `[`),
     /// добавляется ступенька. Строка без отступа даёт ровно `\n` — простое деление не изменилось.
@@ -1588,6 +1631,42 @@ mod tests {
         assert!(buffer.is_dirty());
         assert!(buffer.undo(), "одна отмена на всю пачку");
         assert_eq!(buffer.text(), "a #FF0000 b\n#FF0000 дважды\n");
+    }
+
+    #[test]
+    fn a_regex_replacement_counts_the_same_matches_it_then_replaces() {
+        let mut buffer = Buffer::from_text("код 123-45 и 678-90\nбез номера\nещё 111-22\n");
+        let pattern = regex::Regex::new(r"\d{3}-\d{2}").expect("выражение");
+
+        // Число, показанное человеку до замены, — из того же обхода.
+        assert_eq!(buffer.count_regex(&pattern), 3, "три номера до замены");
+        assert_eq!(
+            buffer.replace_all_regex(&pattern, "<$0>"),
+            3,
+            "заменено ровно столько, сколько показали"
+        );
+        assert_eq!(buffer.text(), "код <123-45> и <678-90>\nбез номера\nещё <111-22>\n");
+        // И одна отмена возвращает всю пачку — как у подстроки.
+        assert!(buffer.undo(), "одна отмена на всю замену");
+        assert_eq!(buffer.text(), "код 123-45 и 678-90\nбез номера\nещё 111-22\n");
+    }
+
+    #[test]
+    fn a_regex_replacement_can_use_the_captured_groups() {
+        let mut buffer = Buffer::from_text("Иван Иванов\nПётр Петров\n");
+        let pattern = regex::Regex::new(r"^(\w+) (\w+)$").expect("выражение");
+        assert_eq!(buffer.replace_all_regex(&pattern, "$2 $1"), 2);
+        assert_eq!(buffer.text(), "Иванов Иван\nПетров Пётр\n");
+    }
+
+    #[test]
+    fn a_regex_with_no_matches_changes_nothing_and_leaves_no_undo_step() {
+        let mut buffer = Buffer::from_text("ничего похожего\n");
+        let pattern = regex::Regex::new(r"\d+").expect("выражение");
+        assert_eq!(buffer.count_regex(&pattern), 0);
+        assert_eq!(buffer.replace_all_regex(&pattern, "N"), 0);
+        assert!(!buffer.is_dirty(), "нечего менять — файл не тронут");
+        assert!(!buffer.undo(), "и отменять нечего");
     }
 
     /// Выделение — это якорь и каретка; текст считается по **символам**. Кириллица занимает два

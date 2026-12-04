@@ -127,6 +127,23 @@ pub enum ReportWork {
     Split { shot: tn_fs::ops::Snapshot, part: u64 },
     /// «Собрать файлы…»: часть под курсором, с неё и идём.
     Join(tn_fs::ops::Snapshot),
+    /// Снимок каталога (`FM-71`): снять и записать, или сравнить с записанным.
+    ///
+    /// Обе половины в очереди, а не в двери: обход дерева в потоке окна — это тот же
+    /// ввод-вывод не на своём месте, что чинили в заходе 122 (I24).
+    Snapshot {
+        /// Каталог, с которого снимаем или с которым сравниваем.
+        root: PathBuf,
+        /// Имя снимка. Пусто — «снять под ближайшим свободным», не пусто — «сравнить» или
+        /// «перезаписать» (решает `save`).
+        name: String,
+        /// `true` — сравнить с сохранённым снимком; `false` — снять новый.
+        compare: bool,
+        /// Сверять содержимое у файлов, совпавших по мете (дорого, только по требованию).
+        verify_content: bool,
+        /// Перезаписать существующий снимок при съёмке.
+        save: bool,
+    },
     /// «Сравнить каталоги»: две панели; рекурсия и скрытие одинаковых — отдельные пункты.
     CompareDirs {
         left: PathBuf,
@@ -288,6 +305,8 @@ pub struct Finished {
     pub confirmed: Option<Vec<tn_fs::Confirmed>>,
     /// Итог работы с отчётом: `None`, если это была не такая задача.
     pub report: Option<Result<ReportDone, FsError>>,
+    /// Итог снимка каталога (`FM-71`): отчёт сравнения или подтверждение съёмки.
+    pub dirsnapshot: Option<DirSnapshotDone>,
     /// Итог поиска одинаковых файлов: `None`, если это была не такая задача.
     pub dupes: Option<DupeDone>,
 }
@@ -312,8 +331,26 @@ impl Finished {
             thumbs: Vec::new(),
             report: None,
             dupes: None,
+            dirsnapshot: None,
         }
     }
+}
+
+/// Итог задачи снимка (`FM-71`): что сняли или чем кончилось сравнение.
+#[derive(Clone, Debug)]
+pub struct DirSnapshotDone {
+    /// Имя снимка — по нему его найдут в `config::dir()/snapshots`.
+    pub name: String,
+    /// Каталог, который снимали или с которым сравнивали.
+    pub root: PathBuf,
+    /// Снятый снимок: `Some` — задача снимала. Запишется, только если `saved`.
+    pub made: Option<tn_fs::dirsnapshot::DirSnapshot>,
+    /// Отчёт сравнения: `Some` — задача сравнивала.
+    pub diff: Option<tn_fs::dirsnapshot::DiffReport>,
+    /// Снимок записан на диск.
+    pub saved: bool,
+    /// Не удалось записать/прочитать: причина строкой.
+    pub error: Option<String>,
 }
 
 /// Суммы одного файла в отчёте.
@@ -359,6 +396,9 @@ pub struct SizeReport {
     pub path: PathBuf,
     pub files: usize,
     pub bytes: u64,
+    /// Посчитано всё, что было на пути. `false` — отменили или часть дерева не читается;
+    /// число тогда видно, но выдавать его за итог нельзя (`FM-64D`).
+    pub complete: bool,
 }
 
 /// Что сделать с задачей при отмене.
@@ -396,12 +436,20 @@ pub type Runner =
 fn real_runner(work: &Work) -> Result<OpReport, FsError> {
     let control: &dyn Control = work.progress.as_ref();
     if let Some(path) = &work.measure {
-        let (files, bytes) = ops::measure(std::slice::from_ref(path));
-        let report = OpReport {
-            files,
-            bytes,
+        let measured = ops::measure_with(std::slice::from_ref(path), control);
+        let mut report = OpReport {
+            files: measured.files,
+            bytes: measured.bytes,
             ..OpReport::default()
         };
+        // Отменили — итога нет вовсе: отдаём отмену, а не «0 файлов» (ноль читался бы как
+        // «пусто»). Нечитаемое дерево — другое дело: там число есть, но оно занижено.
+        if measured.cancelled {
+            return Err(FsError::Canceled);
+        }
+        if !measured.complete {
+            report.notes.push(ops::MEASURE_INCOMPLETE_NOTE.to_string());
+        }
         return Ok(report);
     }
     // Удаление — по снимкам из задачи (`FM-80`): по выбранному пути могло оказаться другое,
@@ -577,17 +625,34 @@ fn run_work(
 ) -> bool {
     // Оценка объёма — здесь же, в рабочем потоке: обход дерева
     // в потоке интерфейса был бы вводом-выводом не на своём месте (I24).
-    let (files, bytes) = tn_fs::measure(&work.sources);
+    // Счёт читает отмену (`FM-64D`): обход большого дерева — работа, которую человек
+    // вправе остановить, не дожидаясь её конца.
+    let progress: &dyn Control = work.progress.as_ref();
+    let measured = tn_fs::measure_with(&work.sources, progress);
+    let bytes = measured.bytes;
     if results
         .send(Event::Measured {
             id: work.id,
-            files,
+            files: measured.files,
             bytes,
         })
         .is_err()
     {
         return false;
     }
+    // Счёт отменили или часть дерева не прочиталась: запускать перенос по заниженному
+    // объёму нельзя — «мало места» и прогресс считались бы от вранья.
+    if measured.cancelled {
+        return results.send(Event::Done(Box::new(Finished::from_work(
+            &work,
+            Err(FsError::Canceled),
+        ))))
+        .is_ok();
+    }
+    // Дерево не прочиталось: продолжаем, но заниженный объём назван оговоркой и не
+    // выдаётся за итог (`FM-64D`); проверка места ниже увидит меньше, чем нужно, и это
+    // ложный «проходит» — потому оговорка идёт в отчёт каждой ветки.
+    let incomplete = !measured.complete;
     // «Маленькие» работы: каждая сама собирает `Finished` и уходит.
     if let Some(path) = work.quick.as_ref() {
         let finished = run_quick(&work, path);
@@ -621,13 +686,32 @@ fn run_work(
     }
     // Суммы — отдельная работа: файлы уже известны, и передавать их движку незачем.
     let (result, digest) = run_engine(&work, runner);
-    let measure = work.measure.clone().map(|path| {
-        let (files, bytes) = match &result {
-            Ok(report) => (report.files, report.bytes),
-            Err(_) => (0, 0),
-        };
-        SizeReport { path, files, bytes }
-    });
+    // Объём посчитан не целиком — это не ошибка операции, но и не «готово» без оговорки:
+    // отчёт обязан сказать, что проверка места и прогресс считались по неполному числу.
+    let result = match result {
+        Ok(mut report) if incomplete => {
+            report.notes.push(ops::MEASURE_INCOMPLETE_NOTE.to_string());
+            Ok(report)
+        }
+        other => other,
+    };
+    let measure = match (work.measure.clone(), &result) {
+        // Счёт не удался (отменили) — итога нет: строка панели останется `<dir>`,
+        // а не «≥0», которое читалось бы как «пусто» (FM-64D).
+        (Some(_), Err(_)) => None,
+        (None, _) => None,
+        (Some(path), Ok(report)) => Some(SizeReport {
+            path,
+            files: report.files,
+            bytes: report.bytes,
+            // Оговорка «счёт неполон» из `OpReport` переезжает в `SizeReport.complete`:
+            // у счёта размера нет своего отчёта, а слово «неполон» терять нельзя.
+            complete: !report
+                .notes
+                .iter()
+                .any(|note| note == ops::MEASURE_INCOMPLETE_NOTE),
+        }),
+    };
     let mut finished = Finished::from_work(&work, result);
     finished.measure = measure;
     finished.digest = digest;
@@ -730,6 +814,18 @@ fn run_dupes(work: &Work, dupes: &DupeWork) -> Finished {
 /// разбиение, сравнение); отказ по отмене — `Canceled`, как у копии.
 fn run_report(work: &Work, report: &ReportWork) -> Finished {
     let control: &dyn Control = work.progress.as_ref();
+    // Снимок каталога (`FM-71`) идёт своим путём: у него не текст, а данные — отчёт
+    // сравнения или снятый снимок, и запись на диск случается здесь же, в рабочем потоке.
+    if let ReportWork::Snapshot {
+        root,
+        name,
+        compare,
+        verify_content,
+        save,
+    } = report
+    {
+        return run_dirsnapshot(work, root, name, *compare, *verify_content, *save, control);
+    }
     let done = run_report_task(report, control);
     let result = match &done {
         Err(FsError::Canceled) => Err(FsError::Canceled),
@@ -741,6 +837,92 @@ fn run_report(work: &Work, report: &ReportWork) -> Finished {
     finished.trash = false;
     finished.report = Some(done);
     finished
+}
+
+/// Снимок каталога: снять или сравнить, при съёмке — записать (`FM-71`).
+///
+/// Всё, что трогает диск, здесь: окно получает готовые данные и ничего не считает.
+#[allow(clippy::too_many_arguments)]
+fn run_dirsnapshot(
+    work: &Work,
+    root: &Path,
+    name: &str,
+    compare: bool,
+    verify_content: bool,
+    save: bool,
+    control: &dyn Control,
+) -> Finished {
+    let path = tn_fs::dirsnapshot::snapshot_path(name);
+    let mut done = DirSnapshotDone {
+        name: name.to_string(),
+        root: root.to_path_buf(),
+        made: None,
+        diff: None,
+        saved: false,
+        error: None,
+    };
+    let result = if compare {
+        // Читаем снимок: нет файла — это «ещё не снимали», а не «каталог не менялся».
+        match tn_fs::dirsnapshot::load(&path) {
+            Ok(Some(snapshot)) => {
+                let report = tn_fs::dirsnapshot::compare(&snapshot, root, verify_content, control);
+                let canceled = report.notes.iter().any(|note| note == "сравнение прервано");
+                done.diff = Some(report);
+                if canceled {
+                    Err(FsError::Canceled)
+                } else {
+                    Ok(OpReport::default())
+                }
+            }
+            Ok(None) => {
+                done.error = Some(format!("снимка «{name}» нет: сначала снимите его"));
+                Err(FsError::NotFound {
+                    path: path.clone(),
+                })
+            }
+            Err(error) => {
+                done.error = Some(error);
+                Err(FsError::Canceled)
+            }
+        }
+    } else {
+        match tn_fs::dirsnapshot::take(root, now_secs(), control) {
+            Ok(snapshot) => {
+                if save {
+                    match tn_fs::dirsnapshot::save(&path, &snapshot) {
+                        Ok(_) => done.saved = true,
+                        Err(error) => {
+                            done.error = Some(format!("снимок не записан: {error}"));
+                        }
+                    }
+                }
+                done.made = Some(snapshot);
+                if done.error.is_some() {
+                    Err(FsError::Canceled)
+                } else {
+                    Ok(OpReport::default())
+                }
+            }
+            Err(error) => {
+                done.error = Some(format!("{error}"));
+                Err(error)
+            }
+        }
+    };
+    let mut finished = Finished::from_work(work, result);
+    finished.moving = false;
+    finished.destination = PathBuf::new();
+    finished.trash = false;
+    finished.dirsnapshot = Some(done);
+    finished
+}
+
+/// Секунды от эпохи — время съёмки в отчёте и в файле снимка.
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
 }
 
 fn run_report_task(report: &ReportWork, control: &dyn Control) -> Result<ReportDone, FsError> {

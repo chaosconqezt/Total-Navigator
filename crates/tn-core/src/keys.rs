@@ -561,6 +561,24 @@ pub fn default_bindings() -> Vec<(Chord, Command)> {
     bind("ctrl-shift-s", Command::SearchSaveQuery);
     // Список сохранённых запросов: та же `F7`, что у поиска, но с `Alt+Shift`.
     bind("alt-shift-f7", Command::SearchQueries);
+    // `FM-95`: режим шаблона у поиска файлов и у замены. Двери `search regex` и
+    // `edit replace-regex` были первыми (I16), а клавиши не было — окно включало режим
+    // только чужой рукой. `Ctrl+Alt` не отбирает ничего у TC-привычек.
+    bind("ctrl-alt-s", Command::ToggleSearchRegex);
+    bind("ctrl-alt-r", Command::ToggleReplaceRegex);
+    // Снимок каталога (`FM-71`): одна клавиша на «снять» и «сравнить» — что именно, скажет
+    // подпись пункта в меню «Custom»; состояние решает оболочка, а не рендер.
+    bind("ctrl-alt-d", Command::DirSnapshot);
+    // Проверка копии (`FM-60`, `FM-95`): режим был только дверью `verify`. `Ctrl+Alt+V`
+    // двигает его по кругу и пишет в то же поле, что дверь, — спорить им не о чем.
+    bind("ctrl-alt-v", Command::CycleVerify);
+    // `FM-95`: четыре экрана, у которых были только двери протокола. Все четыре — наши:
+    // в TC корзины нет вовсе, дубликаты ищут отдельной программой, а «остатки» и «журнал
+    // аварии» — наши собственные механизмы. Потому `Ctrl+Alt`, а не TC-привычки.
+    bind("ctrl-alt-l", Command::TrashList);
+    bind("ctrl-alt-o", Command::LeftoverParts);
+    bind("ctrl-alt-i", Command::Recovery);
+    bind("ctrl-alt-f", Command::FindDuplicates);
     bind("ctrl-l", Command::DirSize);
     bind("space", Command::ToggleMarkStay);
     bind("shift-up", Command::MarkUpExtend);
@@ -595,6 +613,10 @@ pub fn default_bindings() -> Vec<(Chord, Command)> {
     bind("ctrl--", Command::ZoomOut);
     bind("ctrl-0", Command::ZoomReset);
     bind("alt-z", Command::ToggleWrap);
+    // Дерево каталогов (TC: `Ctrl+F8`). Дерево в отдельной панели — `Ctrl+Shift+F8`,
+    // пока нет: это другая раскладка, а не другая дверь.
+    bind("ctrl-f8", Command::DirectoryTree);
+    bind("alt-f10", Command::DirectoryTree);
     // `FM-50`: обе клавиши — наше, в карте TC этих функций нет (`F11` не назначена вовсе).
     // Бумага просилась на `Ctrl+Shift+P`, но этот аккорд у нас уже занят `SearchToPanel`
     // (наш же поиск «в отдельную панель»), а две команды на одном аккорде — молча потерянная

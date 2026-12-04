@@ -6,7 +6,7 @@
 // способ сказать «нет». Поэтому запрет снимается только для тестов.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,7 @@ pub mod thumbs;
 mod boot;
 mod compare;
 mod dialogs;
+mod dirsnapshot;
 mod dispatch;
 mod editor;
 pub use editor::ToolbarItem;
@@ -41,8 +42,10 @@ mod queue;
 mod history;
 mod recovery;
 mod render;
+mod screens;
 /// Список попаданий панелью и сохранённые запросы (`FM-69`, `FM-65`).
 mod search;
+pub mod spoken;
 mod state;
 mod textscreen;
 mod textwindow;
@@ -62,7 +65,7 @@ pub use search::{QueryEdit, SearchPanel};
 pub use viewer::{Viewer, ViewerRow};
 use viewer::ViewerData;
 
-use jobs::{Cancel, Jobs};
+use jobs::{Cancel, DirSnapshotDone, Jobs};
 pub use jobs::Current;
 use scans::ScanPool;
 
@@ -89,6 +92,44 @@ use tn_fs::{CancelToken, DirStamp, FsError, OpReport, WatchProbe};
 // Рендеры не зависят от `tn-fs` напрямую: политики и режимы приходят через оболочку.
 pub use tn_fs::ops::{ConflictPolicy, DeleteMode};
 
+
+/// Подсказки пути для поля ввода: непосредственные каталоги, имя которых начинается
+/// с набранного (`FM-59`). Чтение каталога — через `tn-fs`, а не `std::fs` вьюхи
+/// (`AGENTS.md` §5.4): у окна и панели одно правило про симлинки, ошибки и порядок.
+/// Зовётся из фонового исполнителя окна — в рендере этот вызов не живёт.
+pub fn path_completions(input: &str, limit: usize) -> Vec<PathBuf> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let ends_with_sep = trimmed.ends_with('/') || trimmed.ends_with('\\');
+    let path = Path::new(trimmed);
+    let (dir, prefix) = if ends_with_sep {
+        (path.to_path_buf(), String::new())
+    } else {
+        let dir = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let prefix = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        (dir, prefix)
+    };
+    // Одна дверь с деревом каталогов: один уровень, симлинки как в панели.
+    let mut results = tn_fs::scan_child_directories(&dir).unwrap_or_default();
+    results.retain(|entry_path| {
+        let name = entry_path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        prefix.is_empty() || name.starts_with(&prefix)
+    });
+    results.truncate(limit.clamp(1, 200));
+    results
+}
 
 /// Сколько строк панели печатать в текстовом экране.
 const RENDER_WINDOW: usize = 12;
@@ -515,6 +556,9 @@ enum PickAction {
     ViewFile,
     /// Выбрать кодировку из списка «Другая кодировка» (меню «Кодировка»).
     ViewerEncoding,
+    /// Вернуть запись корзины на место (`FM-92`, `FM-95`): строка списка — исходный путь,
+    /// по нему же находится запись. `Enter` на строке — вопрос «вернуть?», а не тихий перенос.
+    TrashRestore,
 }
 
 /// Состояние поиска файлов (`Alt+F7`): запрос, номер задачи и последний отчёт. Отчёт живёт
@@ -524,6 +568,9 @@ pub struct SearchState {
     pub root: PathBuf,
     pub mask: String,
     pub content: String,
+    /// Искать `content` как регулярное выражение (`FM-67`). Маска имени при этом остаётся
+    /// маской: `*.rs` — глоб, а не выражение с точкой-любым-символом.
+    pub regex: bool,
     pub subdirs: bool,
     /// Номер задачи в очереди, пока обход идёт.
     pub job: Option<u64>,
@@ -821,6 +868,10 @@ pub struct Shell {
     /// Посчитанные размеры каталогов: `space` на каталоге кладёт сюда сумму.
     /// Живёт до перечитывания каталога — размер мог измениться.
     measured: HashMap<PathBuf, u64>,
+    /// Каталоги, чей размер посчитан не целиком: отменили или часть дерева не читается
+    /// (`FM-64D`). Число в `measured` при этом есть, но выдавать его за итог нельзя —
+    /// эта пометка и есть разница между «посчитано» и «посчитано, сколько успели».
+    measured_partial: HashSet<PathBuf>,
     /// Что сейчас считается: пока задача идёт, статус говорит об этом словами.
     measuring: Option<PathBuf>,
     /// Вид, запомненный по папке (доктрина `ARCHITECTURE.md` §4a): только отличия
@@ -914,6 +965,14 @@ pub struct Shell {
     /// Файл, который ждёт ответа на вопрос «сохранить изменения?»: `F4` по
     /// грязному буферу спрашивает, а не заменяет правку молча (находка A).
     editor_intent: Option<EditorIntent>,
+    /// Окно замены в правке спрашивает **выражение** (`FM-67`). Помнится между вызовами:
+    /// режим переключают редко, и каждый раз искать его заново — работа на пустом месте.
+    replace_regex_mode: bool,
+    /// Последний снятый снимок каталога (`FM-71`): имя и данные — чтобы «сравнить» сразу
+    /// после съёмки не читал файл заново, а `state` мог показать, что снято.
+    dirsnapshot_last: Option<jobs::DirSnapshotDone>,
+    /// Последний отчёт сравнения со снимком: имя и группы. Живёт до следующего сравнения.
+    dirsnapshot_diff: Option<(String, tn_fs::dirsnapshot::DiffReport)>,
     /// Вопрос об удалении несёт **элементы**, а не имена: снимки сняты в момент, когда человек
     /// смотрел на панель, и ответ относится к ним (`FS-SAFETY.md` §3, `FM-85`).
     pending_delete: Option<Vec<tn_fs::Confirmed>>,

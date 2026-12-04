@@ -3,6 +3,30 @@
 
 use super::*;
 
+/// Resolve a path-field value against the panel directory, then normalize `.`/`..`
+/// without following symlinks or consulting the filesystem.
+fn normalize_panel_path(base: &Path, entered: &Path) -> PathBuf {
+    let joined = if entered.is_absolute() {
+        entered.to_path_buf()
+    } else {
+        base.join(entered)
+    };
+    let rooted = joined.has_root();
+    let mut normalized = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !normalized.pop() && !rooted {
+                    normalized.push("..");
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
 impl Shell {
     pub fn dialog(&self) -> Option<&Dialog> {
         self.dialog.as_ref()
@@ -314,6 +338,14 @@ impl Shell {
         let was_filter = self.dialog.as_ref().is_some_and(Dialog::is_filter);
         self.dialog = None;
         self.pending_op = None;
+        // **Список, закрытый без выбора, не оставляет намерения** (`FM-95`).
+        //
+        // `pending_pick` раньше переживал отмену: для `GoTo` это было безобидно (следующий
+        // список всё равно его перезапишет), а для `TrashRestore` — нет. Человек открыл
+        // корзину, нажал `Esc`, потом открыл поиск и выбрал попадание — и приложение
+        // вернуло бы из корзины файл, которого он не выбирал. Одно место чистит все списки,
+        // потому что это правило про `pending_pick`, а не про конкретный экран.
+        self.pending_pick = None;
         // Вопрос о правке закрыт без ответа — намерение тоже.
         self.editor_intent = None;
         // И вопросы об удалении: снимки относятся к ответу, которого не будет.
@@ -384,6 +416,10 @@ impl Shell {
             self.pending_op = None;
             self.editor_intent = None;
             self.query_edit = None;
+            // **«Отмена» — такой же отказ, как `Esc`** (`FM-97`): список, закрытый кнопкой,
+            // не оставляет намерения. Иначе выбор в следующем списке выполнил бы действие
+            // закрытого — для `TrashRestore` это возврат файла, которого не выбирали.
+            self.pending_pick = None;
             // «Нет» — такой же отказ, как `Esc`: подтверждение относится к ответу, которого не будет,
             // и оставленный снимок однажды удалил бы старый выбор (`FM-85`, уточнено аудитом).
             self.pending_delete = None;
@@ -602,18 +638,32 @@ impl Shell {
                     let fields = dialog.fields();
                     let mask = fields.first().cloned().unwrap_or_default();
                     let content = fields.get(1).cloned().unwrap_or_default();
-                    let subdirs = !matches!(
-                        fields.get(2).map(|value| value.trim().to_lowercase()),
-                        Some(value) if value == "нет" || value == "no" || value == "n" || value == "0"
-                    );
-                    self.search_start(&mask, &content, subdirs)
+                    let yes = |index: usize| {
+                        !matches!(
+                            fields.get(index).map(|value| value.trim().to_lowercase()),
+                            Some(value)
+                                if value == "нет" || value == "no" || value == "n" || value == "0"
+                        )
+                    };
+                    let subdirs = yes(2);
+                    // Четвёртое поле — режим шаблона (`FM-95`): форма не только показывает
+                    // режим из состояния, но и меняет его. Поле молча не спорит с дверью:
+                    // `search_start_with` записывает выбор в `search.regex`, и `state` его видит.
+                    let regex = yes(3);
+                    self.search_start_with(&mask, &content, subdirs, regex)
                 }
                 _ => Outcome::Done,
             },
             DialogKind::Pick => self.apply_pick(&dialog),
             DialogKind::Path => {
-                let path = PathBuf::from(dialog.text.trim());
-                self.navigate(self.active, &path)
+                let text = dialog.text.trim();
+                if text.is_empty() {
+                    Outcome::Error("bad-path: empty".to_string())
+                } else {
+                    let current = self.pane(self.active).location().to_path_buf();
+                    let path = normalize_panel_path(&current, Path::new(text));
+                    self.navigate(self.active, &path)
+                }
             }
             DialogKind::Properties => self.apply_properties(&dialog),
             DialogKind::EditorSaveWarning => self.resume_editor_intent(),
@@ -662,7 +712,14 @@ impl Shell {
                     let fields = dialog.fields();
                     let find = fields.first().cloned().unwrap_or_default();
                     let replace = fields.get(1).cloned().unwrap_or_default();
-                    self.editor_replace(&find, &replace)
+                    // Режим виден по подписям полей: окно выражения называет первое поле
+                    // «Выражение» (`FM-67`). Спрашивать второй раз «это выражение?» — лишний
+                    // шаг; угадывать по виду строки — нельзя: `\d+` бывает и подстрокой.
+                    if dialog.field_labels() == tn_core::dialog::REPLACE_REGEX_FIELD_LABELS {
+                        self.editor_replace_regex(&find, &replace, false)
+                    } else {
+                        self.editor_replace(&find, &replace)
+                    }
                 }
                 _ => Outcome::Done,
             },
@@ -674,5 +731,24 @@ impl Shell {
             self.dialog = Some(dialog);
         }
         outcome
+    }
+}
+
+#[cfg(test)]
+mod path_field_tests {
+    use super::normalize_panel_path;
+    use std::path::Path;
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_panel_path_is_resolved_lexically_against_panel_location() {
+        assert_eq!(
+            normalize_panel_path(Path::new("/work/pane"), Path::new("sub/../next")),
+            Path::new("/work/pane/next")
+        );
+        assert_eq!(
+            normalize_panel_path(Path::new("/work/pane"), Path::new("../../outside")),
+            Path::new("/outside")
+        );
     }
 }

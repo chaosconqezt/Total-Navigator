@@ -3,7 +3,9 @@
 //! открыть её обычный терминал в нужном каталоге. Вызов — явная команда человека, `spawn` уместен.
 
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(unix)]
+use std::process::Stdio;
 
 /// Программа, которая считается терминалом, и её аргумент «работать в каталоге». Список по порядку:
 /// первый найденный и запускается. Ошибка запуска не прерывает перебор — следующий может быть живым.
@@ -15,8 +17,9 @@ fn candidates() -> &'static [(&'static str, &'static [&'static str])] {
     }
     #[cfg(target_os = "windows")]
     {
-        // `cmd /C start` открывает новое окно; `/K cd /d` оставляет его живым.
-        &[("cmd", &["/C", "start", "cmd", "/K", "cd", "/d"])]
+        // Новый `cmd` получает каталог через current_dir и остаётся интерактивным.
+        // Не строим `cmd /C start ... cd <path>`: cmd повторно парсит путь как программу.
+        &[("cmd", &["/K"])]
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -42,11 +45,19 @@ pub fn open_terminal(dir: &Path) -> Result<String, String> {
     for (program, args) in candidates() {
         let mut command = Command::new(program);
         command.args(*args).current_dir(dir);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            // Отдельная консоль; `current_dir` задаётся системным вызовом, а не текстом `cd`.
+            command.creation_flags(0x0000_0010); // CREATE_NEW_CONSOLE
+        }
+        #[cfg(unix)]
         if *program != "xterm" {
             command.arg(dir);
         }
-        // Окно терминала не должно держать наши каналы: иначе `tn-tui` ждал бы
-        // закрытия чужого окна.
+        // На Windows новая консоль должна сохранить свои интерактивные stdin/stdout.
+        // POSIX-открыватели и терминалы не должны удерживать каналы `tn-tui`.
+        #[cfg(unix)]
         command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -74,4 +85,17 @@ fn which(program: &str) -> bool {
         candidate.is_file()
             || std::path::Path::new(&format!("{}.exe", candidate.display())).is_file()
     })
+}
+
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::candidates;
+
+    #[test]
+    fn cmd_terminal_does_not_receive_a_path_as_shell_code() {
+        let (program, args) = candidates()[0];
+        assert_eq!(program, "cmd");
+        assert_eq!(args, ["/K"]);
+    }
 }

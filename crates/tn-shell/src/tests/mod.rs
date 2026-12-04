@@ -7,6 +7,7 @@
 
 mod clipboard;
 mod dialogs;
+mod dirsnapshot;
 mod dupes;
 mod editor;
 mod focus;
@@ -18,8 +19,10 @@ mod ops;
 mod pane;
 mod pointer;
 mod preview;
+mod reach;
 mod recovery;
 mod panel;
+mod screens;
 mod search;
 mod thumbs;
 mod tree;

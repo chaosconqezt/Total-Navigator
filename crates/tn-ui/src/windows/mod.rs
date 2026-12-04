@@ -90,7 +90,7 @@ fn text_line(
         return div().child(text.to_string());
     }
     // Куски строки режутся по **всем** границам сразу: выделение, каретка, вхождения
-    // СЃР»РѕРІР° Рё РїР°СЂР° СЃРєРѕР±РѕРє. РРЅР°С‡Рµ РїРѕРґСЃРІРµС‚РєР° СЃР»РѕРІР° РЅР°РµР·Р¶Р°Р»Р° Р±С‹ РЅР° РІС‹РґРµР»РµРЅРёРµ Рё С†РІРµС‚
+    // слова и пара скобок. Иначе подсветка слова наезжала бы на выделение и цвет
     // зависел бы от порядка, в котором их нарисовали.
     let mark_at = |index: usize| {
         marks
@@ -343,7 +343,7 @@ fn scroll_pointer_move<V: ScrollHost>(
     }
 }
 
-/// РџРѕР»РѕСЃР° РёР·РјРµСЂСЏРµС‚ СЂРµР°Р»СЊРЅС‹Р№ С‚СЂРµРє РїРѕСЃР»Рµ СЂР°СЃРєР»Р°РґРєРё. Р СЂРёСЃСѓРЅРѕРє, Рё РјС‹С€СЊ РїРѕР»СЊР·СѓСЋС‚СЃСЏ
+/// Полоса измеряет реальный трек после раскладки. И рисунок, и мышь пользуются
 /// одной геометрией; при изменении высоты запрашивается следующий кадр.
 fn scroll_bar<V: ScrollHost>(
     id: &'static str,
@@ -384,7 +384,7 @@ fn scroll_bar<V: ScrollHost>(
     let measured = pointer.clone();
     let weak = cx.weak_entity();
     div()
-        // РР·РјРµСЂРµРЅРёРµ РѕР±СЉСЏРІР»РµРЅРѕ **РґРѕ** `.id(...)`: `on_children_prepainted` вЂ” РјРµС‚РѕРґ `Div`, Р° `id`
+        // Измерение объявлено **до** `.id(...)`: `on_children_prepainted` — метод `Div`, а `id`
         // делает его `Stateful<Div>`, у которого такого метода нет (`gpui-kit` 0.12).
         .on_children_prepainted(move |bounds, _window, cx| {
             let next = bounds.first().map(|bounds| {
@@ -455,7 +455,19 @@ const OUTLINE_WIDTH: f32 = 180.0;
 /// Шапка и тулбар — ровно высота иконочной кнопки темы: полоса не может быть ниже контрола.
 const CHROME_BAR_REMS: Rems = TOOLBAR_CONTROL;
 
-fn chrome_bar_px(window: &Window) -> f32 {
+/// Высота полосы шапки/футера/тулбара **при том же масштабе**, что и текст.
+///
+/// Раньше она бралась от системного кегля и от зума не зависела: при 200 % текст
+/// вырастал вдвое, а шапка, футер и тулбар оставались прежней высоты — окно теряло
+/// до трети места под текст, и «видно N строк» не совпадало с глазами (`FM-59`, дыра 6).
+fn chrome_bar_px(window: &Window, zoom: Zoom) -> f32 {
+    f32::from(CHROME_BAR_REMS.to_pixels(window.rem_size())) * zoom.scale()
+}
+
+/// Полоса меню окна от системного кегля: это не текст, зум её не касается.
+/// Меню `F10` висит в тех же координатах, что и шапка, но при 200 % шапка выше —
+/// поэтому у меню свой расчёт, а не `chrome_bar_px`.
+fn chrome_bar_px_system(window: &Window) -> f32 {
     f32::from(CHROME_BAR_REMS.to_pixels(window.rem_size()))
 }
 
@@ -507,7 +519,7 @@ impl Zoom {
 }
 
 /// Шрифт текста: моноширинный из темы (`Consolas` на Windows, `Menlo` на macOS,
-/// `DejaVu Sans Mono` РЅР° Linux). РРјРµРЅР° С€СЂРёС„С‚РѕРІ РЅРµ РїРёС€РµРј СЂСѓРєР°РјРё вЂ” С‚РµРјР° СѓР¶Рµ
+/// `DejaVu Sans Mono` на Linux). Имена шрифтов не пишем руками — тема уже
 /// выбрала установленный на машине.
 fn mono_font(cx: &gpui_kit::App) -> (SharedString, f32) {
     let theme = cx.theme();
@@ -569,7 +581,9 @@ fn window_palette(paper: tn_core::textwin::TextPaper, cx: &gpui_kit::App) -> Pal
 fn text_rows(window: &Window, zoom: Zoom, banner: bool, has_toolbar: bool, reading: bool) -> usize {
     // Шапка + футер; меню, тулбар правки и баннер — когда они видны.
     // В чтении меню и тулбар скрыты; вертикальный `py_4` у колонки тоже отнимает место.
-    let bar_h = chrome_bar_px(window);
+    // Шапка, футер и тулбар растут вместе с текстом: масштаб окна — один на всё
+    // (`FM-59`, дыра 6). Высота строк панелей — своя, она от зума не зависит.
+    let bar_h = chrome_bar_px(window, zoom);
     let r_h = row_px(window);
     let mut chrome = bar_h + r_h;
     if !reading {
@@ -767,7 +781,7 @@ fn window_menu<V: MenuHost>(
     let viewport = window.viewport_size();
     let viewport_width = f32::from(viewport.width);
     let viewport_height = f32::from(viewport.height);
-    let bar_top = chrome_bar_px(window);
+    let bar_top = chrome_bar_px_system(window);
     let bar_h = row_px(window);
     let dropdown_top = bar_top + bar_h;
     let dropdown_max_h = (viewport_height - dropdown_top).max(0.0);

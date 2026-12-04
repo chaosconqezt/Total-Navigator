@@ -341,6 +341,8 @@ impl Shell {
                 self.layout.hide_inactive = !self.layout.hide_inactive;
                 Outcome::Done
             }
+            // Дерево каталогов: одна дверь на клавишу, пункт меню и протокол `tree`.
+            Command::DirectoryTree => self.toggle_directory_tree(self.active),
             Command::SyncDirs => {
                 self.sync_dirs = !self.sync_dirs;
                 Outcome::Done
@@ -525,6 +527,10 @@ impl Shell {
             Command::SearchToPanel => self.search_to_panel(),
             Command::SearchSaveQuery => self.search_save_query(),
             Command::SearchQueries => self.search_queries(),
+            // Режим шаблона формы поиска — из окна (`FM-95`): дверь `search regex on|off`
+            // была первой, а окно переключить не могло. Режим живёт в `search.regex`, и
+            // следующий `Alt+F7` показывает его четвёртым полем формы.
+            Command::ToggleSearchRegex => self.search_regex("toggle"),
             Command::ClearFilter => {
                 // `Esc` в списке поиска закрывает список: ближнее — то, что показано на панели.
                 if self.search_panel[side.index()].is_some() {
@@ -594,6 +600,17 @@ impl Shell {
             Command::Attributes => self.show_properties(),
             Command::Shortcut => self.create_shortcut_here(),
             Command::CleanParts => self.clean_parts(),
+            // `FM-95`: четыре экрана, у которых была только дверь протокола.
+            Command::TrashList => self.open_trash_list(),
+            Command::LeftoverParts => self.open_leftover_parts(),
+            Command::Recovery => self.open_recovery(),
+            Command::FindDuplicates => self.open_duplicates(),
+            // Снимок каталога (`FM-71`): из окна не было ни одной двери — теперь одна
+            // клавиша делает то же, что `snapshot take`, а следующим нажатием `snapshot compare`.
+            Command::DirSnapshot => self.dir_snapshot(),
+            // Проверка копии (`FM-60`, `FM-95`): режим двигается по кругу той же дорогой,
+            // что дверь `verify` — через `set_verify`, который пишет и в оболочку, и в очередь.
+            Command::CycleVerify => self.cycle_verify(),
             Command::ClipboardCopy => self.clipboard_set(false),
             Command::ClipboardCut => self.clipboard_set(true),
             Command::Paste => self.paste(ConflictPolicy::Ask),
@@ -668,6 +685,10 @@ impl Shell {
             Command::ZoomReset => self.zoom_reset(),
             Command::ToggleWrap => self.wrap_toggle(),
             Command::EditorNew => self.editor_new(),
+            // Режим окна замены — из окна правки (`FM-95`): дверь `edit replace-regex` была
+            // первой, а окно переключателя не имело. Следующий `Ctrl+Shift+F` откроет форму
+            // с полем «Выражение» — тем же, что у двери.
+            Command::ToggleReplaceRegex => self.editor_replace_regex_mode("toggle"),
             _ => return None,
         };
         Some(outcome)
@@ -724,9 +745,15 @@ impl Shell {
         }
         let path = entry.path().to_path_buf();
         if !entry.is_dir() {
+            // У файла размер известен сразу и он полон: снимаем возможную старую
+            // пометку «посчитан не целиком» от прошлого счёта каталога (`FM-64D`).
+            self.measured_partial.remove(&path);
             self.measured.insert(path, entry.size());
             return Outcome::Done;
         }
+        // Новый счёт начинается с чистого листа: старая пометка «неполон» относится к
+        // прошлому числу, и оставлять её на новом значило бы пугать без причины.
+        self.measured_partial.remove(&path);
         self.measuring = Some(path.clone());
         let id = self.jobs.enqueue_measure(path);
         Outcome::Queued(id)

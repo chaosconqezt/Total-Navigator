@@ -47,7 +47,7 @@ fn toolbar_px(window: &Window) -> f32 {
 }
 
 /// Наименьшая ширина выпадающего меню.
-/// Р Р°РЅСЊС€Рµ С€РёСЂРёРЅСѓ Р·Р°РґР°РІР°Р»Рѕ РїРѕР»РѕС‚РЅРѕ (`viewport / 2` вЂ” РїРѕР»РѕРєРЅР°): РєРѕСЂРѕС‚РєРѕРµ РјРµРЅСЋ В«РРЅСЃС‚СЂСѓРјРµРЅС‚С‹В»
+/// Раньше ширину задавало полотно (`viewport / 2` — полокна): короткое меню «Инструменты»
 /// растягивалось на 600 px и читалось как пустая панель. Теперь ширина по содержимому, а нижняя
 /// граница — столько, чтобы длинные подписи TC («Декодировать (MIME, UUE, XXE, BinHex, yEnc)…»)
 /// не переносились.
@@ -885,7 +885,7 @@ pub struct NavigatorRoot {
     panel_scroll: [crate::windows::ScrollPointer; 2],
     /// Дробная часть прокрутки тачпада отдельно для каждой панели.
     wheel_remainder: [f32; 2],
-    /// РџСЂРѕС€Р»С‹Р№ РєР»РёРє: РїР°РЅРµР»СЊ, СЃС‚СЂРѕРєР° Рё РєРѕРіРґР°. РР· РїР°СЂС‹ РєР»РёРєРѕРІ СЃРєР»Р°РґС‹РІР°РµС‚СЃСЏ РґРІРѕР№РЅРѕР№,
+    /// Прошлый клик: панель, строка и когда. Из пары кликов складывается двойной,
     /// который открывает каталог (в TC и в проводниках это основная привычка).
     last_click: Option<(Side, std::path::PathBuf, usize, Instant)>,
     /// Перетаскивание разделителя панелей; второй быстрый клик возвращает 50/50.
@@ -1555,7 +1555,7 @@ fn menu_panel(
                 }
             } else {
                 for offset in 0..visible_len {
-                    // РРґРµРЅС‚РёС„РёРєР°С‚РѕСЂ СЃС‚СЂРѕРєРё РїРѕ РёРЅРґРµРєСЃСѓ, Р° РЅРµ РјРµСЃС‚Сѓ СЌРєСЂР°РЅР°.
+                    // Идентификатор строки по индексу, а не месту экрана.
                     let file = first_visible + offset;
                     rows.push(row_element(
                         palette,
@@ -2003,47 +2003,13 @@ fn menu_panel(
         Vec::new()
     }
 
+    /// Подсказки пути — каталоги, начинающиеся с набранного имени.
+    ///
+    /// Сама логика — в модели (`Shell::path_completions`, `FM-59`): окно не ходит
+    /// в `std::fs` за спиной `tn-fs` (`AGENTS.md` §5.4). Функция лишь остаётся
+    /// статической дверью для фонового исполнителя (`path_completions`).
     fn scan_path_completions(input: &str) -> Vec<std::path::PathBuf> {
-        let trimmed = input.trim();
-        let mut results = Vec::new();
-        if trimmed.is_empty() {
-            return results;
-        }
-        let ends_with_sep = trimmed.ends_with('/') || trimmed.ends_with('\\');
-        let path = std::path::Path::new(trimmed);
-        let (dir, prefix) = if ends_with_sep {
-            (path.to_path_buf(), String::new())
-        } else {
-            let dir = path
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .map(std::path::Path::to_path_buf)
-                .unwrap_or_else(|| std::path::PathBuf::from("."));
-            let prefix = path
-                .file_name()
-                .map(|name| name.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
-            (dir, prefix)
-        };
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_lowercase();
-                if !prefix.is_empty() && !name.starts_with(&prefix) {
-                    continue;
-                }
-                let entry_path = entry.path();
-                if !entry_path.is_dir() {
-                    continue;
-                }
-                results.push(entry_path);
-                if results.len() == 200 {
-                    break;
-                }
-            }
-            results.sort();
-            results.truncate(8);
-        }
-        results
+        tn_shell::path_completions(input, 8)
     }
 
     fn context_menu_commands(&self, kind: ContextMenuKind) -> Vec<tn_core::command::Command> {
@@ -2084,15 +2050,28 @@ fn menu_panel(
         let lines: Vec<menu::MenuLine> = commands
             .iter()
             .enumerate()
-            .map(|(index, &cmd)| menu::MenuLine {
-                text: menu::title(cmd).to_string(),
-                title: menu::title(cmd).to_string(),
-                key: self.shell.shortcut_label(cmd),
-                missing: false,
-                selected: index == menu.selected,
-                header: false,
-                selectable: true,
-                item: Some(index),
+            .map(|(index, &cmd)| {
+                let title = match (menu.kind, cmd) {
+                    (ContextMenuKind::Tab { side }, tn_core::command::Command::LockTab) => {
+                        match self.shell.tabs(side).active_lock() {
+                            1 => "Разблокировать вкладку",
+                            2 => "Заменить частичную блокировку полной",
+                            _ => "Заблокировать вкладку",
+                        }
+                    }
+                    _ => menu::title(cmd),
+                }
+                .to_string();
+                menu::MenuLine {
+                    text: title.clone(),
+                    title,
+                    key: self.shell.shortcut_label(cmd),
+                    missing: false,
+                    selected: index == menu.selected,
+                    header: false,
+                    selectable: true,
+                    item: Some(index),
+                }
             })
             .collect();
         let anchor_x = menu.x.min((viewport_width - MENU_MIN_WIDTH).max(0.0));
@@ -2188,7 +2167,7 @@ fn menu_panel(
         self.status = status_text(&outcome);
     }
 
-    /// `Ctrl+Shift+M` Рё РєРЅРѕРїРєР° В«РСЃС…РѕРґРЅРёРєВ»: СЂР°Р·РјРµС‚РєР° Markdown в†” РёСЃС…РѕРґРЅС‹Р№ С‚РµРєСЃС‚.
+    /// `Ctrl+Shift+M` и кнопка «Исходник»: разметка Markdown ↔ исходный текст.
     pub(crate) fn viewer_toggle_raw(&mut self) {
         let outcome = self.shell.viewer_toggle_raw();
         self.status = status_text(&outcome);
@@ -2364,7 +2343,7 @@ fn menu_panel(
         self.status = status_text(&outcome);
     }
 
-    /// В«РРіРЅРѕСЂРёСЂРѕРІР°С‚СЊВ» РІ Р±Р°РЅРЅРµСЂРµ: РјРµС‚РєР° РїСЂРёРЅСЏС‚Р°, Р±СѓС„РµСЂ РѕСЃС‚Р°С‘С‚СЃСЏ РЅР°С€.
+    /// «Игнорировать» в баннере: метка принята, буфер остаётся наш.
     pub(crate) fn editor_ignore_external_change(&mut self) {
         let outcome = self.shell.editor_ignore_external_change();
         self.status = status_text(&outcome);
@@ -2396,7 +2375,7 @@ fn menu_panel(
     }
 
     /// Пункт меню под заголовком окна правки или просмотра.
-    /// РРґС‘С‚ С‚РѕР№ Р¶Рµ РґРІРµСЂСЊСЋ, С‡С‚Рѕ РїСЂРѕС‚РѕРєРѕР»: РїСѓРЅРєС‚ `РЎРѕС…СЂР°РЅРёС‚СЊ` Р¶РјС‘С‚ `f2`, В«РЎРѕСЂС‚РёСЂРѕРІР°С‚СЊ СЃС‚СЂРѕРєРёВ» вЂ” РґРІРµСЂСЊ
+    /// Идёт той же дверью, что протокол: пункт `Сохранить` жмёт `f2`, «Сортировать строки» — дверь
     /// `transform sort`. Меню и карта клавиш не разъезжаются: переназначили клавишу — пункт поехал за ней.
     pub(crate) fn window_menu_choose(
         &mut self,

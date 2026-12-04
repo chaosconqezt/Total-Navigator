@@ -63,6 +63,7 @@ impl Shell {
             // Одинаковые файлы (`FM-61`): `null`, пока отчёта нет. Отчёт — данные, а не действие:
             // группы, пропуски с причинами и цена чтения числом.
             "dupes": self.dupes_json(),
+            "snapshot": self.dirsnapshot_json(),
             // Куда уйдёт клавиша без приставки: `viewer`, `editor` или `null` (`FM-48`).
             // Поле читают агент и тесты: `key @viewer …` не должен быть догадкой.
             "text": json!({
@@ -354,6 +355,45 @@ impl Shell {
     }
 
     /// Блок `dupes` (`FM-61`): группы одинаковых файлов и причины пропусков.
+    /// Блок `snapshot` (`FM-71`): имена сохранённых снимков, где они лежат, что снято
+    /// последним и что показало последнее сравнение. Числа и имена — без догадок.
+    fn dirsnapshot_json(&self) -> Value {
+        let names = self.dirsnapshot_names();
+        let last = self.dirsnapshot_last_taken().map(|done| {
+            json!({
+                "name": done.name,
+                "root": done.root.display().to_string(),
+                "saved": done.saved,
+                "files": done.made.as_ref().map(|snapshot| {
+                    snapshot.entries.iter().filter(|entry| entry.is_file).count()
+                }),
+                "bytes": done.made.as_ref().map(tn_fs::dirsnapshot::snapshot_bytes),
+                "truncated": done.made.as_ref().is_some_and(|snapshot| snapshot.truncated),
+                "incomplete": done.made.as_ref().is_some_and(|snapshot| snapshot.incomplete),
+                "error": done.error,
+            })
+        });
+        let diff = self.dirsnapshot_report().map(|(name, report)| {
+            json!({
+                "name": name,
+                "added": report.added.len(),
+                "removed": report.removed.len(),
+                "modified": report.modified.len(),
+                "failed": report.failed.len(),
+                "changes": report.changes(),
+                "notes": report.notes,
+                "summary": report.summary(),
+            })
+        });
+        json!({
+            "dir": self.dirsnapshot_dir_text(),
+            "count": names.len(),
+            "names": names,
+            "last": last,
+            "diff": diff,
+        })
+    }
+
     fn dupes_json(&self) -> Value {
         let Some(report) = self.dupes.as_ref() else {
             return Value::Null;
@@ -694,6 +734,12 @@ impl Shell {
             map.insert("check".to_string(), check);
             map.insert("colors".to_string(), json!(colors));
             map.insert("toolbar".to_string(), json!(toolbar));
+            // Режим окна замены (`FM-67`): `on` — первое поле окна это выражение.
+            // Живёт рядом с прочим, что видит окно, и переживает вызовы, как и оно.
+            map.insert(
+                "replace_regex".to_string(),
+                json!(self.editor_replace_regex_text()),
+            );
         }
         common
     }
@@ -717,12 +763,15 @@ impl Shell {
                 "root": self.search.root.display().to_string(),
                 "mask": self.search.mask,
                 "content": self.search.content,
+                "regex": self.search.regex,
                 "subdirs": self.search.subdirs,
                 "hits": report.hits.len(),
                 "scanned": report.scanned,
                 "truncated": report.truncated,
                 "cancelled": report.cancelled,
                 "failed": report.failed.len(),
+                // Битое выражение: поиск не выполнялся, и пустой список — не «ничего нет».
+                "pattern_error": report.pattern_error,
                 "saved": saved,
                 "note": note,
             }),
@@ -731,6 +780,7 @@ impl Shell {
                 "root": self.search.root.display().to_string(),
                 "mask": self.search.mask,
                 "content": self.search.content,
+                "regex": self.search.regex,
                 "subdirs": self.search.subdirs,
                 "hits": 0,
                 "scanned": 0,

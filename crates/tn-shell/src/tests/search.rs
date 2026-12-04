@@ -143,7 +143,7 @@ fn search_cancel_reports_cancelled_and_keeps_pane() {
 }
 
 #[test]
-fn search_form_opens_with_three_fields() {
+fn search_form_opens_with_four_fields() {
     let (mut shell, dir) = search_shell("search-form");
     assert!(matches!(shell.search_open(), Outcome::Question(_)));
     let dialog = shell.dialog().expect("форма");
@@ -151,7 +151,52 @@ fn search_form_opens_with_three_fields() {
     assert_eq!(
         dialog.field_labels(),
         tn_core::dialog::SEARCH_FIELD_LABELS,
-        "маска, содержимое, подкаталоги"
+        "маска, содержимое, подкаталоги, режим шаблона"
     );
+    assert_eq!(
+        dialog.fields()[3], "нет",
+        "режим по умолчанию — подстрока, а не выражение"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **Режим шаблона — в форме, а не только дверью** (`FM-95`).
+///
+/// Проверяется то, из-за чего заход начинался: дверь `search regex on` режим включала,
+/// а форма `Alt+F7` показывала три поля и включать его не умела. Теперь режим — четвёртое
+/// поле: он открывается в том состоянии, что записала дверь, и «Ок» применяет поле,
+/// а не прячет его.
+#[test]
+fn the_search_form_shows_and_applies_the_template_mode() {
+    let (mut shell, dir) = search_shell("search-form-regex");
+    assert!(matches!(shell.search_regex("on"), Outcome::Done));
+    assert_eq!(shell.search_regex_text(), "on");
+
+    assert!(matches!(shell.search_open(), Outcome::Question(_)));
+    let dialog = shell.dialog().expect("форма");
+    assert_eq!(
+        dialog.fields()[3], "да",
+        "форма открылась с тем режимом, что запомнила дверь"
+    );
+
+    // «Ок» читает четвёртое поле и записывает его в состояние — режим не спорит с дверью.
+    let _ = shell.dialog_choose(Choice::Ok);
+    assert_eq!(
+        shell.search_regex_text(),
+        "on",
+        "запуск из формы сохранил режим из поля"
+    );
+
+    // Поле правится как поле: «нет» в четвёртом — подстрока, и это видно в состоянии.
+    assert!(matches!(shell.search_regex("off"), Outcome::Done));
+    assert!(matches!(shell.search_open(), Outcome::Question(_)));
+    let dialog = shell.dialog().expect("форма");
+    assert_eq!(dialog.fields()[3], "нет");
+    let _ = shell.dialog_choose(Choice::Ok);
+    assert_eq!(shell.search_regex_text(), "off");
+
+    // Оба «Ок» поставили обход в очередь: даём ей закончить до удаления каталога,
+    // иначе фоновый поток читал бы уже удалённое дерево.
+    let _ = shell.wait_jobs(std::time::Duration::from_secs(30));
     let _ = std::fs::remove_dir_all(&dir);
 }

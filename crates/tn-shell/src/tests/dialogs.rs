@@ -75,6 +75,139 @@ fn marking_by_name_from_the_menu_takes_the_right_files() {
 }
 
 #[test]
+fn a_regex_replacement_counts_before_it_touches_the_buffer() {
+    // Приёмка `FM-67`: «число совпадений, показанное до замены, равно числу замен».
+    // Число берётся у той же функции, что отвечает двери `edit regex-count`, и сверяется
+    // с тем, что стало в буфере — не по вере в код, а по тексту.
+    let dir = work_dir("regex-replace-count");
+    let path = dir.join("codes.txt");
+    std::fs::write(&path, "123-45\n678-90\nbez nomera\n111-22\n").expect("файл");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    assert_eq!(shell.open_edit_path(&path), Outcome::Done);
+
+    let pattern = r"\d{3}-\d{2}";
+    assert_eq!(shell.editor_regex_count(pattern), Some(3), "три номера до замены");
+    assert_eq!(
+        shell.editor_replace_regex(pattern, "<$0>", false),
+        Outcome::Done
+    );
+    let text = shell
+        .editor()
+        .map(|editor| editor.buffer().text())
+        .expect("правка открыта");
+    assert_eq!(text.matches('<').count(), 3, "заменено ровно столько, сколько показали");
+    assert!(text.contains("<123-45>") && text.contains("<678-90>") && text.contains("<111-22>"));
+
+    // Одна отмена возвращает всю пачку: замена — одна правка, а не три. Отмена идёт
+    // тем же путём, что `Ctrl+Z` в окне, — клавишей, а не выдуманной командой.
+    assert_eq!(shell.press("ctrl-z"), Outcome::Done);
+    assert_eq!(
+        shell.editor().map(|editor| editor.buffer().text()),
+        Some("123-45\n678-90\nbez nomera\n111-22\n".to_string()),
+        "одна отмена вернула всю замену"
+    );
+    // До `F2` файл не тронут — правка живёт в буфере, как и любая другая (`F4`).
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("файл"),
+        "123-45\n678-90\nbez nomera\n111-22\n"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_broken_expression_says_so_instead_of_finding_nothing() {
+    // Приёмка: «битое выражение — сообщение, ввод не теряется». Дверь отвечает ошибкой,
+    // а не `no-match`: иначе человек ищет ошибку в файле, а она в шаблоне.
+    let dir = work_dir("regex-broken");
+    let path = dir.join("note.txt");
+    std::fs::write(&path, "text\n").expect("файл");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    assert_eq!(shell.open_edit_path(&path), Outcome::Done);
+
+    match shell.editor_replace_regex("(незакрытая", "x", false) {
+        Outcome::Error(message) => assert!(
+            !message.is_empty() && message != "no-match",
+            "ошибка про выражение, а не «нет совпадений»: {message}"
+        ),
+        other => panic!("ожидалась ошибка выражения, а не {other:?}"),
+    }
+    // Буфер не тронут (файл до `F2` тоже, но проверять надо то, что меняла бы замена).
+    assert_eq!(
+        shell.editor().map(|editor| editor.buffer().text()),
+        Some("text\n".to_string())
+    );
+    // И «сколько было бы» честно молчит: битое выражение — не ноль совпадений.
+    assert_eq!(shell.editor_regex_count("(незакрытая"), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_lookaround_pattern_is_refused_with_words_about_support() {
+    // PCRE-привычка: `(?<=…)` — самое частое, что человек приносит из других редакторов.
+    // `regex` этого не умеет, и ответ обязан быть про «не поддерживается», а не «нет совпадений».
+    let dir = work_dir("regex-lookaround");
+    let path = dir.join("money.txt");
+    std::fs::write(&path, "100 rub\n").expect("файл");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    assert_eq!(shell.open_edit_path(&path), Outcome::Done);
+    match shell.editor_replace_regex(r"(?<=\d)rub", "RUB", false) {
+        Outcome::Error(message) => assert!(
+            message.contains("не поддерживается"),
+            "сказано, что не поддерживается: {message}"
+        ),
+        other => panic!("ожидалась ошибка «не поддерживается», а не {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_dry_run_counts_and_changes_nothing() {
+    // Предпросмотр перед подтверждением: число без правки.
+    let dir = work_dir("regex-dry");
+    let path = dir.join("a.txt");
+    std::fs::write(&path, "a1 b2 c3\n").expect("файл");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    assert_eq!(shell.open_edit_path(&path), Outcome::Done);
+    assert_eq!(shell.editor_replace_regex(r"\d", "N", true), Outcome::Done);
+    assert_eq!(
+        shell.editor().map(|editor| editor.buffer().text()),
+        Some("a1 b2 c3\n".to_string()),
+        "пробный счёт ничего не поменял"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_replace_window_remembers_which_kind_of_pattern_it_asks_for() {
+    // Режим окна замены помнится между вызовами (`FM-67`): иначе человек, однажды сменивший
+    // подстроку на выражение, каждый раз ищет переключатель заново.
+    let dir = work_dir("replace-mode");
+    let path = dir.join("x.txt");
+    std::fs::write(&path, "a1\n").expect("файл");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    assert_eq!(shell.open_edit_path(&path), Outcome::Done);
+
+    assert_eq!(shell.editor_replace_regex_text(), "off", "по умолчанию — подстрока");
+    assert_eq!(shell.editor_replace_regex_mode("on"), Outcome::Done);
+    assert_eq!(shell.editor_replace_regex_text(), "on");
+    // Окно, открытое теперь, спрашивает выражение: подписи полей это называют.
+    assert_eq!(shell.open_replace(), Outcome::Done);
+    assert_eq!(
+        shell.dialog().map(|dialog| dialog.field_labels()),
+        Some(tn_core::dialog::REPLACE_REGEX_FIELD_LABELS),
+        "окно замены называет первое поле «Выражение»"
+    );
+    assert_eq!(shell.editor_replace_regex_mode("toggle"), Outcome::Done);
+    assert_eq!(shell.editor_replace_regex_text(), "off", "toggle возвращает подстроку");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_bad_hex_is_refused_and_an_empty_palette_answers_honestly() {
     let dir = work_dir("palette-bad");
     let path = dir.join("style.css");
@@ -1055,3 +1188,101 @@ fn transfer_dialog_opens_with_destination_and_confirms_or_cancels() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// **`FM-59`, дыра 7: фокус диалогов — `Tab`, `Enter`, `Esc`.**
+///
+/// Три обещания, которые человек проверяет руками, а тест — здесь:
+/// 1. `Tab` не глохнет: в диалоге с полем он уводит на кнопки и ходит по кругу;
+/// 2. `Enter` жмёт главную кнопку, а у опасного вопроса главная — «Отмена»;
+/// 3. `Esc` закрывает вопрос и не оставляет за собой ни намерения, ни снимков.
+#[test]
+fn tab_in_a_dialog_with_a_field_moves_to_the_buttons_instead_of_vanshing() {
+    let dir = work_dir("dialog-tab-focus");
+    std::fs::write(dir.join("banana.txt"), b"x").expect("файл");
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    shell.settle_scans();
+    let _ = shell.set_cursor_row(2);
+    assert!(matches!(shell.dispatch(Command::Rename), Outcome::Question(_)));
+
+    // Поле открылось с выделенной основой: сначала набранное заменяет имя.
+    let buttons = shell.dialog().map(|dialog| dialog.choices.len()).unwrap_or(0);
+    assert!(buttons >= 2, "у вопроса есть хотя бы «Ок» и «Отмена»");
+
+    // До правки `Tab` здесь молча глох: `press_in_dialog` возвращал `None`,
+    // а слой над окнами подставлял `Done` — клавиша исчезала.
+    let first = shell.dialog().and_then(|dialog| dialog.selected_choice());
+    assert_eq!(
+        first.map(|choice| choice.id()),
+        Some("ok"),
+        "вопрос открывается на главной кнопке"
+    );
+
+    // Первый же `Tab` обязан **сдвинуть** выбор: до правки он глох, и `selected`
+    // оставался на главной кнопке — тест не дал бы регрессии пройти.
+    assert!(matches!(shell.press_main("tab"), Outcome::Done));
+    assert_ne!(
+        shell.dialog().and_then(|dialog| dialog.selected_choice()).map(|choice| choice.id()),
+        Some("ok"),
+        "`Tab` увёл с главной кнопки, а не проглочен"
+    );
+
+    // Дальше круг замыкается: оставшиеся шаги возвращают на первую кнопку.
+    for _ in 1..buttons {
+        assert!(
+            matches!(shell.press_main("tab"), Outcome::Done),
+            "`Tab` в диалоге с полем обработан, а не проглочен"
+        );
+    }
+    assert_eq!(
+        shell.dialog().and_then(|dialog| dialog.selected_choice()).map(|choice| choice.id()),
+        Some("ok"),
+        "`Tab` прошёл по кругу и вернулся на главную кнопку"
+    );
+
+    // `Shift+Tab` — обратный ход.
+    assert!(matches!(shell.press_main("shift-tab"), Outcome::Done));
+    assert_ne!(
+        shell.dialog().and_then(|dialog| dialog.selected_choice()).map(|choice| choice.id()),
+        Some("ok"),
+        "`Shift+Tab` уводит с главной кнопки назад"
+    );
+
+    // `Enter` жмёт выбранную кнопку, `Esc` — закрывает вопрос и убирает его целиком.
+    assert!(
+        matches!(shell.press_main("escape"), Outcome::Done),
+        "`Esc` закрывает вопрос"
+    );
+    assert!(shell.dialog().is_none(), "вопрос закрыт");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn enter_takes_the_default_button_and_a_dangerous_question_defaults_to_cancel() {
+    // Главная кнопка — та, что отмечена `is_default`; у вопроса «Сохранить?» это «Да»,
+    // а у опасного (overwrite/reload/конец строк) — «Отмена», и `Enter` обязан
+    // нажать именно её: подтверждение разрушающего действия не должно быть по умолчанию.
+    use tn_core::dialog::{Choice, Dialog, DialogKind};
+
+    let save = Dialog::editor_save("a.txt");
+    assert_eq!(
+        save.selected_choice().map(Choice::id),
+        Some("save"),
+        "«Сохранить изменения?» открывается на «Сохранить», а не на «Не сохранять»"
+    );
+
+    // Опасные вопросы: своя главная кнопка — «Отмена».
+    for dangerous in [
+        Dialog::editor_reload("a.txt"),
+        Dialog::editor_overwrite("a.txt"),
+    ] {
+        assert!(
+            matches!(dangerous.kind, DialogKind::Confirm(_)),
+            "вопрос подтверждения"
+        );
+        assert_eq!(
+            dangerous.selected_choice().map(Choice::id),
+            Some("cancel"),
+            "опасный вопрос открывается на «Отмене»: {:?}",
+            dangerous.title
+        );
+    }
+}

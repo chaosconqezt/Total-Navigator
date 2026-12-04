@@ -455,7 +455,19 @@ const OUTLINE_WIDTH: f32 = 180.0;
 /// Шапка и тулбар — ровно высота иконочной кнопки темы: полоса не может быть ниже контрола.
 const CHROME_BAR_REMS: Rems = TOOLBAR_CONTROL;
 
-fn chrome_bar_px(window: &Window) -> f32 {
+/// Высота полосы шапки/футера/тулбара **при том же масштабе**, что и текст.
+///
+/// Раньше она бралась от системного кегля и от зума не зависела: при 200 % текст
+/// вырастал вдвое, а шапка, футер и тулбар оставались прежней высоты — окно теряло
+/// до трети места под текст, и «видно N строк» не совпадало с глазами (`FM-59`, дыра 6).
+fn chrome_bar_px(window: &Window, zoom: Zoom) -> f32 {
+    f32::from(CHROME_BAR_REMS.to_pixels(window.rem_size())) * zoom.scale()
+}
+
+/// Полоса меню окна от системного кегля: это не текст, зум её не касается.
+/// Меню `F10` висит в тех же координатах, что и шапка, но при 200 % шапка выше —
+/// поэтому у меню свой расчёт, а не `chrome_bar_px`.
+fn chrome_bar_px_system(window: &Window) -> f32 {
     f32::from(CHROME_BAR_REMS.to_pixels(window.rem_size()))
 }
 
@@ -569,7 +581,9 @@ fn window_palette(paper: tn_core::textwin::TextPaper, cx: &gpui_kit::App) -> Pal
 fn text_rows(window: &Window, zoom: Zoom, banner: bool, has_toolbar: bool, reading: bool) -> usize {
     // Шапка + футер; меню, тулбар правки и баннер — когда они видны.
     // В чтении меню и тулбар скрыты; вертикальный `py_4` у колонки тоже отнимает место.
-    let bar_h = chrome_bar_px(window);
+    // Шапка, футер и тулбар растут вместе с текстом: масштаб окна — один на всё
+    // (`FM-59`, дыра 6). Высота строк панелей — своя, она от зума не зависит.
+    let bar_h = chrome_bar_px(window, zoom);
     let r_h = row_px(window);
     let mut chrome = bar_h + r_h;
     if !reading {
@@ -767,7 +781,7 @@ fn window_menu<V: MenuHost>(
     let viewport = window.viewport_size();
     let viewport_width = f32::from(viewport.width);
     let viewport_height = f32::from(viewport.height);
-    let bar_top = chrome_bar_px(window);
+    let bar_top = chrome_bar_px_system(window);
     let bar_h = row_px(window);
     let dropdown_top = bar_top + bar_h;
     let dropdown_max_h = (viewport_height - dropdown_top).max(0.0);

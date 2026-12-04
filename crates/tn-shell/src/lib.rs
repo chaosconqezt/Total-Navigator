@@ -43,6 +43,7 @@ mod recovery;
 mod render;
 /// Список попаданий панелью и сохранённые запросы (`FM-69`, `FM-65`).
 mod search;
+pub mod spoken;
 mod state;
 mod textscreen;
 mod textwindow;

@@ -52,6 +52,18 @@ pub(crate) fn handle(
         return control;
     }
     match command {
+        // Диктор и агент спрашивают одно и то же: что произнести про состояние.
+        // Дверь одна на три вопроса — `row`, `panel`, `dialog` (`FM-59`, дыра 5).
+        "spoken" => {
+            match tn_shell::spoken::say(shell, rest.trim()) {
+                Some(text) => {
+                    let _ = writeln!(out, "{}", frame(&text));
+                }
+                None => {
+                    let _ = writeln!(out, "error: nothing-to-say");
+                }
+            }
+        }
         "quit" => {
             let _ = writeln!(out, "bye");
             let _ = writeln!(out, ".");

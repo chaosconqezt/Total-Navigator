@@ -2,39 +2,41 @@
 
 **Ревизия кода:** `7ce6256` (`crates/tn-fs`, `crates/tn-platform`, `crates/tn-core`, `crates/tn-shell`, `crates/tn-tui`, `crates/tn-app/src/main.rs`)  
 **Область:** файловые операции и безопасность ФС, платформенные обёртки, текстовые движки/буферы, логика `Shell` (очередь задач, панели, поиск, редактор `F4`, просмотрщик `F3`, диалоги), headless-протокол `tn-tui` и маршрутизация ввода.  
-**Метод:** полный статический анализ всего не-тестового кода не-GUI крейтов (дополнительно проверены точки стыка с `crates/tn-ui/src/windows/editor.rs` и `crates/tn-ui/src/input.rs`). Сборка и тесты не запускались из-за отсутствия `cargo`/`rustc` в среде; проверка под Windows/macOS и прогон тестов вынесены в раздел 5.
+**Метод:** полный статический анализ всего не-тестового кода не-GUI крейтов (дополнительно проверены точки стыка с `crates/tn-ui/src/windows/editor.rs` и `crates/tn-ui/src/input.rs`). Тесты и Clippy запускались — результаты в разделе 5; сборка GUI и платформенная проверка Windows/macOS не проводились.
 
 ---
 
-## Сводный реестр находок
+## Сводный реестр исходных находок
 
-| ID | Приоритет | Подсистема | Суть проблемы | Файл / точка |
-|---|---|---|---|---|
-| **CORE-001** | Высокий | `tn-fs`, текст/кодировки | `utf16_has_no_lone_surrogates` принимает оба порядка байтов, пропуская невалидный UTF-16 с последующей порчей через `U+FFFD` | `crates/tn-fs/src/textfile.rs:570-600` |
-| **CORE-002** | Высокий | `tn-fs`, копирование/перенос | Отмена `copy_tree` пишется не в возвращаемый `out.canceled`, а циклы копирования не проверяют `report.canceled` | `crates/tn-fs/src/ops.rs:865-895, 952-980, 1335-1339` |
-| **CORE-003** | Высокий | `tn-platform`, терминал | На Linux для `xterm` передаётся `xterm -e <dir>` — каталог запускается как команда вместо `current_dir` | `crates/tn-platform/src/terminal.rs:28, 40-42` |
-| **CORE-004** | Высокий | `tn-core`, редактор `Buffer` | `replace_span` сбрасывает `redo`/`saved_revision`; `apply_block` стирает весь `undo`/`redo` и неверно сдвигает курсор | `crates/tn-core/src/edit.rs:793-804, 1168-1183` |
-| **CORE-005** | Высокий | `tn-shell`, очередь/буфер обмена | При конфликте в `cut-paste` разбиение на `PendingRest` оставляет перенесённые файлы в cut-буфере и дублирует журнал | `crates/tn-shell/src/queue.rs:448-460` |
-| **CORE-006** | Высокий | `tn-shell`, очередь/диалоги | `result_wants_a_dialog` не учитывает `finished.dupes.is_some()`, поэтому отчёт дубликатов сносит открытый диалог | `crates/tn-shell/src/queue.rs:381-388, 876-886` |
-| **CORE-007** | Высокий | `tn-shell`/`tn-core`, поиск и фокус | `search_panel_activate` теряет фокус целевого файла из-за старых строк панели; `rebuild(true)` сбрасывает фокус в каталогах >200 файлов | `crates/tn-shell/src/search.rs:134-150`, `pane.rs:394-403, 1085-1091`, `boot.rs:373-386` |
-| **CORE-008** | Высокий | `tn-shell`, панели и вкладки | `SwapPanes` не меняет `search_panel`/`branch`/`scan_failed`; `NewTabBackground` создаёт незагруженную пустую вкладку | `crates/tn-shell/src/dispatch.rs:247-253, 366-370` |
-| **CORE-009** | Обычный | `tn-shell`, вкладки | `TabbedPane::close` кладёт путь в `closed` до отказа по `active_lock() == 2` | `crates/tn-shell/src/lib.rs:327-338` |
-| **CORE-010** | Обычный | `tn-shell`, размеры папок | `enqueue_all_sizes` не отфильтровывает `..` (`!entry.is_parent()`), ставя родительский каталог на замер | `crates/tn-shell/src/layout.rs:364-385` |
-| **CORE-011** | Высокий | `tn-shell`, диалоги/редактор | `SaveEditorAs` не вызывает `resume_editor_intent()`, оставляя окно открытым и вооружённый `editor_intent` | `crates/tn-shell/src/dialogs.rs:421`, `editor.rs:1093-1285` |
-| **CORE-012** | Обычный | `tn-shell`, редактор `F4` | `editor_set_encoding` при пустом `editor.bytes` у безымянного буфера падает `NotFound` на `"Без имени"` | `crates/tn-shell/src/editor.rs:1487-1497` |
-| **CORE-013** | Обычный | `tn-shell`, редактор `F4` | `editor_set_line_ending` не проверяет и не сбрасывает `mixed`, оставляя вопрос `EditorMixedEol` при `F2` | `crates/tn-shell/src/editor.rs:1554-1570` |
-| **CORE-014** | Высокий | `tn-shell`/`tn-core`/`tn-ui`, набор в `F4` | Через `press_in` / `editor_press_typing` не вводятся `space`, `+`, `-`, `*`, `/`, а заглавные буквы из `key_char` сбрасываются в строчные | `crates/tn-shell/src/editor.rs:2109-2128`, `keys.rs:58-72, 134-164` |
-| **CORE-015** | Обычный | `tn-shell`/`tn-core`, выделение | Протяжка мышью после 2×/3× клика назад до `anchor` выбрасывает из выделения стартовое слово/строку | `crates/tn-shell/src/viewer.rs:734-764`, `edit.rs:371-399` |
-| **CORE-016** | Обычный | `tn-shell`, просмотр `F3` | Клик включает курсор при `text_wrap == true` вопреки запрету; `viewer_close` не сбрасывает `viewer_follow` | `crates/tn-shell/src/viewer.rs:698-707, 1910-1959, 2623-2649` |
-| **CORE-017** | Обычный | `tn-shell`, диалоги/поиск | `QueryRename` делает `query_edit.take()` до валидации, ломая повторный ввод; `query_edit` не чистится при отмене | `crates/tn-shell/src/dialogs.rs:313-331, 375-397, 416-419` |
-| **CORE-018** | Обычный | `tn-shell`, диалоги `F3`/`F4` | `open_goto_line`, `open_replace`, `open_outline` ставят `self.dialog = Some(...)` в обход `dialog_open` | `crates/tn-shell/src/editor.rs:531-558`, `viewer.rs:1269-1279` |
-| **CORE-019** | Обычный | `tn-core`, HTML-просмотр | `tag_name` чувствителен к регистру: `<SCRIPT>`, `<STYLE>`, `<P>`, `<BR>`, `<DIV>` не обрабатываются | `crates/tn-core/src/html.rs:21-36` |
-| **CORE-020** | Высокий | `tn-tui`, протокол | `editor toolbar` без аргумента возвращает `None` после вывода, порождая `error: unknown-command: editor` | `crates/tn-tui/src/protocol/text.rs:224-228` |
-| **CORE-021** | Обычный | `tn-tui`, протокол | Ошибочные аргументы `copy`/`move`/`delete`/`paste`/`sort`/`wheel` печатают второй терминатор `.` | `crates/tn-tui/src/protocol/{ops.rs,panes.rs,input.rs}` |
-| **CORE-022** | Обычный | `tn-tui`, протокол | Команда `type` проверяет `editor` раньше `dialog`, печатая под открытым модальным диалогом | `crates/tn-tui/src/protocol/input.rs:64-73` |
-| **CORE-023** | Обычный | `tn-tui`, протокол | `sort` и `sort-column` не принимают `type` (`SortKey::Type`), хотя он заявлен в сообщении об ошибке | `crates/tn-tui/src/protocol/panes.rs:43-50, 161-168` |
-| **CORE-024** | Инвариант | `tn-shell`, UI-поток (`I24`) | `set_branch_selected` (`scan_branch`) и `delete_exact` выполняют синхронный файловый I/O на потоке интерфейса | `crates/tn-shell/src/layout.rs:390-428`, `tools.rs:796-818` |
-| **CORE-025** | Низкий | Разное (мелкие дефекты) | `svg_size` ловит `stroke-width=`; кнопки `F4` тулбара не согласованы с `unsaved-changes`/`truncated`; файлы выделения без `refresh_both()` | См. раздел 3 |
+> **Статус: CORE-001…CORE-025 исправлены в коде.** Таблица ниже — история находок, а не список открытых задач. Статус относится к внесённым исправлениям; оговорки по тестам и платформенной проверке приведены в разделе 5.
+
+| ID | Приоритет | Подсистема | Исходная проблема | Файл / точка | Статус |
+|---|---|---|---|---|---|
+| **CORE-001** | Высокий | `tn-fs`, текст/кодировки | `utf16_has_no_lone_surrogates` принимает оба порядка байтов, пропуская невалидный UTF-16 с последующей порчей через `U+FFFD` | `crates/tn-fs/src/textfile.rs:570-600` | Исправлено в коде |
+| **CORE-002** | Высокий | `tn-fs`, копирование/перенос | Отмена `copy_tree` пишется не в возвращаемый `out.canceled`, а циклы копирования не проверяют `report.canceled` | `crates/tn-fs/src/ops.rs:865-895, 952-980, 1335-1339` | Исправлено в коде |
+| **CORE-003** | Высокий | `tn-platform`, терминал | На Linux для `xterm` передаётся `xterm -e <dir>` — каталог запускается как команда вместо `current_dir` | `crates/tn-platform/src/terminal.rs:28, 40-42` | Исправлено в коде |
+| **CORE-004** | Высокий | `tn-core`, редактор `Buffer` | `replace_span` сбрасывает `redo`/`saved_revision`; `apply_block` стирает весь `undo`/`redo` и неверно сдвигает курсор | `crates/tn-core/src/edit.rs:793-804, 1168-1183` | Исправлено в коде |
+| **CORE-005** | Высокий | `tn-shell`, очередь/буфер обмена | При конфликте в `cut-paste` разбиение на `PendingRest` оставляет перенесённые файлы в cut-буфере и дублирует журнал | `crates/tn-shell/src/queue.rs:448-460` | Исправлено в коде |
+| **CORE-006** | Высокий | `tn-shell`, очередь/диалоги | `result_wants_a_dialog` не учитывает `finished.dupes.is_some()`, поэтому отчёт дубликатов сносит открытый диалог | `crates/tn-shell/src/queue.rs:381-388, 876-886` | Исправлено в коде |
+| **CORE-007** | Высокий | `tn-shell`/`tn-core`, поиск и фокус | `search_panel_activate` теряет фокус целевого файла из-за старых строк панели; `rebuild(true)` сбрасывает фокус в каталогах >200 файлов | `crates/tn-shell/src/search.rs:134-150`, `pane.rs:394-403, 1085-1091`, `boot.rs:373-386` | Исправлено в коде |
+| **CORE-008** | Высокий | `tn-shell`, панели и вкладки | `SwapPanes` не меняет `search_panel`/`branch`/`scan_failed`; `NewTabBackground` создаёт незагруженную пустую вкладку | `crates/tn-shell/src/dispatch.rs:247-253, 366-370` | Исправлено в коде |
+| **CORE-009** | Обычный | `tn-shell`, вкладки | `TabbedPane::close` кладёт путь в `closed` до отказа по `active_lock() == 2` | `crates/tn-shell/src/lib.rs:327-338` | Исправлено в коде |
+| **CORE-010** | Обычный | `tn-shell`, размеры папок | `enqueue_all_sizes` не отфильтровывает `..` (`!entry.is_parent()`), ставя родительский каталог на замер | `crates/tn-shell/src/layout.rs:364-385` | Исправлено в коде |
+| **CORE-011** | Высокий | `tn-shell`, диалоги/редактор | `SaveEditorAs` не вызывает `resume_editor_intent()`, оставляя окно открытым и вооружённый `editor_intent` | `crates/tn-shell/src/dialogs.rs:421`, `editor.rs:1093-1285` | Исправлено в коде |
+| **CORE-012** | Обычный | `tn-shell`, редактор `F4` | `editor_set_encoding` при пустом `editor.bytes` у безымянного буфера падает `NotFound` на `"Без имени"` | `crates/tn-shell/src/editor.rs:1487-1497` | Исправлено в коде |
+| **CORE-013** | Обычный | `tn-shell`, редактор `F4` | `editor_set_line_ending` не проверяет и не сбрасывает `mixed`, оставляя вопрос `EditorMixedEol` при `F2` | `crates/tn-shell/src/editor.rs:1554-1570` | Исправлено в коде |
+| **CORE-014** | Высокий | `tn-shell`/`tn-core`/`tn-ui`, набор в `F4` | Через `press_in` / `editor_press_typing` не вводятся `space`, `+`, `-`, `*`, `/`, а заглавные буквы из `key_char` сбрасываются в строчные | `crates/tn-shell/src/editor.rs:2109-2128`, `keys.rs:58-72, 134-164` | Исправлено в коде |
+| **CORE-015** | Обычный | `tn-shell`/`tn-core`, выделение | Протяжка мышью после 2×/3× клика назад до `anchor` выбрасывает из выделения стартовое слово/строку | `crates/tn-shell/src/viewer.rs:734-764`, `edit.rs:371-399` | Исправлено в коде |
+| **CORE-016** | Обычный | `tn-shell`, просмотр `F3` | Клик включает курсор при `text_wrap == true` вопреки запрету; `viewer_close` не сбрасывает `viewer_follow` | `crates/tn-shell/src/viewer.rs:698-707, 1910-1959, 2623-2649` | Исправлено в коде |
+| **CORE-017** | Обычный | `tn-shell`, диалоги/поиск | `QueryRename` делает `query_edit.take()` до валидации, ломая повторный ввод; `query_edit` не чистится при отмене | `crates/tn-shell/src/dialogs.rs:313-331, 375-397, 416-419` | Исправлено в коде |
+| **CORE-018** | Обычный | `tn-shell`, диалоги `F3`/`F4` | `open_goto_line`, `open_replace`, `open_outline` ставят `self.dialog = Some(...)` в обход `dialog_open` | `crates/tn-shell/src/editor.rs:531-558`, `viewer.rs:1269-1279` | Исправлено в коде |
+| **CORE-019** | Обычный | `tn-core`, HTML-просмотр | `tag_name` чувствителен к регистру: `<SCRIPT>`, `<STYLE>`, `<P>`, `<BR>`, `<DIV>` не обрабатываются | `crates/tn-core/src/html.rs:21-36` | Исправлено в коде |
+| **CORE-020** | Высокий | `tn-tui`, протокол | `editor toolbar` без аргумента возвращает `None` после вывода, порождая `error: unknown-command: editor` | `crates/tn-tui/src/protocol/text.rs:224-228` | Исправлено в коде |
+| **CORE-021** | Обычный | `tn-tui`, протокол | Ошибочные аргументы `copy`/`move`/`delete`/`paste`/`sort`/`wheel` печатают второй терминатор `.` | `crates/tn-tui/src/protocol/{ops.rs,panes.rs,input.rs}` | Исправлено в коде |
+| **CORE-022** | Обычный | `tn-tui`, протокол | Команда `type` проверяет `editor` раньше `dialog`, печатая под открытым модальным диалогом | `crates/tn-tui/src/protocol/input.rs:64-73` | Исправлено в коде |
+| **CORE-023** | Обычный | `tn-tui`, протокол | `sort` и `sort-column` не принимают `type` (`SortKey::Type`), хотя он заявлен в сообщении об ошибке | `crates/tn-tui/src/protocol/panes.rs:43-50, 161-168` | Исправлено в коде |
+| **CORE-024** | Инвариант | `tn-shell`, UI-поток (`I24`) | `set_branch_selected` (`scan_branch`) и `delete_exact` выполняют синхронный файловый I/O на потоке интерфейса | `crates/tn-shell/src/layout.rs:390-428`, `tools.rs:796-818` | Исправлено в коде |
+| **CORE-025** | Низкий | Разное (мелкие дефекты) | `svg_size` ловит `stroke-width=`; кнопки `F4` тулбара не согласованы с `unsaved-changes`/`truncated`; файлы выделения без `refresh_both()` | См. раздел 3 | Исправлено в коде |
 
 ---
 
@@ -184,10 +186,9 @@
 
 ---
 
-## 5. Результаты повторной проверки
+## 5. Результаты исправлений и проверки
 
-- В рабочую копию внесены исправления для CORE-001…CORE-025; отдельные регрессии добавлены в `tn-fs`, `tn-shell` и `tn-tui`. В частности, CORE-024 теперь ставит сканирование выбранной ветки и подтверждённое удаление в очередь; CORE-025 теперь выполняет сохранение колонок/выделения в worker, обновляет панели и считает переименование каталога как каталог.
-- Проверка: `cargo test -q -p tn-core -p tn-fs -p tn-platform -p tn-shell -p tn-tui -- --skip scripts_are_runnable_and_say_what_they_need` завершилась успешно; протокольные тесты `tn-tui` — 77/77, тесты `tn-shell` — 365 passed, 1 ignored. `git diff --check` чистый.
-- `cargo clippy -q -p tn-core -p tn-fs -p tn-platform -p tn-shell -p tn-tui --all-targets` завершился с кодом 0 и предупреждениями Clippy.
+- Исправления для CORE-001…CORE-025 внесены; отдельные регрессии добавлены в `tn-fs`, `tn-shell` и `tn-tui`. В частности, CORE-024 теперь ставит сканирование выбранной ветки и подтверждённое удаление в очередь; CORE-025 переносит сохранение колонок/выделения в worker, обновляет панели и считает переименование каталога как каталог.
+- Проверка: `cargo test -q -p tn-core -p tn-fs -p tn-platform -p tn-shell -p tn-tui -- --skip scripts_are_runnable_and_say_what_they_need` завершилась успешно; протокольные тесты `tn-tui` — 77/77, тесты `tn-shell` — 365 passed, 1 ignored. `cargo clippy -q -p tn-core -p tn-fs -p tn-platform -p tn-shell -p tn-tui --all-targets` завершился с кодом 0 (с предупреждениями); `git diff --check` чистый.
 - Не запускался один известный тест `scripts_are_runnable_and_say_what_they_need`: `audit-io.sh` в исходном состоянии не имеет бита исполнения; метаданные скрипта не менялись.
-- Не проверялись GUI-сборка/GUI-тесты и платформенные ветви `#[cfg(windows)]` / `#[cfg(target_os = "macos")]`; для них нужна отдельная среда.
+- Не проверялись GUI-сборка/GUI-тесты и платформенные ветви `#[cfg(windows)]` / `#[cfg(target_os = "macos")]`; для них нужна отдельная среда. Поэтому статус «исправлено» означает исправление исходного дефекта и прохождение указанного набора тестов, но не полный platform acceptance.

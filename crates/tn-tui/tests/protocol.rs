@@ -3427,12 +3427,10 @@ fn the_window_and_the_protocol_walk_the_same_scenario_to_the_same_model() {
     let b = run_split(&by_keys, &left_b, &right_b);
 
     // Ответы по шагам совпадают: одна дверь — один ответ, чем бы её ни нажали.
-    for (index, (door, key)) in [(0, ("навигация", "key down")), (1, ("отметка", "cmd mark_all"))]
-        .into_iter()
-    {
-        assert_eq!(a[index], "ok", "{door} дверью: {:?}", a);
-        assert_eq!(b[index], "ok", "{key} клавишей: {:?}", b);
-    }
+    assert_eq!(a[0], "ok", "навигация дверью `cursor`: {:?}", a);
+    assert_eq!(b[0], "ok", "навигация клавишей `down`: {:?}", b);
+    assert_eq!(a[1], "ok", "отметка дверью `mark all`: {:?}", a);
+    assert_eq!(b[1], "ok", "отметка командой `mark_all`: {:?}", b);
     assert_eq!(a[2], b[2], "копия дверью и клавишей f5: {:?} / {:?}", a[2], b[2]);
     assert_eq!(a[3], b[3], "отмена задачи по номеру: {:?} / {:?}", a[3], b[3]);
     // Модель сравнивается после нормализации: каталоги у двух прогонов разные

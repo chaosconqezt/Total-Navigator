@@ -1850,3 +1850,200 @@ fn the_port_registry_only_names_things_that_exist() {
          реестр обязан показывать сделанное, а не очередь, которой нет (I16: одна правда)."
     );
 }
+
+/// **Живой `GAPS.md` не отстаёт от кода.**
+///
+/// `GAPS.md` — три вида строк, и проверять можно только средний. История закрытого (§1в–1к)
+/// и аудиты чужих прогонов — записи о том, что было: их не переписывают, `tn-fs/src/text.rs`
+/// там назван потому, что его удалили. А вот §1 «взято (работает)», §2 «в плане» и раздел
+/// про корзину — **обещания**: человек читает их как «так и есть».
+///
+/// Заход 128 нашёл в них три расхождения: палитра называлась «модель есть, панели нет (P2)»
+/// при подключённой полосе `color_strip`; закрытие предупреждения recovery (`FM-62`)
+/// числилось несделанным, хотя дверь `recovery dismiss` и диалог `confirm-recovery-dismiss`
+/// стоят в коде с заходом 85; абзац про корзину слал за юнит-тестом кодирования в
+/// `tests/trash.rs`, а он в `src/trashbin.rs`. Все три — одна болезнь: документ писали
+/// раньше, код догнал, а отметку не поставили (I16: одна правда).
+///
+/// Правило не судит историю: проверяются пути `crates/…rs`, голые `tn-…/src/…` и имена
+/// в бэктиках, похожие на функцию, — в живых разделах до `## 1в–1к`.
+#[test]
+fn the_live_part_of_gaps_only_promises_what_the_code_has() {
+    let doc = read("docs/GAPS.md");
+    let mut source = String::new();
+    collect_sources(&root().join("crates"), &mut source);
+
+    // Границы живого. Первая часть — реестр решений: §1, §1б, §2, §3, §4, §1л.
+    // Вторая — «Корзина: отправка и возврат сделаны»: это обещание «работает», хотя оно
+    // и стоит ниже исторического заголовка §1в–1к. История начинается там, где пошли
+    // отчёты о чужих прогонах и слияниях («Проверка по исходнику после отчёта PR #1–#4»,
+    // заходы 106–123): это записи о том, что было, их переписывать нельзя.
+    let registry_end = doc
+        .find("## 1в–1к. История закрытого и аудиты")
+        .expect("в GAPS есть раздел «1в–1к» — граница реестра");
+    let registry = &doc[..registry_end];
+    let basket_start = doc
+        .find("## Корзина: отправка и возврат сделаны")
+        .expect("в GAPS есть раздел про корзину");
+    let basket_rest = &doc[basket_start + 3..];
+    let basket_end = basket_start
+        + 3
+        + basket_rest.find("\n## ").map(|at| at + 1).unwrap_or(basket_rest.len());
+    let basket = &doc[basket_start..basket_end];
+    let live = format!("{registry}\n{basket}");
+    let live = live.as_str();
+
+    // §3 «Отвергнуто» — не обещания, а причины отказа: `uniform_list`, `Vault`, `FxHashMap`
+    // названы там ровно потому, что их нет. Проверять их на существование — читать «нет»
+    // как «есть». Вырезаем раздел целиком; остальное — живые обещания.
+    let (before_rejected, after) = live
+        .split_once("## 3. Отвергнуто")
+        .expect("в GAPS есть §3 «Отвергнуто»");
+    let refused_end = after.find("\n## ").unwrap_or(after.len());
+    let mut promised = String::from(before_rejected);
+    promised.push_str(&after[refused_end..]);
+    let live = promised.as_str();
+
+    // 1. Пути: `crates/…rs` и голый `tn-…/src/….rs` обязаны существовать.
+    let mut missing_paths = Vec::new();
+    for line in live.lines() {
+        for piece in line.split('`').skip(1).step_by(2) {
+            let path = piece.trim();
+            let candidate = if path.starts_with("crates/") && path.ends_with(".rs") {
+                path.to_string()
+            } else if path.starts_with("tn-") && path.contains("/src/") && path.ends_with(".rs") {
+                format!("crates/{path}")
+            } else {
+                continue;
+            };
+            if !root().join(&candidate).is_file() {
+                missing_paths.push(candidate);
+            }
+        }
+    }
+    assert!(
+        missing_paths.is_empty(),
+        "живой `GAPS.md` называет несуществующие пути: {}\n\
+         Файл переехал — обещание «вот где это лежит» стало ложным.",
+        missing_paths.join(", ")
+    );
+
+    // 2. Имена в бэктиках: похоже на функцию (`restore_one`, `trash_unavailable`) —
+    //    обязано найтись. Поля (`state.recovery`) и слова с точкой не считаются.
+    //
+    // §3 «Отвергнуто» и §1б «будет отдельный архиватор» называют то, чего нет **нарочно**
+    // (`uniform_list`, `viewer_panel`) — это не обещание. Поэтому строка со словами отказа
+    // пропускается целиком: проверять «нет» на правду нельзя, у него своя правда.
+    let dependencies = ["serde_json", "crc32fast", "md-5", "sha2", "arboard", "trash"];
+    let mut missing_fns = Vec::new();
+    for line in live.lines() {
+        // «Вместо `uniform_list`» и «отвергнуто» называют отсутствующее нарочно.
+        if [
+            "отвергнут",
+            "не делаем",
+            "брак",
+            "пропускаем",
+            "не срочно",
+            "вместо",
+            "был отвергнут",
+        ]
+            .iter()
+            .any(|word| line.contains(word))
+        {
+            continue;
+        }
+        for piece in line.split('`').skip(1).step_by(2) {
+            let piece = piece.trim();
+            let name = piece.rsplit("::").next().unwrap_or(piece);
+            let looks_like_fn = name.len() > 6
+                && name.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                && name.contains('_');
+            if !looks_like_fn || dependencies.contains(&name) {
+                continue;
+            }
+            // Поле (`state.recovery`, `files_total`) — не функция: имя пришло с точкой или
+            // нашлось как поле структуры. `модуль::имя` доказывается файлом `модуль.rs`.
+            let is_field = piece.contains('.') || source.contains(&format!(".{name} "));
+            if is_field {
+                continue;
+            }
+            // `модуль::имя` — проверяется ИМЯ, а не только модуль: иначе достаточно
+            // назвать несуществующую функцию рядом с существующим модулем
+            // (`trashbin::restore_the_one`) — и сторож молчит.
+            if let Some((module, _)) = piece.rsplit_once("::") {
+                let in_module = root().join(format!("crates/{module}/src")).is_dir()
+                    || root().join(format!("crates/tn-shell/src/{module}.rs")).is_file();
+                if in_module && source.contains(&format!("fn {name}(")) {
+                    continue;
+                }
+            }
+            // Граница слова обязательна: `fn restore_one` входит в `fn restore_one_checked`.
+            let defined = source.contains(&format!("fn {name}("))
+                || source.contains(&format!("fn {name}<"))
+                || source.contains(&format!("fn {name}\n"))
+                || source.contains(&format!("fn {name} "));
+            if !defined && !source.contains(&format!("{name}(")) {
+                missing_fns.push(piece.to_string());
+            }
+        }
+    }
+    assert!(
+        missing_fns.is_empty(),
+        "живой `GAPS.md` называет функции, которых нет: {}\n\
+         Имя переименовали — обещание «это работает» указывает в пустоту.",
+        missing_fns.join(", ")
+    );
+
+    // 3. Строка §2, объявившая пункт сделанным, обязана доказать это в коде:
+    //    рядом стоит дверь протокола или имя функции. Обратное тоже ловится —
+    //    «сделано» без доказательства и есть та ложь, ради которой правило.
+    let mut unproven = Vec::new();
+    for line in live.lines() {
+        if !line.contains("**сделано") {
+            continue;
+        }
+        // Доказательство — любой фрагмент строки, который нашёлся в исходниках:
+        // имя функции, поле, дверь протокола в кавычках или `модуль::имя`, чей файл есть
+        // (`tn-platform::terminal` — это `crates/tn-platform/src/terminal.rs`).
+        let proves = line.split('`').skip(1).step_by(2).any(|piece| {
+            let piece = piece.trim();
+            if piece.is_empty() {
+                return false;
+            }
+            if source.contains(piece)
+                || source.contains(&format!("{piece}("))
+                || source.contains(&format!("\"{piece}\""))
+            {
+                return true;
+            }
+            // `крейт::предмет`: проверяется предмет — `tn-platform::terminal` доказывается
+            // файлом `crates/tn-platform/src/terminal.rs`, а не тем, что крейт существует.
+            match piece.rsplit_once("::") {
+                Some((module, item)) => {
+                    root()
+                        .join(format!("crates/{module}/src/{item}.rs"))
+                        .is_file()
+                        || root()
+                            .join(format!("crates/{module}/src/{item}/mod.rs"))
+                            .is_file()
+                        || root()
+                            .join(format!("crates/tn-shell/src/{module}.rs"))
+                            .is_file()
+                }
+                None => false,
+            }
+        });
+        if !proves {
+            unproven.push(line.chars().take(90).collect::<String>());
+        }
+    }
+    assert!(
+        unproven.is_empty(),
+        "живой `GAPS.md` объявляет сделанным без доказательства в коде: {}\n\
+         «Сделано» — обещание; пусть рядом стоит имя, по которому его найдут.",
+        unproven.join(" | ")
+    );
+}

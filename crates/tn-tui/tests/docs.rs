@@ -2047,3 +2047,82 @@ fn the_live_part_of_gaps_only_promises_what_the_code_has() {
         unproven.join(" | ")
     );
 }
+
+/// **`allow(dead_code)` стоит с причиной, а не «на удачу».**
+///
+/// Заход 106 назвал правило: мёртвый код либо помечен настоящим `cfg` (его нет в сборке,
+/// где он не нужен), либо `allow` с объяснением рядом. Заход 129 нашёл два места, где
+/// правило ещё не выполнялось: `stage_directory_for_deletion` в `tn-fs/src/ops.rs` жил под
+/// голым `#[allow(dead_code)]`, хотя вызывали его **только тесты** — `cfg(all(linux,
+/// feature, test))` говорит то же самое, и компилятор это видит; у `Location`
+/// в `tn-fs/src/trashbin.rs` причина не была записана вовсе.
+///
+/// Правило проверяет второе: если `allow(dead_code)` стоит без платформенного `cfg_attr`
+/// (то есть глушит предупреждение на всех платформах) и рядом нет объяснения — это забытая
+/// строка. Объяснением считается абзац `///`/`//` прямо над атрибутом: он и есть причина.
+#[test]
+fn every_dead_code_excuse_is_written_down() {
+    let mut bare = Vec::new();
+    let crates = root().join("crates");
+    let mut files = Vec::new();
+    collect_rust_files(&crates, &mut files);
+    for path in files {
+        let Ok(source) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let name = path
+            .strip_prefix(root())
+            .unwrap_or(&path)
+            .display()
+            .to_string();
+        let lines: Vec<&str> = source.lines().collect();
+        for (number, line) in lines.iter().enumerate() {
+            // Только настоящий атрибут: он начинается с `#`. Упоминание в комментарии —
+            // объяснение, а не пометка (иначе сторож находил бы сам себя в документации).
+            let trimmed = line.trim_start();
+            if !(trimmed.starts_with("#[") || trimmed.starts_with("#!["))
+                || !trimmed.contains("allow(dead_code)")
+            {
+                continue;
+            }
+            // Платформенный вариант — уже с причиной по построению: атрибут говорит,
+            // на какой ОС код мёртв (`not(unix)`, `not(windows)`).
+            if line.contains("cfg_attr") {
+                continue;
+            }
+            // Иначе ищем объяснение в трёх строках выше — комментарий, а не пустота.
+            let evidence = lines[number.saturating_sub(3)..number]
+                .iter()
+                .any(|above| {
+                    let text = above.trim_start();
+                    (text.starts_with("//") || text.starts_with("///"))
+                        && text.chars().filter(|c| c.is_alphabetic()).count() > 25
+                });
+            if !evidence {
+                bare.push(format!("{name}:{}", number + 1));
+            }
+        }
+    }
+    assert!(
+        bare.is_empty(),
+        "`allow(dead_code)` без записанной причины: {}\n\
+         Мёртвый код либо уходит под настоящий `cfg` (его просто нет в такой сборке), либо\n\
+         `allow` объясняет, почему он жив (I26: линт — инвариант, а не привычка).",
+        bare.join(", ")
+    );
+}
+
+/// Все `.rs` под каталогом — рекурсивно, без каталога `.git`.
+fn collect_rust_files(dir: &Path, into: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rust_files(&path, into);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            into.push(path);
+        }
+    }
+}

@@ -191,6 +191,10 @@ fn finish(mut report: OpReport, path: &Path, failure: Failure) -> Result<OpRepor
 
 /// Куда именно уедет файл: каталог `Trash` (в нём `files/` и `info/`) и, для корзины тома,
 /// сам корень тома — по нему считается относительный `Path=` в `.trashinfo`.
+///
+/// Своей корзины на Windows нет (`FM-94`): там отправка отказывает `trash-unavailable`, и
+/// структуру не читает никто — поэтому она и молчит про `dead_code` только вне Unix. Причина
+/// названа здесь, а не оставлена «на удачу»: `allow` без слова — та же забытая строка.
 #[cfg_attr(not(unix), allow(dead_code))]
 struct Location {
     dir: PathBuf,

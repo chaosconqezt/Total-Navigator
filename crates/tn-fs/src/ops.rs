@@ -2629,8 +2629,15 @@ pub fn trash_removal_unavailable() -> FsError {
 /// Эта функция не подключена к UI и не обещает защиту от враждебного процесса того же UID:
 /// и между проверкой источника и rename, и при последующем обходе остаются гонки имён.
 /// Каталог и исходный родитель должны быть доверенными; проверка прав не заменяет эту модель.
-#[cfg(all(target_os = "linux", feature = "experimental-linux-delete"))]
-#[allow(dead_code)]
+// Функция вызывается только тестами прототипа: с `allow(dead_code)` она жила бы и в сборке
+// без тестов, где её никто не зовёт, и `allow` прятал бы это от компилятора. `cfg` говорит
+// правду прямо: сборка без тестов её не содержит — там она мёртвая по определению.
+// Тот же приём, что у помощников удаления в заходе 106 (`cfg(any(not(linux), test))`).
+#[cfg(all(
+    target_os = "linux",
+    feature = "experimental-linux-delete",
+    test
+))]
 fn stage_directory_for_deletion(
     given: &Confirmed, control: &dyn Control, before_rename: impl FnOnce(),
 ) -> Result<OpReport, FsError> {

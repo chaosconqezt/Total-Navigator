@@ -3414,7 +3414,9 @@ fn the_window_and_the_protocol_walk_the_same_scenario_to_the_same_model() {
     // `cursor 2` дверью = `down` один раз: строка 2 — это второй видимый ряд.
     let by_keys = vec![
         "key down".to_string(),
-        format!("cmd {}", tn_core::command::Command::MarkAll.id()),
+        // `mark_all` — id команды «отметить всё» из реестра `Command`; тот же id,
+        // что у меню, поэтому шаг не расходится со сценарием в окне.
+        "cmd mark_all".to_string(),
         "key f5".to_string(),
         "job cancel 1".to_string(),
         "state".to_string(),

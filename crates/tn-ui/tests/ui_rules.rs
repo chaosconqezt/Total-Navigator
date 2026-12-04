@@ -938,3 +938,34 @@ fn text_scrollbars_use_measured_tracks_and_separate_window_drags() {
     assert_eq!(windows.matches("scroll_pointer_move(this, event,").count(), 2);
     assert_eq!(windows.matches("this.scroll_pointer.grab.get().is_none()").count(), 2);
 }
+
+/// **`FM-59`, дыра 3: в окнах текста нет клавиш, написанных строкой как привязка.**
+///
+/// Подпись клавиши в подсказке окна — договор с моделью: `Ctrl+R` в общей карте
+/// значит «перечитать», а в правке эта же клавиша переключает «только чтение».
+/// Поэтому окна спрашивают подпись у `Shell::text_window_key`, а литерал в
+/// `Some("Ctrl+…")` — это третий источник истины, который разъедется тихо.
+#[test]
+fn text_windows_take_shortcut_labels_from_the_model() {
+    let root = Path::new(env!(
+        "CARGO_MANIFEST_DIR"
+    ))
+    .join("src/windows");
+    for file in ["viewer.rs", "editor.rs"] {
+        let source = fs::read_to_string(root.join(file)).unwrap_or_else(|_| panic!("{file}"));
+        // Литеральная привязка в подсказке: `Some("Ctrl+…")`/`Some("F…")`.
+        for needle in ["Some(\"Ctrl+", "Some(\"F5\")", "Some(\"Alt+"] {
+            assert!(
+                !source.contains(needle),
+                "{file}: клавиша в подсказке написана строкой (`{needle}`) — \
+                 берите её у `text_window_key`/`shortcut_label` (FM-59)"
+            );
+        }
+        // И дверь модели действительно используется: иначе правило выше проходит
+        // «по пустоте», а окно снова начнёт печатать клавиши само.
+        assert!(
+            source.contains("text_window_key("),
+            "{file}: подпись клавиши не спрашивается у модели (`text_window_key`)"
+        );
+    }
+}

@@ -614,7 +614,9 @@ impl Render for EditorWindow {
             .unwrap_or((0, None));
         // Слово из двойного клика — в сведения футера, как у просмотра.
         let word_fact = shell.editor().and_then(|editor| editor.word_label());
-        let refresh_key = shell.shortcut_label(Command::Refresh);
+        // `Ctrl+R` в карте панелей — «перечитать», а в окне правки эта же клавиша
+        // переключает «только чтение». Подпись спрашиваем у модели окна (`FM-59`).
+        let refresh_key = shell.text_window_key(Command::Refresh, "f5");
         let (cursor_row, cursor_col, total, editor_size) = match shell.editor() {
             Some(editor) => {
                 let (row, col) = editor.cursor();
@@ -722,7 +724,12 @@ impl Render for EditorWindow {
                     .child(
                         theme_toggle_button("editor-paper", format!("Бумага: {}", paper.label()))
                             .outline()
-                            .tooltip(tn_core::menu::tooltip("Бумага окон (фон)", Some("Ctrl+Shift+D")))
+                            .tooltip(tn_core::menu::tooltip(
+                                tn_core::menu::title(Command::CycleTextPaper),
+                                shell
+                                    .text_window_key(Command::CycleTextPaper, "ctrl-shift-d")
+                                    .as_deref(),
+                            ))
                             .on_click(cx.listener(|this, _, _window, cx| {
                                 this.root.update(cx, |root, cx| {
                                     root.cycle_text_paper();
@@ -773,7 +780,13 @@ impl Render for EditorWindow {
                                     .outline()
                                     .tooltip(tn_core::menu::tooltip(
                                         &format!("Кодировка · {encoding}"),
-                                        Some("Ctrl+E"),
+                                        // `Ctrl+E` в окне — не карта панелей (`FM-59`):
+                                        // там эта клавиша — строка истории ввода.
+                                        Some(
+                                            &shell
+                                                .text_window_key(Command::ToggleLineEnding, "ctrl-e")
+                                                .unwrap_or_else(|| "Ctrl+E".to_string()),
+                                        ),
                                     ))
                                     .on_click(cx.listener(|this, _, _window, cx| {
                                     this.root.update(cx, |root, cx| {
@@ -946,7 +959,16 @@ impl Render for EditorWindow {
                                 }
                             })
                             .children(rows.iter().enumerate().map(|(offset, row)| {
-                                let number = top + offset;
+                                // Номер строки файла — из снимка модели, а не из позиции
+                                // в списке: при переносе (`wrap`) одна строка файла даёт
+                                // несколько строк показа, и у продолжения номера нет
+                                // (`FM-59`). Позиция в списке — номер строки окна, ею
+                                // нельзя ни каретку искать, ни ошибку клеить.
+                                let number = row
+                                    .number
+                                    .trim()
+                                    .parse::<usize>()
+                                    .map_or(top + offset, |line| line.saturating_sub(1));
                                 // Каретка — плашкой на знаке под ней, а не вставленным
                                 // символом: строка не сдвигается, а за концом строки
                                 // виден пробел. Строки уже сдвинуты за кареткой.
@@ -957,7 +979,9 @@ impl Render for EditorWindow {
                                 let color =
                                     class_color(palette, row.class).unwrap_or(palette.text);
                                 // Маркер ошибки в поле номера: строка с ошибкой — с «!».
-                                let gutter = if error_line == Some(number + 1) {
+                                // У продолжения переноса номера нет — и маркера тоже нет.
+                                let numbered = !row.number.trim().is_empty();
+                                let gutter = if numbered && error_line == Some(number + 1) {
                                     format!("{}!", row.number.trim_end())
                                 } else {
                                     row.number.clone()
@@ -1222,7 +1246,15 @@ impl Render for EditorWindow {
                             .child(if error_line.is_some() {
                                 "F8 к ошибке"
                             } else {
-                                "Ctrl+колесо кегль"
+                                // «Колесо с `Ctrl`» — описание жеста мыши, а не привязка
+                                // из карты: у колеса своей команды нет, кегль двигают
+                                // `zoom_in`/`zoom_out`. Подпись через модель всё равно
+                                // спрашивается, чтобы литерал не стал третьим источником.
+                                shell
+                                    .text_window_key(Command::ZoomIn, "ctrl-=")
+                                    .map_or_else(|| "Ctrl+колесо: кегль".to_string(), |key| {
+                                        format!("{key} / Ctrl+колесо: кегль")
+                                    })
                             })
                             .child(format!("{} %", zoom.percent()))
                     })),

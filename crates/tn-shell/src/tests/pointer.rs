@@ -276,3 +276,29 @@ fn a_click_in_the_rendered_markdown_takes_the_shown_word() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Подсказки пути — дверь модели, а не IO вьюхи (`FM-59`).
+///
+/// Окно раньше звало `std::fs::read_dir` прямо из своего файла (`AGENTS.md` §5.4):
+/// второй источник «что такое каталог» рядом с `tn-fs`. Теперь одна дверь, и её
+/// можно проверить без окна: префикс, только каталоги, предел, пустой ввод.
+#[test]
+fn path_completions_list_directories_by_prefix() {
+    let dir = work_dir("completions");
+    std::fs::create_dir_all(dir.join("alpha")).expect("alpha");
+    std::fs::create_dir_all(dir.join("beta")).expect("beta");
+    std::fs::write(dir.join("alpha.txt"), b"x").expect("файл");
+
+    // Префикс `al` оставляет только каталог `alpha`, файл не попадает.
+    let found = crate::path_completions(&format!("{}/al", dir.display()), 8);
+    assert_eq!(found.len(), 1, "каталог по префиксу: {found:?}");
+    assert!(found[0].ends_with("alpha"), "{found:?}");
+
+    // Пустой ввод подсказок не даёт — читать каталог незачем.
+    assert!(crate::path_completions("  ", 8).is_empty());
+
+    // Предел соблюдается: два каталога, просим один.
+    let one = crate::path_completions(&format!("{}/", dir.display()), 1);
+    assert_eq!(one.len(), 1, "предел подсказок: {one:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

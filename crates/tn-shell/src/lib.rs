@@ -90,6 +90,44 @@ use tn_fs::{CancelToken, DirStamp, FsError, OpReport, WatchProbe};
 pub use tn_fs::ops::{ConflictPolicy, DeleteMode};
 
 
+/// Подсказки пути для поля ввода: непосредственные каталоги, имя которых начинается
+/// с набранного (`FM-59`). Чтение каталога — через `tn-fs`, а не `std::fs` вьюхи
+/// (`AGENTS.md` §5.4): у окна и панели одно правило про симлинки, ошибки и порядок.
+/// Зовётся из фонового исполнителя окна — в рендере этот вызов не живёт.
+pub fn path_completions(input: &str, limit: usize) -> Vec<PathBuf> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let ends_with_sep = trimmed.ends_with('/') || trimmed.ends_with('\\');
+    let path = Path::new(trimmed);
+    let (dir, prefix) = if ends_with_sep {
+        (path.to_path_buf(), String::new())
+    } else {
+        let dir = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let prefix = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        (dir, prefix)
+    };
+    // Одна дверь с деревом каталогов: один уровень, симлинки как в панели.
+    let mut results = tn_fs::scan_child_directories(&dir).unwrap_or_default();
+    results.retain(|entry_path| {
+        let name = entry_path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        prefix.is_empty() || name.starts_with(&prefix)
+    });
+    results.truncate(limit.clamp(1, 200));
+    results
+}
+
 /// Сколько строк панели печатать в текстовом экране.
 const RENDER_WINDOW: usize = 12;
 

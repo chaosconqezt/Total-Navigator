@@ -546,8 +546,9 @@ impl Render for ViewerWindow {
             // дешевле, чем держать вторую переменную ради одной строки.
             fact_parts
         };
-        // Подпись клавиши — из эффективной карты, а не строкой: переназначение
-        // `Ctrl+Shift+M` обязано дойти до этой подсказки.
+        // Подпись клавиши — из модели, а не строкой: переназначение `Ctrl+Shift+M`
+        // обязано дойти до этой подсказки, а у окна своя карта (`F5` здесь —
+        // перечитывание, а не копия, как в общей карте; `FM-59`).
         let raw_hint = if has_markup && !raw_key.is_empty() {
             format!("{raw_key} исходник · ")
         } else {
@@ -562,7 +563,9 @@ impl Render for ViewerWindow {
         let wrap_key = shell
             .shortcut_label(Command::ToggleWrap)
             .unwrap_or_else(|| "Alt+Z".to_string());
-        let refresh_key = shell.shortcut_label(Command::Refresh);
+        // `F5` в окне — перечитывание; в общей карте `F5` — копия, поэтому подпись
+        // спрашивается у модели, а не берётся из карты панелей.
+        let refresh_key = shell.text_window_key(Command::Refresh, "f5");
         let refresh_label = refresh_key.as_deref().unwrap_or("F5");
         let hint = format!("{find_key} поиск · {wrap_key} перенос · {raw_hint}{refresh_label} перечитать");
 
@@ -644,7 +647,12 @@ impl Render for ViewerWindow {
                     .child(
                         theme_toggle_button("viewer-paper", format!("Бумага: {}", paper.label()))
                             .outline()
-                            .tooltip(tn_core::menu::tooltip("Бумага окон (фон)", Some("Ctrl+Shift+D")))
+                            .tooltip(tn_core::menu::tooltip(
+                                tn_core::menu::title(Command::CycleTextPaper),
+                                shell
+                                    .text_window_key(Command::CycleTextPaper, "ctrl-shift-d")
+                                    .as_deref(),
+                            ))
                             .on_click(cx.listener(|this, _, _window, cx| {
                                 this.root.update(cx, |root, cx| {
                                     root.cycle_text_paper();

@@ -363,3 +363,189 @@ fn shift_arrows_extend_the_viewer_selection_and_escape_takes_it_back_step_by_ste
         replies[10]
     );
 }
+
+/// **Паритет окна и протокола (`FM-59`, дыра 1).**
+///
+/// Окно зовёт двери мыши напрямую (`viewer_pointer_click`, `editor_pointer_click`),
+/// протокол — те же двери через `view click` / `editor click`. Тест закрепляет, что
+/// результат один: строка и колонка каретки, слово под двойным кликом и его вхождения
+/// совпадают с тем, что окно показало бы человеку.
+///
+/// Мутация, которая обязана покраснеть: если окно и протокол начнут считать строку
+/// по-разному (например, окно возьмёт номер видимой строки, а не строки файла при
+/// переносе), `editor rows`/`view rows` и `state` разъедутся — тест ловит это на
+/// переносе, где видимых строк больше, чем строк файла.
+#[test]
+fn window_and_protocol_agree_on_the_row_under_the_pointer() {
+    let f = Fixture::new();
+    f.write("left/pair.txt", b"alpha beta gamma\ndelta epsilon zeta\n");
+    let mut script = OPEN.to_vec();
+    script.extend([
+        "view cursor on",
+        // Перенос + узкое окно: видимых строк больше, чем строк файла.
+        "view cols 10",
+        "cmd toggle_wrap",
+        "view rows",
+        // Щелчок по третьей видимой строке — это вторая строка файла, а не третья.
+        "view click 3 0 1",
+        "state",
+        // Двойной клик по первой видимой строке: слово, а не знак.
+        "view click 1 0 2",
+        "state",
+        "quit",
+    ]);
+    let replies = f.run(&script);
+
+    // replies: [2] cursor on, [3] cols, [4] wrap, [5] rows, [6] click, [7] state, [8] click, [9] state
+    assert_eq!(replies[2], "ok", "{:?}", replies);
+    assert_eq!(replies[3], "ok");
+    assert_eq!(
+        replies[4], "ok",
+        "перенос обязан включаться: {:?}",
+        replies[4]
+    );
+
+    // `view rows`: номер строки файла, продолжение переноса — прочерк.
+    let rows = &replies[5];
+    let lines: Vec<&str> = rows.lines().collect();
+    assert!(
+        lines.len() >= 4,
+        "перенос обязан дать больше видимых строк, чем строк файла: {rows}"
+    );
+    assert!(
+        lines[0].contains("\t1\t") && lines[1].contains("\t-\t"),
+        "продолжение перенесённой строки номера не получает: {rows}"
+    );
+    assert!(
+        lines[2].contains("\t2\t"),
+        "третья видимая строка — вторая строка файла: {rows}"
+    );
+
+    // Окно при переносе отказывает клику (`wrap-on`) — и протокол обязан ответить тем же,
+    // а не угадать строку. Это и есть паритет: одна дверь, один ответ.
+    assert!(
+        replies[6].contains("wrap-on"),
+        "клик при переносе — тот же отказ, что у окна: {}",
+        replies[6]
+    );
+
+    // Перенос выключаем — теперь видимая строка один к одному со строкой файла.
+    let mut script = OPEN.to_vec();
+    script.extend([
+        "view cursor on",
+        "view cols 10",
+        "cmd toggle_wrap",
+        "cmd toggle_wrap",
+        "view click 2 0 1",
+        "state",
+        "view click 1 0 2",
+        "state",
+        "quit",
+    ]);
+    let replies = f.run(&script);
+    assert_eq!(replies[5], "ok", "перенос вернулся: {:?}", replies[5]);
+    assert_eq!(replies[6], "ok", "{:?}", replies);
+    assert!(
+        replies[7].contains("\"cursor\":{\"row\":1,"),
+        "клик по второй строке — вторая строка файла (в `state` с нуля): {}",
+        replies[7]
+    );
+    assert_eq!(replies[8], "ok");
+    assert!(
+        replies[9].contains("\"word\":{\"text\":\"alpha\",\"count\":1,\"label\":\"слово alpha: 1\""),
+        "двойной клик берёт слово и считает вхождения (`alpha` в файле одно): {}",
+        replies[9]
+    );
+}
+
+/// Высота окна текста — состояние модели и у окна, и у протокола (`FM-59`, дыра 2).
+///
+/// Окно сообщает `set_viewer_rows`/`set_text_rows`, протокол — `rows viewer|editor`.
+/// Если дверь модели перестанет менять `state.scroll` и число видимых строк,
+/// паритет прокрутки сломается тихо: окно будет листать на глаз, протокол — на число.
+#[test]
+fn the_window_height_is_model_state_for_both_frontends() {
+    let f = Fixture::new();
+    f.write("left/long.txt", &numbered(40));
+    let mut script = OPEN.to_vec();
+    script.extend([
+        "rows viewer",
+        "rows viewer 5",
+        "rows viewer",
+        "view rows",
+        "rows panel 30",
+        "rows panel",
+        "rows panel 4",
+        // Панель листает по своей высоте: курсор 12 при четырёх строках не виден без прокрутки.
+        "cursor 12",
+        "state",
+        "rows whatever",
+        "quit",
+    ]);
+    let replies = f.run(&script);
+
+    assert_eq!(replies[2], "ok", "{:?}", replies);
+    let before: usize = replies[3].trim().parse().expect("число строк до");
+    assert_eq!(replies[4], "ok", "высота задаётся числом: {:?}", replies);
+    let after: usize = replies[5].trim().parse().expect("число строк после");
+    assert_eq!(after, 5, "дверь `rows viewer 5` не применилась: {after}");
+    assert_ne!(
+        before, after,
+        "высота не изменилась — дверь не двигает модель ({before})"
+    );
+    // Строк в окне ровно столько, сколько сказали: это тот же счётчик, что у окна.
+    let visible = replies[6].lines().count();
+    assert_eq!(visible, 5, "видимых строк ровно пять: {}", replies[6]);
+    assert_eq!(replies[7], "ok", "панели — тоже числом: {:?}", replies);
+    assert_eq!(replies[8].trim(), "30", "высота панелей в модели: {}", replies[8]);
+    assert_eq!(replies[9], "ok");
+    // Высота панели — состояние модели: с четырьмя строками курсор обязан уехать в окно.
+    assert_eq!(replies[11], "ok", "{:?}", replies);
+    assert!(
+        replies[12].contains("\"scroll\":9") && replies[12].contains("\"cursor\":11"),
+        "высота панели двигает прокрутку, а не только число: {}",
+        replies[12]
+    );
+    assert!(
+        replies[13].starts_with("error: usage: rows"),
+        "чужое имя — отказ, а не число: {}",
+        replies[13]
+    );
+}
+
+/// Бумага окон — одна дверь без приставки (`FM-59`): паритетный сценарий не обязан
+/// знать, что раньше бумага жила только под `view paper`.
+#[test]
+fn paper_is_one_door_for_both_text_windows() {
+    let f = Fixture::new();
+    f.write("left/file.txt", b"alpha\n");
+    let mut script = OPEN.to_vec();
+    script.extend([
+        "paper dark",
+        "state",
+        "paper",
+        "state",
+        "paper",
+        "state",
+        "quit",
+    ]);
+    let replies = f.run(&script);
+    assert_eq!(replies[2], "ok", "{:?}", replies);
+    assert!(
+        replies[3].contains("\"paper\":\"dark\""),
+        "бумага попала в `state`: {}",
+        replies[3]
+    );
+    assert_eq!(replies[4], "ok", "без слова — по кругу: {:?}", replies);
+    assert!(
+        replies[5].contains("\"paper\":\"light\""),
+        "следующая бумага по кругу: {}",
+        replies[5]
+    );
+    assert_eq!(replies[6], "ok");
+    assert!(
+        replies[7].contains("\"paper\":\"system\""),
+        "круг замкнулся на теме ОС: {}",
+        replies[7]
+    );
+}

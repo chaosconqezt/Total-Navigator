@@ -448,3 +448,76 @@ fn closing_a_dirty_editor_asks_and_answers_through_the_protocol() {
     assert_eq!(f.read("left/file.txt"), b"Xone\n", "на диске прежнее");
     session.send("quit");
 }
+
+/// **Мышь правки в протоколе — те же двери, что у окна (`FM-59`, дыра 2).**
+///
+/// Окно `F4` зовёт `editor_pointer_click`/`editor_pointer_drag`/`editor_bracket_pair`;
+/// до этого захода протокол этих дверей не знал, и «двойной клик по слову»,
+/// «пара скобок», «направляющие отступов» существовали только для человека
+/// с монитором. Теперь тот же путь проверяется текстом.
+#[test]
+fn the_editor_mouse_and_pair_are_reachable_from_the_protocol() {
+    let f = Fixture::new();
+    f.write("left/pair.txt", b"fn main() {\n    call(1);\n}\n");
+    let mut script = OPEN.to_vec();
+    script.extend([
+        // `editor rows` — видимые строки с номером строки файла: один к одному без переноса.
+        "editor rows",
+        // Двойной клик по слову `main` во второй видимой строке: колонка 3 — внутри слова.
+        "editor click 2 3 2",
+        "state",
+        // Одинарный клик по строке 2 — каретка и выделения нет.
+        "editor click 2 1 1",
+        "state",
+        // Пара скобок под кареткой: клик на `(` во второй строке (колонка 9).
+        "editor click 2 9 1",
+        "editor pair",
+        // Направляющие отступов: по одному числу на видимую строку.
+        "editor indent",
+        "quit",
+    ]);
+    let replies = f.run(&script);
+
+    // replies: [2] rows, [3] click, [4] state, [5] click, [6] state, [7] click, [8] pair, [9] indent
+    let rows = &replies[2];
+    assert!(
+        rows.contains("\t1\tfn main() {") && rows.contains("\t2\t    call(1);"),
+        "строки идут с номером строки файла: {rows}"
+    );
+    assert_eq!(replies[3], "ok", "{:?}", replies);
+    assert!(
+        replies[4].contains("\"word\":{\"text\":\"main\""),
+        "двойной клик в правке берёт слово: {}",
+        replies[4]
+    );
+    assert_eq!(replies[5], "ok");
+    assert!(
+        replies[6].contains("\"word\":null"),
+        "одинарный клик слова не выделяет: {}",
+        replies[6]
+    );
+    assert_eq!(replies[7], "ok", "{:?}", replies);
+    // Пара `(`…`)`: модель отдаёт обе точки, окно только красит. Координаты — с нуля
+    // (строка и колонка знака), как `cursor` в `state`; проверяется на примере из
+    // теста модели `the_editor_reports_the_bracket_pair_and_indent_levels`.
+    let pair: Vec<&str> = replies[8].split_whitespace().collect();
+    assert_eq!(pair.len(), 4, "четыре числа пары: {:?}", replies[8]);
+    let numbers: Vec<usize> = pair
+        .iter()
+        .map(|part| part.parse().expect("число пары"))
+        .collect();
+    assert_eq!(
+        (numbers[0], numbers[2]),
+        (0, 0),
+        "обе скобки в первой строке: {}",
+        replies[8]
+    );
+    assert!(
+        numbers[1] < numbers[3],
+        "открывающая левее закрывающей: {}",
+        replies[8]
+    );
+    // Уровни вложенности: три видимые строки, три числа.
+    let levels: Vec<&str> = replies[9].split_whitespace().collect();
+    assert_eq!(levels.len(), 3, "по числу на строку: {}", replies[9]);
+}

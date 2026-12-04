@@ -2003,47 +2003,13 @@ fn menu_panel(
         Vec::new()
     }
 
+    /// Подсказки пути — каталоги, начинающиеся с набранного имени.
+    ///
+    /// Сама логика — в модели (`Shell::path_completions`, `FM-59`): окно не ходит
+    /// в `std::fs` за спиной `tn-fs` (`AGENTS.md` §5.4). Функция лишь остаётся
+    /// статической дверью для фонового исполнителя (`path_completions`).
     fn scan_path_completions(input: &str) -> Vec<std::path::PathBuf> {
-        let trimmed = input.trim();
-        let mut results = Vec::new();
-        if trimmed.is_empty() {
-            return results;
-        }
-        let ends_with_sep = trimmed.ends_with('/') || trimmed.ends_with('\\');
-        let path = std::path::Path::new(trimmed);
-        let (dir, prefix) = if ends_with_sep {
-            (path.to_path_buf(), String::new())
-        } else {
-            let dir = path
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .map(std::path::Path::to_path_buf)
-                .unwrap_or_else(|| std::path::PathBuf::from("."));
-            let prefix = path
-                .file_name()
-                .map(|name| name.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
-            (dir, prefix)
-        };
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_lowercase();
-                if !prefix.is_empty() && !name.starts_with(&prefix) {
-                    continue;
-                }
-                let entry_path = entry.path();
-                if !entry_path.is_dir() {
-                    continue;
-                }
-                results.push(entry_path);
-                if results.len() == 200 {
-                    break;
-                }
-            }
-            results.sort();
-            results.truncate(8);
-        }
-        results
+        tn_shell::path_completions(input, 8)
     }
 
     fn context_menu_commands(&self, kind: ContextMenuKind) -> Vec<tn_core::command::Command> {

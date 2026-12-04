@@ -2417,6 +2417,28 @@ impl Shell {
         }
     }
 
+    /// Видимые строки правки с номером строки файла — единственный вход для мыши
+    /// (`editor click`/`editor drag`) и для проверки паритета (`FM-59`).
+    ///
+    /// Без этой двери окно и протокол по-разному отвечали на вопрос «какая строка
+    /// файла под номером N окна»: при переносе (`text_wrap`) одна строка файла
+    /// занимает несколько видимых, и продолжение номера не получает. `None` у
+    /// продолжения — строка файла та же, что у предыдущей видимой строки.
+    pub fn editor_row_list(&self) -> Vec<(Option<usize>, String)> {
+        self.editor_rows()
+            .into_iter()
+            .map(|row| {
+                let number = row.number.trim();
+                let line = if number.is_empty() {
+                    None
+                } else {
+                    number.parse::<usize>().ok()
+                };
+                (line, row.text)
+            })
+            .collect()
+    }
+
     /// Печать полосы тулбара `F4` по 10 группам для протокола `editor toolbar`.
     pub fn render_editor_toolbar(&self) -> String {
         let items = self.editor_toolbar();

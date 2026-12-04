@@ -455,6 +455,30 @@ impl Shell {
             }
             // Одинаковые файлы (`FM-61`): отчёт ничего не меняет на диске, поэтому ни журнала
             // операций, ни `last_op` — только группы, которые теперь видны в `state` и дверью.
+            // Снимок каталога (`FM-71`): отчёт сравнения окном, снятие — строкой.
+            // Действий с файлами отсюда нет и быть не должно: экран только рассказывает.
+            if let Some(done) = finished.dirsnapshot.clone() {
+                return Some(if let Some(diff) = done.diff.clone() {
+                    let body = diff.lines().join("\n");
+                    let summary = diff.summary();
+                    let title = format!("Снимок каталога: {}", done.name);
+                    self.dirsnapshot_diff = Some((done.name.clone(), diff));
+                    self.dialog_open(Dialog::report(&title, body, Some(summary)))
+                } else {
+                    self.dirsnapshot_last = Some(done.clone());
+                    match &done.error {
+                        Some(error) => {
+                            let _ = self.dialog_open(Dialog::report(
+                                "Снимок каталога",
+                                error.clone(),
+                                Some("не получилось".to_string()),
+                            ));
+                            Outcome::Error(error.clone())
+                        }
+                        None => Outcome::Done,
+                    }
+                });
+            }
             if let Some(done) = finished.dupes.clone() {
                 self.dupes = Some(done.report.clone());
                 self.dupe_cache = done.cache;

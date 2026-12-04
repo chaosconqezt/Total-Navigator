@@ -22,6 +22,7 @@ pub mod thumbs;
 mod boot;
 mod compare;
 mod dialogs;
+mod dirsnapshot;
 mod dispatch;
 mod editor;
 pub use editor::ToolbarItem;
@@ -63,7 +64,7 @@ pub use search::{QueryEdit, SearchPanel};
 pub use viewer::{Viewer, ViewerRow};
 use viewer::ViewerData;
 
-use jobs::{Cancel, Jobs};
+use jobs::{Cancel, DirSnapshotDone, Jobs};
 pub use jobs::Current;
 use scans::ScanPool;
 
@@ -963,6 +964,11 @@ pub struct Shell {
     /// Окно замены в правке спрашивает **выражение** (`FM-67`). Помнится между вызовами:
     /// режим переключают редко, и каждый раз искать его заново — работа на пустом месте.
     replace_regex_mode: bool,
+    /// Последний снятый снимок каталога (`FM-71`): имя и данные — чтобы «сравнить» сразу
+    /// после съёмки не читал файл заново, а `state` мог показать, что снято.
+    dirsnapshot_last: Option<jobs::DirSnapshotDone>,
+    /// Последний отчёт сравнения со снимком: имя и группы. Живёт до следующего сравнения.
+    dirsnapshot_diff: Option<(String, tn_fs::dirsnapshot::DiffReport)>,
     /// Вопрос об удалении несёт **элементы**, а не имена: снимки сняты в момент, когда человек
     /// смотрел на панель, и ответ относится к ним (`FS-SAFETY.md` §3, `FM-85`).
     pending_delete: Option<Vec<tn_fs::Confirmed>>,

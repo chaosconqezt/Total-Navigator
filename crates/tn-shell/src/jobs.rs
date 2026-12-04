@@ -127,6 +127,23 @@ pub enum ReportWork {
     Split { shot: tn_fs::ops::Snapshot, part: u64 },
     /// «Собрать файлы…»: часть под курсором, с неё и идём.
     Join(tn_fs::ops::Snapshot),
+    /// Снимок каталога (`FM-71`): снять и записать, или сравнить с записанным.
+    ///
+    /// Обе половины в очереди, а не в двери: обход дерева в потоке окна — это тот же
+    /// ввод-вывод не на своём месте, что чинили в заходе 122 (I24).
+    Snapshot {
+        /// Каталог, с которого снимаем или с которым сравниваем.
+        root: PathBuf,
+        /// Имя снимка. Пусто — «снять под ближайшим свободным», не пусто — «сравнить» или
+        /// «перезаписать» (решает `save`).
+        name: String,
+        /// `true` — сравнить с сохранённым снимком; `false` — снять новый.
+        compare: bool,
+        /// Сверять содержимое у файлов, совпавших по мете (дорого, только по требованию).
+        verify_content: bool,
+        /// Перезаписать существующий снимок при съёмке.
+        save: bool,
+    },
     /// «Сравнить каталоги»: две панели; рекурсия и скрытие одинаковых — отдельные пункты.
     CompareDirs {
         left: PathBuf,
@@ -288,6 +305,8 @@ pub struct Finished {
     pub confirmed: Option<Vec<tn_fs::Confirmed>>,
     /// Итог работы с отчётом: `None`, если это была не такая задача.
     pub report: Option<Result<ReportDone, FsError>>,
+    /// Итог снимка каталога (`FM-71`): отчёт сравнения или подтверждение съёмки.
+    pub dirsnapshot: Option<DirSnapshotDone>,
     /// Итог поиска одинаковых файлов: `None`, если это была не такая задача.
     pub dupes: Option<DupeDone>,
 }
@@ -312,8 +331,26 @@ impl Finished {
             thumbs: Vec::new(),
             report: None,
             dupes: None,
+            dirsnapshot: None,
         }
     }
+}
+
+/// Итог задачи снимка (`FM-71`): что сняли или чем кончилось сравнение.
+#[derive(Clone, Debug)]
+pub struct DirSnapshotDone {
+    /// Имя снимка — по нему его найдут в `config::dir()/snapshots`.
+    pub name: String,
+    /// Каталог, который снимали или с которым сравнивали.
+    pub root: PathBuf,
+    /// Снятый снимок: `Some` — задача снимала. Запишется, только если `saved`.
+    pub made: Option<tn_fs::dirsnapshot::DirSnapshot>,
+    /// Отчёт сравнения: `Some` — задача сравнивала.
+    pub diff: Option<tn_fs::dirsnapshot::DiffReport>,
+    /// Снимок записан на диск.
+    pub saved: bool,
+    /// Не удалось записать/прочитать: причина строкой.
+    pub error: Option<String>,
 }
 
 /// Суммы одного файла в отчёте.
@@ -777,6 +814,18 @@ fn run_dupes(work: &Work, dupes: &DupeWork) -> Finished {
 /// разбиение, сравнение); отказ по отмене — `Canceled`, как у копии.
 fn run_report(work: &Work, report: &ReportWork) -> Finished {
     let control: &dyn Control = work.progress.as_ref();
+    // Снимок каталога (`FM-71`) идёт своим путём: у него не текст, а данные — отчёт
+    // сравнения или снятый снимок, и запись на диск случается здесь же, в рабочем потоке.
+    if let ReportWork::Snapshot {
+        root,
+        name,
+        compare,
+        verify_content,
+        save,
+    } = report
+    {
+        return run_dirsnapshot(work, root, name, *compare, *verify_content, *save, control);
+    }
     let done = run_report_task(report, control);
     let result = match &done {
         Err(FsError::Canceled) => Err(FsError::Canceled),
@@ -788,6 +837,92 @@ fn run_report(work: &Work, report: &ReportWork) -> Finished {
     finished.trash = false;
     finished.report = Some(done);
     finished
+}
+
+/// Снимок каталога: снять или сравнить, при съёмке — записать (`FM-71`).
+///
+/// Всё, что трогает диск, здесь: окно получает готовые данные и ничего не считает.
+#[allow(clippy::too_many_arguments)]
+fn run_dirsnapshot(
+    work: &Work,
+    root: &Path,
+    name: &str,
+    compare: bool,
+    verify_content: bool,
+    save: bool,
+    control: &dyn Control,
+) -> Finished {
+    let path = tn_fs::dirsnapshot::snapshot_path(name);
+    let mut done = DirSnapshotDone {
+        name: name.to_string(),
+        root: root.to_path_buf(),
+        made: None,
+        diff: None,
+        saved: false,
+        error: None,
+    };
+    let result = if compare {
+        // Читаем снимок: нет файла — это «ещё не снимали», а не «каталог не менялся».
+        match tn_fs::dirsnapshot::load(&path) {
+            Ok(Some(snapshot)) => {
+                let report = tn_fs::dirsnapshot::compare(&snapshot, root, verify_content, control);
+                let canceled = report.notes.iter().any(|note| note == "сравнение прервано");
+                done.diff = Some(report);
+                if canceled {
+                    Err(FsError::Canceled)
+                } else {
+                    Ok(OpReport::default())
+                }
+            }
+            Ok(None) => {
+                done.error = Some(format!("снимка «{name}» нет: сначала снимите его"));
+                Err(FsError::NotFound {
+                    path: path.clone(),
+                })
+            }
+            Err(error) => {
+                done.error = Some(error);
+                Err(FsError::Canceled)
+            }
+        }
+    } else {
+        match tn_fs::dirsnapshot::take(root, now_secs(), control) {
+            Ok(snapshot) => {
+                if save {
+                    match tn_fs::dirsnapshot::save(&path, &snapshot) {
+                        Ok(_) => done.saved = true,
+                        Err(error) => {
+                            done.error = Some(format!("снимок не записан: {error}"));
+                        }
+                    }
+                }
+                done.made = Some(snapshot);
+                if done.error.is_some() {
+                    Err(FsError::Canceled)
+                } else {
+                    Ok(OpReport::default())
+                }
+            }
+            Err(error) => {
+                done.error = Some(format!("{error}"));
+                Err(error)
+            }
+        }
+    };
+    let mut finished = Finished::from_work(work, result);
+    finished.moving = false;
+    finished.destination = PathBuf::new();
+    finished.trash = false;
+    finished.dirsnapshot = Some(done);
+    finished
+}
+
+/// Секунды от эпохи — время съёмки в отчёте и в файле снимка.
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
 }
 
 fn run_report_task(report: &ReportWork, control: &dyn Control) -> Result<ReportDone, FsError> {

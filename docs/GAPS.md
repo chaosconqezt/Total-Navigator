@@ -29,6 +29,7 @@
 | **Быстрый фильтр полем** (Atlas/TC): список меняется на набор, `Esc` снимает | `DialogKind::Filter`, `Command::FocusFilter` |
 | **Возврат закрытой вкладки** (история закрытий на десять вкладок) | `TabbedPane::reopen`, `Ctrl+Alt+T`, `tab reopen` |
 | **Планирование копии**: объём и число файлов до старта, прогресс по файлам; счёт **читает отмену** и говорит, полон ли он (`FM-64D`) | `tn_fs::measure_with` + `Measured{files,bytes,complete,cancelled}` в рабочем потоке → `Event::Measured` → `files_total`; неполный — `≥` в строке, `measured_complete` в `state` |
+| **Снимок каталога и сравнение со временем** (`FM-71`): относительные пути, размер и время; разница группами, переименование названо оговоркой, содержимое — опцией | `tn_fs::dirsnapshot` (`take`/`compare`), файлы в `config::dir()/snapshots`, двери `snapshot …`, `state.snapshot` |
 | **Просмотр и правка из первой версии** (`Copirust`): кодировка и концы строк, hex, тона строк, отступ, парные скобки, буфер с undo | `tn_fs::{textfile, paged}`, `tn_core::{highlight, indent, brackets, preview, edit}`, `tn_shell::{Viewer, Editor}`, `F3`/`F4` в окне и протоколе |
 | **Markdown в просмотре**: заголовки, списки, цитаты, код получают свой тон | `tn_core::markdown` + `line_class`, `F3` на `.md` |
 | **Окно свойств `Alt+Enter`**: метаданные, строки окна, диалог без действий | `tn_fs::properties` + `DialogKind::Properties`, `Alt+Enter` в окне и протоколе |

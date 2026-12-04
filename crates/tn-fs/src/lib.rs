@@ -26,6 +26,7 @@ pub mod properties;
 pub mod attributes;
 pub mod compare;
 pub mod config;
+pub mod dirsnapshot;
 pub mod scan;
 pub mod quick;
 pub mod search;

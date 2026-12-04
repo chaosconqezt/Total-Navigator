@@ -7,6 +7,7 @@
 
 mod clipboard;
 mod dialogs;
+mod dirsnapshot;
 mod dupes;
 mod editor;
 mod focus;

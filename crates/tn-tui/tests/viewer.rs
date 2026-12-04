@@ -549,3 +549,109 @@ fn paper_is_one_door_for_both_text_windows() {
         replies[7]
     );
 }
+
+/// **`FM-59`, дыра 8: автопрокрутка протяжки и слово под кликом — паритет с окном.**
+///
+/// Оба поведения сперва жили только у окна (`on_mouse_move` за краем, двойной клик по
+/// слову). Заход 122 вывел их в двери протокола; этот тест доказывает, что окно зовёт
+/// **те же** двери, а не свою арифметику: `viewer_auto_scroll`/`text_drag_end` общие
+/// (`crates/tn-ui/src/windows/viewer.rs`), а блок `word` считает модель.
+///
+/// Мутация, которая обязана покраснеть: если окно начнёт считать прокрутку само или
+/// протяжка перестанет двигать выделение, `dragging` и `word` разойдутся — тест ловит
+/// это на JSON, а не на подстроках.
+#[test]
+fn dragging_past_the_edge_and_double_click_go_through_the_same_doors_in_both_windows() {
+    let f = Fixture::new();
+    // Слово «alpha» — трижды: вхождения считаются моделью и сходятся с окном.
+    f.write(
+        "left/pair.txt",
+        b"alpha beta alpha\ngamma alpha delta\nepsilon zeta eta\n",
+    );
+    // Окно просмотра на две строки: протяжка за нижний край обязана прокрутить.
+    let mut script = OPEN.to_vec();
+    script.extend([
+        "view rows viewer 2",
+        "view cursor on",
+        // Двойной клик ставит выделение на слово: по нему считается блок `word`.
+        "view click 1 2 2",
+        "state",
+        // Тянем вниз и за край.
+        "view drag 2 0",
+        "view auto-scroll down",
+        "state",
+        // Отпустили — протяжка кончилась.
+        "view drag-end",
+        "state",
+        // Второй `drag-end` — честный отказ: тянуть было нечего.
+        "view drag-end",
+        "quit",
+    ]);
+    let replies = f.run(&script);
+    let _ = std::fs::remove_dir_all(&f.0);
+
+    let states: Vec<serde_json::Value> = replies
+        .iter()
+        .filter(|reply| reply.starts_with('{'))
+        .map(|reply| serde_json::from_str(reply).expect("state — JSON"))
+        .collect();
+    assert_eq!(states.len(), 3, "три снимка `state`: {replies:?}");
+
+    // Слово под двойным кликом: подпись и вхождения — из модели, не из вьюхи.
+    let text = &states[0]["viewer"];
+    let word = &text["word"];
+    assert_eq!(
+        word["text"].as_str(),
+        Some("alpha"),
+        "слово под кликом: {}",
+        states[0]
+    );
+    assert_eq!(
+        word["count"].as_u64(),
+        Some(3),
+        "вхождений три, и их считает модель: {}",
+        states[0]
+    );
+
+    // Протяжка за край: пока тянем — `dragging`, после `drag-end` — нет.
+    assert_eq!(
+        states[0]["viewer"]["dragging"].as_bool(),
+        Some(false),
+        "до протяжки ничего не тянем"
+    );
+    assert_eq!(
+        states[1]["viewer"]["dragging"].as_bool(),
+        Some(true),
+        "во время протяжки модель говорит «тянем»: {}",
+        states[1]
+    );
+    assert_eq!(
+        states[2]["viewer"]["dragging"].as_bool(),
+        Some(false),
+        "после `drag-end` модель говорит «не тянем»: {}",
+        states[2]
+    );
+
+    // Прокрутка действительно ушла вниз, а не «dragging ради dragging».
+    assert!(
+        states[1]["viewer"]["scroll"].as_u64().unwrap_or(0)
+            > states[0]["viewer"]["scroll"].as_u64().unwrap_or(0),
+        "автопрокрутка сдвинула просмотр: {} → {}",
+        states[0]["viewer"]["scroll"],
+        states[1]["viewer"]["scroll"]
+    );
+
+    // Окно зовёт те же двери — иначе паритет держался бы на честном слове.
+    let ui = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tn-ui/src/windows/viewer.rs"),
+    )
+    .expect("viewer.rs читается");
+    assert!(
+        ui.contains("viewer_auto_scroll"),
+        "окно прокручивает той же дверью, что протокол"
+    );
+    assert!(
+        ui.contains("text_drag_end"),
+        "и заканчивает протяжку той же дверью"
+    );
+}

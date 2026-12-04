@@ -195,5 +195,8 @@ fn the_search_form_shows_and_applies_the_template_mode() {
     let _ = shell.dialog_choose(Choice::Ok);
     assert_eq!(shell.search_regex_text(), "off");
 
+    // Оба «Ок» поставили обход в очередь: даём ей закончить до удаления каталога,
+    // иначе фоновый поток читал бы уже удалённое дерево.
+    let _ = shell.wait_jobs(std::time::Duration::from_secs(30));
     let _ = std::fs::remove_dir_all(&dir);
 }

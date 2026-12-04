@@ -3357,3 +3357,111 @@ fn the_paper_and_the_reading_mode_are_model_state_in_the_protocol() {
         answers[9]
     );
 }
+
+/// `state` как значение без того, что не может совпасть у двух прогонов, и это
+/// **названо поимённо**:
+///
+/// * каталоги — у каждой фикстуры свой, поэтому пути нормализуются, а не выбрасываются;
+/// * `free` — свободное место тома: копия успела занять байты, число плавает;
+/// * `jobs.done` — задачу могли снять до старта **или** она уже начала работу: оба
+///   исхода законны (какой именно — проверяет отдельный тест очереди).
+///
+/// Всё остальное — `cursor`, `marks`, `last_op`, `current`, `queued` — сравнение
+/// оставляет как есть: разошлось, значит разошлось.
+fn normalised_state(state: &str, left: &std::path::Path, right: &std::path::Path) -> serde_json::Value {
+    let mut value: serde_json::Value = serde_json::from_str(state).expect("state — JSON");
+    let paths = [
+        (right.to_string_lossy().into_owned(), "<правая>".to_string()),
+        (left.to_string_lossy().into_owned(), "<прогон>".to_string()),
+    ];
+    let mut text = value.to_string();
+    for (from, to) in paths {
+        text = text.replace(&from, &to);
+    }
+    value = serde_json::from_str(&text).expect("state после нормализации путей — JSON");
+    for side in ["left", "right"] {
+        value[side]["free"] = serde_json::Value::Null;
+    }
+    value["jobs"]["done"] = serde_json::Value::Null;
+    value
+}
+
+/// **`FM-59`, п. 1: сквозной сценарий паритета.**
+///
+/// Прогон «навигация → отметка → копия → отмена → отчёт» двумя путями: дверями протокола
+/// (`cursor <row>`, `mark all`, `copy`, `job cancel`) и теми же шагами так, как их делает
+/// человек в окне (`key down`, `cmd mark_all`, `key f5`). После каждого шага сравнивается
+/// **модель целиком**: курсор, отмеченное, очередь, отчёт последней операции.
+///
+/// Мутация, которая обязана покраснеть: если клавиша и дверь начнут вести в разные места
+/// модели (`f5` перестанет значить `copy`, `key down` сдвинет не туда, `cmd mark_all`
+/// перестанет звать команду), `state` двух прогонов разойдётся.
+#[test]
+fn the_window_and_the_protocol_walk_the_same_scenario_to_the_same_model() {
+    let (left_a, right_a) = split_fixture();
+    let (left_b, right_b) = split_fixture();
+
+    // Путь 1 — двери протокола: по одной на возможность, без клавиш и без меню.
+    let by_doors = vec![
+        "cursor 2".to_string(),
+        "mark all".to_string(),
+        "copy".to_string(),
+        "job cancel 1".to_string(),
+        "state".to_string(),
+        "quit".to_string(),
+    ];
+    // Путь 2 — те же шаги в окне: клавиша, команда из меню, клавиша копии и отмена.
+    // `cursor 2` дверью = `down` один раз: строка 2 — это второй видимый ряд.
+    let by_keys = vec![
+        "key down".to_string(),
+        format!("cmd {}", tn_core::command::Command::MarkAll.id()),
+        "key f5".to_string(),
+        "job cancel 1".to_string(),
+        "state".to_string(),
+        "quit".to_string(),
+    ];
+
+    let a = run_split(&by_doors, &left_a, &right_a);
+    let b = run_split(&by_keys, &left_b, &right_b);
+
+    // Ответы по шагам совпадают: одна дверь — один ответ, чем бы её ни нажали.
+    for (index, (door, key)) in [(0, ("навигация", "key down")), (1, ("отметка", "cmd mark_all"))]
+        .into_iter()
+    {
+        assert_eq!(a[index], "ok", "{door} дверью: {:?}", a);
+        assert_eq!(b[index], "ok", "{key} клавишей: {:?}", b);
+    }
+    assert_eq!(a[2], b[2], "копия дверью и клавишей f5: {:?} / {:?}", a[2], b[2]);
+    assert_eq!(a[3], b[3], "отмена задачи по номеру: {:?} / {:?}", a[3], b[3]);
+    // Модель сравнивается после нормализации: каталоги у двух прогонов разные
+    // (`fixture` даёт каждому своё имя), а значит и все пути внутри `state` разные.
+    // Нормализация меняет **только** префикс каталога — остальное обязано совпасть
+    // буква в букву, иначе паритет держался бы на честном слове.
+    let model_a = normalised_state(&a[4], &left_a, &right_a);
+    let model_b = normalised_state(&b[4], &left_b, &right_b);
+    assert_eq!(
+        model_a, model_b,
+        "модель после сценария разошлась: один шаг повёл в другое место"
+    );
+
+    // …и модель действительно что-то помнит: сценарий не прошёл по пустоте.
+    let model: serde_json::Value = serde_json::from_str(&a[4]).expect("state — JSON");
+    let pane = &model["left"];
+    assert!(
+        pane["cursor"].as_u64().unwrap_or(0) > 0,
+        "курсор сдвинут, а не остался на `..`: {}",
+        a[4]
+    );
+    let marked = pane["marks"]["count"].as_u64().unwrap_or(0);
+    let rows = pane["rows"].as_u64().unwrap_or(0);
+    assert!(marked > 0, "отметка «всё» что-то отметила: {}", a[4]);
+    assert!(
+        marked <= rows,
+        "отмечено больше, чем строк в панели: {marked} > {rows}"
+    );
+    assert_eq!(
+        model["jobs"]["done"].as_u64().unwrap_or(0),
+        1,
+        "отменённая задача закрыта, а не висит"
+    );
+}

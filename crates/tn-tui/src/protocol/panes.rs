@@ -240,6 +240,45 @@ pub(super) fn handle(
             }
         }
         "invert" => report(&mut out, shell.dispatch(Command::InvertMarks)),
+        // Дерево каталогов (`FM-35`). Окно раскрывает узел мышью, двигает выделение
+        // стрелками и заходит в каталог — протокол не умел ни одного из этих действий,
+        // хотя модель умела все пять. `toggle` без аргумента — включить или выключить
+        // дерево в активной панели; с путём — раскрыть или свернуть названный узел.
+        "tree" => {
+            let mut parts = rest.split_whitespace();
+            let verb = parts.next().unwrap_or("");
+            let side = parts
+                .next()
+                .and_then(Side::from_id)
+                .unwrap_or_else(|| shell.active());
+            let outcome = match verb {
+                "" | "toggle" => match parts.next() {
+                    // `tree toggle <путь>` — раскрыть или свернуть названный узел.
+                    Some(path) => shell.tree_toggle_node(side, &PathBuf::from(path)),
+                    None => shell.toggle_directory_tree(side),
+                },
+                "on" | "off" => {
+                    let already = shell.pane(side).tree_mode();
+                    let want = verb == "on";
+                    if already == want {
+                        Outcome::Done
+                    } else {
+                        shell.toggle_directory_tree(side)
+                    }
+                }
+                "down" => shell.tree_move(side, 1),
+                "up" => shell.tree_move(side, -1),
+                "right" => shell.tree_horizontal(side, true),
+                "left" => shell.tree_horizontal(side, false),
+                "enter" => shell.tree_activate(side),
+                "select" => match parts.next() {
+                    Some(path) => shell.tree_select(side, &PathBuf::from(path)),
+                    None => Outcome::Error("usage: tree select <путь>".to_string()),
+                },
+                other => Outcome::Error(format!("bad-tree-verb: {other}")),
+            };
+            report(&mut out, outcome);
+        }
         // HEX-палитра редактора: список цветов и замена всех вхождений.
         _ => return None,
     }

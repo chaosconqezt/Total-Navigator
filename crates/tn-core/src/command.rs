@@ -37,6 +37,9 @@ pub enum Command {
     PanelsEqualSize,
     /// «Скрыть неактивную панель» (переключатель).
     HideInactivePane,
+    /// Дерево каталогов в активной панели (`FM-35`). Вход — или `Ctrl+F8`, или иконка
+    /// в шапке панели: обе дороги в `toggle_directory_tree`, окно и протокол видят одно.
+    DirectoryTree,
     /// «Синхронная смена каталогов в панелях» (переключатель).
     SyncDirs,
     /// «Включить слежение за каталогами» (переключатель).
@@ -341,7 +344,7 @@ impl Command {
         Command::ReverseSort,
         Command::OpenInLeft,
         Command::CompareDirs, Command::CompareDirsRecursive, Command::CompareDirsHideSame, Command::SaveSelectionFile, Command::SaveSelectionFileAnsi, Command::LoadSelectionFile, Command::LoadSelectionClipboard, Command::ClipboardNames, Command::ClipboardNamesPaths, Command::ClipboardNamesUnc, Command::ClipboardSourcePath, Command::ClipboardTargetPath, Command::ColumnsSave, Command::ColumnsSaveAnsi, Command::ColumnsCopy, Command::ColumnsCopyPaths, Command::ColumnsCopyUnc, Command::OpenTerminalHere, Command::CommandLinePath, Command::CommandLinePrev, Command::CommandLineNext, Command::CommandLineClear, Command::CommandLineRun, Command::CommandLineConsole,
-        Command::ActivateLeft, Command::ActivateRight, Command::PanelsStacked, Command::PanelsEqualSize, Command::HideInactivePane, Command::SyncDirs, Command::WatchDirs, Command::HistoryList, Command::HistoryListAll, Command::Favorites, Command::NextDrive, Command::PrevDrive, Command::DrivesLeft, Command::DrivesRight, Command::EditPath, Command::NavChains, Command::LockTab, Command::PartialLockTab, Command::NewTabBackground, Command::BranchSelected, Command::FilterAll, Command::FilterPrograms, Command::FilterImages, Command::FilterDialog, Command::ExcludeList, Command::DirSizesAll, Command::OpenUnderCursor,
+        Command::ActivateLeft, Command::ActivateRight, Command::PanelsStacked, Command::PanelsEqualSize, Command::HideInactivePane, Command::DirectoryTree, Command::SyncDirs, Command::WatchDirs, Command::HistoryList, Command::HistoryListAll, Command::Favorites, Command::NextDrive, Command::PrevDrive, Command::DrivesLeft, Command::DrivesRight, Command::EditPath, Command::NavChains, Command::LockTab, Command::PartialLockTab, Command::NewTabBackground, Command::BranchSelected, Command::FilterAll, Command::FilterPrograms, Command::FilterImages, Command::FilterDialog, Command::ExcludeList, Command::DirSizesAll, Command::OpenUnderCursor,
 
         Command::OpenInRight,
         Command::GoToOtherPane,
@@ -515,6 +518,7 @@ impl Command {
             Command::PanelsStacked => "panels_stacked",
             Command::PanelsEqualSize => "panels_equal_size",
             Command::HideInactivePane => "hide_inactive_pane",
+            Command::DirectoryTree => "directory_tree",
             Command::SyncDirs => "sync_dirs",
             Command::WatchDirs => "watch_dirs",
             Command::HistoryList => "history_list",

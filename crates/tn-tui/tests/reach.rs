@@ -64,6 +64,7 @@ const KEEP: &[(&str, &str)] = &[
     ("leftover_parts", "FM-62: parts"),
     ("recovery", "FM-62: recovery"),
     ("find_duplicates", "FM-61: dupes"),
+    ("directory_tree", "FM-35: дерево каталогов, Ctrl+F8"),
 ];
 
 fn command_source() -> String {
@@ -314,6 +315,7 @@ const READ_ONLY: &[(&str, &str)] = &[
     ("terminal", "открыть терминал; в окне — `Command::OpenTerminalHere`"),
     ("toggle", "галочка строки свойств"),
     ("touch", "новый файл; в окне — `Shift+F4`"),
+    ("tree", "дерево каталогов: включение, выделение, раскрытие; в окне — `Command::DirectoryTree` и мышь"),
     ("trash-list", "корзина списком; в окне — `Command::TrashList`"),
     ("trash-restore", "возврат из корзины; в окне — `PickAction::TrashRestore`"),
     ("type", "набор в активное поле"),

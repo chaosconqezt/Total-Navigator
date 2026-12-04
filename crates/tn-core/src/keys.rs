@@ -613,6 +613,10 @@ pub fn default_bindings() -> Vec<(Chord, Command)> {
     bind("ctrl--", Command::ZoomOut);
     bind("ctrl-0", Command::ZoomReset);
     bind("alt-z", Command::ToggleWrap);
+    // Дерево каталогов (TC: `Ctrl+F8`). Дерево в отдельной панели — `Ctrl+Shift+F8`,
+    // пока нет: это другая раскладка, а не другая дверь.
+    bind("ctrl-f8", Command::DirectoryTree);
+    bind("alt-f10", Command::DirectoryTree);
     // `FM-50`: обе клавиши — наше, в карте TC этих функций нет (`F11` не назначена вовсе).
     // Бумага просилась на `Ctrl+Shift+P`, но этот аккорд у нас уже занят `SearchToPanel`
     // (наш же поиск «в отдельную панель»), а две команды на одном аккорде — молча потерянная

@@ -341,6 +341,8 @@ impl Shell {
                 self.layout.hide_inactive = !self.layout.hide_inactive;
                 Outcome::Done
             }
+            // Дерево каталогов: одна дверь на клавишу, пункт меню и протокол `tree`.
+            Command::DirectoryTree => self.toggle_directory_tree(self.active),
             Command::SyncDirs => {
                 self.sync_dirs = !self.sync_dirs;
                 Outcome::Done

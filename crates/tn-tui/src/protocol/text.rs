@@ -195,7 +195,14 @@ pub(super) fn handle(
                     match direction {
                         "up" => shell.editor_scroll(-count),
                         "down" => shell.editor_scroll(count),
-                        other => Outcome::Error(format!("bad-scroll: {other}")),
+                        // Доля хода полосы, 0…1: мышью окно ставит верхнюю строку так же,
+                        // и `state.text.editor.top` обязан меняться одинаково.
+                        share => match share.parse::<f64>() {
+                            Ok(fraction) if (0.0..=1.0).contains(&fraction) => {
+                                shell.editor_scroll_fraction(fraction)
+                            }
+                            _ => Outcome::Error(format!("bad-scroll: {share}")),
+                        },
                     }
                 }
                 // Буфер обмена в правке: текст, а не файлы. `copy` без
@@ -393,7 +400,7 @@ pub(super) fn handle(
                 },
                 // Отказ — той же формы, что у `view`: агент видит, что можно.
                 _ => Outcome::Error(
-                    "usage: editor [reload|reload-force|save|save-as <путь>|overwrite|goto <строка>|cols <знаков>|left|right [знаков]|specials on|off|toggle|scroll up|down [строк]|encoding <метка>|encoding-next|eol <метка>|toggle-eol|copy|cut|paste|select all|clear|readonly on|off|toggle|ignore-change|watch|rows|click <строка> [колонка] [кликов]|drag <строка> [колонка]|drag-end|auto-scroll up|down|pair|indent|pick <номер цвета>|toolbar [press <id>]|menu [open <номер>|close|раздел <номер>]|new|step-file <next|prev>]"
+                    "usage: editor [reload|reload-force|save|save-as <путь>|overwrite|goto <строка>|cols <знаков>|left|right [знаков]|specials on|off|toggle|scroll up|down [строк]|<доля 0…1>|encoding <метка>|encoding-next|eol <метка>|toggle-eol|copy|cut|paste|select all|clear|readonly on|off|toggle|ignore-change|watch|rows|click <строка> [колонка] [кликов]|drag <строка> [колонка]|drag-end|auto-scroll up|down|pair|indent|pick <номер цвета>|toolbar [press <id>]|menu [open <номер>|close|раздел <номер>]|new|step-file <next|prev>]"
                         .to_string(),
                 ),
             };
@@ -807,6 +814,27 @@ pub(super) fn handle(
                         Outcome::Error("not-dragging".to_string())
                     }
                 }
+                // Листание просмотра: у окна это колесо и полоса. Строки — как у правки,
+                // доля 0…1 — как у полосы; без этого мышью и `key` достигалось,
+                // а текстом проверить было нельзя.
+                "scroll" => {
+                    let mut parts = arg.split_whitespace();
+                    let direction = parts.next().unwrap_or("");
+                    let count = parts
+                        .next()
+                        .and_then(|count| count.parse::<isize>().ok())
+                        .map_or(3, |count| count.abs().max(1));
+                    match direction {
+                        "up" => shell.viewer_scroll(-count),
+                        "down" => shell.viewer_scroll(count),
+                        share => match share.parse::<f64>() {
+                            Ok(fraction) if (0.0..=1.0).contains(&fraction) => {
+                                shell.viewer_scroll_fraction(fraction)
+                            }
+                            _ => Outcome::Error(format!("bad-scroll: {share}")),
+                        },
+                    }
+                }
                 "auto-scroll" => match arg {
                     "up" => shell.viewer_auto_scroll(-1),
                     "down" => shell.viewer_auto_scroll(1),
@@ -820,7 +848,7 @@ pub(super) fn handle(
                 _ => report(
                     &mut out,
                     Outcome::Error(
-                        "usage: view [open <путь>|close|next|prev|problem|next-file|prev-file|goto <строка>|heading <номер|текст>|outline|outline-column [on|off|toggle]|paper [system|dark|light]|reading on|off|toggle|stats|search <текст>|help [markdown|keys]|encoding [имя|auto]|mode [auto|text|binary|hex|image|html]|specials on|off|toggle|copy|switch-file|save|save-as <путь>|ansi on|off|toggle|raw on|off|toggle|reload|follow on|off|toggle|watch|rows|click <строка> [колонка] [кликов]|drag <строка> [колонка]|drag-end|auto-scroll up|down|menu [open <номер>|раздел <номер>]]"
+                        "usage: view [open <путь>|close|next|prev|problem|next-file|prev-file|goto <строка>|heading <номер|текст>|outline|outline-column [on|off|toggle]|paper [system|dark|light]|reading on|off|toggle|stats|search <текст>|help [markdown|keys]|encoding [имя|auto]|mode [auto|text|binary|hex|image|html]|specials on|off|toggle|copy|switch-file|save|save-as <путь>|ansi on|off|toggle|raw on|off|toggle|reload|follow on|off|toggle|watch|rows|click <строка> [колонка] [кликов]|drag <строка> [колонка]|drag-end|scroll up|down [строк]|<доля>|auto-scroll up|down|menu [open <номер>|раздел <номер>]]"
                             .to_string(),
                     ),
                 ),

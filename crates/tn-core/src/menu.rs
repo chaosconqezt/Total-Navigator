@@ -174,7 +174,7 @@ pub const SECTIONS: &[MenuSection] = &[
             MenuEntry::Missing("Управление наборами колонок", ""),
             MenuEntry::Missing("Пользовательский стиль оформления", ""),
             MenuEntry::Item(Command::ViewThumbnails),
-            MenuEntry::Missing("Дерево каталогов", "Ctrl+F8"),
+            MenuEntry::Item(Command::DirectoryTree),
             MenuEntry::Missing("Дерево в отдельной панели", "Ctrl+Shift+F8"),
             MenuEntry::Item(Command::DirSizesAll),
             MenuEntry::Item(Command::ThumbsRefresh),

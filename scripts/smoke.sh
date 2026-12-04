@@ -459,6 +459,34 @@ quit
 ')
 expect 'журнал аварии открывается отчётом' 'Возврат после аварии' "$out"
 
+# Дерево каталогов (`FM-35`): модель умела всё пять действий, протокол — ничего,
+# а в меню стояла заглушка «Дерево каталогов». Теперь дверь одна на `Ctrl+F8`,
+# пункт «Вид» и мышь.
+fresh tree
+out=$(tn 'tree
+screen
+quit
+')
+expect 'дерево включается дверью' 'ok' "$out"
+expect 'дерево видно в screen' 'sub' "$out"
+out=$(tn 'tree on
+tree on
+quit
+')
+expect 'tree on повторно — ok, а не выключение' 'ok' "$out"
+out=$(tn 'tree toggle /nope-nowhere
+quit
+')
+expect 'tree по несуществующему пути — отказ с именем' 'error: tree-node-not-found' "$out"
+out=$(tn 'tree enter
+quit
+')
+expect 'tree enter не падает без дерева' 'ok' "$out"
+out=$(tn 'cmd directory_tree
+quit
+')
+expect 'команда дерева разбирается' 'ok' "$out"
+
 # Выделение и буфер обмена в правке: текст, а не файлы. Буфер — в памяти, чтобы
 # проверка не трогала системный (то же, что делает агент в `tn-tui`).
 printf 'alpha beta\n' >"$LEFT/clip.txt"

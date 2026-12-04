@@ -1495,3 +1495,57 @@ fn menu_commands() -> Vec<tn_core::command::Command> {
     }
     out
 }
+
+/// **Обратная сторона предыдущего правила: дверь протокола обязана быть в `HEADLESS.md`.**
+///
+/// Сторож выше ловит документ, обещающий удалённую команду. Этот — код, который
+/// завёл дверь и промолчал: агент про такую дверь не узнает никогда, потому что
+/// читает он документ, а не исходник. Именно так пропала `spoken` (`FM-59`, дыра 5):
+/// дверь написана, тест есть, а в документе её нет.
+///
+/// Смотрим только **верхний уровень** `match command` (`cd`, `state`, `spoken`…):
+/// подкоманды (`view auto-scroll`, `menu next-section`) живут внутри своих строк и
+/// проверяются предыдущим правилом со стороны документа.
+#[test]
+fn every_protocol_door_in_the_code_is_written_in_the_docs() {
+    let doc = read("docs/HEADLESS.md");
+    let mut source = String::new();
+    collect_sources(&root().join("crates/tn-tui/src"), &mut source);
+
+    // Верхний уровень: восемь пробелов отступа и строковый литерал перед `=>`.
+    // Глубина важна: подкоманды сидят глубже, и их сюда пускать нельзя.
+    let mut doors: BTreeSet<String> = BTreeSet::new();
+    for line in source.lines() {
+        let Some(rest) = line.strip_prefix("        \"") else {
+            continue;
+        };
+        let Some(close) = rest.find('"') else {
+            continue;
+        };
+        let door = &rest[..close];
+        // Дверь — слово: в подкомандах тоже бывают литералы, но с отступом глубже.
+        if door.is_empty() || !door.chars().all(|c| c.is_ascii_lowercase() || c == '-') {
+            continue;
+        }
+        if line.contains("=>") {
+            doors.insert(door.to_string());
+        }
+    }
+    assert!(
+        doors.len() > 50,
+        "разбор дверей сломался: нашлось {} — ожидалось больше полусотни",
+        doors.len()
+    );
+
+    let missing: Vec<String> = doors
+        .iter()
+        .filter(|door| !doc.contains(&format!("`{door}")))
+        .cloned()
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "дверь протокола есть в коде, но её нет в `docs/HEADLESS.md`: {}\n\
+         Агент читает документ, а не исходник: неописанная дверь для него не существует (`FM-59`).",
+        missing.join(", ")
+    );
+}

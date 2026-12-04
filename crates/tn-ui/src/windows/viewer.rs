@@ -60,7 +60,7 @@ impl ViewerWindow {
         }
     }
 
-    /// РСЃРєР°С‚СЊ РЅР°Р±СЂР°РЅРЅРѕРµ: РїСѓСЃС‚Р°СЏ СЃС‚СЂРѕРєР° вЂ” РЅРµ РѕС€РёР±РєР°, Р° В«РµС‰С‘ РЅРёС‡РµРіРѕ РЅРµ РІРІРµР»РёВ».
+    /// Искать набранное: пустая строка — не ошибка, а «ещё ничего не ввели».
     fn search_now(&mut self, cx: &mut Context<Self>) {
         let query = self.search.clone().unwrap_or_default();
         if query.is_empty() {
@@ -333,7 +333,7 @@ impl Render for ViewerWindow {
         let row_height = px(line_height(zoom, reading));
         let rows_visible = text_rows(window, zoom, external, false, reading);
         // `render` не обновляет модель: высоту окна отдаём отложенным эффектом.
-        // РРЅР°С‡Рµ `set_viewer_rows` РІС…РѕРґРёС‚ РІ `NavigatorRoot` РїСЂСЏРјРѕ РёР· РєР°РґСЂР°.
+        // Иначе `set_viewer_rows` входит в `NavigatorRoot` прямо из кадра.
         if self.root.read(cx).shell().viewer_capacity() != rows_visible {
             let root = self.root.clone();
             cx.defer(move |cx| {
@@ -624,7 +624,7 @@ impl Render for ViewerWindow {
             // Порядок один на `F3` и `F4`: переключатели → действия → закрытие.
             .child(
                 chrome_bar(palette)
-                    // РРјСЏ РѕСЃС‚Р°С‘С‚СЃСЏ РІ С€Р°РїРєРµ РІ РѕР±РѕРёС… СЂРµР¶РёРјР°С…; РѕР±С‹С‡РЅС‹Р№ Р±РµР№РґР¶ СѓР±РёСЂР°РµС‚СЃСЏ РїСЂРё С‡С‚РµРЅРёРё.
+                    // Имя остаётся в шапке в обоих режимах; обычный бейдж убирается при чтении.
                     .child(chrome_title(palette, title, false))
                     .children((!reading).then(|| chrome_muted(palette, mode)))
                     .child(

@@ -289,7 +289,7 @@ fn the_menu_lives_on_the_panel_grid() {
         dropdown.contains(".h(ROW_HEIGHT)"),
         "строка меню должна быть высотой со строку панели (`h(ROW_HEIGHT)` из токена темы)"
     );
-    // РРјРµРЅРЅРѕ РІС‹Р·РѕРІ, РёРЅР°С‡Рµ РїСЂР°РІРёР»Рѕ СЃСЂР°Р±Р°С‚С‹РІР°РµС‚ РЅР° РєРѕРјРјРµРЅС‚Р°СЂРёР№, РіРґРµ `h_full()`
+    // Именно вызов, иначе правило срабатывает на комментарий, где `h_full()`
     // вспомянут как то, что убрали.
     assert!(
         !dropdown.contains(".h_full()"),
@@ -630,7 +630,7 @@ fn all_buttons_have_strict_fixed_equal_width_centered_label_and_never_expand() {
         );
     }
 
-    // 3. РРєРѕРЅРѕС‡РЅР°СЏ РєРЅРѕРїРєР°: С„РёРєСЃРёСЂРѕРІР°РЅРЅС‹Р№ СЂР°Р·РјРµСЂ Рё С†РµРЅС‚СЂРёСЂРѕРІР°РЅРёРµ.
+    // 3. Иконочная кнопка: фиксированный размер и центрирование.
     let icon_btn = fn_body(&dialog, "pub(crate) fn theme_icon_button(");
     for required in [
         "Button::new(",
@@ -886,7 +886,7 @@ fn text_and_markdown_share_one_line_component_with_caret_and_selection() {
 
     let windows = read_windows();
 
-    // РРјСЏ РєРѕРјРїРѕРЅРµРЅС‚Р° РІ С‚РµРєСЃС‚Рµ РїСЂР°РІРёР»Р° СѓРїРѕРјРёРЅР°РµС‚СЃСЏ (РѕР±СЉСЏСЃРЅРµРЅРёРµ) вЂ” РёС‰РµРј РІС‹Р·РѕРІ Рё РёРјРїРѕСЂС‚.
+    // Имя компонента в тексте правила упоминается (объяснение) — ищем вызов и импорт.
     assert!(
         !windows.contains("TextView::") && !windows.contains("component::text::TextView"),
         "текст окна рисует `text_line`, а не компонент `TextView`: у компонента свои кегли и нет выделения"

@@ -1549,3 +1549,50 @@ fn every_protocol_door_in_the_code_is_written_in_the_docs() {
         missing.join(", ")
     );
 }
+
+/// **`SMOKE.md` не называет числа проверок, которое устареет после первой правки.**
+///
+/// Повод: документ дважды обещал «39 сценариев», а `scripts/smoke.sh` к заходу 127
+/// делал 279 проверок — журнал захода 121 писал «smoke 277/0». Число в прозе живёт
+/// своей жизнью и врёт молча: человек читает «39», видит 279 строк «ок» и не знает,
+/// чему верить. Правило простое: **счёт принадлежит скрипту**, документ говорит
+/// «проверки» и не подставляет арифметику.
+#[test]
+fn the_smoke_doc_does_not_promise_a_stale_number_of_checks() {
+    let doc = read("docs/SMOKE.md");
+    let script = read("scripts/smoke.sh");
+
+    // В самом деле ли в скрипте столько проверок — иначе правило охраняет пустоту.
+    let checks = script.matches("expect '").count() + script.matches("expect_not '").count();
+    assert!(
+        checks > 100,
+        "разбор `smoke.sh` сломался: нашлось {checks} проверок"
+    );
+
+    // Ищем в прозе документа обещание числа проверок.
+    let mut stale = Vec::new();
+    for (number, line) in doc.lines().enumerate() {
+        let lower = line.to_lowercase();
+        if !(lower.contains("сценари") || lower.contains("проверок")) {
+            continue;
+        }
+        // «279 проверок», «39 сценариев» — число рядом со словом о проверках.
+        let words: Vec<&str> = lower.split_whitespace().collect();
+        for pair in words.windows(2) {
+            let (count, noun) = (pair[0].trim_matches(|c: char| !c.is_ascii_digit()), pair[1]);
+            if count.is_empty() || !count.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            if noun.starts_with("сценари") || noun.starts_with("проверок") {
+                stale.push(format!("строка {}: {line}", number + 1));
+            }
+        }
+    }
+    assert!(
+        stale.is_empty(),
+        "`docs/SMOKE.md` называет число проверок — оно устареет после первой правки скрипта \
+         (сейчас {checks}): {}\n\
+         Счёт живёт в `scripts/smoke.sh`; документ говорит «проверки протокола» без числа.",
+        stale.join("; ")
+    );
+}

@@ -59,7 +59,7 @@
    нажавший пункт, решил бы, что видит ответ про «сейчас».
 6. [x] **Сторож `reach.rs`** расширен четырьмя записями — теперь он держит и эти экраны.
 7. [x] **Сторож на все двери** (заход 138): `every_door_has_a_command_or_is_declared_read_only`
-   — дверь либо имеет `Command`, либо названа в `READ_ONLY` (62 записи с причиной). Четыре
+   — дверь либо имеет `Command`, либо названа в `READ_ONLY` (63 записи с причиной). Четыре
    проверки: дверь без обоих; запись без двери; запись при наличии `Command`; **ложное
    обещание** — причина вида «в окне — `Command::X`» проверяется по `command.rs`,
    `dispatch.rs`, `keys.rs`, `menu.rs`. Все четыре зеленеют и краснеют на мутации.
@@ -77,7 +77,7 @@
 | Что | Чем |
 |---|---|
 | у четырёх экранов есть клавиша и пункт меню | `reach.rs::every_promised_door_is_reachable_from_the_window` |
-| **все 74 двери объяснены**: `Command` или `READ_ONLY` с причиной | `reach.rs::every_door_has_a_command_or_is_declared_read_only` |
+| **все 75 дверей объяснены**: `Command` или `READ_ONLY` с причиной | `reach.rs::every_door_has_a_command_or_is_declared_read_only` |
 | обещание «в окне — `Command::X`» выполняется | там же: команда есть, разбирается, имеет вход |
 | у четырёх команд есть рука | `reach.rs::every_command_has_a_hand_in_dispatch` |
 | пустая корзина — отказ, а не пустой список | `open_trash_list` → `trash-empty` |

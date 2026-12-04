@@ -30,7 +30,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -164,13 +164,12 @@ fn every_mutating_shell_call_in_the_window_has_a_way_from_the_protocol() {
     );
 
     // --- тела методов `tn-shell`: для сигнатур и для графа вызовов ---
-    let mut shell_bodies: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut mutating: BTreeSet<String> = BTreeSet::new();
     let mut shell_text = String::new();
     for path in rust_files("crates/tn-shell/src") {
         shell_text.push_str(&fs::read_to_string(&path).unwrap_or_default());
     }
-    // Первый проход — собрать тела всех методов, которые вообще есть.
+    // Первый проход: какие из них меняют состояние и какие вообще существуют.
     let mut seen: BTreeSet<String> = BTreeSet::new();
     for call in &window_calls {
         let found = bodies(&shell_text, call);
@@ -183,7 +182,6 @@ fn every_mutating_shell_call_in_the_window_has_a_way_from_the_protocol() {
                 mutating.insert(call.clone());
             }
         }
-        shell_bodies.insert(call.clone(), found);
         seen.insert(call.clone());
     }
 

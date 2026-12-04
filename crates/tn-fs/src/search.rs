@@ -30,6 +30,10 @@ pub struct SearchQuery {
     pub subdirs: bool,
     /// Текст, который должен встретиться в строке файла.
     pub content: Option<String>,
+    /// Искать `content` как регулярное выражение (`FM-67`). Отдельным полем, а не `Option<Pattern>`:
+    /// `SearchQuery` обязан оставаться `Eq` — он живёт в состоянии и сравнивается тестами,
+    /// а скомпилированное выражение сравнивать нечем. Разбор — один раз, в `search`.
+    pub regex: bool,
     /// Предел попаданий.
     pub limit: usize,
     /// Пропускать ли скрытые (имя с точки).
@@ -44,16 +48,40 @@ impl SearchQuery {
             mask: mask.to_string(),
             subdirs: true,
             content: None,
+            regex: false,
             limit: LIMIT,
             skip_hidden: true,
         }
     }
 
-    /// То же, но с поиском по содержимому.
+    /// То же, но с поиском по содержимому — подстрокой, как было до `FM-67`.
     pub fn with_content(mut self, text: &str) -> Self {
         let text = text.trim().to_string();
         self.content = (!text.is_empty()).then_some(text);
+        self.regex = false;
         self
+    }
+
+    /// То же, но `content` — регулярное выражение (`FM-67`).
+    ///
+    /// Шаблон **не разбирается здесь**: `with_*` — про то, что искать, а не про то, получилось ли
+    /// его разобрать. Разбор и ошибка — в [`search`], где есть куда её положить (`SearchReport`).
+    pub fn with_regex(mut self, text: &str) -> Self {
+        let text = text.trim().to_string();
+        self.content = (!text.is_empty()).then_some(text);
+        self.regex = self.content.is_some();
+        self
+    }
+
+    /// Шаблон по содержимому как он живёт в состоянии: строка плюс режим.
+    pub fn pattern(&self) -> Option<tn_core::pattern::PatternText> {
+        self.content.as_ref().map(|text| {
+            if self.regex {
+                tn_core::pattern::PatternText::regex(text.clone())
+            } else {
+                tn_core::pattern::PatternText::plain(text.clone())
+            }
+        })
     }
 
     /// Только этот каталог, без подкаталогов.
@@ -96,6 +124,9 @@ pub struct SearchReport {
     pub cancelled: bool,
     /// Пути или записи, которые не удалось прочитать: результат поиска неполон.
     pub failed: Vec<(PathBuf, String)>,
+    /// Шаблон не разобрался — искать было нечем. Отдельное поле, чтобы пустой список попаданий
+    /// не читался как «ничего нет»: выражение битое, а не поиск пустой (`FM-67`).
+    pub pattern_error: Option<String>,
 }
 
 impl SearchReport {
@@ -105,6 +136,9 @@ impl SearchReport {
 
     /// Итоговая строка — для диалога и `status`.
     pub fn summary(&self) -> String {
+        if let Some(error) = self.pattern_error.as_deref() {
+            return format!("поиск не выполнен: {error}");
+        }
         let mut text = format!("найдено: {}", self.hits.len());
         if self.truncated {
             text.push_str(&format!(" (предел {LIMIT}, показано начало)"));
@@ -124,6 +158,10 @@ impl SearchReport {
         let mut lines: Vec<String> = self.hits.iter().map(SearchHit::line_text).collect();
         for (path, message) in &self.failed {
             lines.push(format!("{}: {message}", path.display()));
+        }
+        if let Some(error) = self.pattern_error.as_deref() {
+            lines.push(format!("поиск не выполнен: {error}"));
+            return lines;
         }
         if lines.is_empty() {
             lines.push("ничего не найдено".to_string());
@@ -172,6 +210,9 @@ pub struct SavedQuery {
     pub mask: String,
     /// Текст в содержимом; `None` — искать только по имени.
     pub content: Option<String>,
+    /// `content` — регулярное выражение (`FM-67`). Без этого поля сохранённый запрос
+    /// через неделю искал бы выражение как подстроку — тихо и не там.
+    pub regex: bool,
     /// Только этот каталог, без подкаталогов (у `SearchQuery` это `subdirs: false`).
     pub shallow: bool,
     pub root: Root,
@@ -191,6 +232,7 @@ impl SavedQuery {
             name: name.trim().to_string(),
             mask: query.mask.clone(),
             content: query.content.clone(),
+            regex: query.regex,
             shallow: !query.subdirs,
             root,
         }
@@ -203,7 +245,11 @@ impl SavedQuery {
             query = query.shallow();
         }
         if let Some(content) = self.content.as_deref() {
-            query = query.with_content(content);
+            query = if self.regex {
+                query.with_regex(content)
+            } else {
+                query.with_content(content)
+            };
         }
         query
     }
@@ -211,6 +257,7 @@ impl SavedQuery {
     /// Строка списка: `имя — маска @ корень` (и «в содержимом», если искали в нём).
     pub fn line(&self) -> String {
         let content = match self.content.as_deref() {
+            Some(text) if self.regex => format!(" · выражение «{text}»"),
             Some(text) => format!(" · в тексте «{text}»"),
             None => String::new(),
         };
@@ -276,6 +323,7 @@ pub fn queries_text(queries: &[SavedQuery]) -> String {
                 "name": query.name,
                 "mask": query.mask,
                 "content": query.content,
+                "regex": query.regex,
                 "shallow": query.shallow,
                 "root": match &query.root {
                     Root::Panel => json!({ "kind": "panel" }),
@@ -328,6 +376,12 @@ pub fn parse_queries(text: &str) -> Result<Vec<SavedQuery>, String> {
                 .get("content")
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_string),
+            // Файл, сохранённый до `FM-67`, поля не имеет: там всегда была подстрока.
+            // Отсутствие — не ошибка, оно значит «как раньше».
+            regex: item
+                .get("regex")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
             shallow: item
                 .get("shallow")
                 .and_then(serde_json::Value::as_bool)
@@ -345,6 +399,18 @@ pub fn search(query: &SearchQuery, control: &dyn Control) -> SearchReport {
         report.truncated = true;
         return report;
     }
+    // Шаблон разбирается один раз и до обхода: битое выражение должно остановить поиск
+    // сразу и словами, а не дать «ничего не найдено» после минут обхода (`FM-67`).
+    let pattern = match query.pattern() {
+        Some(text) => match text.compile() {
+            Ok(pattern) => Some(pattern),
+            Err(error) => {
+                report.pattern_error = Some(error.to_string());
+                return report;
+            }
+        },
+        None => None,
+    };
 
     // Стек каталогов: обход в глубину, имена в каталоге — по порядку сканирования.
     let mut stack: Vec<PathBuf> = vec![query.root.clone()];
@@ -424,16 +490,16 @@ pub fn search(query: &SearchQuery, control: &dyn Control) -> SearchReport {
                     continue;
                 }
             };
-            match query.content.as_deref() {
+            match pattern.as_ref() {
                 None => report.hits.push(SearchHit {
                     path,
                     size,
                     line: None,
                     text: None,
                 }),
-                Some(text) => {
+                Some(pattern) => {
                     if is_link || !kind.is_file() { continue; }
-                    match first_line_with(&path, text) {
+                    match first_line_with(&path, pattern) {
                         Ok(Some((line, source))) => report.hits.push(SearchHit {
                             path,
                             size,
@@ -466,13 +532,21 @@ pub fn search(query: &SearchQuery, control: &dyn Control) -> SearchReport {
     report
 }
 
-/// Первая строка файла с искомым текстом (без учёта регистра). Читается не больше
-/// [`CONTENT_LIMIT`] байт: искать в гигабайтном логе целиком — это уже другая задача, и обещать её нельзя.
-fn first_line_with(path: &Path, needle: &str) -> Result<Option<(usize, String)>, FsError> {
-    first_line_with_hook(path, needle, || {})
+/// Первая строка файла с искомым текстом (подстрока — без учёта регистра, выражение — как задано).
+/// Читается не больше [`CONTENT_LIMIT`] байт: искать в гигабайтном логе целиком — это уже другая
+/// задача, и обещать её нельзя.
+fn first_line_with(
+    path: &Path,
+    pattern: &tn_core::pattern::Pattern,
+) -> Result<Option<(usize, String)>, FsError> {
+    first_line_with_hook(path, pattern, || {})
 }
 
-fn first_line_with_hook(path: &Path, needle: &str, before_open: impl FnOnce()) -> Result<Option<(usize, String)>, FsError> {
+fn first_line_with_hook(
+    path: &Path,
+    pattern: &tn_core::pattern::Pattern,
+    before_open: impl FnOnce(),
+) -> Result<Option<(usize, String)>, FsError> {
     use std::io::Read as _;
 
     // Поиск не следует ссылкам и не открывает спецфайлы. На Linux связываем снимок
@@ -497,9 +571,8 @@ fn first_line_with_hook(path: &Path, needle: &str, before_open: impl FnOnce()) -
     }
     // Обрезанный на середине UTF-8 символ не должен ломать сравнение.
     let text = String::from_utf8_lossy(&probe);
-    let needle = needle.to_lowercase();
     for (index, line) in text.lines().enumerate() {
-        if line.to_lowercase().contains(&needle) {
+        if pattern.is_match(line) {
             return Ok(Some((index + 1, line.trim_end().to_string())));
         }
     }
@@ -549,7 +622,8 @@ mod tests {
         let foreign = dir.join("foreign.txt");
         write(&source, "chosen");
         write(&foreign, "secret needle");
-        let found = first_line_with_hook(&source, "needle", || {
+        let needle = tn_core::pattern::Pattern::parse("needle", false).expect("подстрока");
+        let found = first_line_with_hook(&source, &needle, || {
             std::fs::rename(&source, &saved).unwrap();
             symlink(&foreign, &source).unwrap();
         });
@@ -566,7 +640,8 @@ mod tests {
         let source = dir.join("selected.txt");
         let saved = dir.join("saved.txt");
         write(&source, "chosen");
-        let found = first_line_with_hook(&source, "chosen", || {
+        let chosen = tn_core::pattern::Pattern::parse("chosen", false).expect("подстрока");
+        let found = first_line_with_hook(&source, &chosen, || {
             std::fs::rename(&source, &saved).unwrap();
             rustix::fs::mkfifoat(rustix::fs::CWD, &source,
                 rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR).unwrap();
@@ -622,6 +697,61 @@ mod tests {
             "{:?}",
             report.hits
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_regex_search_finds_by_pattern_and_the_mask_stays_a_mask() {
+        let dir = work_dir("regex");
+        write(&dir.join("a.log"), "код 123-45\nкод 12-345\n");
+        write(&dir.join("b.txt"), "код 678-90\n");
+
+        // Маска `*.log` — глоб, а выражение — только по содержимому (`FM-67`).
+        let query = SearchQuery::new(&dir, "*.log").with_regex(r"\d{3}-\d{2}");
+        let report = search(&query, &NeverCancel);
+        assert_eq!(report.count(), 1, "маска отсекла .txt: {:?}", report.hits);
+        assert_eq!(report.hits[0].line, Some(1), "123-45, а не 12-345");
+        assert!(report.pattern_error.is_none());
+
+        // Тот же шаблон подстрокой — это буквы `\d`, а не цифры: попаданий нет,
+        // и это доказывает, что режим действительно переключается, а не игнорируется.
+        let plain = SearchQuery::new(&dir, "*.log").with_content(r"\d{3}-\d{2}");
+        assert_eq!(search(&plain, &NeverCancel).count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_broken_regex_stops_the_search_with_a_reason_not_an_empty_list() {
+        let dir = work_dir("regex-broken");
+        write(&dir.join("a.log"), "что угодно\n");
+        let query = SearchQuery::new(&dir, "*.log").with_regex("(незакрытая");
+        let report = search(&query, &NeverCancel);
+        assert_eq!(report.count(), 0);
+        assert!(
+            report.pattern_error.is_some(),
+            "пустой список без причины читался бы как «ничего нет»"
+        );
+        assert!(
+            report.summary().contains("поиск не выполнен"),
+            "итог говорит, что поиск не выполнялся: {}",
+            report.summary()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_saved_query_keeps_the_regex_mode_and_old_files_read_as_substring() {
+        let dir = work_dir("regex-saved");
+        let query = SearchQuery::new(&dir, "*.log").with_regex(r"\d+");
+        let saved = SavedQuery::from_query("номера", &query, &dir);
+        assert!(saved.regex, "режим сохранён");
+        assert_eq!(saved.to_query(&dir).regex, true, "и восстановлен");
+
+        // Файл, сохранённый до `FM-67`: поля `regex` нет — значит подстрока, и это не ошибка.
+        let old = r#"{"version":1,"queries":[{"name":"старый","mask":"*.rs","content":"fn","shallow":false,"root":{"kind":"panel"}}]}"#;
+        let parsed = parse_queries(old).expect("старый файл читается");
+        assert_eq!(parsed.len(), 1);
+        assert!(!parsed[0].regex, "без поля — подстрока, как было");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

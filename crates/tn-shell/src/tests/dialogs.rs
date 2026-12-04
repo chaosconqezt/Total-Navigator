@@ -75,6 +75,139 @@ fn marking_by_name_from_the_menu_takes_the_right_files() {
 }
 
 #[test]
+fn a_regex_replacement_counts_before_it_touches_the_buffer() {
+    // Приёмка `FM-67`: «число совпадений, показанное до замены, равно числу замен».
+    // Число берётся у той же функции, что отвечает двери `edit regex-count`, и сверяется
+    // с тем, что стало в буфере — не по вере в код, а по тексту.
+    let dir = work_dir("regex-replace-count");
+    let path = dir.join("codes.txt");
+    std::fs::write(&path, "123-45\n678-90\nbez nomera\n111-22\n").expect("файл");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    assert_eq!(shell.open_edit_path(&path), Outcome::Done);
+
+    let pattern = r"\d{3}-\d{2}";
+    assert_eq!(shell.editor_regex_count(pattern), Some(3), "три номера до замены");
+    assert_eq!(
+        shell.editor_replace_regex(pattern, "<$0>", false),
+        Outcome::Done
+    );
+    let text = shell
+        .editor()
+        .map(|editor| editor.buffer().text())
+        .expect("правка открыта");
+    assert_eq!(text.matches('<').count(), 3, "заменено ровно столько, сколько показали");
+    assert!(text.contains("<123-45>") && text.contains("<678-90>") && text.contains("<111-22>"));
+
+    // Одна отмена возвращает всю пачку: замена — одна правка, а не три. Отмена идёт
+    // тем же путём, что `Ctrl+Z` в окне, — клавишей, а не выдуманной командой.
+    assert_eq!(shell.press("ctrl-z"), Outcome::Done);
+    assert_eq!(
+        shell.editor().map(|editor| editor.buffer().text()),
+        Some("123-45\n678-90\nbez nomera\n111-22\n".to_string()),
+        "одна отмена вернула всю замену"
+    );
+    // До `F2` файл не тронут — правка живёт в буфере, как и любая другая (`F4`).
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("файл"),
+        "123-45\n678-90\nbez nomera\n111-22\n"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_broken_expression_says_so_instead_of_finding_nothing() {
+    // Приёмка: «битое выражение — сообщение, ввод не теряется». Дверь отвечает ошибкой,
+    // а не `no-match`: иначе человек ищет ошибку в файле, а она в шаблоне.
+    let dir = work_dir("regex-broken");
+    let path = dir.join("note.txt");
+    std::fs::write(&path, "text\n").expect("файл");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    assert_eq!(shell.open_edit_path(&path), Outcome::Done);
+
+    match shell.editor_replace_regex("(незакрытая", "x", false) {
+        Outcome::Error(message) => assert!(
+            !message.is_empty() && message != "no-match",
+            "ошибка про выражение, а не «нет совпадений»: {message}"
+        ),
+        other => panic!("ожидалась ошибка выражения, а не {other:?}"),
+    }
+    // Буфер не тронут (файл до `F2` тоже, но проверять надо то, что меняла бы замена).
+    assert_eq!(
+        shell.editor().map(|editor| editor.buffer().text()),
+        Some("text\n".to_string())
+    );
+    // И «сколько было бы» честно молчит: битое выражение — не ноль совпадений.
+    assert_eq!(shell.editor_regex_count("(незакрытая"), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_lookaround_pattern_is_refused_with_words_about_support() {
+    // PCRE-привычка: `(?<=…)` — самое частое, что человек приносит из других редакторов.
+    // `regex` этого не умеет, и ответ обязан быть про «не поддерживается», а не «нет совпадений».
+    let dir = work_dir("regex-lookaround");
+    let path = dir.join("money.txt");
+    std::fs::write(&path, "100 rub\n").expect("файл");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    assert_eq!(shell.open_edit_path(&path), Outcome::Done);
+    match shell.editor_replace_regex(r"(?<=\d)rub", "RUB", false) {
+        Outcome::Error(message) => assert!(
+            message.contains("не поддерживается"),
+            "сказано, что не поддерживается: {message}"
+        ),
+        other => panic!("ожидалась ошибка «не поддерживается», а не {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_dry_run_counts_and_changes_nothing() {
+    // Предпросмотр перед подтверждением: число без правки.
+    let dir = work_dir("regex-dry");
+    let path = dir.join("a.txt");
+    std::fs::write(&path, "a1 b2 c3\n").expect("файл");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    assert_eq!(shell.open_edit_path(&path), Outcome::Done);
+    assert_eq!(shell.editor_replace_regex(r"\d", "N", true), Outcome::Done);
+    assert_eq!(
+        shell.editor().map(|editor| editor.buffer().text()),
+        Some("a1 b2 c3\n".to_string()),
+        "пробный счёт ничего не поменял"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_replace_window_remembers_which_kind_of_pattern_it_asks_for() {
+    // Режим окна замены помнится между вызовами (`FM-67`): иначе человек, однажды сменивший
+    // подстроку на выражение, каждый раз ищет переключатель заново.
+    let dir = work_dir("replace-mode");
+    let path = dir.join("x.txt");
+    std::fs::write(&path, "a1\n").expect("файл");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    assert_eq!(shell.open_edit_path(&path), Outcome::Done);
+
+    assert_eq!(shell.editor_replace_regex_text(), "off", "по умолчанию — подстрока");
+    assert_eq!(shell.editor_replace_regex_mode("on"), Outcome::Done);
+    assert_eq!(shell.editor_replace_regex_text(), "on");
+    // Окно, открытое теперь, спрашивает выражение: подписи полей это называют.
+    assert_eq!(shell.open_replace(), Outcome::Done);
+    assert_eq!(
+        shell.dialog().map(|dialog| dialog.field_labels()),
+        Some(tn_core::dialog::REPLACE_REGEX_FIELD_LABELS),
+        "окно замены называет первое поле «Выражение»"
+    );
+    assert_eq!(shell.editor_replace_regex_mode("toggle"), Outcome::Done);
+    assert_eq!(shell.editor_replace_regex_text(), "off", "toggle возвращает подстроку");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_bad_hex_is_refused_and_an_empty_palette_answers_honestly() {
     let dir = work_dir("palette-bad");
     let path = dir.join("style.css");

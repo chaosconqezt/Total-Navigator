@@ -552,6 +552,10 @@ impl Shell {
     }
 
     /// `Ctrl+Shift+F`: замена по всему файлу — только в правке.
+    ///
+    /// Окно то же, но режим помнится (`FM-67`): кто один раз сменил его на выражение, не должен
+    /// каждый раз искать переключатель. Режим живёт в `state.editor.replace_regex` — там его
+    /// видит и окно, и протокол.
     pub fn open_replace(&mut self) -> Outcome {
         let Some(editor) = self.editor.as_ref() else {
             return Outcome::Error("no-editor".to_string());
@@ -560,8 +564,37 @@ impl Shell {
             return denied;
         }
         let find = editor.query().to_string();
-        let _ = self.dialog_open(tn_core::dialog::Dialog::replace_text(&find, ""));
+        let dialog = if self.replace_regex_mode {
+            tn_core::dialog::Dialog::replace_text_regex(&find, "")
+        } else {
+            tn_core::dialog::Dialog::replace_text(&find, "")
+        };
+        let _ = self.dialog_open(dialog);
         Outcome::Done
+    }
+
+    /// Переключить режим окна замены: `on` — выражение, `off` — подстрока (`FM-67`).
+    ///
+    /// Отдельная дверь, а не поле в окне: у окна два поля и две кнопки, третий переключатель
+    /// в нём был бы лишним, а режим переключают редко (и потому должны помнить).
+    pub fn editor_replace_regex_mode(&mut self, arg: &str) -> Outcome {
+        let on = match arg.trim() {
+            "" | "toggle" => !self.replace_regex_mode,
+            "on" | "да" => true,
+            "off" | "нет" => false,
+            other => return Outcome::Error(format!("regex-unknown: {other}")),
+        };
+        self.replace_regex_mode = on;
+        Outcome::Done
+    }
+
+    /// Режим окна замены строкой — для `state` и двери без аргумента.
+    pub fn editor_replace_regex_text(&self) -> &'static str {
+        if self.replace_regex_mode {
+            "on"
+        } else {
+            "off"
+        }
     }
 
     /// Поиск в правке тем же правилом, что в просмотре (без учёта регистра).
@@ -611,6 +644,60 @@ impl Shell {
         // Замена меняет и HEX-цвета файла: полосу палитры обновляем сразу.
         self.refresh_editor_colors();
         Outcome::Done
+    }
+
+    /// Замена по регулярному выражению в правке (`FM-67`): **сначала число**, потом применение.
+    ///
+    /// Порядок здесь не украшение, а обещание, которое дала карточка: человек видит, сколько
+    /// замен будет, и только потом соглашается. Считает и заменяет один и тот же обход
+    /// (`count_regex`/`replace_all_regex`), поэтому показанное и сделанное не расходятся.
+    ///
+    /// `dry_run = true` — только посчитать и сказать числом: так отвечает дверь без применения
+    /// и так предпросмотр спрашивает «сколько?», не трогая файл.
+    pub fn editor_replace_regex(&mut self, pattern: &str, template: &str, dry_run: bool) -> Outcome {
+        if pattern.is_empty() {
+            return Outcome::Error("empty-query".to_string());
+        }
+        // Битое выражение — ответ словами, а не «нет совпадений»: человек правит шаблон, а не ищет
+        // ошибку в файле.
+        let compiled = match tn_core::pattern::Pattern::parse(pattern, true) {
+            Ok(tn_core::pattern::Pattern::Regex(compiled)) => compiled,
+            Ok(_) => return Outcome::Error("regex-expected".to_string()),
+            Err(error) => return Outcome::Error(error.to_string()),
+        };
+        if let Some(denied) = self.editor_write_denied() {
+            return denied;
+        }
+        let Some(editor) = self.editor.as_mut() else {
+            return Outcome::Error("no-editor".to_string());
+        };
+        let count = editor.buffer.count_regex(&compiled);
+        if count == 0 {
+            return Outcome::Error("no-match".to_string());
+        }
+        if dry_run {
+            // Ничего не меняли: ответ — число. Дверь напечатает его как `replaced: 0, would: N`.
+            return Outcome::Done;
+        }
+        if editor.buffer.replace_all_regex(&compiled, template) == 0 {
+            return Outcome::Error("no-match".to_string());
+        }
+        self.note_editor_change();
+        self.refresh_editor_colors();
+        Outcome::Done
+    }
+
+    /// Сколько замен сделает выражение — **без правки**. `None` — выражения нет или оно битое.
+    ///
+    /// Нужно трём местам: предпросмотру перед подтверждением, двери `edit replace-regex` без
+    /// применения и строке состояния. Один счёт на всех — чтобы «показали 5» и «заменили 7»
+    /// не могли разойтись.
+    pub fn editor_regex_count(&self, pattern: &str) -> Option<usize> {
+        let compiled = match tn_core::pattern::Pattern::parse(pattern, true) {
+            Ok(tn_core::pattern::Pattern::Regex(compiled)) => compiled,
+            _ => return None,
+        };
+        self.editor.as_ref().map(|editor| editor.buffer.count_regex(&compiled))
     }
 
     /// Открыть редактор на файле под курсором.

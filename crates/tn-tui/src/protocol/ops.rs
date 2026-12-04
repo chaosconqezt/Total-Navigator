@@ -89,6 +89,17 @@ pub(super) fn handle(
                 "cancel" => shell.search_cancel(),
                 "close" => shell.search_close(),
                 "content" => shell.search_start("", arg, true),
+                // `search content-regex <шаблон>` — то же, но выражением (`FM-67`).
+                "content-regex" => shell.search_content_regex(arg),
+                // `search regex [on|off|toggle]` — режим шаблона; без аргумента печатает текущий.
+                "regex" => {
+                    if arg.is_empty() {
+                        let _ = writeln!(out, "regex: {}", shell.search_regex_text());
+                        let _ = out.flush();
+                        return Some(Control::Continue);
+                    }
+                    shell.search_regex(arg)
+                }
                 "shallow" => shell.search_start(arg, "", false),
                 // `search panel` — попадания панелью; `search panel off` — снять список.
                 "panel" => match arg {

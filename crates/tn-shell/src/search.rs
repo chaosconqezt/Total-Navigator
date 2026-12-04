@@ -48,7 +48,11 @@ impl Shell {
             query = query.shallow();
         }
         if !self.search.content.is_empty() {
-            query = query.with_content(&self.search.content);
+            query = if self.search.regex {
+                query.with_regex(&self.search.content)
+            } else {
+                query.with_content(&self.search.content)
+            };
         }
         Some(query)
     }

@@ -403,6 +403,15 @@ pub(super) fn handle(
             "" => {
                 let _ = write!(out, "{}", shell.render_editor());
             }
+            // Режим окна замены (`FM-67`): без аргумента печатает, с аргументом переключает —
+            // как `verify` у копии. Глагол один, чтобы агент не держал в голове два имени.
+            "replace-regex" => {
+                let _ = writeln!(
+                    out,
+                    "replace-regex: {}",
+                    shell.editor_replace_regex_text()
+                );
+            }
             "save" => report(&mut out, shell.editor_save()),
             "close" => report(&mut out, shell.editor_close()),
             // Буфер обмена правки: те же двери, что `Ctrl+C`/`Ctrl+X`/`Ctrl+V`
@@ -415,13 +424,41 @@ pub(super) fn handle(
             // Поиск и замена — те же двери, что у `Ctrl+F`/`F3`/`Ctrl+Shift+F`.
             "next" => report(&mut out, shell.editor_next_match(1)),
             "prev" => report(&mut out, shell.editor_next_match(-1)),
+            other => match other.strip_prefix("replace-regex ") {
+                Some(arg) => report(&mut out, shell.editor_replace_regex_mode(arg)),
+                None => match other.strip_prefix("regex-count ") {
+                // Сколько замен сделает выражение — без правки (`FM-67`). Битое выражение —
+                // ошибка словами, а не `matches: 0`: ноль читался бы как «в файле такого нет».
+                Some(pattern) => match shell.editor_regex_count(pattern.trim()) {
+                    Some(count) => {
+                        let _ = writeln!(out, "matches: {count}");
+                    }
+                    None => {
+                        let _ = writeln!(out, "error: bad-regex");
+                    }
+                },
+            },
             other => match other.strip_prefix("open ") {
                 Some(path) => report(&mut out, shell.open_edit_path(Path::new(path.trim()))),
                 None => match other.strip_prefix("type ") {
                     Some(text) => report(&mut out, shell.editor_type(text)),
                     None => match other.strip_prefix("search ") {
                         Some(query) => report(&mut out, shell.editor_search(query.trim())),
-                        None => match other.strip_prefix("replace ") {
+                        None => match other.strip_prefix("replace-regex ") {
+                            // Образец отделён пробелом: `$1` внутри образца пробелов не боится.
+                            Some(pair) => match pair.split_once(' ') {
+                                Some((pattern, template)) => report(
+                                    &mut out,
+                                    shell.editor_replace_regex(pattern.trim(), template, false),
+                                ),
+                                None => {
+                                    let _ = writeln!(
+                                        out,
+                                        "error: usage: edit replace-regex <выражение> <образец>"
+                                    );
+                                }
+                            },
+                            None => match other.strip_prefix("replace ") {
                             // `найти<пробел>на что` — разделитель один: оба куска
                             // с пробелами агент передаёт как есть.
                             Some(rest) => match rest.split_once(' ') {
@@ -443,7 +480,9 @@ pub(super) fn handle(
                                 );
                             }
                         },
+                        },
                     }
+                },
                 },
             },
         },

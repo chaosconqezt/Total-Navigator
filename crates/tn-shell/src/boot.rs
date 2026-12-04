@@ -152,6 +152,7 @@ impl Shell {
             last_watch: Instant::now(),
             last_editor_watch: Instant::now(),
             editor_intent: None,
+            replace_regex_mode: false,
             pending_delete: None,
             pending_transfer: None,
             last_viewer_watch: Instant::now(),

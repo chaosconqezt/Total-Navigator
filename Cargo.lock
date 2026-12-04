@@ -7257,6 +7257,7 @@ dependencies = [
 name = "tn-core"
 version = "0.1.0"
 dependencies = [
+ "regex",
  "serde_json",
  "toml 0.8.23",
 ]

@@ -8,6 +8,8 @@ pub const RENAME_FIELD_LABELS: [&str; 5] = ["Префикс", "Суффикс", 
 
 /// Поля формы замены в правке (`Ctrl+Shift+F`): что ищем и на что меняем.
 pub const REPLACE_FIELD_LABELS: [&str; 2] = ["Найти", "Заменить на"];
+/// Подписи полей окна замены по выражению (`FM-67`): режим назван в самой подписи.
+pub const REPLACE_REGEX_FIELD_LABELS: [&str; 2] = ["Выражение", "Заменить на ($1, ${имя})"];
 
 /// Поля формы поиска файлов (`Alt+F7`): маска, текст в содержимом, подкаталоги.
 pub const SEARCH_FIELD_LABELS: [&str; 3] = [
@@ -1187,6 +1189,26 @@ impl Dialog {
         );
         dialog.labels = &REPLACE_FIELD_LABELS;
         dialog.fields = vec![find.to_string(), replace.to_string()];
+        dialog
+    }
+
+    /// То же окно замены, но первое поле — **регулярное выражение** (`FM-67`).
+    ///
+    /// Отдельный конструктор, а не флаг: подписи полей и подсказка обязаны назвать режим
+    /// словами, иначе человек, набравший `\d+` в обычном окне, ждёт совпадения по этим буквам.
+    /// Кнопка та же — поведение подтверждения не меняется.
+    pub fn replace_text_regex(pattern: &str, template: &str) -> Self {
+        let mut dialog = Self::build(
+            DialogKind::ReplaceText,
+            "Заменить в тексте — выражение",
+            "Enter — заменить все совпадения выражения; в «Заменить на» работают $1, ${имя}; Esc — отмена"
+                .to_string(),
+            pattern.to_string(),
+            vec![Choice::OverwriteAll, Choice::Cancel],
+            None,
+        );
+        dialog.labels = &REPLACE_REGEX_FIELD_LABELS;
+        dialog.fields = vec![pattern.to_string(), template.to_string()];
         dialog
     }
 

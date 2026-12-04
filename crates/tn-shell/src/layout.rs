@@ -228,9 +228,56 @@ impl Shell {
         self.dialog_open(Dialog::search(&root, &mask))
     }
 
+    /// Режим шаблона при поиске по содержимому (`FM-67`): подстрока или регулярное выражение.
+    ///
+    /// Переключатель живёт в состоянии, а не в диалоге: следующим `Alt+F7` человек ждёт тот же
+    /// режим, что оставил. Строка ответа называет режим словом — `regex: on`/`off`, чтобы дверь
+    /// отвечала так же, как `verify`.
+    pub fn search_regex(&mut self, arg: &str) -> Outcome {
+        let on = match arg.trim() {
+            "" | "toggle" => !self.search.regex,
+            "on" | "да" => true,
+            "off" | "нет" => false,
+            other => return Outcome::Error(format!("regex-unknown: {other}")),
+        };
+        self.search.regex = on;
+        // Новый режим — новый взгляд на шаблон: старый отчёт о поиске к нему уже не относится.
+        // Оставляем его как есть (человек мог не дочитать), но `state` покажет и режим.
+        Outcome::Done
+    }
+
+    /// Текущий режим строкой — для двери `search regex` без аргумента.
+    pub fn search_regex_text(&self) -> &'static str {
+        if self.search.regex {
+            "on"
+        } else {
+            "off"
+        }
+    }
+
+    /// Поиск по содержимому сразу в режиме выражения — короткий путь без переключения режима.
+    pub fn search_content_regex(&mut self, text: &str) -> Outcome {
+        let mask = self.search.mask.clone();
+        let subdirs = self.search.subdirs;
+        self.search_start_with(&mask, text, subdirs, true)
+    }
+
     /// Начать поиск: обход дерева уходит в очередь задач. Пустая маска означает «все файлы» (`*`):
     /// искать по содержимому, не зная имени, — обычное дело.
     pub fn search_start(&mut self, mask: &str, content: &str, subdirs: bool) -> Outcome {
+        // Старая форма: подстрока. Режим выражения включается дверью `search regex on|off` —
+        // или `search_start_with` из того, кто знает про режим (диалог с флажком, `FM-67`).
+        self.search_start_with(mask, content, subdirs, self.search.regex)
+    }
+
+    /// Запуск поиска с явным режимом шаблона: подстрока или регулярное выражение (`FM-67`).
+    pub fn search_start_with(
+        &mut self,
+        mask: &str,
+        content: &str,
+        subdirs: bool,
+        regex: bool,
+    ) -> Outcome {
         // Новый поиск заменяет прошлый список: висящий диалог закрывается, иначе
         // `wait` считал бы, что ответ уже пришёл, и отчёт не дошёл бы до `state`.
         self.dialog = None;
@@ -241,12 +288,19 @@ impl Shell {
             other => other.to_string(),
         };
         let content = content.trim().to_string();
+        // Режим запоминается в состоянии: `state.search.regex` и следующий запуск читают его,
+        // а не догадываются по виду строки.
+        self.search.regex = regex;
         let mut query = SearchQuery::new(root, &mask);
         if !subdirs {
             query = query.shallow();
         }
         if !content.is_empty() {
-            query = query.with_content(&content);
+            query = if regex {
+                query.with_regex(&content)
+            } else {
+                query.with_content(&content)
+            };
         }
         self.search_run(query)
     }
@@ -260,6 +314,9 @@ impl Shell {
             root: query.root.clone(),
             mask: query.mask.clone(),
             content: query.content.clone().unwrap_or_default(),
+            // Режим — из запроса, а не из прошлого состояния: сохранённый запрос мог быть
+            // сохранён подстрокой, и `search run` не должен тихо сделать его выражением.
+            regex: query.regex,
             subdirs: query.subdirs,
             job: None,
             report: None,

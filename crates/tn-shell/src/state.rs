@@ -694,6 +694,12 @@ impl Shell {
             map.insert("check".to_string(), check);
             map.insert("colors".to_string(), json!(colors));
             map.insert("toolbar".to_string(), json!(toolbar));
+            // Режим окна замены (`FM-67`): `on` — первое поле окна это выражение.
+            // Живёт рядом с прочим, что видит окно, и переживает вызовы, как и оно.
+            map.insert(
+                "replace_regex".to_string(),
+                json!(self.editor_replace_regex_text()),
+            );
         }
         common
     }
@@ -717,12 +723,15 @@ impl Shell {
                 "root": self.search.root.display().to_string(),
                 "mask": self.search.mask,
                 "content": self.search.content,
+                "regex": self.search.regex,
                 "subdirs": self.search.subdirs,
                 "hits": report.hits.len(),
                 "scanned": report.scanned,
                 "truncated": report.truncated,
                 "cancelled": report.cancelled,
                 "failed": report.failed.len(),
+                // Битое выражение: поиск не выполнялся, и пустой список — не «ничего нет».
+                "pattern_error": report.pattern_error,
                 "saved": saved,
                 "note": note,
             }),
@@ -731,6 +740,7 @@ impl Shell {
                 "root": self.search.root.display().to_string(),
                 "mask": self.search.mask,
                 "content": self.search.content,
+                "regex": self.search.regex,
                 "subdirs": self.search.subdirs,
                 "hits": 0,
                 "scanned": 0,

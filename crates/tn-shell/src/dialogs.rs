@@ -692,7 +692,14 @@ impl Shell {
                     let fields = dialog.fields();
                     let find = fields.first().cloned().unwrap_or_default();
                     let replace = fields.get(1).cloned().unwrap_or_default();
-                    self.editor_replace(&find, &replace)
+                    // Режим виден по подписям полей: окно выражения называет первое поле
+                    // «Выражение» (`FM-67`). Спрашивать второй раз «это выражение?» — лишний
+                    // шаг; угадывать по виду строки — нельзя: `\d+` бывает и подстрокой.
+                    if dialog.field_labels() == tn_core::dialog::REPLACE_REGEX_FIELD_LABELS {
+                        self.editor_replace_regex(&find, &replace, false)
+                    } else {
+                        self.editor_replace(&find, &replace)
+                    }
                 }
                 _ => Outcome::Done,
             },

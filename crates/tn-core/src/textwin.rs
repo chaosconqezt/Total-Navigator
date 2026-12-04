@@ -67,6 +67,26 @@ pub fn match_positions<S: AsRef<str>>(lines: &[S], query: &str) -> Vec<(usize, u
     found
 }
 
+/// Все вхождения регулярного выражения по строкам: `(строка, колонка)` с нуля (`FM-67`).
+///
+/// Колонка считается **по символам источника**, а не по байтам совпадения: `regex` говорит
+/// байтовыми смещениями, а каретка окна живёт в символах. Байт → символ переводится по той же
+/// строке, в которой нашли, поэтому кириллица не сдвигает подсветку.
+pub fn match_positions_regex<S: AsRef<str>>(
+    lines: &[S],
+    pattern: &regex::Regex,
+) -> Vec<(usize, usize)> {
+    let mut found = Vec::new();
+    for (row, line) in lines.iter().enumerate() {
+        let text = line.as_ref();
+        for hit in pattern.find_iter(text) {
+            let column = text[..hit.start()].chars().count();
+            found.push((row, column));
+        }
+    }
+    found
+}
+
 /// Сколько знаков слова показывать в подписи футера: длинный путь или слово не должны
 /// выдавливать остальное из нижней строки.
 pub const WORD_SHOWN_CHARS: usize = 24;
@@ -278,6 +298,19 @@ mod tests {
             match_positions(&lines, "два").len(),
             3,
             "строка — одно совпадение"
+        );
+    }
+
+    #[test]
+    fn a_regex_finds_positions_by_characters_even_in_cyrillic() {
+        let lines = vec!["код 12 и 345".to_string(), "345 в начале".to_string()];
+        let pattern = regex::Regex::new(r"\d{3}").expect("выражение");
+        // `345` в первой строке — девятая колонка по символам (а по байтам была бы двенадцатой:
+        // каждая кириллическая буква — два байта). Подсветка обязана стоять на символе.
+        assert_eq!(
+            match_positions_regex(&lines, &pattern),
+            vec![(0, 9), (1, 0)],
+            "колонка в символах источника, а не в байтах совпадения"
         );
     }
 

@@ -14,9 +14,9 @@ use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyWindowHandle, Bounds, FocusHandle, Hsla, KeyDownEvent, ObjectFit, Rems, SharedString,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, div, img, px, rems, size,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, div, img, px, size,
 };
-use gpui_kit_theme::{RADIUS_CONTROL, ROW_HEIGHT, TEXT, TextToken as _};
+use gpui_kit_theme::{RADIUS_CONTROL, ROW_HEIGHT, TEXT, TOOLBAR_CONTROL, TextToken as _};
 
 use crate::dialog::{dialog_layer, theme_button, theme_icon_button, theme_toggle_button};
 use crate::dropdown::{dropdown, menu_bar};
@@ -412,8 +412,8 @@ fn scroll_bar<V: ScrollHost>(
 /// Ширина колонки оглавления (`FM-49`, п. 9): 180 = 45 шагов сетки 4 px.
 /// Ширина одна: колонка не тянется мышью, потому что своей ручки у неё нет.
 const OUTLINE_WIDTH: f32 = 180.0;
-/// Шапка и тулбар в единицах темы (`TOOLBAR_CONTROL` + вертикальные отступы и граница).
-const CHROME_BAR_REMS: Rems = rems(2.75);
+/// Шапка и тулбар — ровно высота иконочной кнопки темы: полоса не может быть ниже контрола.
+const CHROME_BAR_REMS: Rems = TOOLBAR_CONTROL;
 
 fn chrome_bar_px(window: &Window) -> f32 {
     f32::from(CHROME_BAR_REMS.to_pixels(window.rem_size()))
@@ -554,7 +554,7 @@ fn wheel_zoom(event: &gpui_kit::ScrollEvent) -> Option<isize> {
     if !event.modifiers.control {
         return None;
     }
-    let rows = wheel_rows(event);
+    let rows = wheel_rows(event, 1.0);
     (rows != 0).then_some(if rows < 0 { 1 } else { -1 })
 }
 

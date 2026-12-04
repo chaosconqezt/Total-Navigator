@@ -26,9 +26,9 @@
 
 | Файл | Что смотреть |
 |---|---|
-| `crates/tn-ui/src/gui.rs` | двери прокрутки из окна в модель |
+| `crates/tn-ui/src/gui/mod.rs` | двери прокрутки из окна в модель |
 | `crates/tn-ui/tests/ui_rules.rs` | предел обработчиков мыши и статические UI-инварианты |
-| `crates/tn-ui/src/windows.rs` | `scroll_bar`, `column_at`, метрики `WindowTextSystem`, `text_line`, строки `ViewerWindow::render` и `EditorWindow::render` |
+| `crates/tn-ui/src/windows/mod.rs` | `scroll_bar`, `column_at`, метрики `WindowTextSystem`, `text_line`, строки `ViewerWindow::render` и `EditorWindow::render` |
 | `crates/tn-shell/src/viewer.rs`, `crates/tn-shell/src/editor.rs` | `widest`, `hscroll`, прокрутка окна, каретка, `follow_cursor` |
 | `crates/tn-core/src/textwin.rs` | `match_positions`, `clamp_scroll` — совпадения и границы окна |
 | `crates/tn-core/src/indent.rs`, `crates/tn-core/src/brackets.rs` | уровень вложенности и пара скобок (логика уже есть) |

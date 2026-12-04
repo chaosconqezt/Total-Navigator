@@ -41,7 +41,7 @@
 | `crates/tn-ui/src/dialog.rs` | `DialogHeader`, поле ввода, `Checkbox`, `DialogFooter`, `DialogAction` |
 | `crates/tn-core/src/dialog.rs` | `Dialog`, `Choice`, `RowValue` — состав и подписи |
 | `crates/tn-shell/src/dialogs.rs` | открытие диалогов, `dialog_type`, начальное выделение поля |
-| `crates/tn-ui/src/gui.rs` | `fbar`, подписи `F1..F10`, нижняя строка, статус задач |
+| `crates/tn-ui/src/gui/mod.rs` | `fbar`, подписи `F1..F10`, нижняя строка, статус задач |
 | `crates/tn-core/src/menu.rs` | `bottom_bar`, `bottom_title` — подписи нижней панели |
 | `docs/KEYS.md` §3, §7 | порядок `Esc`, клавиши диалогов |
 

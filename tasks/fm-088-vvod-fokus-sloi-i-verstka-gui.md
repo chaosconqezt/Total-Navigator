@@ -25,9 +25,9 @@
 | № | Что | Адрес | Сверено |
 |---|---|---|---|
 | 1 | `key_name` принимает только `alphanumeric`, `+`, `-`, `*`, `/`; пунктуация (`.` `,` `:` `;` `_` `=` `(` `)` `[` `]` `"` `'`) → `None` | `tn-ui/src/input.rs` ~55–72 | ✅ `key_name`: одиночный символ только `is_alphanumeric` + `num+ - * /` + `f1..24`, иначе `None` (`input.rs` ~71–100) |
-| 2 | `EditorWindow::key` смотрит только `chord_text`, не `keystroke.key_char`/`typed_char`; символы с `Shift` зависят от имени клавиши, а не от раскладки ОС | `tn-ui/src/windows.rs` ~1561–1576 | ✅ `EditorWindow::key` — только `chord_text`, `typed_char` не зовётся вовсе (`windows.rs` ~1561) |
+| 2 | `EditorWindow::key` смотрит только `chord_text`, не `keystroke.key_char`/`typed_char`; символы с `Shift` зависят от имени клавиши, а не от раскладки ОС | `tn-ui/src/windows/mod.rs` ~1561–1576 | ✅ `EditorWindow::key` — только `chord_text`, `typed_char` не зовётся вовсе (`windows.rs` ~1561) |
 | 3 | `ViewerWindow::key`: `let Some(text) = text else { return };` отбрасывает нажатие **до** ветки `search.is_some()` — в строке поиска `F3` не ввести `.`, `:`, `_` | `windows.rs` ~700–744 (отказ на 711) | ✅ ранний `else { return }` на ~711 стоит **до** ветки `search.is_some()`: буквы и цифры печатаются (`chord_text` их даёт), пунктуация — нет |
-| 4 | Фоллбек на `typed_char` включён только при `shell.dialog().is_some()`; забыты `shell.palette()` (`Ctrl+Shift+P`) и `shell.keys_screen()` (`Ctrl+Shift+K`) | `tn-ui/src/gui.rs` ~1149–1164 | ✅ фоллбек на `typed_char` только под `self.shell.dialog().is_some()` (`gui.rs` ~1155); `press_in_palette` при этом ждёт одиночный символ — палитра пунктуации не получит |
+| 4 | Фоллбек на `typed_char` включён только при `shell.dialog().is_some()`; забыты `shell.palette()` (`Ctrl+Shift+P`) и `shell.keys_screen()` (`Ctrl+Shift+K`) | `tn-ui/src/gui/mod.rs` ~1149–1164 | ✅ фоллбек на `typed_char` только под `self.shell.dialog().is_some()` (`gui.rs` ~1155); `press_in_palette` при этом ждёт одиночный символ — палитра пунктуации не получит |
 | 5 | `Tab` перехватывает только `NavigatorRoot`; в `EditorWindow` перехвата нет — `gpui_kit::Root` забирает `Tab` на фокус кнопок шапки вместо табуляции в тексте | `gui.rs` ~462–487, `windows.rs` ~1460–1503 | ✅ `intercept_keystrokes` во всём `tn-ui` один — в `NavigatorRoot` (`gui.rs` ~462); в `EditorWindow`/`ViewerWindow` перехвата `Tab` нет |
 | 6 | `window.focus(&self.focus, cx)` на каждом кадре срывает фокус с `Button`/`Checkbox`, в том числе в модальных диалогах при `Shift+Tab` | `gui.rs` ~1250–1252, `windows.rs` ~790–792, ~1587–1589 | ⚠️ `if !self.focus.is_focused(window) { window.focus(...) }` в `render` — `gui.rs` ~1250, `windows.rs` ~790 и ~1587 |
 | 7 | Перенос (`Alt+Z`) в правке: высота строки жёсткая `.h(row_height).items_center()`, нет `.min_w(px(0.))` — перенесённые строки обрезаются или наползают (в просмотре `.items_start().py_1()`) | `windows.rs` ~1139–1145 против ~1941, ~1997 | ✅ в правке строка всегда `.h(row_height).items_center()` (~1941), у просмотра есть `if wrap` (~1139–1145); `.min_w(px(0.))` у колонки текста нет (~1997) |
@@ -113,8 +113,8 @@
 | Файл | Что смотреть |
 |---|---|
 | `crates/tn-ui/src/input.rs` | `key_name`, где отбрасывается пунктуация |
-| `crates/tn-ui/src/windows.rs` | `ViewerWindow::key`, `EditorWindow::key`, шапка и её кнопки, `scroll_bar`, `color_strip`, высота строки при переносе |
-| `crates/tn-ui/src/gui.rs` | `NavigatorRoot::handle_press`, `tab_interceptor`, `row_element`, `pane_element`, `pane_header`, константы размеров |
+| `crates/tn-ui/src/windows/mod.rs` | `ViewerWindow::key`, `EditorWindow::key`, шапка и её кнопки, `scroll_bar`, `color_strip`, высота строки при переносе |
+| `crates/tn-ui/src/gui/mod.rs` | `NavigatorRoot::handle_press`, `tab_interceptor`, `row_element`, `pane_element`, `pane_header`, константы размеров |
 | `crates/tn-ui/src/dialog.rs`, `dropdown.rs` | `modal_shell`, `framed_input`, `palette_layer`, `keys_layer`, `dialog_layer`, меню |
 | `crates/tn-ui/src/roles.rs`, `crates/tn-ui/tests/ui_rules.rs` | каналы строки списка — код и закрепляющие его тесты |
 | `docs/UI.md` §2, §7, §11, §15; `docs/INVARIANTS.md` I20; `family-ui` §3–§7, §10, §11 | обещания, против которых идёт код |
@@ -142,10 +142,9 @@
 - `family-ui` §3–§7 — только если стандарт признан неверным; иначе правится код, а не стандарт.
 
 ## Частичная правка
-
 - Поиск `F3` принимает символы без имени привязки; запасной ввод добавлен в палитру и экран клавиш.
 - **Поля диалогов переведены на `gpui-kit 0.12.0` `Input`**: однострочные поля, форма переименования и даты свойств используют настоящее состояние каретки/выделения, текстовые изменения синхронизируются с моделью; `Enter` принимается полем, обычный набор не дублируется оконным обработчиком. Интеграция не проверена GUI-сборкой и требует ручной проверки фокуса, прокрутки длинного ввода, мышиного выделения и переключения `Tab`.
 - Модальная подложка перекрывает указатель; крестики `F3`/`F4` вызывают закрытие своих окон (при открытом модальном вопросе `F4` ждёт ответа).
 - Добавлены запасной ввод пунктуации в `F4`, подложка закрытия меню, ограничения колонок, крестики и диапазон клавиш; перенос начат.
 - `Tab`/`Shift+Tab` в `F4` пересылаются модели, перехват панели ограничен её фокусом; модальные кнопки не должны терять фокус при перерисовке.
-- **На слово:** клавиатурные слои `F3`/`F4` теперь проверяются раньше локальной полосы поиска: диалог, палитра, экран клавиш и меню получают нажатие через `press_in`; текстовые слои используют символ раскладки, захват привязки — chord. Headless-тесты helper-а зелёные; GUI-сборка и реальный фокус не проверены. Модельный `Tab` вставляет четыре пробела, не символ табуляции; полный перенос и остальные пункты открыты. Подложка меню окон не покрывает шапку над строкой меню.
+- **Заход 2 (04.12):** `tn-ui` переведён на токены `gpui-kit-theme` — `RowLook` + `MARK_BAR` в `MARK_SLOT`, `PANE_UNDERLINE` вместо тента шапки, `ROW_HEIGHT`/`TOOLBAR_CONTROL`/`TEXT` вместо литералов; вкладки и тумблеры — `theme_tab_button`/`theme_toggle_button` без фиксированной ширины. Главное окно ходит через `press_main`/`dispatch_main`, диалог рисует владелец (`DialogOwner`), `Tab` в форме/свойствах перехвачен, `F3`+`F4` сосуществуют. `tn-ui` (31+1+2+16) и `tn-core` (232) зелёные, `tn-tui` docs 20/0; GUI-сборка и вид окна человеком не проверены.

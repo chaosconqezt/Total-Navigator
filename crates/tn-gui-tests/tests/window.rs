@@ -158,9 +158,10 @@ fn a_click_on_the_inactive_panel_activates_it_and_moves_its_cursor(cx: &mut Test
 
     assert_eq!(active(cx, &root), Side::Left);
 
-    // Правая панель — правая четверть окна.
+    // Правая панель — правая четверть окна. Середина окна заведомо ниже шапки
+    // вкладок/колонок: высота хрома теперь из токенов темы, а не прежние 190 px.
     let size = size(cx);
-    click_at(cx, f32::from(size.width) * 0.75, 120.0);
+    click_at(cx, f32::from(size.width) * 0.75, f32::from(size.height) * 0.5);
 
     assert_eq!(active(cx, &root), Side::Right, "клик по панели её активирует");
     assert!(

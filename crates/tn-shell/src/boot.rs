@@ -550,7 +550,7 @@ impl Shell {
     /// Нажатие клавиши по строке привязки: `f5`, `ctrl-f3`, `num+`. Открытые меню и палитра забирают
     /// клавиши первыми (I20): стрелка в открытом меню двигает пункт, а не курсор в панели.
     pub fn press(&mut self, text: &str) -> Outcome {
-        if let Some(outcome) = self.press_over_windows(text) {
+        if let Some(outcome) = self.press_over_windows(text, false) {
             return outcome;
         }
         // Редактор — самый верхний слой: он забирает и буквы, и `Esc`,

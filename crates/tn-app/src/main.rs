@@ -70,6 +70,7 @@ fn main() {
                 origin: point(px(80.), px(80.)),
                 size: size(px(1180.), px(760.)),
             })),
+            window_min_size: Some(size(px(640.), px(420.))),
             ..Default::default()
         };
         let opened = gpui_kit::open_window(options, cx, move |window, cx| {

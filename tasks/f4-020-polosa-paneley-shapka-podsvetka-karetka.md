@@ -38,8 +38,8 @@
 
 | Файл | Что смотреть |
 |---|---|
-| `crates/tn-ui/src/gui.rs` | `panel_scroll_bar`, `panel_geometry`, `PANEL_SCROLLBAR_WIDTH`, раскладка `panes` |
-| `crates/tn-ui/src/windows.rs` | `text_line` (каретка), тело правки (`whole_row`), `editor_toolbar_bar`, `editor_toolbar_icon`, поиск просмотра |
+| `crates/tn-ui/src/gui/mod.rs` | `panel_scroll_bar`, `panel_geometry`, `PANEL_SCROLLBAR_WIDTH`, раскладка `panes` |
+| `crates/tn-ui/src/windows/mod.rs` | `text_line` (каретка), тело правки (`whole_row`), `editor_toolbar_bar`, `editor_toolbar_icon`, поиск просмотра |
 | `crates/tn-core/src/pane.rs` | `scroll_to` |
 | `crates/tn-shell/src/nav.rs` | `panel_scroll_fraction` |
 | `crates/tn-tui/src/protocol/input.rs` | дверь `scroll` |

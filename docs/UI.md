@@ -29,13 +29,13 @@ Copirust, 7ruzt). Он на английском, потому что живёт
 
 ## 1. Один кегль, один шрифт, одна плотность
 
-Кегль окна — `FONT_SIZE`/`CHROME_SIZE`, кегль окон просмотра и правки считается от моноширинного
-кегля темы; семейство — `theme.mono_font_family`/`MONO_FAMILY`. Цвета — только из палитры темы,
-hex-литералов нет (I15). Числа — только именами токенов: `ROW_HEIGHT`, `CONTROL_SIZE`,
-`TOOLBAR_CONTROL`, `RADIUS_CONTROL`.
+Кегль окна и строк — токены семейной темы (`TEXT`, `ROW_HEIGHT`), кегль окон просмотра и правки
+считается от моноширинного кегля темы; семейство — `theme.mono_font_family`/`MONO_FAMILY`. Цвета —
+только из палитры темы, hex-литералов нет (I15). Числа — только именами токенов: `ROW_HEIGHT`,
+`CONTROL_SIZE`, `TOOLBAR_CONTROL`, `RADIUS_CONTROL`.
 
-**У нас:** `crates/tn-ui/src/gui.rs` (`ROW_HEIGHT`, `FONT_SIZE`), `crates/tn-ui/src/roles.rs`
-(`DIM_OPACITY`), палитра — `gpui_kit_theme::active_palette`.
+**У нас:** `crates/tn-ui/src/gui/mod.rs` (`row_px`, `toolbar_px` — перевод токенов в пиксели окна),
+`crates/tn-ui/src/roles.rs` (`DIM_OPACITY`), палитра — `gpui_kit_theme::active_palette`.
 
 **Проверка:** `ui_rules::one_size_and_one_family_for_the_whole_window`,
 `ui_rules::the_family_language_and_the_family_palette_are_the_only_ones`.
@@ -105,7 +105,7 @@ touched_rows}`; дверь `answer apply` отвечает `error: nothing-to-ap
 занимает заранее отведённое место (`MARKER_WIDTH`) и обрезается внутри, поэтому соседние контролы
 и футер не сдвигаются. Отдельные окна `F3`/`F4` центрируются
 по прямоугольнику и монитору родительского окна — `ParentWindow::of` + `view::centered_in_parent` в
-`crates/tn-ui/src/windows.rs` (`open_options`), с поджатием к рамке родителя, если он меньше
+`crates/tn-ui/src/windows/mod.rs` (`open_options`), с поджатием к рамке родителя, если он меньше
 `CHILD_WINDOW_WIDTH`×`CHILD_WINDOW_HEIGHT`, и передачей `display_id` в `WindowOptions`.
 
 **Проверка:** `ui_rules::child_windows_center_on_parent_not_primary_display`,
@@ -159,7 +159,7 @@ touched_rows}`; дверь `answer apply` отвечает `error: nothing-to-ap
 Выделение в тексте — **цвет акцента**, а не новая краска: `fade(palette.accent, 0.45)` — тот же акцент,
 что у плашки активной панели, только прозрачнее. Каретка — плашка под знаком тем же акцентом в полную
 силу, поэтому выделение читается фоном, а каретка точкой; они не спорят за одно место. Подсветка одна
-на **оба** окна `F3` и `F4` — компонент `text_line` в `tn-ui/src/windows.rs`: модель отдаёт границы
+на **оба** окна `F3` и `F4` — компонент `text_line` в `tn-ui/src/windows/mod.rs`: модель отдаёт границы
 (`selection`/`cursor` в `state`), окно режет строку на куски по ним и ничего не считает само.
 
 Мышь в тексте работает как везде (заход 59): **один клик** — каретка и якорь под курсором (старое
@@ -180,7 +180,7 @@ touched_rows}`; дверь `answer apply` отвечает `error: nothing-to-ap
 ссылке, а ссылок в интерфейсе нет — окно не браузер. Обещание, которого не выполнить, хуже
 отсутствия подсказки.
 
-**У нас:** `text_line` в `tn-ui/src/windows.rs` (выделение и каретка, одна на просмотр и правку),
+**У нас:** `text_line` в `tn-ui/src/windows/mod.rs` (выделение и каретка, одна на просмотр и правку),
 `close_editor` в `gui.rs` (вопрос при закрытии изменённого файла); `Ctrl+C` копирует выделение в
 обоих окнах — то же, что подсвечено.
 
@@ -379,7 +379,7 @@ touched_rows}`; дверь `answer apply` отвечает `error: nothing-to-ap
 `theme.input` (`palette.accent` в фокусе). Меню и выпадающие списки (`dropdown.rs`) затемнение
 `overlay` не получают. Внешний край окна — роль `window_border` темы: её ставит `apply` вместе с
 заголовком через DWM (`DWMWA_BORDER_COLOR`), окна открываются `TitlebarOptions` в
-`crates/tn-app/src/main.rs` и `crates/tn-ui/src/windows.rs`.
+`crates/tn-app/src/main.rs` и `crates/tn-ui/src/windows/mod.rs`.
 
 **Проверка:** `ui_rules::dialogs_controls_and_buttons_come_strictly_from_gpui_kit_and_theme` +
 смотрит человек — «что перехватывает `Esc`» и «видно ли, что слой сверху, без тени».

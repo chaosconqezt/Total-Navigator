@@ -20,7 +20,7 @@
 | Файл | Что смотреть | Строки |
 |---|---|---|
 | `crates/tn-gui-tests/tests/window.rs` | 22 теста окна; про `F3`/`F4` — markdown-просмотр, колесо+зум, палитра, меню | ~501, 598, 726, 780 |
-| `crates/tn-ui/src/windows.rs` | `ViewerWindow`/`EditorWindow`, `chrome_action`, обрезка против модели | — |
+| `crates/tn-ui/src/windows/mod.rs` | `ViewerWindow`/`EditorWindow`, `chrome_action`, обрезка против модели | — |
 | `crates/tn-shell/src/editor.rs` | `Editor::rows` — перенос `text_wrap` не учитывает | ~171 |
 | `crates/tn-core/src/menu.rs` | `tooltip`, `title`, `CLOSE_KEY` — откуда берётся клавиша в подсказке | ~421–442 |
 | `crates/tn-shell/src/windowmenu.rs` | меню окна и его клавиши | — |

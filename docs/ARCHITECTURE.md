@@ -64,11 +64,11 @@ tn-core  →  tn-fs  →  tn-shell  →  { tn-tui, tn-ui → tn-app }
 | Диспетчер команд, панели, вкладки, очередь задач | `tn-shell/src/lib.rs::Shell` |
 | Просмотр `F3`: окно, прокрутка, поиск, ANSI, разметка | `tn-shell/src/viewer.rs::Viewer` |
 | Правка `F4`: окно, набор, сохранение, кодировка, проверка | `tn-shell/src/editor.rs::Editor` |
-| Окна `F3`/`F4` в GPUI (шапка, футер, мышь, перенос) | `tn-ui/src/windows.rs` (`ViewerWindow`, `EditorWindow`) |
+| Окна `F3`/`F4` в GPUI (шапка, футер, мышь, перенос) | `tn-ui/src/windows/mod.rs` (`ViewerWindow`, `EditorWindow`) |
 | Снимок панели для вьюх | `tn_shell::Shell::snapshot` → `PaneSnapshot` |
 | Роль строки (без цветов) | `tn-ui/src/roles.rs::row_style` |
 | Вью-модель, знак отметки, счётчики | `tn-ui/src/view.rs` |
-| Краска окна, диалоги, меню-бар | `tn-ui/src/gui.rs` |
+| Краска окна, диалоги, меню-бар | `tn-ui/src/gui/mod.rs` |
 | Разбор клавиши в окне | `tn-ui/src/input.rs::binding` |
 | Протокол `tn-tui` | `tn-tui/src/main.rs` + `docs/HEADLESS.md` §3 |
 | Тема и палитра | `gpui-kit-theme::Palette`; ставит `tn-app` |
@@ -179,7 +179,7 @@ tn-core  →  tn-fs  →  tn-shell  →  { tn-tui, tn-ui → tn-app }
 ## 7. Просмотр и правка — окна менеджера
 
 `F3` и `F4` живут **внутри приложения**: модели `tn_shell::{Viewer, Editor}`, окна `ViewerWindow` и
-`EditorWindow` (`tn-ui/src/windows.rs`) рисуют те же строки, что печатает протокол (`view`, `edit`).
+`EditorWindow` (`tn-ui/src/windows/mod.rs`) рисуют те же строки, что печатает протокол (`view`, `edit`).
 Отдельных процессов и бинарников в проекте нет.
 
 Почему не отдельные процессы: консольный бинарник из окна на Windows показать негде — запуск открыл бы

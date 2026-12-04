@@ -23,7 +23,7 @@
 | `crates/tn-shell/src/lib.rs`, `nav.rs`, `press.rs`, `state.rs` | состояние дерева, навигация, клавиша и `state` |
 | `crates/tn-fs/src/scan.rs` | безопасное чтение каталогов; UI не читает FS напрямую |
 | `crates/tn-tui/src/protocol/input.rs`, `render.rs` | протокол и headless-представление для проверки |
-| `crates/tn-ui/src/gui.rs` | отрисовка дерева в выбранной панели |
+| `crates/tn-ui/src/gui/mod.rs` | отрисовка дерева в выбранной панели |
 | `docs/KEYS.md`, `docs/HEADLESS.md`, `docs/GUI.md` | клавиша, протокол, ручная приёмка |
 
 ## Что сделать

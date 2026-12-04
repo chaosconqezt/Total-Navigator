@@ -22,8 +22,8 @@
 | `crates/tn-core/src/keys.rs` | привязка `shift-f10` (не менять) | — |
 | `crates/tn-shell/src/lib.rs` | `MenuState`, `menu_open_context`, `menu_open_at`, `menu_select`, `menu_move`, `menu_run`, `menu_target`, `state_json` (`menu`), `menu_items` | — |
 | `crates/tn-shell/src/editor.rs` | `Editor`, `editor_rows` — зона «правка» для меню | — |
-| `crates/tn-ui/src/gui.rs` | меню-бар и поповер меню, `on_mouse_down(MouseButton::Left)` на строке панели, `overlay` | — |
-| `crates/tn-ui/src/windows.rs` | окна просмотра и правки: строки файла, шапка, обработчики мыши | — |
+| `crates/tn-ui/src/gui/mod.rs` | меню-бар и поповер меню, `on_mouse_down(MouseButton::Left)` на строке панели, `overlay` | — |
+| `crates/tn-ui/src/windows/mod.rs` | окна просмотра и правки: строки файла, шапка, обработчики мыши | — |
 | `crates/tn-tui/src/main.rs` | дверь `menu` (`context`, `at`, `next-section`, `run`, …) | — |
 | `crates/tn-tui/tests/protocol.rs` | тесты меню через протокол | — |
 | `crates/tn-ui/tests/ui_rules.rs` | тесты-правила по исходникам окна | — |

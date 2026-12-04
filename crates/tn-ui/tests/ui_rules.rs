@@ -209,28 +209,36 @@ fn the_offscreen_window_keeps_the_monospaced_family() {
 }
 
 #[test]
-fn a_mark_is_only_the_name_colour() {
-    // У отметки нет ни заливки, ни полоски слева — только цвет имени (акцент темы).
+fn a_mark_is_the_name_colour_and_a_strip_in_its_slot() {
+    // Отметка — цвет имени (`RowLook::name_foreground`) и полоска `MARK_BAR` в постоянном
+    // слоте `MARK_SLOT`: заливки строки у неё нет, поэтому список отметок не превращается
+    // в стену теней, а слот не сдвигает имя и колонки.
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("gui/mod.rs");
     let source = fs::read_to_string(&path).expect("gui.rs читается");
     assert!(
         !source.contains(".bg(fade(palette.mark"),
-        "отмеченная строка снова заливается: отметка — только цвет имени"
+        "отмеченная строка снова заливается: отметка — имя и полоска, без заливки"
     );
     assert!(
         !source.contains("border_color(palette.mark)"),
-        "у отметки снова появилась полоска слева: отметка — только цвет имени"
+        "у отметки снова появилась рамка слева вместо полоски в слоте"
     );
     assert!(
-        source.contains("NameColor::Marked => palette.accent"),
-        "имя отмеченной строки должно брать цвет акцента"
+        source.contains("look.mark_bar(&palette)")
+            && source.contains("MARK_SLOT")
+            && source.contains("MARK_BAR"),
+        "отметка должна рисоваться полоской `MARK_BAR` в слоте `MARK_SLOT`"
+    );
+    assert!(
+        source.contains("look.name_foreground(&palette)"),
+        "имя отмеченной строки берёт цвет из `RowLook`, а не из литерала"
     );
 }
 
 #[test]
-fn the_cursor_is_a_tint_not_a_slab() {
-    // Сплошной акцент под курсором съедал цвета имён; рамка слева сдвигала
-    // таблицу. Курсор — тент акцента (активный) или нейтраль (пассивный), без рамки.
+fn the_cursor_is_the_theme_row_look_not_a_manual_slab() {
+    // Курсор — роль `RowLook`: заливка и текст приходят из темы, а не собираются
+    // в вьюхе из акцента и прозрачности. Фокус панели показывает подчёркивание шапки.
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("gui/mod.rs");
     let source = fs::read_to_string(&path).expect("gui.rs читается");
     for slab in [
@@ -241,13 +249,16 @@ fn the_cursor_is_a_tint_not_a_slab() {
     ] {
         assert!(
             !source.contains(slab),
-            "курсор снова заливается сплошным акцентом (`{slab}`): это тент `fade(accent, CURSOR_FILL)`"
+            "курсор снова заливается сплошным литералом (`{slab}`): это роль `RowLook`"
         );
     }
     assert!(
-        source.contains("fade(palette.accent, CURSOR_FILL)")
-            && source.contains("fade(palette.text, CURSOR_FILL_IDLE)"),
-        "фон курсора должен быть тентом акцента (активный) и нейтралью (пассивный)"
+        source.contains("look.background(&palette)") && source.contains("RowLook {"),
+        "фон и текст курсора обязаны приходить из `RowLook`"
+    );
+    assert!(
+        source.contains("pane_header_underline(&palette)"),
+        "фокус панели — подчёркивание шапки `PANE_UNDERLINE`"
     );
 }
 
@@ -275,8 +286,8 @@ fn the_menu_lives_on_the_panel_grid() {
     // меню панелей и меню окон `F3`/`F4`. Правила сетки — на нём.
     let dropdown = source("dropdown.rs");
     assert!(
-        dropdown.contains(".h(px(ROW_HEIGHT))"),
-        "строка меню должна быть высотой со строку панели (`h(px(ROW_HEIGHT))`)"
+        dropdown.contains(".h(ROW_HEIGHT)"),
+        "строка меню должна быть высотой со строку панели (`h(ROW_HEIGHT)` из токена темы)"
     );
     // РРјРµРЅРЅРѕ РІС‹Р·РѕРІ, РёРЅР°С‡Рµ РїСЂР°РІРёР»Рѕ СЃСЂР°Р±Р°С‚С‹РІР°РµС‚ РЅР° РєРѕРјРјРµРЅС‚Р°СЂРёР№, РіРґРµ `h_full()`
     // вспомянут как то, что убрали.
@@ -293,8 +304,8 @@ fn the_menu_lives_on_the_panel_grid() {
         "раскрывашка — плавающий слой поверх содержимого, а не строка в потоке"
     );
     assert!(
-        dropdown.contains(".h(px(MENU_BAR_HEIGHT))"),
-        "полоса меню — фиксированной высоты `MENU_BAR_HEIGHT`"
+        dropdown.contains(".h(ROW_HEIGHT)"),
+        "полоса меню — высота строки темы (`ROW_HEIGHT`), не литерал"
     );
 
     // Меню панелей: позиция и ширина — из констант полосы меню.
@@ -304,8 +315,8 @@ fn the_menu_lives_on_the_panel_grid() {
         "меню панелей должно рисоваться общим компонентом `dropdown`"
     );
     assert!(
-        panel.contains("MENU_MIN_WIDTH") && panel.contains("MENU_BAR_HEIGHT"),
-        "ширина — MENU_MIN_WIDTH, верх — ровно под полосой меню (MENU_BAR_HEIGHT)"
+        panel.contains("MENU_MIN_WIDTH") && panel.contains("menu_bar_height"),
+        "ширина — MENU_MIN_WIDTH, верх — ровно под полосой меню (`menu_bar_height`)"
     );
     assert!(
         !panel.contains(".h_full()"),
@@ -583,15 +594,15 @@ fn all_buttons_have_strict_fixed_equal_width_centered_label_and_never_expand() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let dialog = fs::read_to_string(root.join("dialog.rs")).expect("dialog.rs читается");
 
-    // 1. Ровно три конструктора `Button::new(` на весь крейт — в `dialog.rs`.
+    // 1. Ровно пять конструкторов `Button::new(` на весь крейт — в `dialog.rs`.
     let kit_new_calls = dialog
         .lines()
         .filter(|line| !line.trim_start().starts_with("//"))
         .map(|line| line.matches("Button::new(").count())
         .sum::<usize>();
     assert_eq!(
-        kit_new_calls, 3,
-        "в `dialog.rs` должно быть ровно 3 вызова `Button::new(` (`theme_button`, `theme_icon_button`, `theme_flex_button`), найдено {kit_new_calls}"
+        kit_new_calls, 5,
+        "в `dialog.rs` должно быть ровно 5 вызовов `Button::new(` (`theme_button`, `theme_icon_button`, `theme_tab_button`, `theme_toggle_button`, `theme_flex_button`), найдено {kit_new_calls}"
     );
 
     // 2. Текстовая кнопка (включая все кнопки всех диалогов): фиксированная ширина, центр, обрезка.
@@ -624,19 +635,37 @@ fn all_buttons_have_strict_fixed_equal_width_centered_label_and_never_expand() {
     for required in [
         "Button::new(",
         ".with_size(CONTROL_SIZE)",
-        ".w(px(ICON_BUTTON_SIZE))",
-        ".min_w(px(ICON_BUTTON_SIZE))",
-        ".max_w(px(ICON_BUTTON_SIZE))",
-        ".h(px(ICON_BUTTON_SIZE))",
+        ".w(TOOLBAR_CONTROL)",
+        ".min_w(TOOLBAR_CONTROL)",
+        ".max_w(TOOLBAR_CONTROL)",
+        ".h(TOOLBAR_CONTROL)",
         ".flex_none()",
         ".overflow_hidden()",
         ".justify_center()",
-        ".icon(icon)",
+        ".icon(icon.into())",
     ] {
         assert!(
             icon_btn.contains(required),
             "`theme_icon_button` обязан содержать `{required}`:\n{icon_btn}"
         );
+    }
+
+    // 3а. Вкладки и тумблеры — по содержимому: фиксированной ширины у них нет.
+    for name in [
+        "pub(crate) fn theme_tab_button(",
+        "pub(crate) fn theme_toggle_button(",
+    ] {
+        let body = fn_body(&dialog, name);
+        assert!(
+            body.contains("Button::new(") && body.contains(".label(label)"),
+            "`{name}` обязан быть штатной кнопкой с подписью:\n{body}"
+        );
+        for forbidden in [".w(px(BUTTON_WIDTH))", ".min_w(", ".max_w(", ".w_full("] {
+            assert!(
+                !body.contains(forbidden),
+                "`{name}` не фиксируется по ширине (`{forbidden}`): вкладка и тумблер растут по подписи"
+            );
+        }
     }
 
     // 4. Flex-кнопка нижней панели F1..F10: тот же штатный `Button` с центром и обрезкой.
@@ -747,7 +776,7 @@ fn quick_view_is_drawn_inside_the_inactive_pane_and_not_as_a_third_column() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/gui/mod.rs");
     let source = fs::read_to_string(&path).expect("исходник окна читается");
 
-    let start = source.find("let panes = div()").expect("раскладка панелей");
+    let start = source.find("let panes = if layout.hide_inactive").expect("раскладка панелей");
     let end = source[start..]
         .find("let menu = self.menu_bar")
         .map(|offset| start + offset)
@@ -776,7 +805,7 @@ fn quick_view_is_drawn_inside_the_inactive_pane_and_not_as_a_third_column() {
 /// переназначением клавиши проверяет `tn-core` (`menu::tests::a_tooltip_is_the_title_and_the_key…`),
 /// потому что подсказка обязана быть проверяемой без окна.
 #[test]
-fn icon_buttons_are_32px_and_every_toolbar_button_carries_a_model_tooltip() {
+fn icon_buttons_use_theme_control_size_and_every_toolbar_button_carries_a_model_tooltip() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let read = |file: &str| -> String {
         fs::read_to_string(root.join(file)).unwrap_or_else(|_| panic!("{file} читается"))
@@ -785,14 +814,15 @@ fn icon_buttons_are_32px_and_every_toolbar_button_carries_a_model_tooltip() {
     // 1. Один размер — одна константа, и это 32 px.
     let dialog = read("dialog.rs");
     assert!(
-        dialog.contains("pub(crate) const ICON_BUTTON_SIZE: f32 = 32.0;"),
-        "стандарт иконочной кнопки — квадрат 32 px, заданный константой `ICON_BUTTON_SIZE`"
+        dialog.contains("pub(crate) fn theme_icon_button(")
+            && dialog.contains("TOOLBAR_CONTROL"),
+        "иконочная кнопка берёт размер контрола темы `TOOLBAR_CONTROL`, а не своё число"
     );
     let icon_btn = fn_body(&dialog, "pub(crate) fn theme_icon_button(");
-    for required in [".w(px(ICON_BUTTON_SIZE))", ".h(px(ICON_BUTTON_SIZE))"] {
+    for required in [".w(TOOLBAR_CONTROL)", ".h(TOOLBAR_CONTROL)"] {
         assert!(
             icon_btn.contains(required),
-            "`theme_icon_button` обязан брать размер из константы: нет `{required}`"
+            "`theme_icon_button` обязан брать размер из токена темы: нет `{required}`"
         );
     }
 
@@ -816,8 +846,8 @@ fn icon_buttons_are_32px_and_every_toolbar_button_carries_a_model_tooltip() {
         "в тулбаре не должно быть клавиш, написанных строкой"
     );
     assert!(
-        gui.contains("const TOOLBAR_HEIGHT: f32 = 40.0;"),
-        "высота полосы тулбара считается от кнопки 32 px (`TOOLBAR_HEIGHT`)"
+        gui.contains("fn toolbar_px(") && gui.contains("TOOLBAR_CONTROL"),
+        "высота полосы тулбара считается из токена `TOOLBAR_CONTROL`, а не литералом"
     );
 
     // 3. Закрытие диалога — та же кнопка 32 px и та же дверь подсказки.
@@ -831,12 +861,12 @@ fn icon_buttons_are_32px_and_every_toolbar_button_carries_a_model_tooltip() {
         "подсказка закрытия диалога берёт клавишу из модели (`menu::CLOSE_KEY`)"
     );
 
-    // 4. Шапки окон `F3`/`F4` держат кнопку 32 px: своя высота полосы, а не прежние 26.
+    // 4. Шапки окон `F3`/`F4` стоят на высоте контрола темы: полоса не ниже кнопки.
     let windows = [read("windows/mod.rs"), read("windows/viewer.rs"), read("windows/editor.rs")].join("\n");
     assert!(
-        windows.contains("const CHROME_BAR_HEIGHT: f32 = 36.0;")
-            && fn_body(&windows, "fn chrome_bar(").contains("CHROME_BAR_HEIGHT"),
-        "шапка окна выше иконочной кнопки: `CHROME_BAR_HEIGHT` для `chrome_bar`"
+        windows.contains("const CHROME_BAR_REMS: Rems = TOOLBAR_CONTROL;")
+            && fn_body(&windows, "fn chrome_bar(").contains("CHROME_BAR_REMS"),
+        "шапка окна — высота `TOOLBAR_CONTROL` через `CHROME_BAR_REMS`"
     );
     assert!(
         !windows.contains("fn chrome_hint(") && windows.contains("tn_core::menu::tooltip("),

@@ -415,6 +415,11 @@ impl TabbedPane {
         self.active
     }
 
+    /// Текущая блокировка указанной вкладки: 0 / 1 / 2.
+    pub fn lock_at(&self, index: usize) -> u8 {
+        self.locks.get(index).copied().unwrap_or(0)
+    }
+
     /// Путь вкладки для отрисовки её ярлыка. `None` означает неверный индекс.
     pub fn path_at(&self, index: usize) -> Option<&Path> {
         self.tabs.get(index).map(Pane::location)

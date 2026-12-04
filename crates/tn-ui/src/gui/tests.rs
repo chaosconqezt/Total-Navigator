@@ -1,16 +1,15 @@
 use super::*;
 
-    use super::*;
-
     #[test]
     fn click_height_and_paint_height_are_the_same_number() {
-        // Клик считает строку по `ROW_HEIGHT`, отрисовка задаёт ту же высоту:
-        // разойтись они не имеют права, иначе мышь попадает не в ту строку.
-        let visible = visible_rows(760.0);
-        let rows = crate::input::click_row(ROW_HEIGHT * 2.5, ROW_HEIGHT, 0, visible, 100);
+        // Клик считает строку по той же высоте, что и отрисовка (токен `ROW_HEIGHT`,
+        // переведённый в пиксели окна): разойтись они не имеют права.
+        let row = 20.0;
+        let visible = visible_rows_for(760.0, row, 32.0);
+        let rows = crate::input::click_row(row * 2.5, row, 0, visible, 100);
         assert_eq!(rows, Some(2));
         assert_eq!(
-            crate::input::click_row(ROW_HEIGHT * 2.5, ROW_HEIGHT, 0, visible, 100),
+            crate::input::click_row(row * 2.5, row, 0, visible, 100),
             Some(2),
             "клик считается тем же числом строк, что и отрисовка"
         );
@@ -28,24 +27,25 @@ use super::*;
         // Знак и величина платформы: X11-бэкенд шлёт ровно `+3` строки на одно
         // деление колеса вверх, `-3` — вниз. Значит, умножать нечего, только
         // перевернуть знак: вниз по списку — плюс.
+        let row = 20.0;
         let up = scroll_event(gpui_kit::ScrollDelta::Lines(gpui_kit::point(0., 3.)));
-        assert_eq!(wheel_rows(&up), -3, "колесо вверх — три строки вверх по списку");
+        assert_eq!(wheel_rows(&up, row), -3, "колесо вверх — три строки вверх по списку");
         let down = scroll_event(gpui_kit::ScrollDelta::Lines(gpui_kit::point(0., -3.)));
-        assert_eq!(wheel_rows(&down), 3, "колесо вниз — три строки вниз");
+        assert_eq!(wheel_rows(&down, row), 3, "колесо вниз — три строки вниз");
         let one = scroll_event(gpui_kit::ScrollDelta::Lines(gpui_kit::point(0., -1.)));
-        assert_eq!(wheel_rows(&one), 1, "строки не множатся на три ещё раз");
+        assert_eq!(wheel_rows(&one, row), 1, "строки не множатся на три ещё раз");
 
         // Тачпад приходит пикселями: 20 пикселей — строка, знак тот же платформенный.
         let pixels_down = scroll_event(gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
             gpui_kit::px(0.),
             gpui_kit::px(-40.),
         )));
-        assert_eq!(wheel_rows(&pixels_down), 2, "40 пикселей вниз — две строки вниз");
+        assert_eq!(wheel_rows(&pixels_down, row), 2, "40 пикселей вниз — две строки вниз");
         let tiny = scroll_event(gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
             gpui_kit::px(0.),
             gpui_kit::px(-5.),
         )));
-        assert_eq!(wheel_rows(&tiny), 0, "полстроки — ещё не прокрутка");
+        assert_eq!(wheel_rows(&tiny, row), 0, "полстроки — ещё не прокрутка");
     }
 
     #[test]
@@ -61,17 +61,20 @@ use super::*;
     fn the_visible_row_count_comes_from_the_window_height() {
         // Высокое окно показывает больше строк, низкое — меньше, но никогда ноль:
         // пустой список без причины хуже, чем одна строка и прокрутка.
-        assert_eq!(visible_rows(200.0), 1, "низкое окно всё равно что-то показывает");
-        let small = visible_rows(600.0);
-        let large = visible_rows(1000.0);
+        let row = 20.0;
+        let bar = 32.0;
+        assert_eq!(visible_rows_for(200.0, row, bar), 1, "низкое окно всё равно что-то показывает");
+        let small = visible_rows_for(600.0, row, bar);
+        let large = visible_rows_for(1000.0, row, bar);
         assert!(small >= 20, "{small}");
         assert!(large > small, "высокое окно вмещает больше: {large} > {small}");
+        let chrome = row * 5.0 + bar * 3.0;
         assert_eq!(
             large,
-            ((1000.0 - CHROME_HEIGHT) / ROW_HEIGHT).floor() as usize,
+            ((1000.0 - chrome) / row).floor() as usize,
             "число строк = остаток высоты после хрома, делённый на высоту строки"
         );
-        assert!(visible_rows(0.0) >= 1);
+        assert!(visible_rows_for(0.0, row, bar) >= 1);
     }
 
     #[test]
@@ -113,5 +116,3 @@ use super::*;
         let error = Outcome::Error("bad-name".to_string());
         assert!(status_text(&error).contains("bad-name"));
     }
-}
-

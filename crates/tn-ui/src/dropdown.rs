@@ -9,7 +9,8 @@ use std::rc::Rc;
 
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, IntoElement, MouseButton, Window, div, px};
-use gpui_kit_theme::{RADIUS_SURFACE, ROW_HEIGHT, RowLook, TextToken as _, hover_background};
+use gpui_kit_theme::roles::{RowLook, hover_background};
+use gpui_kit_theme::{RADIUS_SURFACE, ROW_HEIGHT, TextToken as _};
 
 use tn_core::menu::{self, MenuLine};
 

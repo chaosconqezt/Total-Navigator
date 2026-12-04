@@ -285,6 +285,23 @@ impl Shell {
         }
     }
 
+    /// Вариант [`menu_run`] из главного окна: не перехватывает фоновые окна `F3`/`F4`
+    /// и удерживает возможный диалог за главным окном.
+    pub fn menu_run_main(&mut self) -> Outcome {
+        if self.menu.is_none() {
+            return Outcome::Error("menu-closed".to_string());
+        }
+        let Some(command) = self.menu_selected_command() else {
+            return Outcome::Error("menu-empty".to_string());
+        };
+        match command {
+            MenuItem::Command(command) => {
+                self.menu = None;
+                self.dispatch_main(command)
+            }
+        }
+    }
+
     /// Имя элемента, на котором открыто контекстное меню: агенту нужно знать, к чему относится
     /// меню, не сверяясь с отдельным `state.panes`. Строка `..` целью не считается — там меню
     /// открывается «на каталоге». Возвращает имя, а не готовый кусок JSON: экранирование — дело

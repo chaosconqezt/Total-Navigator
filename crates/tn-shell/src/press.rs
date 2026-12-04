@@ -19,7 +19,7 @@ impl Shell {
             self.set_text_focus(Some(kind));
         }
         self.with_dialog_owner(DialogOwner::Window(kind), |this| {
-            if let Some(outcome) = this.press_over_windows(text) {
+            if let Some(outcome) = this.press_over_windows(text, false) {
                 return outcome;
             }
             let handled = match kind {
@@ -41,7 +41,7 @@ impl Shell {
     /// Нажатие в главном окне GUI: не проваливается в фоновые окна `F3`/`F4`.
     pub fn press_main(&mut self, text: &str) -> Outcome {
         self.with_dialog_owner(DialogOwner::Main, |this| {
-            if let Some(outcome) = this.press_over_windows(text) {
+            if let Some(outcome) = this.press_over_windows(text, true) {
                 return outcome;
             }
             this.press_global_main(text)
@@ -49,7 +49,7 @@ impl Shell {
     }
 
     /// Слои над окнами: диалог, настройка клавиш, меню, палитра — по порядку.
-    pub(crate) fn press_over_windows(&mut self, text: &str) -> Option<Outcome> {
+    pub(crate) fn press_over_windows(&mut self, text: &str, main: bool) -> Option<Outcome> {
         if self.dialog.is_some() {
             // Модальный слой забирает и неизвестные клавиши: иначе Delete/F5/F6
             // с открытым списком управляли файлами скрытой панели.
@@ -62,7 +62,7 @@ impl Shell {
             return Some(outcome);
         }
         if self.menu.is_some()
-            && let Some(outcome) = self.press_in_menu(text)
+            && let Some(outcome) = self.press_in_menu(text, main)
         {
             return Some(outcome);
         }
@@ -274,12 +274,13 @@ impl Shell {
         }
     }
 
-    pub(crate) fn press_in_menu(&mut self, text: &str) -> Option<Outcome> {
+    pub(crate) fn press_in_menu(&mut self, text: &str, main: bool) -> Option<Outcome> {
         match text {
             "up" => Some(self.menu_move(-1)),
             "down" => Some(self.menu_move(1)),
             "left" => Some(self.menu_section(-1)),
             "right" => Some(self.menu_section(1)),
+            "enter" if main => Some(self.menu_run_main()),
             "enter" => Some(self.menu_run()),
             "escape" | "f10" => Some(self.menu_close()),
             _ => None,

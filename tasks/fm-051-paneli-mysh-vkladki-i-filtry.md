@@ -36,7 +36,7 @@
 
 | Файл | Что смотреть |
 |---|---|
-| `crates/tn-ui/src/gui.rs` | шапка панели, `entry_row`, полоса вкладок, `fbar`, список, `quick_view` |
+| `crates/tn-ui/src/gui/mod.rs` | шапка панели, `entry_row`, полоса вкладок, `fbar`, список, `quick_view` |
 | `crates/tn-core/src/pane.rs` (в `tn-core`) | `Pane` — сортировка, фильтр, вкладки, `summary` |
 | `crates/tn-core/src/pane.rs` | `FileEntry`, `rebuild`, сводка |
 | `crates/tn-ui/src/dropdown.rs` | панель и строка — те же компоненты, что у меню |

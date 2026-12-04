@@ -620,12 +620,12 @@ impl Render for EditorWindow {
             // Колесо листает файл, как `editor scroll down 3` в протоколе;
             // с `Ctrl` — меняет кегль теми же шагами, что `Ctrl+±`.
             .on_scroll(
-                cx.listener(|this, event: &gpui_kit::ScrollEvent, _window, cx| {
+                cx.listener(move |this, event: &gpui_kit::ScrollEvent, _window, cx| {
                     if let Some(delta) = wheel_zoom(event) {
                         this.zoom_by(delta, cx);
                         return;
                     }
-                    let rows = wheel_rows(event);
+                    let rows = wheel_rows(event, f32::from(row_height));
                     if rows == 0 {
                         return;
                     }
@@ -1265,7 +1265,7 @@ fn color_strip(
                 .items_center()
                 .gap_2()
                 .px_2()
-                .h(px(crate::gui::ROW_HEIGHT))
+                .h(ROW_HEIGHT)
                 .hover(move |this| this.bg(fade(palette.accent, crate::gui::SOFT_ACCENT_FILL)))
                 .on_mouse_down(
                     gpui_kit::MouseButton::Left,

@@ -13,7 +13,7 @@
 
 | Файл | Что смотреть | Строки |
 |---|---|---|
-| `crates/tn-ui/src/gui.rs` | корневой рендер окна | — |
+| `crates/tn-ui/src/gui/mod.rs` | корневой рендер окна | — |
 | `crates/tn-shell/src/lib.rs` | состояние панели при отказе чтения, `last_op`/`keys_note` | — |
 | `crates/tn-fs/src/error.rs` | `FsError` и `wire()` | — |
 | `docs/GUI.md` | состояния окна | — |

@@ -23,7 +23,7 @@
 | `crates/tn-shell/src/viewer.rs` | `ViewerRow`, `Viewer::rows` — сюда приходят `runs` | — |
 | `crates/tn-shell/src/editor.rs` | `Editor::rows` — то же для правки | — |
 | `crates/tn-shell/src/state.rs` | блоки `viewer`/`editor` (новое поле `syntax`) | — |
-| `crates/tn-ui/src/windows.rs` | `ansi_line`, рисование `runs` — читать, не править | — |
+| `crates/tn-ui/src/windows/mod.rs` | `ansi_line`, рисование `runs` — читать, не править | — |
 | `roadmap/EDITOR_roadmap.md` | пункт F4-07: разбить на сделанное и это | — |
 
 Больше в коде ничего не открывать. Нужен адрес, которого нет в таблице — вопрос человеку.

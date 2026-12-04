@@ -6,6 +6,7 @@
 
 use crate::viewer::ViewerMode;
 use crate::{Outcome, Shell};
+use tn_core::command::Command;
 use tn_core::menu::MenuLine;
 use tn_core::winmenu::{WindowEntry, WindowKind};
 
@@ -53,7 +54,12 @@ impl Shell {
                     .map(|entry| match *entry {
                         WindowEntry::Key { label, chord } => WindowMenuItem {
                             label: label.to_string(),
-                            chord: chord.to_string(),
+                            chord: if matches!(label, "Поиск…" | "Найти…") {
+                                self.shortcut_chord(Command::FindText)
+                                    .unwrap_or_else(|| chord.to_string())
+                            } else {
+                                chord.to_string()
+                            },
                             missing: false,
                             separator: false,
                             state: false,
@@ -348,8 +354,18 @@ impl Shell {
         self.window_menu_shown[kind.index()] = false;
         self.window_menu_item[kind.index()] = None;
         self.with_dialog_owner(crate::DialogOwner::Window(kind), |this| match *entry {
-            // Клавиша — та же дверь, что у человека: никакой второй логики.
-            WindowEntry::Key { chord, .. } => this.press_in(kind, chord),
+            // Клавиша — та же дверь, что у человека. Для «Поиск…» используется
+            // основная привязка `FindText`, иначе меню отставало бы от настроек клавиш.
+            WindowEntry::Key { label, chord } => {
+                if matches!(label, "Поиск…" | "Найти…") {
+                    let effective = this
+                        .shortcut_chord(Command::FindText)
+                        .unwrap_or_else(|| chord.to_string());
+                    this.press_in(kind, &effective)
+                } else {
+                    this.press_in(kind, chord)
+                }
+            },
             WindowEntry::Action { id, .. } => this.window_action_for(kind, id),
             // Пункт-состояние только показывает: нажимать в нём нечего.
             WindowEntry::State { .. } => Outcome::Done,
@@ -627,7 +643,7 @@ pub(crate) fn chord_label(chord: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{WindowKind, chord_label};
+    use super::{Command, WindowKind, chord_label};
 
     #[test]
     fn a_chord_is_shown_the_way_people_write_it() {
@@ -641,6 +657,24 @@ mod tests {
         // Дверь без клавиши подписи не имеет: пустая колонка, а не `TRANSFORM SORT`.
         assert_eq!(chord_label("transform sort"), "");
         assert_eq!(chord_label(""), "");
+    }
+
+    #[test]
+    fn a_rebound_find_shortcut_is_shown_in_both_text_window_menus() {
+        let (mut shell, _path) = crate::tests::shell_with_editor("winmenu-find-rebind", b"text\n");
+        let chord = tn_core::keys::Chord::parse("alt-f").expect("корректное сочетание");
+        shell.map.rebind(Command::FindText, chord);
+        assert!(shell.shortcut_matches(Command::FindText, "alt-f"));
+
+        for kind in [WindowKind::Editor, WindowKind::Viewer] {
+            let menu = shell.window_menus(kind);
+            let search = menu
+                .iter()
+                .flat_map(|section| section.items.iter())
+                .find(|item| item.label == "Поиск…" || item.label == "Найти…")
+                .expect("пункт поиска");
+            assert_eq!(search.chord, "alt-f", "меню {kind:?}");
+        }
     }
 
     /// Дверь протокола не притворяется клавишей: в колонке клавиши вправе стоять только подписи

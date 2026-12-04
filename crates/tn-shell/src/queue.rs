@@ -94,6 +94,32 @@ impl Shell {
         Outcome::Queued(id)
     }
 
+    /// Удаление идёт в рабочем потоке: подтверждения и намерение в журнал снимаются до запуска,
+    /// а `take_job_result` запишет итог и перечитает панели.
+    pub(crate) fn run_delete_confirmed(
+        &mut self,
+        targets: Vec<tn_fs::Confirmed>,
+        mode: DeleteMode,
+    ) -> Outcome {
+        if targets.is_empty() {
+            return Outcome::Error("nothing-selected".to_string());
+        }
+        let sources: Vec<PathBuf> = targets.iter().map(|target| target.path.clone()).collect();
+        let trash = mode == DeleteMode::Trash;
+        let roots = if trash {
+            match self.trash_roots() {
+                Ok(roots) => Some(roots),
+                Err(error) => return Outcome::Error(error.wire()),
+            }
+        } else {
+            None
+        };
+        let entry = self.journal_intent("delete", &sources, None, trash);
+        let id = self.jobs.enqueue_delete_in(targets, trash, roots);
+        self.link_journal(id, entry);
+        Outcome::Queued(id)
+    }
+
     /// Подменить опрос свободного места целевого тома для очереди задач (тестам и сценариям).
     pub fn set_free_space_probe(&mut self, probe: jobs::FreeSpaceFn) {
         self.jobs.set_free_space_probe(probe);
@@ -286,6 +312,49 @@ impl Shell {
         self.close_journal_of_job(finished.id, state);
         // Прежде чем разбирать итог — решается судьба остатка, который ждал именно его.
         self.continue_after_first_step(&mut finished);
+        if finished.kind == "branch-selected" {
+            let side = [Side::Left, Side::Right]
+                .into_iter()
+                .find(|side| self.branch_jobs[side.index()] == Some(finished.id));
+            if let Some(side) = side {
+                let index = side.index();
+                self.branch_jobs[index] = None;
+                match finished.report.as_ref() {
+                    Some(Ok(done)) => {
+                        let Some(branch) = done.branch.as_ref() else {
+                            return Some(Outcome::Done);
+                        };
+                        if self.tabs(side).active_index() != branch.tab_index
+                            || self.pane(side).location() != branch.location
+                        {
+                            if self.active == side {
+                                self.branch_selected = false;
+                            }
+                            return Some(Outcome::Done);
+                        }
+                        if branch.entries.is_empty() {
+                            if self.active == side {
+                                self.branch_selected = false;
+                            }
+                            return Some(Outcome::Error("branch-empty".to_string()));
+                        }
+                        self.pane_mut(side).set_entries(branch.entries.clone());
+                        self.branch[index] = true;
+                        self.branch_failed[index] = branch.failed.clone();
+                        Some(Outcome::Done)
+                    }
+                    Some(Err(error)) => {
+                        if self.active == side {
+                            self.branch_selected = false;
+                        }
+                        Some(Outcome::Error(error.wire()))
+                    }
+                    None => Some(Outcome::Done),
+                }
+            } else {
+                Some(Outcome::Done)
+            }
+        } else {
         // Один вопрос за раз: если этот итог хочет диалог, а диалог уже открыт, итог ждёт своей
         // очереди. Иначе второй вопрос заменял первый вместе с его `pending_op` — человек терял
         // вопрос, на который собирался ответить (аудит к `FM-89`, №2).
@@ -443,13 +512,27 @@ impl Shell {
                 Ok(report) => {
                     self.remember_op(finished.kind, report.clone());
                     self.refresh_both();
-                    // Вырезанное переживает вставку только пока она не удалась:
-                    // иначе второй Ctrl+V «вернул» бы уже перенесённые файлы.
-                    if finished.kind == "cut-paste" && report.pending.is_none() && !report.canceled
-                    {
-                        // Результат не должен изменять снимки нового буфера с теми же именами.
-                        if self.clipboard_confirmed.as_ref() == finished.confirmed.as_ref() {
-                            self.clipboard = clipboard_after_paste(self.clipboard.take(), &finished.sources);
+                    // Убираем только подтверждённо перенесённые элементы. При конфликте один
+                    // результат может содержать успешный префикс и остаток; продолжение очереди
+                    // получит уже сокращённый буфер, а не повторно вставит эти файлы.
+                    if finished.kind == "cut-paste" && !report.moved.is_empty() {
+                        let moved: Vec<PathBuf> =
+                            report.moved.iter().map(|(source, _)| source.clone()).collect();
+                        let snapshots_match = match (
+                            self.clipboard_confirmed.as_ref(),
+                            finished.confirmed.as_ref(),
+                        ) {
+                            (Some(current), Some(finished)) => moved.iter().all(|path| {
+                                finished
+                                    .iter()
+                                    .find(|item| &item.path == path)
+                                    .is_some_and(|item| current.contains(item))
+                            }),
+                            (None, None) => true,
+                            _ => false,
+                        };
+                        if snapshots_match {
+                            self.clipboard = clipboard_after_paste(self.clipboard.take(), &moved);
                             if let Some(clipboard) = &self.clipboard {
                                 if let Some(confirmed) = &mut self.clipboard_confirmed {
                                     confirmed.retain(|item| clipboard.paths.contains(&item.path));
@@ -499,6 +582,7 @@ impl Shell {
                     Some(Outcome::Error(error.wire()))
                 }
             }
+        }
         }
     }
 
@@ -782,14 +866,18 @@ fn clipboard_after_paste(
     sources: &[std::path::PathBuf],
 ) -> Option<crate::Clipboard> {
     let mut clipboard = clipboard?;
-    if !clipboard.cut || clipboard.paths != sources {
+    if !clipboard.cut || sources.iter().any(|source| !clipboard.paths.contains(source)) {
         return Some(clipboard);
     }
     // `Path::exists` следует ссылке и превращает ошибки в false: битая ссылка или
-    // недоступный источник не являются доказательством успешного переноса.
-    clipboard.paths.retain(|path| match std::fs::symlink_metadata(path) {
-        Ok(_) => true,
-        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    // недоступный источник не являются доказательством успешного переноса. Обрабатываем и
+    // успешный префикс: `PendingRest` продолжит перенос остальной части отдельными задачами.
+    clipboard.paths.retain(|path| {
+        !sources.contains(path)
+            || match std::fs::symlink_metadata(path) {
+                Ok(_) => true,
+                Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+            }
     });
     if clipboard.paths.is_empty() {
         None
@@ -874,7 +962,7 @@ mod clipboard_tests {
 /// сводка сумм. Итоги без диалога (замер, поиск, эскизы, быстрый просмотр) разбираются всегда —
 /// держать их значило бы остановить прогресс из-за открытого вопроса.
 fn result_wants_a_dialog(finished: &jobs::Finished) -> bool {
-    if finished.low_space.is_some() || finished.digest.is_some() {
+    if finished.low_space.is_some() || finished.digest.is_some() || finished.dupes.is_some() {
         return true;
     }
     if let Some(Ok(done)) = &finished.report

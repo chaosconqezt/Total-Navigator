@@ -1408,6 +1408,10 @@ fn switching_to_a_codepage_that_cannot_read_the_bytes_is_refused() {
     assert!(windows.contains('é'), "{windows}");
     // Нечётная длина в UTF-16 — тоже отказ.
     assert!(tn_fs::decode_file_bytes_strict(b"abc", tn_fs::TextEncoding::Utf16Le).is_err());
+    // Одиночный суррогат нельзя пропускать только потому, что противоположный порядок
+    // трактует те же два байта как обычный BMP-символ.
+    assert!(tn_fs::decode_file_bytes_strict(&[0x00, 0xD8], tn_fs::TextEncoding::Utf16Le).is_err());
+    assert!(tn_fs::decode_file_bytes_strict(&[0xD8, 0x00], tn_fs::TextEncoding::Utf16Be).is_err());
 }
 
 #[test]

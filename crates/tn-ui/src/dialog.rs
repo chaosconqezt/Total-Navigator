@@ -169,7 +169,9 @@ fn modal_shell(
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let mut card = div()
         .w(px(DIALOG_WIDTH))
-        .min_w(px(DIALOG_WIDTH))
+        // Сохраняем штатную ширину, но разрешаем карточке сжиматься внутри viewport
+        // (padding overlay уже вычтен flex-контейнером).
+        .min_w(px(0.))
         .max_w(px(DIALOG_WIDTH))
         .flex()
         .flex_col()
@@ -274,9 +276,23 @@ fn dialog_input<V: 'static>(
             holder.input.read(cx).focus_handle(cx).focus(window, cx);
         }
         holder.was_active = focus_on_mount;
-        if holder.input.read(cx).value().as_ref() != value.as_str() {
+        let value_changed = holder.input.read(cx).value().as_ref() != value.as_str();
+        let range = selection.unwrap_or((caret, caret));
+        let expected_start = range.0.min(range.1);
+        let expected_end = range.0.max(range.1);
+        let selection_changed = {
+            let state = holder.input.read(cx);
+            let current = state.selected_range();
+            current.start != expected_start || current.end != expected_end
+        };
+        if value_changed || selection_changed {
             let value = value.clone();
-            holder.input.update(cx, |state, cx| state.set_value(value, window, cx));
+            holder.input.update(cx, |state, cx| {
+                if value_changed {
+                    state.set_value(value, window, cx);
+                }
+                state.set_selected_range(expected_start..expected_end, cx);
+            });
         }
     });
     let input = state.read(cx).input.clone();

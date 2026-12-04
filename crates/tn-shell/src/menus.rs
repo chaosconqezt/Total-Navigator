@@ -431,6 +431,19 @@ impl Shell {
         self.map.primary_label(command)
     }
 
+    /// Машинная запись основной привязки — для пунктов оконных меню, которые показывают
+    /// клавишу и выполняют ту же команду при переназначении.
+    pub fn shortcut_chord(&self, command: Command) -> Option<String> {
+        self.map.primary_chord(command).map(|chord| chord.id())
+    }
+
+    /// Проверить эффективную привязку команды по нормализованному сочетанию.
+    pub fn shortcut_matches(&self, command: Command, text: &str) -> bool {
+        tn_core::keys::Chord::parse(text)
+            .and_then(|chord| self.map.command_for(&chord))
+            == Some(command)
+    }
+
     pub fn palette_open(&mut self) -> Outcome {
         self.menu = None;
         self.palette = Some(PaletteState::default());

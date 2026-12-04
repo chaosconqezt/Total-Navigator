@@ -6,6 +6,53 @@
 use super::*;
 
 #[test]
+fn refused_close_of_a_partially_locked_tab_does_not_pollute_reopen_history() {
+    let base = work_dir("partial-lock-reopen");
+    let mut tabs = TabbedPane::new(&base);
+    tabs.open(base.join("second"));
+    assert_eq!(tabs.toggle_lock(true), 2);
+    assert!(!tabs.close(), "частичная блокировка запрещает закрытие");
+    assert_eq!(tabs.reopen(), None, "отказанная вкладка не попадает в историю закрытий");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn a_background_tab_loads_its_directory_when_first_activated() {
+    let dir = work_dir("background-tab-load");
+    std::fs::write(dir.join("visible.txt"), b"x").expect("файл");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    assert_eq!(shell.dispatch(Command::NewTabBackground), Outcome::Done);
+    assert_eq!(shell.tabs_count(Side::Left), 2);
+    assert_eq!(shell.dispatch(Command::NextTab), Outcome::Done);
+    shell.settle_scans();
+    assert!(
+        shell.pane(Side::Left).rows().iter().any(|entry| entry.name() == "visible.txt"),
+        "фоновая вкладка загружена при первом выборе"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn swapping_active_panes_carries_side_owned_state_with_the_panes() {
+    let left = work_dir("swap-state-left");
+    let right = work_dir("swap-state-right");
+    let mut shell = Shell::new_at(&left, &right).expect("оболочка");
+    shell.branch[Side::Left.index()] = true;
+    shell.branch_failed[Side::Left.index()] = vec![(left.join("nested"), "failed".to_string())];
+    shell.scan_failed[Side::Left.index()] = Some("partial-left".to_string());
+    let stamp = DirStamp::take(&left);
+    shell.watch_stamps[Side::Left.index()] = Some(stamp.clone());
+    assert_eq!(shell.dispatch(Command::SwapPanes), Outcome::Done);
+    assert!(shell.branch[Side::Right.index()]);
+    assert_eq!(shell.branch_failed[Side::Right.index()][0].0, left.join("nested"));
+    assert_eq!(shell.scan_failed[Side::Right.index()].as_deref(), Some("partial-left"));
+    assert_eq!(shell.watch_stamps[Side::Right.index()], Some(stamp));
+    let _ = std::fs::remove_dir_all(left);
+    let _ = std::fs::remove_dir_all(right);
+}
+
+#[test]
 fn the_command_line_runs_in_the_panel_directory_and_keeps_a_history() {
     let dir = work_dir("cmdline");
     std::fs::write(dir.join("marker.txt"), b"x").expect("файл");

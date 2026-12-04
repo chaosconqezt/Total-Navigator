@@ -218,10 +218,12 @@ impl Shell {
             },
             Command::NextTab => {
                 self.tabs_mut(side).next();
+                self.scan_active_tab_if_needed(side);
                 Outcome::Done
             }
             Command::PrevTab => {
                 self.tabs_mut(side).prev();
+                self.scan_active_tab_if_needed(side);
                 Outcome::Done
             }
             Command::Refresh => {
@@ -249,10 +251,12 @@ impl Shell {
                 // у каждой панели своя стопка вкладок, и «поменять панели»
                 // в TC не переставляет историю соседней.
                 std::mem::swap(self.left.active_mut(), self.right.active_mut());
+                self.swap_side_state();
                 Outcome::Done
             }
             Command::SwapPanesAll => {
                 std::mem::swap(&mut self.left, &mut self.right);
+                self.swap_side_state();
                 Outcome::Done
             }
             Command::TargetEqualsSource => {
@@ -740,6 +744,22 @@ impl Shell {
             self.pane_mut(side).ensure_visible(rows);
         }
     }
+    /// Перенести состояние, принадлежащее панелям, вместе с их содержимым.
+    fn swap_side_state(&mut self) {
+        self.scan_epoch.swap(0, 1);
+        self.staged_entries.swap(0, 1);
+        self.staged_cursor.swap(0, 1);
+        self.branch.swap(0, 1);
+        self.branch_jobs.swap(0, 1);
+        self.branch_failed.swap(0, 1);
+        self.scan_failed.swap(0, 1);
+        self.watch_stamps.swap(0, 1);
+        self.search_panel.swap(0, 1);
+        for pending in &mut self.pending_scans {
+            pending.side = pending.side.other();
+        }
+    }
+
     /// Вопрос об удалении: снимки снимаются **сейчас**, пока человек смотрит на панель, и едут вместе
     /// с вопросом — ответ относится к тем же элементам, а не к тому, что окажется по пути (`FM-85`).
     fn ask_delete(&mut self, action: ConfirmAction) -> Outcome {

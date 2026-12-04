@@ -792,14 +792,11 @@ impl Buffer {
     /// Заменить байтовый кусок текста и поставить каретку в его начало.
     fn replace_span(&mut self, text: &str, start: usize, end: usize, changed: &str) {
         self.snapshot();
-        let undo = std::mem::take(&mut self.undo);
         let updated = format!("{}{}{}", &text[..start], changed, &text[end..]);
-        *self = Buffer::from_text(&updated);
-        self.undo = undo;
+        self.lines = updated.split('\n').map(str::to_string).collect();
+        self.anchor = None;
         self.touch();
-        let before = &text[..start];
-        let row = before.matches('\n').count();
-        let col = before.chars().rev().take_while(|ch| *ch != '\n').count();
+        let (row, col) = position_at(&updated, start);
         self.set_cursor(row, col);
     }
 
@@ -1167,17 +1164,15 @@ impl Buffer {
 
     fn apply_block(&mut self, text: &str, edit: indent::BlockEdit) -> bool {
         self.snapshot();
-        let (row, col) = (self.row, self.col);
         let mut updated = String::with_capacity(text.len() + edit.text.len());
         updated.push_str(&text[..edit.range.start]);
         updated.push_str(&edit.text);
         updated.push_str(&text[edit.range.end..]);
-        *self = Buffer::from_text(&updated);
-        // Блочная правка не меняет число строк, поэтому курсор возвращается
-        // на ту же строку, а колонка сдвигается на длину ступеньки.
-        self.set_cursor(row, col + edit.text.lines().next().map_or(0, |line| {
-            line.len().saturating_sub(self.line(row).map_or(0, str::len))
-        }));
+        self.lines = updated.split('\n').map(str::to_string).collect();
+        let (anchor_row, anchor_col) = position_at(&updated, edit.selection.start);
+        let (row, col) = position_at(&updated, edit.selection.end);
+        self.anchor = (edit.selection.start < edit.selection.end).then_some((anchor_row, anchor_col));
+        self.set_cursor(row, col);
         self.touch();
         true
     }
@@ -1198,6 +1193,18 @@ impl Buffer {
         self.col = col;
         true
     }
+}
+
+/// Перевести байтовое смещение в позицию каретки (строка, колонка в символах).
+fn position_at(text: &str, offset: usize) -> (usize, usize) {
+    let mut boundary = offset.min(text.len());
+    while !text.is_char_boundary(boundary) {
+        boundary = boundary.saturating_sub(1);
+    }
+    let prefix = &text[..boundary];
+    let row = prefix.bytes().filter(|byte| *byte == b'\n').count();
+    let col = prefix.rsplit('\n').next().unwrap_or("").chars().count();
+    (row, col)
 }
 
 /// Положить снимок в стопку журнала, соблюдая глубину и бюджет памяти. Снимок кладётся всегда —
@@ -1524,6 +1531,44 @@ mod tests {
         assert_eq!(buffer.text(), "  one\n  two\nthree");
         assert!(buffer.outdent_rows(0..2, 2));
         assert_eq!(buffer.text(), "one\ntwo\nthree");
+    }
+
+    #[test]
+    fn block_indent_keeps_undo_redo_and_saved_revision() {
+        let mut buffer = Buffer::from_text("one\ntwo\nthree");
+        buffer.end();
+        assert!(buffer.insert("!"));
+        assert!(buffer.mark_saved());
+        let saved = buffer.text();
+
+        assert!(buffer.indent_rows(0..2, "    "));
+        assert!(buffer.is_dirty());
+        assert!(buffer.undo(), "блочный отступ добавляет ровно один снимок");
+        assert_eq!(buffer.text(), saved);
+        assert!(!buffer.is_dirty(), "отмена возвращает сохранённую ревизию");
+        assert!(buffer.redo());
+        assert_eq!(buffer.text(), "    one!\n    two\nthree");
+        assert!(buffer.is_dirty());
+    }
+
+    #[test]
+    fn replace_span_keeps_saved_revision_across_undo() {
+        let mut buffer = Buffer::from_text("one two");
+        buffer.end();
+        assert!(buffer.insert("!"));
+        assert!(buffer.mark_saved());
+        let saved = buffer.text();
+        buffer.set_cursor(0, 0);
+        buffer.start_selection();
+        buffer.set_cursor(0, 3);
+
+        assert!(buffer.transform(crate::transform::Transform::Upper, None));
+        assert!(buffer.is_dirty());
+        assert!(buffer.undo());
+        assert_eq!(buffer.text(), saved);
+        assert!(!buffer.is_dirty(), "отмена возвращает сохранённую ревизию");
+        assert!(buffer.redo());
+        assert_eq!(buffer.text(), "ONE two!");
     }
 
     #[test]

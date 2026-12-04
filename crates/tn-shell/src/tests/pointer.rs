@@ -154,6 +154,45 @@ fn a_click_in_the_viewer_turns_the_caret_on_and_takes_words_and_lines() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn dragging_backwards_after_word_or_line_click_keeps_the_clicked_unit_selected() {
+    let dir = work_dir("pointer-viewer-reverse");
+    let path = dir.join("text.txt");
+    std::fs::write(&path, "alpha beta gamma\n").expect("file");
+    let mut shell = Shell::new(&dir).expect("shell");
+    shell.settle_scans();
+    assert_eq!(shell.open_view_path(&path), Outcome::Done);
+    assert_eq!(shell.viewer_pointer_click(0, 7, 2), Outcome::Done);
+    assert_eq!(shell.viewer_pointer_drag(0, 2), Outcome::Done);
+    assert_eq!(
+        shell.viewer_selection().map(|selection| (selection.start, selection.end)),
+        Some(((0, 0), (0, 10))),
+        "обратная протяжка включает целиком и прежнее, и новое слово"
+    );
+    assert_eq!(shell.viewer_pointer_drag(0, 13), Outcome::Done);
+    assert_eq!(
+        shell.viewer_selection().map(|selection| (selection.start, selection.end)),
+        Some(((0, 6), (0, 16))),
+        "смена направления всё ещё отсчитывается от слова, с которого начали"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let dir = work_dir("pointer-viewer-reverse-line");
+    let path = dir.join("text.txt");
+    std::fs::write(&path, "first\nsecond\nthird\n").expect("file");
+    let mut shell = Shell::new(&dir).expect("shell");
+    shell.settle_scans();
+    assert_eq!(shell.open_view_path(&path), Outcome::Done);
+    assert_eq!(shell.viewer_pointer_click(1, 2, 3), Outcome::Done);
+    assert_eq!(shell.viewer_pointer_drag(0, 2), Outcome::Done);
+    assert_eq!(
+        shell.viewer_selection().map(|selection| (selection.start, selection.end)),
+        Some(((0, 0), (2, 0))),
+        "обратная протяжка включает исходную логическую строку"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `Ctrl+C` в обоих окнах копирует то, что выделила мышь: одно выделение на клавиши и мышь.
 #[test]
 fn ctrl_c_copies_what_the_mouse_selected() {

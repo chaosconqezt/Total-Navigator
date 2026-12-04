@@ -108,6 +108,7 @@ fn run_with_xdg(script: &[String], dir: &std::path::Path) -> Vec<String> {
         .env("TN_CONFIG_DIR", dir.join(".config"))
         .env("HOME", dir)
         .env("XDG_DATA_HOME", dir.join(".xdg"))
+        .env("TN_TRASH_DIR", dir.join(".xdg/Trash"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -132,6 +133,22 @@ fn run_with_xdg(script: &[String], dir: &std::path::Path) -> Vec<String> {
     }
     assert_eq!(answers.len(), joined.len(), "на каждую команду ровно один ответ: {text}");
     answers
+}
+
+#[test]
+fn invalid_protocol_arguments_still_produce_exactly_one_answer_terminator() {
+    let dir = fixture();
+    let answers = run(
+        &[
+            "copy invalid-policy",
+            "delete invalid-mode",
+            "paste invalid-policy",
+            "sort name sideways",
+            "wheel sideways",
+        ],
+        &dir,
+    );
+    assert!(answers.iter().all(|answer| answer.starts_with("error:")), "{answers:?}");
 }
 
 #[test]
@@ -1175,14 +1192,18 @@ fn name_mask_and_confirm_dialogs_do_their_job() {
 
     // F8 отправляет в корзину: без вопроса (действие обратимо). Где корзины нет (Windows),
     // тот же F8 обязан спросить про безвозвратное удаление, а не удалить молча.
-    let script = ["mark *.txt", "key f8", "state", "quit"];
-    let answers = run(&script, &dir);
+    let answers = if cfg!(unix) {
+        run(&["mark *.txt", "key f8", "wait", "state", "quit"], &dir)
+    } else {
+        run(&["mark *.txt", "key f8", "state", "quit"], &dir)
+    };
     if cfg!(unix) {
-        assert_eq!(answers[1], "ok", "{}", answers[1]);
+        assert_eq!(answers[1], "queued: 1", "удаление поставлено в очередь");
+        assert_eq!(answers[2], "ok", "рабочий поток завершил удаление");
         assert!(
-            answers[2].contains("\"last_op\":{\"kind\":\"delete\",\"files\":3") && answers[2].contains("\"state\":\"done\""),
+            answers[3].contains("\"last_op\":{\"kind\":\"delete\",\"files\":3") && answers[3].contains("\"state\":\"done\""),
             "итог назван: {}",
-            answers[2]
+            answers[3]
         );
         assert!(!dir.join("a10.txt").exists(), "файл уехал в корзину");
         // Возврат лежит в корзине прогона, а не в настоящей: путь задан `TN_TRASH_DIR`.
@@ -2917,12 +2938,19 @@ fn the_history_door_shows_what_was_done_and_changes_nothing() {
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect();
     let answers = run(
-        &["mark gone.txt", "delete permanent", "history-list", "screen"],
+        &[
+            "mark gone.txt",
+            "delete permanent",
+            "wait",
+            "history-list",
+            "screen",
+        ],
         &dir,
     );
     assert_eq!(answers[0], "ok", "файл отмечен");
-    assert_eq!(answers[1], "ok", "удаление прошло");
-    let history = &answers[2];
+    assert_eq!(answers[1], "queued: 1", "удаление поставлено в очередь");
+    assert_eq!(answers[2], "ok", "рабочий поток завершил удаление");
+    let history = &answers[3];
     assert!(history.contains("журнал: "), "журнал назван: {history}");
     assert!(history.contains("удаление окончательное"), "операция названа: {history}");
     assert!(
@@ -2993,14 +3021,16 @@ fn trash_restore_brings_a_trashed_file_back_through_the_door() {
         &[
             "mark a10.txt".to_string(),
             "key f8".to_string(),
+            "wait".to_string(),
             "trash-list".to_string(),
             "quit".to_string(),
         ],
         &dir,
     );
-    assert_eq!(trashed[1], "ok", "F8 в корзину без вопроса: {}", trashed[1]);
+    assert_eq!(trashed[1], "queued: 1", "F8 ставит отправку в очередь");
+    assert_eq!(trashed[2], "ok", "рабочий поток завершил отправку");
     assert!(
-        trashed[2].contains(&file.display().to_string()),
+        trashed[3].contains(&file.display().to_string()),
         "корзина показывает уехавший файл: {}",
         trashed[2]
     );
@@ -3021,7 +3051,11 @@ fn trash_restore_brings_a_trashed_file_back_through_the_door() {
     );
     assert_eq!(back[0].lines().last(), Some("state: done"), "итог назван: {}", back[0]);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "x", "файл вернулся с содержимым");
-    assert_eq!(back[1], "trash: none", "запись снята вместе с возвратом: {}", back[1]);
+    assert!(
+        !back[1].contains(&file.display().to_string()),
+        "запись возвращённого файла снята; посторонние записи корзины этому тесту не принадлежат: {}",
+        back[1]
+    );
 }
 
 #[test]

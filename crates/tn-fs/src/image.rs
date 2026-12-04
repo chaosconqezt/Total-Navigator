@@ -185,12 +185,35 @@ fn svg_size(bytes: &[u8]) -> Option<(u32, u32)> {
 }
 
 fn attr_px(tag: &str, name: &str) -> Option<u32> {
-    let needle = format!("{name}=");
-    let at = tag.find(&needle)? + needle.len();
-    let rest = tag[at..].trim_start();
-    let rest = rest.trim_start_matches('"').trim_start_matches('\'');
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    digits.parse().ok()
+    for (at, _) in tag.match_indices(name) {
+        let bytes = tag.as_bytes();
+        // Attribute names are tokens: `width` in `stroke-width` is not the width attribute.
+        if at > 0 && !bytes[at - 1].is_ascii_whitespace() {
+            continue;
+        }
+        let mut cursor = at + name.len();
+        while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
+            cursor += 1;
+        }
+        if bytes.get(cursor) != Some(&b'=') {
+            continue;
+        }
+        cursor += 1;
+        while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
+            cursor += 1;
+        }
+        if bytes.get(cursor).is_some_and(|byte| *byte == b'"' || *byte == b'\'') {
+            cursor += 1;
+        }
+        let start = cursor;
+        while bytes.get(cursor).is_some_and(u8::is_ascii_digit) {
+            cursor += 1;
+        }
+        if start < cursor {
+            return tag[start..cursor].parse().ok();
+        }
+    }
+    None
 }
 
 /// BMP: одной сигнатуры `BM` мало — под неё подходит любой текст, начинающийся
@@ -257,6 +280,12 @@ mod tests {
         assert_eq!(
             info_of(b"  <svg xmlns=\"http://www.w3.org/2000/svg\"></svg>").map(|i| i.format),
             Some("SVG")
+        );
+        assert_eq!(
+            info_of(b"<svg stroke-width=\"99\" width = '12px' height=\"34\"></svg>")
+                .map(|info| info.size),
+            Some(Some((12, 34))),
+            "stroke-width не должен подменять отсутствующий/заданный width"
         );
     }
 

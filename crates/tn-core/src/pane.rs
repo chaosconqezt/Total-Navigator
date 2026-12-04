@@ -37,6 +37,9 @@ impl ViewMode {
 #[derive(Clone, Debug)]
 pub struct Pane {
     location: PathBuf,
+    /// Была ли прочитана хотя бы одна партия списка. Фоновая вкладка создаётся без I/O,
+    /// а при активации запрашивает скан, если ещё не была загружена.
+    entries_loaded: bool,
     entries: Vec<FileEntry>,
     rows: Vec<FileEntry>,
     cursor: usize,
@@ -86,6 +89,7 @@ impl Pane {
             history: vec![location.clone()],
             tree: DirectoryTree::new(location.clone()),
             location,
+            entries_loaded: false,
             entries: Vec::new(),
             rows: Vec::new(),
             cursor: 0,
@@ -127,6 +131,10 @@ impl Pane {
         &self.location
     }
 
+    pub fn needs_initial_scan(&self) -> bool {
+        !self.entries_loaded
+    }
+
     /// Новый каталог без записи в историю: строки и курсор начинаются с чистого листа.
     /// Так показываются шаг назад/вперёд и перечитывание — индекс истории уже сдвинут.
     pub fn reset_location(&mut self, location: PathBuf) {
@@ -134,6 +142,7 @@ impl Pane {
         self.clear_range();
         self.tree.sync_current(location.clone());
         self.location = location;
+        self.entries_loaded = false;
         self.entries.clear();
         self.rows.clear();
         self.cursor = 0;
@@ -220,6 +229,7 @@ impl Pane {
 
     /// Replace the first batch without discarding marks for later batches.
     pub fn set_entries_partial(&mut self, entries: Vec<FileEntry>) {
+        self.entries_loaded = true;
         self.entries = entries;
         self.rebuild(true);
     }
@@ -400,6 +410,11 @@ impl Pane {
             // Строки ещё читаются в потоке: встанем на файл, когда список придёт.
             self.focus = Some(path.to_path_buf());
         }
+    }
+
+    /// Сканы каталога завершились, но цель так и не пришла (исчезла или скрыта фильтром).
+    pub fn finish_cursor_focus(&mut self) {
+        self.focus = None;
     }
 
     /// Сколько строк показано и сколько записей всего: «показано N из M» для плашки фильтра
@@ -1081,15 +1096,17 @@ impl Pane {
 
         self.rows = rows;
 
-        // Цель из поиска важнее прежней строки: пользователь шёл к файлу.
-        if let Some(target) = self.focus.take()
+        // Цель из поиска важнее прежней строки: пользователь шёл к файлу. Не снимаем её,
+        // пока не пришли все партии: большой каталог может содержать цель позже.
+        if let Some(target) = self.focus.as_ref()
             && let Some(index) = self.rows.iter().position(|entry| entry.path() == target)
         {
+            self.focus = None;
             self.cursor = index;
             self.scroll = 0;
             return;
         }
-        // Файла в списке нет (удалён / скрыт фильтром) — цель больше не нужна.
+        // Файла в списке нет (удалён / скрыт фильтром) — цель будет снята по окончании скана.
         let found = previous
             .and_then(|path| self.rows.iter().position(|entry| entry.path() == path));
         self.cursor = match found {

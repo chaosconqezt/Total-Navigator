@@ -43,6 +43,43 @@ fn search_by_mask_finds_subdirs_and_enter_jumps_to_file() {
 }
 
 #[test]
+fn activating_a_search_panel_hit_keeps_focus_until_late_scan_batches_arrive() {
+    let dir = work_dir("search-panel-late-focus");
+    for index in 0..250 {
+        std::fs::write(dir.join(format!("file-{index:03}.txt")), b"x").expect("file");
+    }
+    let target = dir.join("zzz-target.txt");
+    std::fs::write(&target, b"target").expect("target");
+    let mut shell = Shell::new(&dir).expect("shell");
+    shell.settle_scans();
+
+    assert!(matches!(shell.search_start("zzz-target.txt", "", false), Outcome::Done));
+    shell.wait_jobs(std::time::Duration::from_secs(30));
+    assert_eq!(shell.search_to_panel(), Outcome::Done);
+    assert_eq!(shell.dispatch(Command::Activate), Outcome::Done);
+    shell.settle_scans();
+    assert_eq!(
+        shell.pane(Side::Left).cursor_entry().map(|entry| entry.path()),
+        Some(target.as_path()),
+        "попадание в поздней партии остаётся целью фокуса"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_locked_tab_keeps_the_search_panel_when_activation_is_refused() {
+    let (mut shell, dir) = search_shell("search-panel-locked");
+    assert!(matches!(shell.search_start("a.rs", "", false), Outcome::Done));
+    shell.wait_jobs(std::time::Duration::from_secs(30));
+    assert_eq!(shell.search_to_panel(), Outcome::Done);
+    assert_eq!(shell.dispatch(Command::LockTab), Outcome::Done);
+    assert_eq!(shell.dispatch(Command::Activate), Outcome::Error("locked-tab".to_string()));
+    assert!(shell.search_panel[Side::Left.index()].is_some(), "поиск не потерян");
+    assert_eq!(shell.pane(Side::Left).location(), dir.as_path());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn search_shallow_stays_in_current_folder() {
     let (mut shell, dir) = search_shell("search-shallow");
     assert!(matches!(

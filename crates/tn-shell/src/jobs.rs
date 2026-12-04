@@ -63,6 +63,8 @@ pub struct Work {
     pub ignore_space: bool,
     /// Удаление было в корзину (`F8`) или окончательное (`Shift+Delete`).
     pub trash: bool,
+    /// Корзина оболочки (в тестах/протоколе может быть отдельной); `None` — системная из окружения.
+    pub trash_roots: Option<tn_fs::trashbin::Roots>,
     /// Удаление идёт по снимкам, снятым **в момент выбора**: по пути, который выбрал человек,
     /// к моменту удаления может оказаться другой элемент (`FS-SAFETY.md` §3, `FM-80`).
     /// Подтверждённые к удалению элементы: запись и, для каталога, всё дерево (`FM-80`, аудит).
@@ -132,6 +134,31 @@ pub enum ReportWork {
         recursive: bool,
         hide_same: bool,
     },
+    /// Записать небольшой список путей/колонок без файлового I/O в UI-потоке.
+    WriteFile {
+        target: PathBuf,
+        text: String,
+        kind: &'static str,
+        items: usize,
+    },
+    /// Ветка по отмеченным каталогам: обход выполняется в worker, результат применится только
+    /// если панель и вкладка всё ещё те же.
+    BranchSelected {
+        side: crate::Side,
+        tab_index: usize,
+        location: PathBuf,
+        roots: Vec<PathBuf>,
+    },
+}
+
+/// Данные ветки, прочитанные в worker; привязка к вкладке защищает от устаревшего ответа.
+#[derive(Clone, Debug)]
+pub struct BranchDone {
+    pub side: crate::Side,
+    pub tab_index: usize,
+    pub location: PathBuf,
+    pub entries: Vec<tn_core::entry::FileEntry>,
+    pub failed: Vec<(PathBuf, String)>,
 }
 
 /// Итог работы с отчётом: что показать и что поменялось на диске.
@@ -149,6 +176,8 @@ pub struct ReportDone {
     /// Итог операции, если она что-то меняла на диске: разбиение и склейка отвечают им же, что и
     /// копия (`FM-84`). Раньше здесь был только счётчик, и «прервано посреди» терялось.
     pub report: Option<OpReport>,
+    /// Данные для панели «ветка по отмеченным» — не пользовательский текстовый отчёт.
+    pub branch: Option<BranchDone>,
 }
 
 /// Живой прогресс задачи: байты, файлы и текущий файл, плюс кнопка «стоп».
@@ -383,6 +412,11 @@ fn real_runner(work: &Work) -> Result<OpReport, FsError> {
         } else {
             ops::DeleteMode::Permanent
         };
+        if work.trash
+            && let Some(roots) = work.trash_roots.as_ref()
+        {
+            return tn_fs::trashbin::put_exact_in(roots, exact, control);
+        }
         return ops::remove_exact(exact, mode, control);
     }
     let seen = work.seen.as_ref();
@@ -721,6 +755,7 @@ fn run_report_task(report: &ReportWork, control: &dyn Control) -> Result<ReportD
                 refresh: false,
                 last_op: None,
                 report: None,
+                branch: None,
             })
         }
         ReportWork::Verify(list) => {
@@ -751,6 +786,7 @@ fn run_report_task(report: &ReportWork, control: &dyn Control) -> Result<ReportD
                 refresh: false,
                 last_op: None,
                 report: None,
+                branch: None,
             })
         }
         ReportWork::Split { shot, part } => {
@@ -764,6 +800,7 @@ fn run_report_task(report: &ReportWork, control: &dyn Control) -> Result<ReportD
                 refresh: true,
                 last_op: Some(("split", report.created.len())),
                 report: Some(report),
+                branch: None,
             })
         }
         ReportWork::Join(shot) => {
@@ -776,6 +813,59 @@ fn run_report_task(report: &ReportWork, control: &dyn Control) -> Result<ReportD
                 refresh: true,
                 last_op: Some(("join", report.created.len())),
                 report: Some(report),
+                branch: None,
+            })
+        }
+        ReportWork::WriteFile { target, text, kind, items } => {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(target)
+                .map_err(|error| FsError::from_io(&error, target))?;
+            file.write_all(text.as_bytes())
+                .map_err(|error| FsError::from_io(&error, target))?;
+            file.sync_all()
+                .map_err(|error| FsError::from_io(&error, target))?;
+            Ok(ReportDone {
+                title: String::new(),
+                body: String::new(),
+                context: None,
+                dialog: false,
+                refresh: true,
+                last_op: Some((*kind, *items)),
+                report: None,
+                branch: None,
+            })
+        }
+        ReportWork::BranchSelected {
+            side,
+            tab_index,
+            location,
+            roots,
+        } => {
+            let mut entries = Vec::new();
+            let mut failed = Vec::new();
+            for root in roots {
+                let scan = tn_fs::scan_branch(root)?;
+                entries.extend(scan.entries);
+                failed.extend(scan.failed);
+            }
+            Ok(ReportDone {
+                title: String::new(),
+                body: String::new(),
+                context: None,
+                dialog: false,
+                refresh: false,
+                last_op: None,
+                report: None,
+                branch: Some(BranchDone {
+                    side: *side,
+                    tab_index: *tab_index,
+                    location: location.clone(),
+                    entries,
+                    failed,
+                }),
             })
         }
         ReportWork::CompareDirs {
@@ -804,6 +894,7 @@ fn run_report_task(report: &ReportWork, control: &dyn Control) -> Result<ReportD
                 refresh: false,
                 last_op: None,
                 report: None,
+                branch: None,
             })
         }
     }
@@ -903,24 +994,44 @@ impl Jobs {
     /// элемент, а не имя (`FS-SAFETY.md` §3, `FM-80`). `trash` — корзина (`F8`) или
     /// окончательное удаление (`Shift+Delete`).
     pub fn enqueue_delete(&mut self, targets: Vec<tn_fs::Confirmed>, trash: bool) -> u64 {
-        let mut sources = Vec::with_capacity(targets.len());
-        for given in &targets {
-            sources.push(given.path.clone());
-        }
-        let exact = targets;
-        self.enqueue_work(
-            "delete",
-            false,
+        self.enqueue_delete_in(targets, trash, None)
+    }
+
+    pub fn enqueue_delete_in(
+        &mut self,
+        targets: Vec<tn_fs::Confirmed>,
+        trash: bool,
+        trash_roots: Option<tn_fs::trashbin::Roots>,
+    ) -> u64 {
+        self.next_id += 1;
+        let sources: Vec<PathBuf> = targets.iter().map(|target| target.path.clone()).collect();
+        let work = Work {
+            id: self.next_id,
+            kind: "delete",
+            moving: false,
             sources,
-            PathBuf::new(),
-            ConflictPolicy::Ask,
+            destination: PathBuf::new(),
+            policy: ConflictPolicy::Ask,
+            seen: None,
+            ignore_space: false,
             trash,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(exact))
+            trash_roots,
+            exact: Some(targets),
+            confirmed: None,
+            measure: None,
+            digest: None,
+            search: None,
+            quick: None,
+            report: None,
+            thumbs: None,
+            dupes: None,
+            verify: tn_fs::ops::VerifyMode::Off,
+            progress: Arc::new(Progress::new()),
+        };
+        let id = work.id;
+        self.queued.push_back(work);
+        self.pump();
+        id
     }
 
     /// Поставить задачу в очередь. Возвращает номер, по которому её видно
@@ -972,6 +1083,7 @@ impl Jobs {
             seen,
             ignore_space,
             trash: false,
+            trash_roots: None,
             exact: None,
             confirmed: None,
             measure: None,
@@ -1028,6 +1140,7 @@ impl Jobs {
             seen,
             ignore_space,
             trash: false,
+            trash_roots: None,
             exact: None,
             confirmed: Some(confirmed),
             measure: None,
@@ -1076,6 +1189,7 @@ impl Jobs {
             seen: None,
             ignore_space: false,
             trash: false,
+            trash_roots: None,
             exact: None,
             confirmed: None,
             measure: None,
@@ -1112,6 +1226,7 @@ impl Jobs {
             seen: None,
             ignore_space: true,
             trash: false,
+            trash_roots: None,
             exact: None,
             confirmed: None,
             measure: None,
@@ -1227,6 +1342,7 @@ impl Jobs {
             seen: None,
             ignore_space: false,
             trash,
+            trash_roots: None,
             exact,
             confirmed: None,
             measure,

@@ -25,7 +25,9 @@ fn candidates() -> &'static [(&'static str, &'static [&'static str])] {
             ("gnome-terminal", &["--working-directory"]),
             ("konsole", &["--workdir"]),
             ("xfce4-terminal", &["--working-directory"]),
-            ("xterm", &["-e"]),
+            // У xterm нет универсального флага рабочего каталога: задаём его у процесса,
+            // не передавая каталог как команду после `-e`.
+            ("xterm", &[]),
         ]
     }
 }
@@ -39,7 +41,10 @@ pub fn open_terminal(dir: &Path) -> Result<String, String> {
     let mut last = String::from("no-terminal");
     for (program, args) in candidates() {
         let mut command = Command::new(program);
-        command.args(*args).arg(dir);
+        command.args(*args).current_dir(dir);
+        if *program != "xterm" {
+            command.arg(dir);
+        }
         // Окно терминала не должно держать наши каналы: иначе `tn-tui` ждал бы
         // закрытия чужого окна.
         command

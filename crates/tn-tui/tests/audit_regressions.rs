@@ -104,8 +104,8 @@ fn saving_selection_refuses_to_replace_an_existing_user_file() {
     let f = Fixture::new();
     f.write("left/a.txt", b"a");
     f.write("left/tn-selection.txt", b"precious");
-    let replies = f.run(&["mark a.txt", "cmd save_selection_file", "quit"]);
-    assert!(replies[1].starts_with("error:"));
+    let replies = f.run(&["mark a.txt", "cmd save_selection_file", "wait", "quit"]);
+    assert!(replies[2].starts_with("error:"));
     assert_eq!(
         fs::read(f.path("left/tn-selection.txt")).unwrap(),
         b"precious"

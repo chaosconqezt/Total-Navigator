@@ -1,4 +1,5 @@
 use super::*;
+use crate::gui::wheel_rows_accumulated;
 
 impl EditorWindow {
     /// «Поиск…» (`Ctrl+F`) в меню правки открывает полосу в самом окне — как у просмотра.
@@ -10,7 +11,7 @@ impl EditorWindow {
             let section = root.shell().window_menu_section(kind);
             matches!(
                 tn_core::winmenu::menus(kind)[section].entries.get(item),
-                Some(tn_core::winmenu::WindowEntry::Key { chord: "ctrl-f", .. })
+                Some(tn_core::winmenu::WindowEntry::Key { label: "Поиск…" | "Найти…", .. })
             )
         };
         if !is_search {
@@ -18,6 +19,10 @@ impl EditorWindow {
         }
         self.root.update(cx, |root, cx| {
             root.window_menu_close(kind);
+            cx.notify();
+        });
+        self.root.update(cx, |root, cx| {
+            root.editor_search("");
             cx.notify();
         });
         self.search = Some(String::new());
@@ -45,6 +50,7 @@ pub struct EditorWindow {
     focus: FocusHandle,
     focus_initialized: bool,
     scroll_pointer: ScrollPointer,
+    wheel_remainder: f32,
     /// Границы поля текста — для автопрокрутки при протяжке за край (как у просмотра).
     body: ScrollPointer,
     /// Проверка, внешняя правка и курсор меняются в модели — окно обязано
@@ -83,7 +89,9 @@ impl EditorWindow {
             ) else {
                 return;
             };
-            if !editor_focus.is_focused(window) {
+            // В форме «Заменить» Tab принадлежит полям Input, но меняет активное поле модели.
+            // Не отдаём его переходу фокуса GPUI, если Input сейчас сфокусирован.
+            if !editor_focus.is_focused(window) && !window.has_focused_input(cx) {
                 return;
             }
             let handled = weak
@@ -103,6 +111,14 @@ impl EditorWindow {
         // буфер — вето на закрытие, чистый закрывается сразу.
         let closing = root.clone();
         window.on_window_should_close(cx, move |_window, cx| {
+            // Системный крестик не должен заменять уже открытый вопрос/модальный слой.
+            let blocked = {
+                let shell = closing.read(cx).shell();
+                shell.dialog().is_some() || shell.palette().is_some() || shell.keys_screen().is_some()
+            };
+            if blocked {
+                return false;
+            }
             // Грязный буфер — вето, но не молчаливое: отложенно просим модель закрыть правку, и она откроет
             // вопрос «Сохранить изменения?». Ответ снимет редактор из модели, и `sync_windows` уберёт окно.
             if closing
@@ -134,6 +150,7 @@ impl EditorWindow {
             focus,
             focus_initialized: false,
             scroll_pointer: ScrollPointer::default(),
+            wheel_remainder: 0.0,
             body: ScrollPointer::default(),
             _root_changes: root_changes,
             _tab_interceptor: tab_interceptor,
@@ -206,7 +223,11 @@ impl EditorWindow {
     /// РСЃРєР°С‚СЊ РЅР°Р±СЂР°РЅРЅРѕРµ РІ РїСЂР°РІРєРµ: РїСѓСЃС‚Р°СЏ СЃС‚СЂРѕРєР° вЂ” В«РµС‰С‘ РЅРёС‡РµРіРѕ РЅРµ РІРІРµР»РёВ», РЅРµ РѕС€РёР±РєР°.
     fn search_now(&mut self, cx: &mut Context<Self>) {
         let query = self.search.clone().unwrap_or_default();
-        if query.trim().is_empty() {
+        if query.is_empty() {
+            self.root.update(cx, |root, cx| {
+                root.editor_search("");
+                cx.notify();
+            });
             cx.notify();
             return;
         }
@@ -263,13 +284,17 @@ impl EditorWindow {
                             tn_core::winmenu::menus(kind)[shell.window_menu_section(kind)]
                                 .entries
                                 .get(item),
-                            Some(tn_core::winmenu::WindowEntry::Key { chord: "ctrl-f", .. })
+                            Some(tn_core::winmenu::WindowEntry::Key { label: "Поиск…" | "Найти…", .. })
                         )
                     })
             };
             if menu_runs_search {
                 self.root.update(cx, |root, cx| {
                     root.window_menu_close(kind);
+                    cx.notify();
+                });
+                self.root.update(cx, |root, cx| {
+                    root.editor_search("");
                     cx.notify();
                 });
                 self.search = Some(String::new());
@@ -304,8 +329,16 @@ impl EditorWindow {
                 modifiers.alt,
                 modifiers.shift,
             ));
+            let find_shortcut = text.as_deref().is_some_and(|text| {
+                self.root.read(cx).shell().shortcut_matches(Command::FindText, text)
+            });
             match text.as_deref() {
-                Some("escape" | "ctrl-f") => {
+                Some("escape") => {
+                    self.search = None;
+                    cx.notify();
+                    return;
+                }
+                _ if find_shortcut => {
                     self.search = None;
                     cx.notify();
                     return;
@@ -326,6 +359,16 @@ impl EditorWindow {
                     self.search_now(cx);
                 }
                 _ => {
+                    if matches!(text.as_deref(), Some("f2" | "f5" | "f8" | "f10" | "f11" | "alt-z")) {
+                        if let Some(chord) = text.as_deref() {
+                            self.root.update(cx, |root, cx| {
+                                root.send_key_in(tn_core::winmenu::WindowKind::Editor, chord);
+                                cx.notify();
+                            });
+                        }
+                        cx.notify();
+                        return;
+                    }
                     if modifiers.control || modifiers.alt || modifiers.platform {
                         return;
                     }
@@ -359,7 +402,16 @@ impl EditorWindow {
         // `Ctrl+F` открывает полосу в окне, а не диалог главного окна (`FM-49`, п. 8):
         // за спиной окна диалог пришлось бы искать. Сама полоса зовёт дверь модели
         // `editor_search` — то же, что сделал бы диалог.
-        if text == "ctrl-f" {
+        let find_shortcut = self
+            .root
+            .read(cx)
+            .shell()
+            .shortcut_matches(Command::FindText, &text);
+        if find_shortcut {
+            self.root.update(cx, |root, cx| {
+                root.editor_search("");
+                cx.notify();
+            });
             self.search = Some(String::new());
             cx.notify();
             return;
@@ -571,15 +623,7 @@ impl Render for EditorWindow {
             .text_system()
             .layout_width(mono_font_id, text_size, 'M')
             .as_f32();
-        let strip = if shell.editor_colors().is_empty() {
-            0.0
-        } else {
-            COLOR_STRIP_WIDTH
-        };
         let gutter_w = editor_gutter(zoom);
-        let text_area =
-            f32::from(window.viewport_size().width) - gutter_w - 16.0 - SCROLLBAR_WIDTH - strip;
-        let visible_cols = ((text_area / char_width).floor() as usize).max(1);
         // Шаг направляющей — `TAB_SIZE` моноширинных знаков: то же число, что у `Tab`
         // и `Shift+Tab` (`tn_core::indent::TAB_SIZE`), иначе линии врали бы о вложенности.
         let indent_step = tn_core::indent::TAB_SIZE as f32 * char_width;
@@ -588,7 +632,7 @@ impl Render for EditorWindow {
         let h_offset = if wrap {
             0
         } else {
-            cursor_col.saturating_sub(visible_cols.saturating_sub(1))
+            shell.editor().map_or(0, |editor| editor.effective_hscroll())
         };
 
         let window_border = cx.theme().window_border;
@@ -622,10 +666,15 @@ impl Render for EditorWindow {
             .on_scroll(
                 cx.listener(move |this, event: &gpui_kit::ScrollEvent, _window, cx| {
                     if let Some(delta) = wheel_zoom(event) {
+                        this.wheel_remainder = 0.0;
                         this.zoom_by(delta, cx);
                         return;
                     }
-                    let rows = wheel_rows(event, f32::from(row_height));
+                    let rows = wheel_rows_accumulated(
+                        event,
+                        f32::from(row_height),
+                        &mut this.wheel_remainder,
+                    );
                     if rows == 0 {
                         return;
                     }
@@ -752,10 +801,7 @@ impl Render for EditorWindow {
                                     ))
                                     .on_click(cx.listener(|this, _, _window, cx| {
                                         this.root.update(cx, |root, cx| {
-                                            root.send_key_in(
-                                                tn_core::winmenu::WindowKind::Editor,
-                                                "f2",
-                                            );
+                                            root.editor_toolbar_press("save");
                                             cx.notify();
                                         });
                                         cx.notify();
@@ -784,11 +830,32 @@ impl Render for EditorWindow {
                                         }
                                     })),
                             ),
-                    )),
+                    ))
+                    .children(reading.then(|| {
+                        theme_icon_button("editor-close-reading", IconName::Close)
+                            .outline()
+                            .tooltip(tn_core::menu::tooltip("Закрыть", Some(tn_core::menu::CLOSE_KEY)))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let closed = this.root.update(cx, |root, cx| {
+                                    if root.shell().dialog().is_some()
+                                        || root.shell().palette().is_some()
+                                        || root.shell().keys_screen().is_some()
+                                    {
+                                        return false;
+                                    }
+                                    let closed = root.close_editor();
+                                    cx.notify();
+                                    closed
+                                });
+                                if closed {
+                                    window.remove_window();
+                                }
+                            }))
+                    })),
             )
             // Меню под заголовком: разделы и пункты открытого раздела. В режиме чтения
             // полосы нет — меню открывается `F10` поверх окна (`FM-50`, п. 6).
-            .children((!reading).then_some(menu_bar))
+            .children((!reading || shell.window_menu_is_open(tn_core::winmenu::WindowKind::Editor)).then_some(menu_bar))
             // Полоса кнопок правки: в чтении скрыта вместе с меню; F11 возвращает обычный вид.
             .children((!reading).then_some(toolbar))
             // Баннер внешней правки: те же три выхода, но штатными кнопками темы.
@@ -857,11 +924,10 @@ impl Render for EditorWindow {
                                 let body_measured = std::rc::Rc::clone(&self.body.bounds);
                                 let body_origin_x = std::rc::Rc::clone(&self.body.origin_x);
                                 move |bounds, _window, _cx| {
-                                    body_measured.set(bounds.first().map(|bounds| {
-                                        (
-                                            f32::from(bounds.origin.y),
-                                            f32::from(bounds.size.height),
-                                        )
+                                    body_measured.set(bounds.first().zip(bounds.last()).map(|(first, last)| {
+                                        let top = f32::from(first.origin.y);
+                                        let bottom = f32::from(last.origin.y) + f32::from(last.size.height);
+                                        (top, (bottom - top).max(0.0))
                                     }));
                                     body_origin_x.set(
                                         bounds.first().map(|bounds| f32::from(bounds.origin.x)),
@@ -875,7 +941,8 @@ impl Render for EditorWindow {
                                 // виден пробел. Строки уже сдвинуты за кареткой.
                                 let caret = (number == cursor_row)
                                     .then(|| cursor_col.saturating_sub(h_offset));
-                                let text: String = row.text.chars().skip(h_offset).collect();
+                                // `Editor::rows` уже применил effective_hscroll.
+                                let text = row.text.clone();
                                 let color =
                                     class_color(palette, row.class).unwrap_or(palette.text);
                                 // Маркер ошибки в поле номера: строка с ошибкой — с «!».

@@ -438,6 +438,13 @@ impl Editor {
         self.window.query()
     }
 
+    /// Снять запрос, совпадения и текущую подсветку.
+    pub fn clear_search(&mut self) {
+        self.window.set_query("");
+        self.matches.clear();
+        self.current = None;
+    }
+
     /// Найти `query` и встать на первое совпадение; возвращает их число.
     /// Поиск тот же, что в просмотре: без учёта регистра, по всем строкам. Каретка
     /// переезжает — иначе человек искал бы глазами то, что уже найдено.
@@ -532,13 +539,13 @@ impl Shell {
         // Одна дверь на оба окна: где каретка, туда и переход. В просмотре
         // принимается ещё и смещение (`0x1A40`), если файл показан hex-дампом.
         if let Some(editor) = self.editor.as_ref() {
-            self.dialog = Some(tn_core::dialog::Dialog::goto_line(
-                editor.buffer().line_count(),
-            ));
+            let lines = editor.buffer().line_count();
+            let _ = self.dialog_open(tn_core::dialog::Dialog::goto_line(lines));
             return Outcome::Done;
         }
         if let Some(viewer) = self.viewer.as_ref() {
-            self.dialog = Some(tn_core::dialog::Dialog::goto_line(viewer.line_count()));
+            let lines = viewer.line_count();
+            let _ = self.dialog_open(tn_core::dialog::Dialog::goto_line(lines));
             return Outcome::Done;
         }
         Outcome::Error("no-text-window".to_string())
@@ -553,19 +560,20 @@ impl Shell {
             return denied;
         }
         let find = editor.query().to_string();
-        self.dialog = Some(tn_core::dialog::Dialog::replace_text(&find, ""));
+        let _ = self.dialog_open(tn_core::dialog::Dialog::replace_text(&find, ""));
         Outcome::Done
     }
 
     /// Поиск в правке тем же правилом, что в просмотре (без учёта регистра).
     pub fn editor_search(&mut self, query: &str) -> Outcome {
-        if query.trim().is_empty() {
-            return Outcome::Error("empty-query".to_string());
-        }
         let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Editor);
         let Some(editor) = self.editor.as_mut() else {
             return Outcome::Error("no-editor".to_string());
         };
+        if query.is_empty() {
+            editor.clear_search();
+            return Outcome::Done;
+        }
         if editor.search(query, visible) > 0 {
             Outcome::Done
         } else {
@@ -1486,7 +1494,9 @@ impl Shell {
         }
         let stamp = editor.stamp;
         let path = editor.window.path().to_path_buf();
-        let bytes = if editor.bytes.is_empty() {
+        let bytes = if editor.unnamed {
+            Vec::new()
+        } else if editor.bytes.is_empty() {
             match tn_fs::read_text_file(&path, EDIT_LIMIT) {
                 Ok(file) if file.stamp == stamp => file.bytes,
                 Ok(_) => return Outcome::Error("changed-on-disk".to_string()),
@@ -1561,10 +1571,11 @@ impl Shell {
         if editor.readonly {
             return Outcome::Error("read-only".to_string());
         }
-        if editor.window.line_ending() == ending {
+        if editor.window.line_ending() == ending && !editor.window.mixed() {
             return Outcome::Done;
         }
         editor.window.set_line_ending(ending);
+        editor.window.set_mixed(false);
         editor.buffer.mark_dirty();
         Outcome::Done
     }
@@ -1723,7 +1734,11 @@ impl Shell {
             return Outcome::Error("no-editor".to_string());
         };
         let comment = tn_core::transform::comment_for(editor.path());
-        if matches!(kind, tn_core::transform::Transform::Comment) && comment.is_none() {
+        if matches!(
+            kind,
+            tn_core::transform::Transform::Comment | tn_core::transform::Transform::Uncomment
+        ) && comment.is_none()
+        {
             return Outcome::Error("no-comment".to_string());
         }
         if editor.buffer.transform(kind, comment) {
@@ -2108,27 +2123,40 @@ impl Shell {
     /// Набор текста: клавиши окна правки `F4`.
     fn editor_press_typing(&mut self, text: &str, read_only: bool) -> Option<EditorPress> {
         let editor = self.editor.as_mut()?;
-        let chord = tn_core::keys::Chord::parse(text)?;
-        let pressed = match chord.key {
-            tn_core::keys::Key::Char(ch) if !chord.ctrl && !chord.alt && !ch.is_control() => {
-                // `Chord` хранит букву заглавной (подписи клавиш), а в текст
-                // идёт то, что человек набрал: с `Shift` — заглавная.
-                let typed = if chord.shift {
-                    ch
-                } else {
-                    ch.to_lowercase().next().unwrap_or(ch)
-                };
-                if read_only {
-                    return Some(EditorPress::Return(Outcome::Error("read-only".to_string())));
+        // GUI передаёт символ раскладки как текст (`key_char`), поэтому сохраняем исходный регистр
+        // и пунктуацию до разбора chord (который намеренно нормализует имена клавиш).
+        let typed = {
+            let mut chars = text.chars();
+            match (chars.next(), chars.next()) {
+                (Some(ch), None) if !ch.is_control() => Some(ch),
+                _ => {
+                    let chord = tn_core::keys::Chord::parse(text)?;
+                    if chord.ctrl || chord.alt {
+                        return None;
+                    }
+                    match chord.key {
+                        tn_core::keys::Key::Char(ch) if !ch.is_control() => Some(if chord.shift {
+                            ch.to_uppercase().next().unwrap_or(ch)
+                        } else {
+                            ch
+                        }),
+                        tn_core::keys::Key::Space => Some(' '),
+                        tn_core::keys::Key::Plus => Some('+'),
+                        tn_core::keys::Key::Minus => Some('-'),
+                        tn_core::keys::Key::Star => Some('*'),
+                        tn_core::keys::Key::Slash => Some('/'),
+                        _ => None,
+                    }
                 }
-                if editor.buffer.insert(&typed.to_string()) {
-                    editor.check_pending = true;
-                }
-                Outcome::Done
             }
-            _ => return None,
-        };
-        Some(EditorPress::Continue(pressed))
+        }?;
+        if read_only {
+            return Some(EditorPress::Return(Outcome::Error("read-only".to_string())));
+        }
+        if editor.buffer.insert(&typed.to_string()) {
+            editor.check_pending = true;
+        }
+        Some(EditorPress::Continue(Outcome::Done))
     }
 
     /// `Ctrl+N`: новый пустой безымянный буфер («Без имени»).
@@ -2305,12 +2333,13 @@ impl Shell {
                     false
                 } else {
                     match button.id {
-                        "new" | "open" | "find" | "replace" | "specials" => editor.is_some(),
+                        "new" | "open" => editor.is_some_and(|editor| !editor.is_dirty()),
+                        "find" | "replace" | "specials" => editor.is_some(),
                         "reload" => editor.is_some_and(|editor| !editor.unnamed),
                         "save" => editor.is_some_and(|editor| {
                             editor.is_dirty() && !editor.window.truncated() && !editor.readonly
                         }),
-                        "saveas" => editor.is_some(),
+                        "saveas" => editor.is_some_and(|editor| !editor.window.truncated()),
                         "prev" => self.editor_can_step(-1),
                         "next" => self.editor_can_step(1),
                         "cut" | "delete" => writable && has_selection,
@@ -2540,6 +2569,13 @@ mod tests {
         assert!(editor.matches() > 0, "счёт совпадений переживает смену страницы");
         assert!(editor.current_match().is_some(), "и текущее осталось");
         assert_eq!(editor.encoding().label(), "Windows-1251");
+    }
+
+    #[test]
+    fn a_search_for_spaces_is_not_treated_as_an_empty_query() {
+        let (mut shell, _path) = shell_with_editor("editor-space-search", b"left right\n");
+        assert_eq!(shell.editor_search(" "), Outcome::Done);
+        assert_eq!(shell.editor().expect("правка").matches(), 1);
     }
 
     /// Поиск правки говорит «сколько»: вхождения, а не строки, и текущее из них. То же
@@ -2934,6 +2970,11 @@ mod tests {
             shell.press("ctrl-/"),
             Outcome::Error("no-comment".to_string())
         );
+        assert_eq!(
+            shell.editor_transform(tn_core::transform::Transform::Uncomment),
+            Outcome::Error("no-comment".to_string()),
+            "раскомментировать без синтаксиса комментариев — тот же явный отказ"
+        );
 
         let dir = work_dir("comment-rs");
         let path = dir.join("main.rs");
@@ -3099,8 +3140,9 @@ mod tests {
         // На Windows корзины пока нет: там F8 открывает вопрос, и это тоже проверено ниже.
         if cfg!(unix) {
             let outcome = shell.dispatch(Command::Delete);
-            assert_eq!(outcome, Outcome::Done, "{outcome:?}");
+            assert!(matches!(outcome, Outcome::Queued(_)), "{outcome:?}");
             assert!(shell.dialog().is_none());
+            assert_eq!(shell.wait_jobs(Duration::from_secs(30)), Outcome::Done);
             assert!(!dir.join("gone.txt").exists(), "файл уехал в корзину");
         } else {
             let outcome = shell.dispatch(Command::Delete);
@@ -4098,6 +4140,9 @@ mod tests {
 
         assert_eq!(shell.editor_toolbar_press("comment"), Outcome::Done);
         assert_eq!(shell.editor().expect("editor").buffer().line(0), Some("// let x = 1;"));
+        let dirty_items = shell.editor_toolbar();
+        assert!(!dirty_items.iter().find(|i| i.id == "new").expect("new").enabled);
+        assert!(!dirty_items.iter().find(|i| i.id == "open").expect("open").enabled);
         let items_after = shell.editor_toolbar();
         assert!(items_after.iter().find(|i| i.id == "save").expect("save").enabled);
         assert!(items_after.iter().find(|i| i.id == "undo").expect("undo").enabled);

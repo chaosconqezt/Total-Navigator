@@ -6,6 +6,20 @@
 use super::*;
 
 #[test]
+fn editor_key_input_preserves_layout_symbols_spaces_and_uppercase() {
+    let (mut shell, _path) = shell_with_editor("typed-symbols", b"");
+    let window = tn_core::winmenu::WindowKind::Editor;
+    for key in ["A", " ", "+", "-", "*", "/"] {
+        assert!(matches!(shell.press_in(window, key), Outcome::Done), "{key:?}");
+    }
+    assert_eq!(
+        shell.editor().map(|editor| editor.buffer().text()),
+        Some("A +-*/".to_string()),
+        "раскладочный регистр, пробел и пунктуация доходят до буфера без нормализации"
+    );
+}
+
+#[test]
 fn read_only_refuses_f2_and_line_endings_but_still_reloads() {
     let (mut shell, path) = shell_with_editor("readonly", b"one\ntwo\n");
     assert!(!shell.editor_read_only());
@@ -29,6 +43,27 @@ fn read_only_refuses_f2_and_line_endings_but_still_reloads() {
             .map(|editor| editor.is_dirty())
             .unwrap_or(true)
     );
+}
+
+#[test]
+fn changing_encoding_in_an_unnamed_empty_buffer_does_not_read_a_fake_path() {
+    let dir = work_dir("encoding-unnamed");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    assert!(matches!(shell.editor_new(), Outcome::Done));
+    let encoding = tn_fs::TextEncoding::Utf16Le;
+    assert!(matches!(shell.editor_set_encoding(encoding.label()), Outcome::Done));
+    assert_eq!(shell.editor().map(|editor| editor.encoding()), Some(encoding));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn choosing_the_current_line_ending_clears_mixed_state() {
+    let (mut shell, _path) = shell_with_editor("clear-mixed-eol", b"one\r\ntwo\n");
+    let current = shell.editor().expect("правка").line_ending().label();
+    assert!(shell.editor().expect("правка").mixed());
+    assert!(matches!(shell.editor_set_line_ending(current), Outcome::Done));
+    assert!(!shell.editor().expect("правка").mixed(), "смешанный режим снят");
+    assert!(shell.editor().expect("правка").is_dirty());
 }
 
 #[test]

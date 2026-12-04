@@ -1,10 +1,12 @@
 use super::*;
+use crate::gui::wheel_rows_accumulated;
 
 pub struct ViewerWindow {
     pub(super) root: gpui_kit::Entity<NavigatorRoot>,
     focus: FocusHandle,
     focus_initialized: bool,
     scroll_pointer: ScrollPointer,
+    wheel_remainder: f32,
     /// Границы видимого поля текста: по ним решается, вышла ли протяжка за край
     /// (`FM-49`, п. 3). Своих чисел окно не выдумывает — только измеряет.
     pub(super) body: ScrollPointer,
@@ -49,6 +51,7 @@ impl ViewerWindow {
             focus,
             focus_initialized: false,
             scroll_pointer: ScrollPointer::default(),
+            wheel_remainder: 0.0,
             body: ScrollPointer::default(),
             _root_changes: root_changes,
             search: None,
@@ -60,7 +63,11 @@ impl ViewerWindow {
     /// РСЃРєР°С‚СЊ РЅР°Р±СЂР°РЅРЅРѕРµ: РїСѓСЃС‚Р°СЏ СЃС‚СЂРѕРєР° вЂ” РЅРµ РѕС€РёР±РєР°, Р° В«РµС‰С‘ РЅРёС‡РµРіРѕ РЅРµ РІРІРµР»РёВ».
     fn search_now(&mut self, cx: &mut Context<Self>) {
         let query = self.search.clone().unwrap_or_default();
-        if query.trim().is_empty() {
+        if query.is_empty() {
+            self.root.update(cx, |root, cx| {
+                root.viewer_search("");
+                cx.notify();
+            });
             cx.notify();
             return;
         }
@@ -138,13 +145,17 @@ impl ViewerWindow {
                             tn_core::winmenu::menus(kind)[shell.window_menu_section(kind)]
                                 .entries
                                 .get(item),
-                            Some(tn_core::winmenu::WindowEntry::Key { chord: "ctrl-f", .. })
+                            Some(tn_core::winmenu::WindowEntry::Key { label: "Поиск…" | "Найти…", .. })
                         )
                     })
             };
             if menu_runs_search {
                 self.root.update(cx, |root, cx| {
                     root.window_menu_close(kind);
+                    cx.notify();
+                });
+                self.root.update(cx, |root, cx| {
+                    root.viewer_search("");
                     cx.notify();
                 });
                 self.search = Some(String::new());
@@ -182,8 +193,15 @@ impl ViewerWindow {
         // Открытая строка поиска забирает клавиши себе. Пунктуация может не иметь имени
         // привязки, но всё равно является вводом: не отбрасываем её до этой ветки.
         if self.search.is_some() {
+            let find_shortcut = text.as_deref().is_some_and(|text| {
+                self.root.read(cx).shell().shortcut_matches(Command::FindText, text)
+            });
             match text.as_deref() {
-                Some("escape" | "ctrl-f") => {
+                Some("escape") => {
+                    self.search = None;
+                    cx.notify();
+                }
+                _ if find_shortcut => {
                     self.search = None;
                     cx.notify();
                 }
@@ -203,8 +221,18 @@ impl ViewerWindow {
                     self.search_now(cx);
                 }
                 _ => {
-                    // `Ctrl`/`Alt` — не буква: сочетание уходит дальше по слоям,
-                    // а в поле попадает только чистый набор.
+                    // Команды самого окна остаются доступны при открытой полосе поиска.
+                    if matches!(text.as_deref(), Some("f5" | "f8" | "f10" | "f11" | "alt-z")) {
+                        if let Some(chord) = text.as_deref() {
+                            self.root.update(cx, |root, cx| {
+                                root.send_key_in(tn_core::winmenu::WindowKind::Viewer, chord);
+                                cx.notify();
+                            });
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    // Остальные `Ctrl`/`Alt` сочетания не являются набором в поле.
                     if modifiers.control || modifiers.alt || modifiers.platform {
                         return;
                     }
@@ -223,7 +251,16 @@ impl ViewerWindow {
             return;
         }
         let Some(text) = text else { return };
-        if text == "ctrl-f" {
+        let find_shortcut = self
+            .root
+            .read(cx)
+            .shell()
+            .shortcut_matches(Command::FindText, &text);
+        if find_shortcut {
+            self.root.update(cx, |root, cx| {
+                root.viewer_search("");
+                cx.notify();
+            });
             self.search = Some(String::new());
             cx.notify();
             return;
@@ -561,10 +598,15 @@ impl Render for ViewerWindow {
             .on_scroll(
                 cx.listener(move |this, event: &gpui_kit::ScrollEvent, _window, cx| {
                     if let Some(delta) = wheel_zoom(event) {
+                        this.wheel_remainder = 0.0;
                         this.zoom_by(delta, cx);
                         return;
                     }
-                    let rows = wheel_rows(event, f32::from(row_height));
+                    let rows = wheel_rows_accumulated(
+                        event,
+                        f32::from(row_height),
+                        &mut this.wheel_remainder,
+                    );
                     if rows == 0 {
                         return;
                     }
@@ -619,6 +661,10 @@ impl Render for ViewerWindow {
                                         shell.shortcut_label(Command::FindText).as_deref(),
                                     ))
                                 .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.root.update(cx, |root, cx| {
+                                        root.viewer_search("");
+                                        cx.notify();
+                                    });
                                     this.search = Some(String::new());
                                     cx.notify();
                                 }))
@@ -715,13 +761,28 @@ impl Render for ViewerWindow {
                                         }
                                     })),
                             ),
-                    )),
+                    ))
+                    .children(reading.then(|| {
+                        theme_icon_button("viewer-close-reading", IconName::Close)
+                            .outline()
+                            .tooltip(tn_core::menu::tooltip("Закрыть", Some(tn_core::menu::CLOSE_KEY)))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let closed = this.root.update(cx, |root, cx| {
+                                    root.close_viewer();
+                                    cx.notify();
+                                    root.shell().viewer().is_none()
+                                });
+                                if closed {
+                                    window.remove_window();
+                                }
+                            }))
+                    })),
             )
             // Меню под заголовком: названия разделов; пункты открытого раздела —
             // раскрывашкой поверх файла (последним ребёнком, как меню панелей).
             // В режиме чтения хром убирается: полосы меню нет, меню открывается `F10`
             // поверх окна (`FM-50`, п. 6).
-            .children((!reading).then_some(menu_bar))
+            .children((!reading || shell.window_menu_is_open(tn_core::winmenu::WindowKind::Viewer)).then_some(menu_bar))
             // Файл изменили снаружи: показываем это до `F5`, а не после.
             .children(external.then(|| {
                 external_banner(palette).child(
@@ -768,11 +829,11 @@ impl Render for ViewerWindow {
                     let body_measured = std::rc::Rc::clone(&self.body.bounds);
                     let body_origin_x = std::rc::Rc::clone(&self.body.origin_x);
                     text_column = text_column.on_children_prepainted(move |bounds, _window, _cx| {
-                        body_measured.set(
-                            bounds
-                                .first()
-                                .map(|bounds| (f32::from(bounds.origin.y), f32::from(bounds.size.height))),
-                        );
+                        body_measured.set(bounds.first().zip(bounds.last()).map(|(first, last)| {
+                            let top = f32::from(first.origin.y);
+                            let bottom = f32::from(last.origin.y) + f32::from(last.size.height);
+                            (top, (bottom - top).max(0.0))
+                        }));
                         body_origin_x.set(bounds.first().map(|bounds| f32::from(bounds.origin.x)));
                     });
                     // Строки собираем сразу: `cx.listener` ниже берёт `cx` на время вызова,
@@ -857,8 +918,16 @@ impl Render for ViewerWindow {
                                 },
                             ));
                         // Сдвиг по горизонтали: окно показывает строку с
-                        // `width_shift`-го знака, когда перенос выключен.
-                        let visible_text = shifted(&row.text, width_shift, wrap);
+                        // Модель уже сдвинула строку на `width_shift`; повторно срезать
+                        // здесь нельзя — это уводит текст относительно каретки и мыши.
+                        let raw_text = row.text.clone();
+                        // ANSI-коды не занимают экранные колонки: модельный курсор и выделение
+                        // используют stripped text, а не байты управляющих последовательностей.
+                        let visible_text = if ansi && has_ansi {
+                            tn_core::highlight::strip_ansi(&raw_text)
+                        } else {
+                            raw_text.clone()
+                        };
                         let visible_len = visible_text.chars().count();
                         let caret = cursor.and_then(|(row, col)| {
                             (row == row_abs && col >= width_shift)
@@ -913,8 +982,10 @@ impl Render for ViewerWindow {
                             // Каретка и выделение перебивают цвета файла: их видно всегда.
                             .child(if caret.is_some() || selected.is_some() || !marks.is_empty() {
                                 text_line(palette, &visible_text, caret, selected, &marks, wrap)
+                            } else if markdown_mode && !row.runs.is_empty() && width_shift == 0 {
+                                markdown_line(palette, &row.runs, wrap)
                             } else {
-                                ansi_line(palette, &visible_text, wrap)
+                                ansi_line(palette, &raw_text, wrap)
                             });
                         // В режиме чтения и в разметке поле номеров скрыто (`0.0`).
                         let gutter_w = viewer_gutter(reading, markdown_mode, zoom);
@@ -934,6 +1005,9 @@ impl Render for ViewerWindow {
                     }).collect::<Vec<_>>());
                     // Колонка оглавления слева от текста: заголовки, отступ по уровню,
                     // клик ведёт окно на строку той же дверью, что `view goto`.
+                    let active_outline = outline_rows
+                        .iter()
+                        .rposition(|(line, _, _)| *line <= position);
                     let outline = (!outline_rows.is_empty()).then(|| {
                         div()
                             .flex()
@@ -941,13 +1015,13 @@ impl Render for ViewerWindow {
                             .flex_none()
                             .w(px(OUTLINE_WIDTH))
                             .self_stretch()
-                            .overflow_hidden()
+                            .overflow_y_scrollbar()
                             .bg(palette.panel)
                             .border_r_1()
                             .border_color(palette.border)
                             .children(outline_rows.iter().enumerate().map(
                                 |(index, (line, level, title))| {
-                                    let current = *line == position;
+                                    let current = active_outline == Some(index);
                                     let line_no = *line;
                                     div()
                                         .id(format!("viewer-outline-{index}"))

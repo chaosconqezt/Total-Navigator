@@ -20,11 +20,12 @@ pub fn to_text(text: &str) -> Vec<String> {
         };
         let tag = &rest[start + 1..start + end];
         let name = tag_name(tag);
+        let normalized_name = name.to_ascii_lowercase();
         let closing = tag.trim_start().starts_with('/');
         rest = &rest[start + end + 1..];
-        if !closing && matches!(name, "script" | "style") {
+        if !closing && matches!(normalized_name.as_str(), "script" | "style") {
             // Содержимое выбрасывается до закрывающего тега; сам он снимется на следующем шаге.
-            let close = format!("</{name}");
+            let close = format!("</{normalized_name}");
             rest = match rest.to_ascii_lowercase().find(&close) {
                 Some(at) => &rest[at..],
                 None => "",
@@ -74,8 +75,9 @@ fn tag_name(tag: &str) -> &str {
 
 /// Теги, вокруг которых в тексте начинается новая строка.
 fn is_block(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
     matches!(
-        name,
+        name.as_str(),
         "p"
             | "div"
             | "br"
@@ -235,5 +237,6 @@ mod tests {
         assert_eq!(to_text("<p>only<p>tags</p>"), ["only", "tags"]);
         assert!(to_text("<div></div>").is_empty());
         assert_eq!(to_text("a < b"), ["a < b"], "одиночный `<` — текст, а не тег");
+        assert_eq!(to_text("<SCRIPT>secret</SCRIPT><P>visible<BR>next</P>"), ["visible", "next"]);
     }
 }

@@ -888,7 +888,7 @@ fn run_copy_confirmed(
             Err(error) => return Err(error),
         };
         report.merge(part);
-        if report.pending.is_some() || report.error.is_some() {
+        if report.pending.is_some() || report.error.is_some() || report.canceled {
             return Ok(report);
         }
     }
@@ -974,7 +974,7 @@ fn run_copy(
             Err(error) => return Err(error),
         };
         report.merge(part);
-        if report.pending.is_some() || report.error.is_some() {
+        if report.pending.is_some() || report.error.is_some() || report.canceled {
             return Ok(report);
         }
     }

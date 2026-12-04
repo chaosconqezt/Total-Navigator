@@ -114,6 +114,7 @@ pub(crate) fn dropdown_layer<V: 'static>(
     let on_close: CloseCallback<V> = Rc::new(on_close);
     let backdrop = |id: &'static str, cx: &mut Context<V>| {
         let on_close = Rc::clone(&on_close);
+        let on_close_right = Rc::clone(&on_close);
         div()
             .id(id)
             .absolute()
@@ -124,6 +125,13 @@ pub(crate) fn dropdown_layer<V: 'static>(
                 MouseButton::Left,
                 cx.listener(move |this: &mut V, _: &gpui_kit::MouseDownEvent, _window, cx| {
                     on_close(this, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this: &mut V, _: &gpui_kit::MouseDownEvent, _window, cx| {
+                    on_close_right(this, cx);
                     cx.stop_propagation();
                 }),
             )

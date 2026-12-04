@@ -64,10 +64,11 @@ fn what_was_done_is_visible_after_a_restart() {
         shot: tn_fs::ops::snapshot(&dir.join("gone.txt")).expect("снимок"),
         tree: None,
     };
-    assert_eq!(
+    assert!(matches!(
         shell.delete_exact(vec![target], DeleteMode::Permanent),
-        Outcome::Done
-    );
+        Outcome::Queued(_)
+    ));
+    assert_eq!(shell.wait_jobs(std::time::Duration::from_secs(30)), Outcome::Done);
 
     let mut restarted = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
     restarted.journal = journal::Journal::at(path);

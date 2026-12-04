@@ -2084,15 +2084,28 @@ fn menu_panel(
         let lines: Vec<menu::MenuLine> = commands
             .iter()
             .enumerate()
-            .map(|(index, &cmd)| menu::MenuLine {
-                text: menu::title(cmd).to_string(),
-                title: menu::title(cmd).to_string(),
-                key: self.shell.shortcut_label(cmd),
-                missing: false,
-                selected: index == menu.selected,
-                header: false,
-                selectable: true,
-                item: Some(index),
+            .map(|(index, &cmd)| {
+                let title = match (menu.kind, cmd) {
+                    (ContextMenuKind::Tab { side }, tn_core::command::Command::LockTab) => {
+                        match self.shell.tabs(side).active_lock() {
+                            1 => "Разблокировать вкладку",
+                            2 => "Заменить частичную блокировку полной",
+                            _ => "Заблокировать вкладку",
+                        }
+                    }
+                    _ => menu::title(cmd),
+                }
+                .to_string();
+                menu::MenuLine {
+                    text: title.clone(),
+                    title,
+                    key: self.shell.shortcut_label(cmd),
+                    missing: false,
+                    selected: index == menu.selected,
+                    header: false,
+                    selectable: true,
+                    item: Some(index),
+                }
             })
             .collect();
         let anchor_x = menu.x.min((viewport_width - MENU_MIN_WIDTH).max(0.0));

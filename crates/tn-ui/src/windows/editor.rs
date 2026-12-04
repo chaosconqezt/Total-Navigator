@@ -250,15 +250,23 @@ impl EditorWindow {
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let modifiers = event.keystroke.modifiers;
         let kind = tn_core::winmenu::WindowKind::Editor;
-        let (overlay_open, text_entry) = {
+        let (overlay_open, text_entry, foreign_modal_open) = {
             let root = self.root.read(cx);
             let shell = root.shell();
             let own_dialog = shell.dialog().is_some()
                 && shell.dialog_owner() == tn_shell::DialogOwner::Window(kind);
+            let foreign_modal_open = (shell.dialog().is_some() && !own_dialog)
+                || shell.palette().is_some()
+                || shell.keys_screen().is_some();
             let text_entry = own_dialog;
             let overlay_open = text_entry || shell.window_menu_is_open(kind);
-            (overlay_open, text_entry)
+            (overlay_open, text_entry, foreign_modal_open)
         };
+        // A modal owned by the main window must shield F4 as well. In particular, Esc
+        // must not route through this child window and replace the main window's dialog.
+        if foreign_modal_open {
+            return;
+        }
         if overlay_open && window.has_focused_input(cx) {
             if event.keystroke.key.eq_ignore_ascii_case("escape") {
                 self.root.update(cx, |root, cx| {
@@ -359,7 +367,10 @@ impl EditorWindow {
                     self.search_now(cx);
                 }
                 _ => {
-                    if matches!(text.as_deref(), Some("f2" | "f5" | "f8" | "f10" | "f11" | "alt-z")) {
+                    let save_shortcut = text.as_deref().is_some_and(|chord| {
+                        self.root.read(cx).shell().shortcut_matches(tn_core::command::Command::Save, chord)
+                    });
+                    if save_shortcut || matches!(text.as_deref(), Some("f5" | "f8" | "f10" | "f11" | "alt-z")) {
                         if let Some(chord) = text.as_deref() {
                             self.root.update(cx, |root, cx| {
                                 root.send_key_in(tn_core::winmenu::WindowKind::Editor, chord);

@@ -41,18 +41,26 @@ pub fn match_positions<S: AsRef<str>>(lines: &[S], query: &str) -> Vec<(usize, u
     }
     let mut found = Vec::new();
     for (row, line) in lines.iter().enumerate() {
-        let haystack = line.as_ref().to_lowercase();
+        let mut haystack = String::new();
+        // Lowercase may expand one source scalar into several (for example, U+0130).
+        // Keep a byte-to-source-column map so match offsets never become columns in
+        // the transformed string.
+        let mut source_column_at_byte = Vec::new();
+        for (column, ch) in line.as_ref().chars().enumerate() {
+            let lowered: String = ch.to_lowercase().collect();
+            source_column_at_byte.resize(source_column_at_byte.len() + lowered.len(), column);
+            haystack.push_str(&lowered);
+        }
         let mut from = 0usize;
         while let Some(rest) = haystack.get(from..) {
             let Some(index) = rest.find(&needle) else {
                 break;
             };
             let byte = from + index;
-            let col = haystack
-                .get(..byte)
-                .map(|head| head.chars().count())
-                .unwrap_or(0);
-            found.push((row, col));
+            let Some(&column) = source_column_at_byte.get(byte) else {
+                break;
+            };
+            found.push((row, column));
             from = byte + needle.len();
         }
     }
@@ -271,6 +279,13 @@ mod tests {
             3,
             "строка — одно совпадение"
         );
+    }
+
+    #[test]
+    fn lowercase_expansion_maps_match_offsets_to_original_columns() {
+        let lines = ["aİb"];
+        assert_eq!(match_positions(&lines, "\u{0307}"), vec![(0, 1)]);
+        assert_eq!(match_positions(&lines, "i\u{0307}"), vec![(0, 1)]);
     }
 
     #[test]

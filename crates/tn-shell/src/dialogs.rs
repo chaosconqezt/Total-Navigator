@@ -3,6 +3,30 @@
 
 use super::*;
 
+/// Resolve a path-field value against the panel directory, then normalize `.`/`..`
+/// without following symlinks or consulting the filesystem.
+fn normalize_panel_path(base: &Path, entered: &Path) -> PathBuf {
+    let joined = if entered.is_absolute() {
+        entered.to_path_buf()
+    } else {
+        base.join(entered)
+    };
+    let rooted = joined.has_root();
+    let mut normalized = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !normalized.pop() && !rooted {
+                    normalized.push("..");
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
 impl Shell {
     pub fn dialog(&self) -> Option<&Dialog> {
         self.dialog.as_ref()
@@ -612,8 +636,14 @@ impl Shell {
             },
             DialogKind::Pick => self.apply_pick(&dialog),
             DialogKind::Path => {
-                let path = PathBuf::from(dialog.text.trim());
-                self.navigate(self.active, &path)
+                let text = dialog.text.trim();
+                if text.is_empty() {
+                    Outcome::Error("bad-path: empty".to_string())
+                } else {
+                    let current = self.pane(self.active).location().to_path_buf();
+                    let path = normalize_panel_path(&current, Path::new(text));
+                    self.navigate(self.active, &path)
+                }
             }
             DialogKind::Properties => self.apply_properties(&dialog),
             DialogKind::EditorSaveWarning => self.resume_editor_intent(),
@@ -674,5 +704,24 @@ impl Shell {
             self.dialog = Some(dialog);
         }
         outcome
+    }
+}
+
+#[cfg(test)]
+mod path_field_tests {
+    use super::normalize_panel_path;
+    use std::path::Path;
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_panel_path_is_resolved_lexically_against_panel_location() {
+        assert_eq!(
+            normalize_panel_path(Path::new("/work/pane"), Path::new("sub/../next")),
+            Path::new("/work/pane/next")
+        );
+        assert_eq!(
+            normalize_panel_path(Path::new("/work/pane"), Path::new("../../outside")),
+            Path::new("/outside")
+        );
     }
 }

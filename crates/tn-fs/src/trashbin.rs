@@ -368,7 +368,7 @@ fn check_creatable(dir: &Path) -> Result<(), FsError> {
 /// Создать каталог корзины, если его нет. Новый — с правами `0700`, как требует спецификация.
 #[cfg(unix)]
 fn ensure_dir(dir: &Path) -> Result<(), FsError> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::DirBuilderExt;
     match verify_dir(dir) {
         Ok(()) => return Ok(()),
         Err(error) => {
@@ -377,10 +377,20 @@ fn ensure_dir(dir: &Path) -> Result<(), FsError> {
             }
         }
     }
-    std::fs::create_dir_all(dir).map_err(|error| FsError::from_io(&error, dir))?;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-        .map_err(|error| FsError::from_io(&error, dir))?;
-    verify_dir(dir)
+    let parent = dir
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|error| FsError::from_io(&error, parent))?;
+    // Set private permissions atomically at creation. Never chmod a path by name:
+    // an attacker could replace it between create_dir_all and set_permissions.
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
+    match builder.create(dir) {
+        Ok(()) => verify_dir(dir),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => verify_dir(dir),
+        Err(error) => Err(FsError::from_io(&error, dir)),
+    }
 }
 
 /// Путь не должен лежать внутри корзины: перенос «корзины в корзину» смысла не имеет.
@@ -948,5 +958,46 @@ mod restore_tests {
             }
             other => panic!("ожидался отказ, получено {other:?}"),
         }
+    }
+}
+
+
+#[cfg(all(test, unix))]
+mod ensure_dir_tests {
+    use super::ensure_dir;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::PathBuf;
+
+    fn fresh_dir(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "tn-trash-ensure-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn new_trash_directory_is_private_at_creation() {
+        let dir = fresh_dir("new");
+        ensure_dir(&dir).expect("private directory");
+        let mode = std::fs::metadata(&dir).expect("metadata").mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn existing_directory_permissions_are_not_rewritten() {
+        let dir = fresh_dir("existing");
+        std::fs::create_dir(&dir).expect("create");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750)).expect("chmod");
+        let before = std::fs::metadata(&dir).expect("metadata").ino();
+        ensure_dir(&dir).expect("existing directory");
+        let metadata = std::fs::metadata(&dir).expect("metadata after ensure");
+        assert_eq!(metadata.mode() & 0o777, 0o750);
+        assert_eq!(metadata.ino(), before);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

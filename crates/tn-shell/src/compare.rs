@@ -495,9 +495,7 @@ impl Shell {
         if !self.command_line.is_empty() && !self.command_line.ends_with(' ') {
             self.command_line.push(' ');
         }
-        self.command_line.push('"');
-        self.command_line.push_str(&path);
-        self.command_line.push('"');
+        self.command_line.push_str(&quote_command_path(&path));
         Outcome::Done
     }
 
@@ -617,6 +615,20 @@ impl Shell {
     }
 }
 
+/// Представить путь как один аргумент для shell. POSIX одинарные кавычки защищают
+/// метасимволы, а апостроф внутри кодируется как `'\''`. `cmd.exe` имеет отдельную
+/// грамматику и остаётся открытым ограничением I.9.
+fn quote_command_path(path: &str) -> String {
+    #[cfg(windows)]
+    {
+        format!("\"{}\"", path.replace('\"', "\"\""))
+    }
+    #[cfg(not(windows))]
+    {
+        format!("'{}'", path.replace('\'', "'\\''"))
+    }
+}
+
 /// Сколько вывода команды удерживается в памяти на каждый поток (stdout, stderr). Дальше команда
 /// читается «в никуда» — иначе она встала бы на полном канале, — но в отчёт попадает ровно
 /// столько. `Command::output()` копил всё: `find /` или `cat` гигабайтного файла задавали объём
@@ -666,4 +678,16 @@ fn drain<R: std::io::Read>(pipe: Option<R>) -> Captured {
         }
     }
     captured
+}
+
+#[cfg(test)]
+mod command_path_quote_tests {
+    #[cfg(unix)]
+    use super::quote_command_path;
+
+    #[cfg(unix)]
+    #[test]
+    fn posix_path_quote_treats_shell_metacharacters_as_literal_data() {
+        assert_eq!(quote_command_path("a $(id); 'b"), r#"'a $(id); '\''b'"#);
+    }
 }

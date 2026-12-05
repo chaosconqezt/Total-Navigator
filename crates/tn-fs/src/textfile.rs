@@ -801,7 +801,7 @@ fn write_bytes_atomically_checked_using(
         message: "у файла нет каталога".to_string(),
     })?;
     // Resolve an existing symlink: saving edits its target, not the link itself.
-    let resolved = match std::fs::canonicalize(path) {
+    let resolved = match dunce::canonicalize(path) {
         Ok(resolved) => resolved,
         Err(error)
             if error.kind() == std::io::ErrorKind::NotFound
@@ -832,8 +832,9 @@ fn write_bytes_atomically_checked_using(
     let (temporary, mut file) = create_temporary(parent, path)?;
     let result = (|| -> Result<crate::ops::Snapshot, FsError> {
         fill_temporary(&mut file, contents, Some(&metadata.permissions()), path)?;
-        let written = temporary_snapshot(&file, &temporary)?;
+        let before_close = temporary_snapshot(&file, &temporary)?;
         drop(file);
+        let written = crate::ops::snapshot_closed(&temporary, &before_close)?;
         after_fill(&temporary);
         if let Some(expected) = expected {
             // Свёртку считаем по диску, а не по прочитанным ранее байтам:
@@ -924,8 +925,9 @@ fn write_bytes_new_using(path: &Path, contents: &[u8], after_fill: impl FnOnce(&
     let result = (|| {
         // Прав у нового файла взять неоткуда: `create_temporary` ставит 0600 — закрытый по умолчанию.
         fill_temporary(&mut file, contents, None, path)?;
-        let written = temporary_snapshot(&file, &temporary)?;
+        let before_close = temporary_snapshot(&file, &temporary)?;
         drop(file);
+        let written = crate::ops::snapshot_closed(&temporary, &before_close)?;
         after_fill(&temporary);
         check_new_target_and_temporary(path, &written)?;
         let publication = publish(&temporary, path)?;
@@ -952,8 +954,9 @@ fn recreate_missing_using(path: &Path, parent: &Path, contents: &[u8], after_fil
     let (temporary, mut file) = create_temporary(parent, &path)?;
     let result = (|| {
         fill_temporary(&mut file, contents, None, &path)?;
-        let written = temporary_snapshot(&file, &temporary)?;
+        let before_close = temporary_snapshot(&file, &temporary)?;
         drop(file);
+        let written = crate::ops::snapshot_closed(&temporary, &before_close)?;
         after_fill(&temporary);
         check_new_target_and_temporary(&path, &written)?;
         // Без замены: занятое имя — отказ, чужое остаётся целым.
@@ -1911,7 +1914,7 @@ mod tests {
         assert!(error.wire().contains("не снималось"));
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     #[test]
     fn ordinary_editor_replacement_refuses_without_atomic_noreplace() {
         let path = temp_file("unsupported-save.txt", b"original");
@@ -1920,6 +1923,28 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"original");
         assert_eq!(std::fs::read(error.temporary_path().unwrap()).unwrap(), b"edit");
         assert!(error.wire().contains("не снималось"));
+    }
+
+    /// Windows умеет `MoveFileExW` без замены, поэтому обычное сохранение идёт через резерв.
+    /// Проверяем не только «вернулось Ok»: новая версия на месте, а части и резерва не осталось.
+    #[cfg(windows)]
+    #[test]
+    fn ordinary_editor_replacement_uses_windows_atomic_noreplace() {
+        let path = temp_file("atomic-save.txt", b"original");
+        let expected = file_content_hash(&path).unwrap();
+        let published = super::write_bytes_atomically_checked(&path, b"edit", Some(expected))
+            .expect("Windows умеет перенос без замены");
+        assert_eq!(published, Published::Renamed);
+        assert_eq!(std::fs::read(&path).unwrap(), b"edit");
+        let entries: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(
+            entries.iter().all(|name| !name.to_string_lossy().starts_with(".tn-")),
+            "не осталось ни части, ни резерва: {entries:?}"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[cfg(unix)]

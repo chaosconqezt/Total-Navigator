@@ -5,8 +5,10 @@
 **Статус:** [~] — **заход 111: сделано кодом, ждёт прогона на живой Windows.** Подключена
 `atomicwrites` 0.4.4 (`MoveFileExW` без `REPLACE_EXISTING` и без `COPY_ALLOWED`) как рабочая дорога
 `atomic_rename_no_replace`; опытный адаптер с отдельной фичей убран. F2, перенос в том же томе и
-сохранение существующего файла на Windows больше не отказывают. Тесты под `#[cfg(windows)]`
-написаны, но **не запускались**: в песочнице есть только проверка типов
+сохранение существующего файла на Windows больше не отказывают. Заход 112: успешный no-replace
+rename больше не отклоняется из-за `FileId::Path` со старым именем; занятая цель по-прежнему даёт
+`AlreadyExists`. Добавлен Windows-тест на оба исхода. Тесты под `#[cfg(windows)]` ранее
+**не запускались**: в песочнице есть только проверка типов
 (`cargo check --target x86_64-pc-windows-msvc --all-targets`, 0 ошибок). Закрывать карточку будет
 прогон на Windows, а не этот текст.
 
@@ -38,8 +40,11 @@ F2 и прямое переименование на Windows сейчас отк
 - [ ] Обновить документы и отметить реальные ограничения поддерживаемых ФС; не объявлять
   безусловную защиту, если проверка источника не атомарна с изменением записи.
 
-Адреса: `crates/tn-fs/src/{ops,textfile}.rs`, `crates/tn-shell/src/{editor,jobs}.rs`,
-`tasks/fm-091-atomarnyy-perenos-bez-zameny.md`, `docs/FS-SAFETY.md`.
+## Адреса
+
+`crates/tn-fs/src/ops.rs` (`checked_move_with`, `moved_matches`, `rename_in_place_os_with_snapshot`),
+`crates/tn-fs/src/textfile.rs` (save publication checks), `crates/tn-shell/src/{editor,jobs}.rs`,
+`docs/FS-SAFETY.md`.
 
 ## Уточнение платформенной реализации
 

@@ -3248,21 +3248,26 @@ mod tests {
         assert_eq!(shell.dialog_choose(Choice::Cancel), Outcome::Done);
         assert_eq!(std::fs::read(dir.join("gone.txt")).unwrap(), b"x", "отмена ничего не удалила");
 
-        // F8 отправляет в корзину сразу, без вопроса — так делают все файловые менеджеры.
-        // На Windows корзины пока нет: там F8 открывает вопрос, и это тоже проверено ниже.
-        if cfg!(unix) {
+        // F8 отправляет файл в корзину сразу на Unix. На Windows настоящий вызов попал бы в
+        // Recycle Bin текущего пользователя; его изолированно проверяет Windows-тест tn-fs,
+        // поэтому здесь ограничиваемся проверкой preflight и не оставляем тестовый мусор.
+        #[cfg(unix)]
+        {
             let outcome = shell.dispatch(Command::Delete);
             assert!(matches!(outcome, Outcome::Queued(_)), "{outcome:?}");
             assert!(shell.dialog().is_none());
             assert_eq!(shell.wait_jobs(Duration::from_secs(30)), Outcome::Done);
             assert!(!dir.join("gone.txt").exists(), "файл уехал в корзину");
-        } else {
-            let outcome = shell.dispatch(Command::Delete);
-            assert!(matches!(outcome, Outcome::Question(_)), "{outcome:?}");
-            assert_eq!(shell.dialog_cancel(), Outcome::Done);
+        }
+        #[cfg(windows)]
+        {
+            let roots = tn_fs::trashbin::Roots::from_env().expect("корень Shell-корзины");
+            tn_fs::trashbin::availability_in(&roots, &[dir.join("gone.txt")])
+                .expect("источник доступен для Recycle Bin");
+            assert!(dir.join("gone.txt").exists(), "preflight не перемещает файл");
         }
         // Вопрос о корзине как модель тоже сохраняет видимую «Отмену»: он нужен там,
-        // где корзины нет и удаление безвозвратное.
+        // где отправка в системную корзину невозможна и человек выбирает постоянное удаление.
         let trash_dialog = Dialog::confirm(ConfirmAction::TrashDelete, &["gone.txt".to_string()]);
         assert!(trash_dialog.choices.contains(&Choice::Cancel));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3653,7 +3658,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     #[test]
     fn ordinary_editor_save_refusal_keeps_the_buffer_and_original() {
         let (mut shell, path) = shell_with_editor("ordinary-save-unsupported", b"one");
@@ -3662,6 +3667,25 @@ mod tests {
         assert!(matches!(outcome, Outcome::Error(ref message) if message.contains("не снималось") && message.contains(".tn-part-")));
         assert_eq!(std::fs::read(path).unwrap(), b"one");
         assert!(shell.editor().unwrap().is_dirty());
+    }
+
+    /// Windows умеет перенос без замены, поэтому обычное сохранение больше не отказывает.
+    /// Проверяем запись на диск и отсутствие частей/резерва, а не только `Outcome`.
+    #[cfg(windows)]
+    #[test]
+    fn ordinary_editor_save_uses_windows_atomic_noreplace() {
+        let (mut shell, path) = shell_with_editor("ordinary-save-atomic", b"one\n");
+        assert_eq!(shell.editor_type("edited "), Outcome::Done);
+        let outcome = shell.editor_save();
+        expect_clean_save(&mut shell, outcome);
+        assert_eq!(std::fs::read(&path).unwrap(), b"edited one\n");
+        let leftovers: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".tn-"))
+            .collect();
+        assert!(leftovers.is_empty(), "рядом с файлом пусто: {leftovers:?}");
     }
 
     #[test]

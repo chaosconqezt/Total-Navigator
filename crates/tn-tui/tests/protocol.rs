@@ -1190,14 +1190,12 @@ fn name_mask_and_confirm_dialogs_do_their_job() {
     assert_eq!(answers[2], "ok");
     assert!(answers[3].contains("\"marks\":{\"count\":3"), "{}", answers[3]);
 
-    // F8 отправляет в корзину: без вопроса (действие обратимо). Где корзины нет (Windows),
-    // тот же F8 обязан спросить про безвозвратное удаление, а не удалить молча.
-    let answers = if cfg!(unix) {
-        run(&["mark *.txt", "key f8", "wait", "state", "quit"], &dir)
-    } else {
-        run(&["mark *.txt", "key f8", "state", "quit"], &dir)
-    };
-    if cfg!(unix) {
+    // На Unix можно полностью изолировать F8 подменённой тестовой корзиной. Windows использует
+    // настоящий Recycle Bin пользователя, поэтому её не запускаем в protocol-suite и не засоряем
+    // корзину тестовым мусором; изолированный Windows unit test проверяет адаптер и отказ без fallback.
+    #[cfg(unix)]
+    {
+        let answers = run(&["mark *.txt", "key f8", "wait", "state", "quit"], &dir);
         assert_eq!(answers[1], "queued: 1", "удаление поставлено в очередь");
         assert_eq!(answers[2], "ok", "рабочий поток завершил удаление");
         assert!(
@@ -1209,10 +1207,9 @@ fn name_mask_and_confirm_dialogs_do_their_job() {
         // Возврат лежит в корзине прогона, а не в настоящей: путь задан `TN_TRASH_DIR`.
         let trashed = dir.join(".config/trash/files/a10.txt");
         assert!(trashed.exists(), "корзина: {}", trashed.display());
-    } else {
-        assert!(answers[1].starts_with("question:"), "{}", answers[1]);
-        assert!(dir.join("a10.txt").exists(), "молча не удалено");
     }
+    #[cfg(windows)]
+    assert!(dir.join("a10.txt").exists(), "Windows-корзину проверяет изолированный адаптер");
 }
 
 #[test]
@@ -1303,6 +1300,62 @@ fn creating_with_a_reserved_windows_name_is_refused() {
         assert_eq!(answers[0], "ok");
         assert!(left.join("CON").is_dir());
     }
+}
+
+#[test]
+fn f2_opens_and_commits_in_place_rename_through_the_keyboard_protocol() {
+    let (left, right) = split_fixture();
+    let source = left.join("b.txt");
+    let target = left.join("renamed.txt");
+    assert!(source.exists(), "fixture has the selected file");
+
+    let script = vec![
+        "cursor 6".to_string(), // `b.txt` in the stable fixture order
+        "key f2".to_string(),
+        "state".to_string(),
+        "key ctrl-a".to_string(), // replace the full prefilled name
+        "type renamed.txt".to_string(),
+        "key enter".to_string(),
+        "state".to_string(),
+        "quit".to_string(),
+    ];
+    let answers = run_split(&script, &left, &right);
+    assert!(answers[1].starts_with("question: Переименовать"), "{}", answers[1]);
+    assert!(answers[2].contains("\"kind\":\"rename\""), "F2 opens rename: {}", answers[2]);
+    assert_eq!(answers[5], "ok", "Enter applies the entered name");
+    assert!(target.exists(), "the key route reaches the filesystem");
+    assert!(!source.exists(), "the old path is gone");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_properties_dialog_reports_the_current_safe_apply_blocker() {
+    use std::os::windows::fs::MetadataExt as _;
+
+    let dir = fixture();
+    let file = dir.join("b.txt");
+    let before = std::fs::metadata(&file).expect("before").file_attributes();
+    let answers = run(
+        &[
+            "cursor 6",
+            "key alt-enter",
+            "key space", // first editable property is Windows read-only (`r`)
+            "state",
+            "answer apply",
+            "state",
+            "quit",
+        ],
+        &dir,
+    );
+    assert!(answers[1].starts_with("question: Свойства:"), "{}", answers[1]);
+    assert!(answers[3].contains("\"dirty\":true"), "toggle reaches the properties card: {}", answers[3]);
+    assert!(
+        answers[4].starts_with("error: unsupported:"),
+        "Windows confirmed-path apply currently refuses rather than claiming success: {}",
+        answers[4]
+    );
+    let after = std::fs::metadata(&file).expect("after").file_attributes();
+    assert_eq!(after, before, "the refused apply must not alter any attribute");
 }
 
 #[test]
@@ -3107,6 +3160,35 @@ fn the_dupes_doors_give_a_report_and_refuse_to_delete_by_guess() {
 }
 
 #[test]
+fn alt_f7_opens_and_runs_a_file_search_from_the_keyboard_protocol() {
+    let dir = fixture();
+    std::fs::create_dir_all(dir.join("sub")).expect("subdirectory");
+    std::fs::write(dir.join("sub").join("needle.txt"), b"hit").expect("matching file");
+
+    let answers = run(
+        &[
+            "key alt-f7",
+            "dialog",
+            "key ctrl-a",
+            "type needle.txt",
+            "key enter",
+            "wait",
+            "dialog",
+            "state",
+            "quit",
+        ],
+        &dir,
+    );
+    assert!(answers[0].starts_with("question: Поиск файлов"), "{}", answers[0]);
+    assert!(answers[1].contains("Маска (*.rs;*.toml)"), "search form is visible: {}", answers[1]);
+    assert_eq!(answers[4], "ok", "Enter starts the search");
+    assert!(answers[5].starts_with("question: Результаты поиска"), "search completes into a result picker: {}", answers[5]);
+    assert!(answers[6].contains("Результаты поиска"), "{}", answers[6]);
+    assert!(answers[6].contains("needle.txt"), "result appears in the picker: {}", answers[6]);
+    assert!(answers[7].contains("\"hits\":1"), "state reports one hit: {}", answers[7]);
+}
+
+#[test]
 fn the_search_panel_and_saved_queries_work_through_the_protocol() {
     // Слитая пара (`FM-69` + `FM-65`): попадания панелью и сохранённые условия. Двери — одной
     // семьёй, потому что вход у них один: запрос, которым собрана панель, и есть то, что
@@ -3377,7 +3459,15 @@ fn normalised_state(state: &str, left: &std::path::Path, right: &std::path::Path
     ];
     let mut text = value.to_string();
     for (from, to) in paths {
+        // В JSON обратные слэши Windows-путей уже экранированы, поэтому сырая строка
+        // пути в тексте не встречается. Меняем обе формы, иначе на Windows каталоги
+        // двух прогонов так и останутся разными.
+        let from_json = from.replace('\\', "\\\\");
+        let to_json = to.replace('\\', "\\\\");
         text = text.replace(&from, &to);
+        if from_json != from {
+            text = text.replace(&from_json, &to_json);
+        }
     }
     value = serde_json::from_str(&text).expect("state после нормализации путей — JSON");
     for side in ["left", "right"] {

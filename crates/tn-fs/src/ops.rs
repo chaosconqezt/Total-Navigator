@@ -76,11 +76,27 @@ impl Control for MoveFileControl<'_> {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FileId {
     Inode { device: u64, inode: u64 },
+    /// Windows: том и файловый индекс из дескриптора. Это тот же элемент после `rename`,
+    /// поэтому резерв и опубликованное имя сверяются без опоры на путь.
+    #[cfg(windows)]
+    Windows { volume: u64, index: u128 },
     /// Windows: канонический путь. Время создания и размер у двух каталогов,
     /// созданных подряд, совпадают, а путь — нет; он же нормализует регистр,
     /// поэтому смена `README` → `readme` остаётся той же записью.
     Path(PathBuf),
     Fallback { created: Option<std::time::SystemTime>, size: u64, modified: Option<std::time::SystemTime> },
+}
+
+impl FileId {
+    /// Windows-индекс переживает `rename` и не зависит от пути. У inode время рождения
+    /// остаётся второй линией: inode может быть переиспользован после удаления.
+    fn survives_rename_without_birth_time(&self) -> bool {
+        match self {
+            #[cfg(windows)]
+            Self::Windows { .. } => true,
+            Self::Inode { .. } | Self::Path(_) | Self::Fallback { .. } => false,
+        }
+    }
 }
 
 /// Снимок источника: что именно мы берём в операцию.
@@ -119,9 +135,19 @@ fn file_id(metadata: &std::fs::Metadata, path: &Path) -> FileId {
         return FileId::Path(absolute(path));
     }
     // Время создания и размер у двух каталогов, созданных подряд, совпадают,
-    // поэтому на Windows личность — канонический путь, а не метаданные.
-    match std::fs::canonicalize(path) {
-        Ok(canonical) => FileId::Path(canonical),
+    // поэтому на Windows личность — том и файловый индекс из дескриптора. Путь
+    // после `rename` меняется, а индекс остаётся тем же, поэтому резерв и
+    // опубликованное имя можно сверять и после переноса.
+    match file_id::get_file_id(path) {
+        Ok(file_id::FileId::HighRes { volume_serial_number, file_id }) => {
+            FileId::Windows { volume: volume_serial_number, index: file_id }
+        }
+        Ok(file_id::FileId::LowRes { volume_serial_number, file_index }) => {
+            FileId::Windows { volume: u64::from(volume_serial_number), index: u128::from(file_index) }
+        }
+        Ok(file_id::FileId::Inode { device_id, inode_number }) => {
+            FileId::Inode { device: device_id, inode: inode_number }
+        }
         Err(_) => fallback_id(metadata),
     }
 }
@@ -172,6 +198,21 @@ pub(crate) fn snapshot_from_metadata(path: &Path, metadata: &std::fs::Metadata) 
     }
 }
 
+/// Снимок после закрытия дескриптора: Windows может обновить время изменения уже на `close`,
+/// поэтому снимок, взятый с открытого файла, сравнивать с путём после публикации нельзя.
+/// Тождество записи и размер при этом обязаны совпасть — иначе путь подменили.
+pub(crate) fn snapshot_closed(path: &Path, before: &Snapshot) -> Result<Snapshot, FsError> {
+    let after = snapshot(path)?;
+    if before.id != after.id
+        || before.is_dir != after.is_dir
+        || before.is_symlink != after.is_symlink
+        || before.size != after.size
+    {
+        return Err(FsError::ElementChanged { path: path.to_path_buf() });
+    }
+    Ok(after)
+}
+
 impl Snapshot {
     /// Тот ли это ещё элемент: файл могли подменить, пока мы работали.
     pub fn still_same(&self) -> bool {
@@ -186,7 +227,10 @@ impl Snapshot {
     pub fn same_element(&self, now: &Snapshot) -> bool {
         // Время рождения сравнивается, только когда его знают оба снимка: на части ФС его нет
         // вовсе, и требовать его значило бы отказывать в работе на пустом месте (`FM-57`).
-        let same_birth = self.created.zip(now.created).is_none_or(|(was, is)| was == is);
+        // Windows-индекс уже доказывает тождество, а NTFS может подправить время рождения
+        // на `rename`; у inode время рождения остаётся второй линией (inode переиспользуют).
+        let same_birth = self.id.survives_rename_without_birth_time()
+            || self.created.zip(now.created).is_none_or(|(was, is)| was == is);
         self.id == now.id
             && self.is_dir == now.is_dir
             && self.is_symlink == now.is_symlink
@@ -1760,8 +1804,13 @@ fn checked_move_with(
         return Err(FsError::ElementChanged { path: source.to_path_buf() });
     }
     match rename() {
-        Ok(RenameAttempt::Renamed) if moved_matches(shot, target, tree) => Ok(CheckedMove::Renamed),
-        Ok(RenameAttempt::Renamed) => Ok(CheckedMove::Uncertain(None)),
+        Ok(RenameAttempt::Renamed) => {
+            if moved_matches(shot, target, tree) {
+                Ok(CheckedMove::Renamed)
+            } else {
+                Ok(CheckedMove::Uncertain(None))
+            }
+        }
         Ok(RenameAttempt::Occupied) => Ok(CheckedMove::Occupied),
         Ok(RenameAttempt::NeedsCopy) => Ok(CheckedMove::NeedsCopy),
         // На удалённой ФС ошибка после вызова не всегда доказывает отсутствие эффекта.
@@ -2126,15 +2175,16 @@ impl Publication {
 /// Проверка после успешного системного вызова обнаруживает часть подмен временного имени.
 /// Она не атомарна с публикацией и не доказывает отсутствие ABA или последующих изменений.
 pub(crate) fn verify_published(written: &Snapshot, target: &Path, notes: &[String]) -> Result<(), FsError> {
-    if snapshot(target).is_ok_and(|actual| {
+    if let Ok(actual) = snapshot(target) {
         // Windows использует путь как FileId: после публикации он заведомо другой.
         // Сравниваем доступные метаданные, но они не доказывают идентичность объекта.
-        if matches!(&written.id, FileId::Path(_)) && matches!(&actual.id, FileId::Path(_)) {
+        let same = if matches!(&written.id, FileId::Path(_)) && matches!(&actual.id, FileId::Path(_)) {
             written.is_dir == actual.is_dir && written.is_symlink == actual.is_symlink
                 && written.size == actual.size && written.modified == actual.modified
                 && written.created.zip(actual.created).is_none_or(|(a, b)| a == b)
-        } else { written.same_element(&actual) }
-    }) { return Ok(()); }
+        } else { written.same_element(&actual) };
+        if same { return Ok(()); }
+    }
     let details = if notes.is_empty() { String::new() } else { format!("; {}", notes.join("; ")) };
     Err(FsError::Io { path: Some(target.to_path_buf()), message: format!(
         "публикация выполнена, но назначение не совпало с записанной частью или не проверено; проверьте назначение {} и временное имя {}{}; автоматического отката нет",
@@ -2325,13 +2375,13 @@ fn write_part_checked(
             });
         }
     }
-    let final_meta = match output.metadata() {
-        Ok(metadata) => metadata,
-        Err(error) => leftover!(FsError::from_io(&error, &part)),
+    // Закрываем дескриптор до снимка: на Windows `close` может обновить время изменения,
+    // и тогда публикация «не совпадёт» с частью, которую мы только что записали.
+    drop(output);
+    let written_shot = match snapshot_closed(&part, &written_shot) {
+        Ok(shot) => shot,
+        Err(error) => leftover!(error),
     };
-    if !written_shot.same_element(&snapshot_from_metadata(&part, &final_meta)) || !written_shot.still_same() {
-        leftover!(FsError::ElementChanged { path: part.clone() });
-    }
     Ok((part, true, Some(written_shot)))
 }
 
@@ -2483,8 +2533,9 @@ fn part_path(parent: &Path) -> PathBuf {
 /// Прежняя версия — не мусор до тех пор, пока новая не опубликована и не проверена; после этого
 /// она просто повод для копий, которые копятся рядом с файлом человека при каждой перезаписи.
 /// Поэтому резерв убирается, но только тот самый: имя сверяется со снимком перенесённого файла, и
-/// при расхождении (имя подменили) не удаляется ничего. Проверка не атомарна с `unlink` — это
-/// тот же предел, что и у всякой работы по имени (`docs/FS-SAFETY.md`).
+/// при расхождении (имя подменили) не удаляется ничего. На Windows снимок хранит том и файловый
+/// индекс, поэтому резерв после `rename` остаётся тем же элементом. Проверка не атомарна с `unlink` —
+/// это тот же предел, что и у всякой работы по имени (`docs/FS-SAFETY.md`).
 ///
 /// `None` — резерв убран или его уже не было; `Some(текст)` — резерв остался, и его имя названо.
 pub(crate) fn forget_backup(backup: &Path, expected: &Snapshot) -> Option<String> {
@@ -5371,6 +5422,33 @@ mod tests {
             let _ = std::fs::remove_dir_all(dir);
         }
 
+        /// Успешный no-replace — итог операции: старый `FileId::Path` не должен отменять его.
+        #[test]
+        fn successful_no_replace_move_is_not_rejected_for_old_path_snapshot() {
+            let dir = temp_dir("windows-checked-move");
+            let source = dir.join("source.txt");
+            let occupied = dir.join("occupied.txt");
+            let target = dir.join("target.txt");
+            std::fs::write(&source, b"chosen source").unwrap();
+            std::fs::write(&occupied, b"foreign target").unwrap();
+            let shot = snapshot(&source).unwrap();
+
+            let collision = checked_move_with(&source, &occupied, &shot, None, || {
+                rename_without_overwrite(&source, &occupied, false)
+            }).unwrap();
+            assert_eq!(collision, CheckedMove::Occupied);
+            assert_eq!(std::fs::read(&source).unwrap(), b"chosen source");
+            assert_eq!(std::fs::read(&occupied).unwrap(), b"foreign target");
+
+            let moved = checked_move_with(&source, &target, &shot, None, || {
+                rename_without_overwrite(&source, &target, false)
+            }).unwrap();
+            assert_eq!(moved, CheckedMove::Renamed);
+            assert!(!source.exists());
+            assert_eq!(std::fs::read(&target).unwrap(), b"chosen source");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
         /// F2 на Windows: файл переименовывается, занятое имя — отказ, сосед цел.
         #[test]
         fn in_place_rename_works_and_never_replaces_a_neighbour() {
@@ -5753,13 +5831,15 @@ mod tests {
         assert!(!unique.exists(), "имя свободно");
     }
 
-    /// `FM-55`, №12: укорачивание имени не рвёт знак посередине. Имя из 255 байт с многобайтовым
-    /// знаком на конце не влезает вместе с « (2)», и стебель укорачивается — но остаётся UTF-8.
+    /// `FM-55`, №12: укорачивание имени не рвёт знак посередине. На Unix предел — 255 байт,
+    /// на Windows — 255 единиц UTF-16; проверяется тот предел, который действует на платформе.
     #[test]
     fn shortening_a_long_name_cuts_whole_characters_not_bytes() {
         let dir = temp_dir("unique-utf8");
         // 83 трёхбайтовых знака = 249 байт, плюс «.txt» — 253: имя создаётся, но с « (2)» стало бы
         // 257 при пределе 255, поэтому стебель укорачивается по знаку и последним остаётся «中».
+        // В Windows те же 170 единиц UTF-16 далеки от предела, и имя не укорачивается — это
+        // проверка того, что предел платформы не перепутан с байтовым.
         let stem = "中".repeat(83);
         let name = format!("{stem}.txt");
         std::fs::write(dir.join(&name), b"x").expect("длинный файл");
@@ -5767,13 +5847,15 @@ mod tests {
         let unique = unique_path(&dir, std::ffi::OsStr::new(&name)).expect("свободное имя");
         // Проверка без Unix-API: имя обязано остаться строкой. Половина знака сделала бы его
         // не-UTF-8, и `to_str` вернул бы `None` — тогда тест падает здесь, а не молча.
-        let bytes = unique
+        let text = unique
             .file_name()
             .expect("имя")
             .to_str()
-            .expect("имя осталось UTF-8, а не половиной знака")
-            .as_bytes();
-        assert!(bytes.len() <= 255, "имя влезает в предел ФС: {} байт", bytes.len());
+            .expect("имя осталось UTF-8, а не половиной знака");
+        let bytes = text.as_bytes();
+        let used = if cfg!(windows) { text.encode_utf16().count() } else { bytes.len() };
+        let unit = if cfg!(windows) { "единиц UTF-16" } else { "байт" };
+        assert!(used <= 255, "имя влезает в предел ФС: {used} {unit}");
         assert!(
             bytes.ends_with(b" (2).txt") || bytes.ends_with(b" (3).txt"),
             "суффикс на месте: {bytes:?}"
@@ -5822,8 +5904,7 @@ mod tests {
 
 /// Снимок дерева: что именно лежит по пути — с идентичностью, размером и временем каждого элемента.
 /// Нужен сверке источника при копирующем переносе (`FM-53`, №1).
-/// Снимок дерева для сверки перед переносом в корзину: та же функция, что у удаления.
-#[cfg(unix)]
+/// Снимок дерева для сверки перед переносом в корзину и удаления.
 pub(crate) fn tree_of(root: &Path) -> Result<Vec<Snapshot>, FsError> {
     tree_snapshot(root)
 }

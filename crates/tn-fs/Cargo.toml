@@ -9,6 +9,7 @@ workspace = true
 
 [dependencies]
 chardetng.workspace = true
+dunce.workspace = true
 encoding_rs.workspace = true
 tn-core.workspace = true
 # `freedesktop` включает `trash::os_limited`: без него есть только «в корзину», но не «что в ней».
@@ -31,3 +32,6 @@ experimental-linux-delete = []
 # `unsafe_code = "deny"`. Согласована человеком в карточке FM-93.
 [target.'cfg(windows)'.dependencies]
 atomicwrites = "=0.4.4"
+# `FileId` на Windows: том и файловый индекс из дескриптора, а не путь.
+# Безопасный API: снимок переживает переименование в резерв и обратно.
+file-id = "=0.2.3"

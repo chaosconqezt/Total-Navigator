@@ -5,7 +5,7 @@
 `**Статус:** [ ]` — в очереди, `[~]` — в работе, `[!]` — упёрлись в вопрос, `[x]` — закрыта
 (закрытая уезжает строкой «Заход N» в `docs/JOURNAL.md`, а файл уезжает в `archive/`).
 
-**Статус:** [ ]
+**Статус:** [x] — закрыта заходом 142: инвентарь и чек-лист Windows записаны без заявления о Windows-прогоне; корзина остаётся отложенной.
 
 **Заход:** пункт 2 из пяти слов человека 02.12: «разные ОС — если CI-матрица не покрывает, минимум
 Windows и Linux».
@@ -19,7 +19,7 @@ Windows и Linux».
 - **CI нет вовсе**: `.github/` в репозитории отсутствует. Linux гоняет агент (`scripts/check.sh`),
   Windows — человек руками (`docs/SMOKE.md` §1а). `cargo-deny` и `audit-io.sh` тоже без шага в CI
   (`SMOKE.md` §3).
-- `#[cfg(windows)]` в коде — **36** мест, в тестах — **4** (`tn-fs/tests/{ops,sandbox}.rs`).
+- В коде — 36 Windows-gated участков (этот прежний инвентарный счёт здесь не пересчитывался). В проверяемом срезе — **7 Windows-only тестов**: 6 в `tn-fs/src/ops.rs::windows_no_replace`, 1 в `tn-fs/tests/sandbox.rs::windows_case_alias_does_not_create_a_second_entry`; в `tests/ops.rs` есть Windows-only helper идентичности, но не отдельный тест.
 - Windows-ветки живут в `tn-fs/src/busy.rs` и `tn-platform` (`disk`, `time`, `terminal`) и в `tn-fs` (ссылки, пути,
   регистр).
 
@@ -28,8 +28,8 @@ Windows и Linux».
 | Файл | Что смотреть | Строки |
 |---|---|---|
 | `crates/tn-fs/src/busy.rs`, `crates/tn-platform/src/{disk,time,terminal}.rs` | что именно отличается на Windows | все `#[cfg(windows)]` |
-| `crates/tn-fs/src/ops.rs` | `refuse_busy`, ссылки в копии, `NameRules` (`Windows`/`Portable`) | ~317, ~1143 |
-| `crates/tn-fs/tests/{ops,sandbox}.rs` | четыре `#[cfg(windows)]`-теста | по grep |
+| `crates/tn-fs/src/ops.rs` | `refuse_busy`, Windows `FileId`/путь/no-replace/резерв, ссылки в копии, `NameRules` (`Windows`/`Portable`) | ~114, ~317, ~1690, ~5357 |
+| `crates/tn-fs/tests/{ops,sandbox}.rs` | Windows identity helper и alias-тест; вместе с `ops.rs` — 7 Windows-only тестов | по grep |
 | `docs/FS-SAFETY.md` | §5 пути, §6 занятость, §7 ссылки и корзина | эти разделы |
 | `docs/SMOKE.md` | §1а (Windows руками), §3 (дыры CI) | эти разделы |
 
@@ -74,12 +74,21 @@ cargo test -q -p tn-platform
 
 ## Приёмка (что должно быть видно)
 
-- [ ] `docs/SMOKE.md` §1а содержит список «что прогнать на Windows» с ожидаемым результатом;
-- [ ] каждая Windows-ветка названа в инвентаре с пометкой «проверено»/«не проверено», и «не проверено»
-      не спрятано;
-- [ ] в отчёте захода строка: «на Windows не проверено (нет машины), список — `SMOKE.md` §1а».
+- [x] `docs/SMOKE.md` §1а содержит список из десяти Windows-проб с ожидаемым результатом; корзинная проба явно отложена;
+- [x] Windows-ветки и семь Windows-only тестов названы с пометками «проверено»/«не проверено»; неисполненное не выдано за зелёное;
+- [x] в отчёте захода зафиксировано: «на Windows не проверено (нет машины), список — `SMOKE.md` §1а».
 
 ## Доки, которые надо поправить
 
 - `docs/SMOKE.md` §1а — инвентарь и список проб.
 - `docs/FS-SAFETY.md` §5–7 — только пометки «проверено где», без новых гарантий.
+
+## Сделано (заход 142)
+
+`docs/SMOKE.md` §1а теперь содержит статус по Windows-путям и десять проверок с ожидаемым результатом;
+шесть тестов `tn-fs/src/ops.rs::windows_no_replace` и Windows-only alias-тест названы, но не отмечены
+запущенными. `docs/FS-SAFETY.md` §§5–7 получили только пометки о границах платформенных проверок,
+без новых гарантий. Linux: `cargo test --locked -p tn-fs`, `cargo test --locked -p tn-platform` и
+`TN_NO_GUI=1 scripts/check.sh --docs` прошли. Предыдущий Windows cross-target check — лишь компиляция;
+в этом заходе Windows runtime-тестов не было (нет машины). Реальный Windows-прогон и проба корзины
+отложены; CI-матрицу не добавлял.

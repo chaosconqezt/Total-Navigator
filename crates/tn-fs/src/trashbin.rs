@@ -1,10 +1,11 @@
-//! Отправка в системную корзину по спецификации freedesktop Trash 1.0.
+//! Отправка в системную корзину: freedesktop Trash 1.0 на Unix и Windows Recycle Bin через Shell.
 //!
-//! Почему свой код, а не `trash::delete`: в 5.4.0 отправка сперва заменяет по имени заранее
-//! созданную заглушку, а при `EXDEV` копирует файл и только потом снимает исходник. Обе ветки
-//! разрывают связь между «что проверили» и «что изменили»: проверенный файл может уехать, а
-//! скопированный — остаться без метаданных. Здесь перенос один: `renameat` между двумя
-//! закреплёнными каталогами, без копирования вовсе.
+//! На Unix используется свой перенос, а не `trash::delete`: в 5.4.0 отправка сперва заменяет по
+//! имени заранее созданную заглушку, а при `EXDEV` копирует файл и только потом снимает исходник.
+//! Обе ветки разрывают связь между «что проверили» и «что изменили»: проверенный файл может уехать,
+//! а скопированный — остаться без метаданных. Здесь перенос один: `renameat` между двумя
+//! закреплёнными каталогами, без копирования вовсе. Windows использует native Shell backend crate
+//! `trash`; перед вызовом сверяется сохранённый снимок, но Shell принимает путь, а не дескриптор.
 //!
 //! Что делается в том же порядке, как у GIO, Dolphin и Windows-оболочки:
 //!
@@ -85,8 +86,27 @@ pub fn availability(paths: &[PathBuf]) -> Result<(), FsError> {
 }
 
 pub fn availability_in(roots: &Roots, paths: &[PathBuf]) -> Result<(), FsError> {
-    for path in paths {
-        location(roots, path, false)?;
+    #[cfg(unix)]
+    {
+        for path in paths {
+            location(roots, path, false)?;
+        }
+    }
+    #[cfg(windows)]
+    {
+        // Windows chooses the actual Recycle Bin through the Shell for each volume; there is
+        // no stable per-user directory to probe here. Confirm that each source is addressable.
+        // Shell failures during `put_exact` are reported as `trash-unavailable`; there is no
+        // fallback to permanent deletion.
+        let _ = roots;
+        for path in paths {
+            ops::snapshot(path)?;
+            if path.file_name().is_none() {
+                return Err(FsError::TrashUnavailable {
+                    message: format!("нельзя отправить корень тома в корзину: {}", path.display()),
+                });
+            }
+        }
     }
     Ok(())
 }
@@ -107,7 +127,11 @@ pub fn put_in(roots: &Roots, paths: &[PathBuf], control: &dyn Control) -> Result
         match move_one(roots, path, &shot, None, control) {
             Ok(destination) => {
                 count(&mut report, &shot);
-                report.moved.push((path.clone(), destination));
+                #[cfg(windows)]
+                note_windows_bin(&mut report);
+                if let Some(destination) = destination {
+                    report.moved.push((path.clone(), destination));
+                }
                 control.add_file();
             }
             Err(failure) => return finish(report, path, failure),
@@ -136,13 +160,26 @@ pub fn put_exact_in(
         match move_one(roots, &given.path, &given.shot, given.tree.as_deref(), control) {
             Ok(destination) => {
                 count(&mut report, &given.shot);
-                report.moved.push((given.path.clone(), destination));
+                #[cfg(windows)]
+                note_windows_bin(&mut report);
+                if let Some(destination) = destination {
+                    report.moved.push((given.path.clone(), destination));
+                }
                 control.add_file();
             }
             Err(failure) => return finish(report, &given.path, failure),
         }
     }
     Ok(report)
+}
+
+#[cfg(windows)]
+fn note_windows_bin(report: &mut OpReport) {
+    let note =
+        "Windows Shell отправила элементы в системную Recycle Bin; внутренние имена назначает Проводник";
+    if !report.notes.iter().any(|existing| existing == note) {
+        report.notes.push(note.to_string());
+    }
 }
 
 fn count(report: &mut OpReport, shot: &Snapshot) {
@@ -192,15 +229,15 @@ fn finish(mut report: OpReport, path: &Path, failure: Failure) -> Result<OpRepor
 /// Куда именно уедет файл: каталог `Trash` (в нём `files/` и `info/`) и, для корзины тома,
 /// сам корень тома — по нему считается относительный `Path=` в `.trashinfo`.
 ///
-/// Своей корзины на Windows нет (`FM-94`): там отправка отказывает `trash-unavailable`, и
-/// структуру не читает никто — поэтому она и молчит про `dead_code` только вне Unix. Причина
-/// названа здесь, а не оставлена «на удачу»: `allow` без слова — та же забытая строка.
+/// Unix-каталог корзины и корень тома для относительного `Path=`. Windows использует Shell,
+/// поэтому эта структура вне Unix не нужна.
 #[cfg_attr(not(unix), allow(dead_code))]
 struct Location {
     dir: PathBuf,
     topdir: Option<PathBuf>,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn location(roots: &Roots, source: &Path, create: bool) -> Result<Location, FsError> {
     #[cfg(unix)]
     {
@@ -433,18 +470,79 @@ fn move_one(
     shot: &Snapshot,
     tree: Option<&[Snapshot]>,
     control: &dyn Control,
-) -> Result<PathBuf, Failure> {
+) -> Result<Option<PathBuf>, Failure> {
     #[cfg(unix)]
     {
-        move_one_unix(roots, path, shot, tree, control)
+        move_one_unix(roots, path, shot, tree, control).map(Some)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let _ = roots;
+        move_one_windows(path, shot, tree, control).map(|()| None)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (roots, path, shot, tree, control);
         Err(Failure::from(FsError::TrashUnavailable {
-            message: "корзина пока реализована только на Unix".to_string(),
+            message: "корзина не реализована на этой платформе".to_string(),
         }))
     }
+}
+
+#[cfg(windows)]
+fn move_one_windows(
+    path: &Path,
+    shot: &Snapshot,
+    tree: Option<&[Snapshot]>,
+    control: &dyn Control,
+) -> Result<(), Failure> {
+    move_one_windows_with(path, shot, tree, control, |path| {
+        trash::delete(path).map_err(|error| error.to_string())
+    })
+}
+
+#[cfg(windows)]
+fn move_one_windows_with(
+    path: &Path,
+    shot: &Snapshot,
+    tree: Option<&[Snapshot]>,
+    control: &dyn Control,
+    send_to_recycle_bin: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), Failure> {
+    if control.is_cancelled() {
+        return Err(Failure::from(FsError::Canceled));
+    }
+    if !shot.still_same() {
+        return Err(Failure::from(FsError::ElementChanged {
+            path: path.to_path_buf(),
+        }));
+    }
+    if let Some(expected) = tree
+        && ops::tree_of(path).map_err(Failure::from)? != expected
+    {
+        return Err(Failure::from(FsError::ElementChanged {
+            path: path.to_path_buf(),
+        }));
+    }
+    if path.file_name().is_none() {
+        return Err(Failure::from(FsError::TrashUnavailable {
+            message: format!("нельзя отправить корень тома в корзину: {}", path.display()),
+        }));
+    }
+    send_to_recycle_bin(path).map_err(|error| Failure {
+        error: FsError::TrashUnavailable {
+            message: format!(
+                "Windows Shell не подтвердила отправку {} в Recycle Bin: {error}; результат может быть неизвестен, безвозвратного fallback нет",
+                path.display()
+            ),
+        },
+        changed: true,
+        notes: vec![format!(
+            "проверьте состояние {} и Recycle Bin: Shell сообщила об ошибке при попытке отправки",
+            path.display()
+        )],
+    })?;
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -965,6 +1063,77 @@ mod restore_tests {
     }
 }
 
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::{move_one_windows_with, Failure};
+    use crate::ops::{self, CancelToken};
+    use crate::FsError;
+    use std::path::PathBuf;
+
+    fn fresh_dir() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "tn-recycle-bin-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn confirmed_source_is_sent_to_the_windows_shell_and_shell_failure_is_not_a_delete_fallback() {
+        let dir = fresh_dir();
+        std::fs::create_dir(&dir).expect("temp dir");
+        let file = dir.join("chosen.txt");
+        std::fs::write(&file, b"chosen data").expect("fixture");
+        let shot = ops::snapshot(&file).expect("snapshot");
+        let control = CancelToken::new();
+        let mut called = false;
+
+        let sent = move_one_windows_with(&file, &shot, None, &control, |given| {
+            called = true;
+            assert_eq!(given, file);
+            Ok(())
+        });
+        assert!(sent.is_ok(), "confirmed path should reach Shell");
+        assert!(called, "Windows backend must receive the source");
+        assert!(file.exists(), "mock backend does not alter fixture");
+
+        let failed: Result<(), Failure> = move_one_windows_with(&file, &shot, None, &control, |_| {
+            Err("Recycle Bin unavailable".to_string())
+        });
+        let failure = failed.expect_err("shell error is returned");
+        assert!(matches!(failure.error, FsError::TrashUnavailable { .. }));
+        assert!(
+            failure.changed,
+            "shell failure is conservatively reported as possibly changed"
+        );
+        assert!(file.exists(), "no permanent-delete fallback");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stale_selection_is_refused_before_calling_the_shell() {
+        let dir = fresh_dir();
+        std::fs::create_dir(&dir).expect("temp dir");
+        let file = dir.join("chosen.txt");
+        std::fs::write(&file, b"selected").expect("fixture");
+        let shot = ops::snapshot(&file).expect("snapshot");
+        std::fs::write(&file, b"replacement with different length").expect("replacement");
+        let mut called = false;
+
+        let failed = move_one_windows_with(&file, &shot, None, &CancelToken::new(), |_| {
+            called = true;
+            Ok(())
+        });
+        assert!(matches!(failed, Err(Failure { error: FsError::ElementChanged { .. }, .. })));
+        assert!(!called, "stale source must not reach Shell");
+        assert_eq!(std::fs::read(&file).expect("replacement remains"), b"replacement with different length");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
 
 #[cfg(all(test, unix))]
 mod ensure_dir_tests {

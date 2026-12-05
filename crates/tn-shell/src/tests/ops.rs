@@ -1219,7 +1219,9 @@ fn a_checksum_list_with_a_bad_line_does_not_report_a_complete_check() {
     let mut shell = Shell::new(&dir).expect("оболочка");
     shell.settle_scans();
     // Курсор — на файл списка: команда берёт `.sfv` под курсором.
-    shell.pane_mut(Side::Left).set_cursor_to_path(&std::fs::canonicalize(&list).expect("путь"));
+    // Путь строки панели — тот же, что просканирован; `canonicalize` на Windows даёт `\\?\`
+    // и не совпал бы с путём строки.
+    shell.pane_mut(Side::Left).set_cursor_to_path(&list);
     let outcome = shell.checksums_verify();
     assert!(matches!(outcome, Outcome::Queued(_)), "{outcome:?}");
     shell.wait_jobs(std::time::Duration::from_secs(30));

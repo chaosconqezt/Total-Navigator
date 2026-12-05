@@ -5,7 +5,8 @@
 `**Статус:** [ ]` — в очереди, `[~]` — в работе, `[!]` — упёрлись в вопрос, `[x]` — закрыта
 (закрытая уезжает в `archive/`, её итог — строка «Заход N» в `docs/JOURNAL.md`).
 
-**Статус:** [~] — **сделано заходом 136**; прогон за человеком (нет тулчейна).
+**Статус:** [x] — закрыта заходом 140. Точечные проверки FM-95 и полный non-GUI `--full` зелёные;
+GUI-сборка и визуальная приёмка не запускались и в объём не входили.
 
 **Заход:** жалоба человека 04.12: «всё ли решено по зеркалированию TUI − GUI?». Ответ был «нет», и это
 оказался не долг, а **дефект**: `I16` записан в одну сторону.
@@ -58,6 +59,17 @@
 8. [x] **Смоук:** пять проверок — режим в форме, переключатель из окна, снимок из окна, сравнение из
    окна, проверка копии по кругу.
 
+## Адреса
+
+- `crates/tn-tui/tests/reach.rs` (`every_promised_door_is_reachable_from_the_window`, `the_default_key_map_does_not_bind_one_chord_twice`).
+- `crates/tn-shell/src/tests/reach.rs` (`every_command_has_a_hand_in_dispatch`).
+- `crates/tn-core/src/dialog.rs` (`the_search_form_names_the_template_mode_it_will_use`),
+  `crates/tn-shell/src/tests/search.rs` (`the_search_form_shows_and_applies_the_template_mode`),
+  `crates/tn-shell/src/tests/dirsnapshot.rs` (`the_window_door_takes_a_snapshot_then_compares_with_it`).
+- `scripts/smoke.sh` (FM-95 feature checks), `crates/tn-tui/tests/scripts.rs`
+  (`scripts_are_runnable_and_say_what_they_need`), `scripts/*.sh` (executable bits),
+  `docs/KEYS.md`, `docs/HEADLESS.md`, `docs/INVARIANTS.md`.
+
 ## Чего не трогать
 
 - **Двери, которые окну не нужны по природе:** `wait`, `job`, `poll`, `pause`, `resume`, `spoken`,
@@ -80,8 +92,14 @@
 | снимок из окна: снять, потом сравнить | `the_window_door_takes_a_snapshot_then_compares_with_it` |
 | всё видно протоколу | смоук: `cmd toggle_search_regex` / `cmd toggle_replace_regex` / `cmd dir_snapshot` / `cmd cycle_verify` |
 
-**Не прогнано:** нет тулчейна. Синтаксис — `tree-sitter`, сторожа — прогон на python по тем же данным
-(данные разбора те же, что у теста).
+## Сделано (заход 140)
+
+Закрыты все приёмочные проверки FM-95: точечные Rust-тесты и assertions smoke; `TN_NO_GUI=1
+scripts/check.sh --full` завершился с 7 шагами и 0 ошибками (пять быстрых крейтов, clippy и smoke
+296/0). Починены общие гейты: исполняемые биты у `scripts/*.sh`; проверки поиска теперь учитывают
+`regex:false`; дерево раскрывает текущий узел и задаёт видимую высоту, путь отсутствующего узла
+передаётся с явной стороной; smoke ждёт фоновые записи файлов; заголовок меню просмотра сверяется с
+рендеримым названием «Дополнительно». Проверка `tn-tui --test scripts` — 5/5. GUI не собирался.
 
 ## На слово
 

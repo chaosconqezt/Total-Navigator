@@ -463,18 +463,20 @@ expect 'журнал аварии открывается отчётом' 'Воз
 # а в меню стояла заглушка «Дерево каталогов». Теперь дверь одна на `Ctrl+F8`,
 # пункт «Вид» и мышь.
 fresh tree
-out=$(tn 'tree
+out=$(tn "tree
+tree toggle left $LEFT
+rows panel 20
 screen
 quit
-')
+")
 expect 'дерево включается дверью' 'ok' "$out"
-expect 'дерево видно в screen' 'sub' "$out"
+expect 'дерево раскрывает текущий каталог' 'sub' "$out"
 out=$(tn 'tree on
 tree on
 quit
 ')
 expect 'tree on повторно — ok, а не выключение' 'ok' "$out"
-out=$(tn 'tree toggle /nope-nowhere
+out=$(tn 'tree toggle left /nope-nowhere
 quit
 ')
 expect 'tree по несуществующему пути — отказ с именем' 'error: tree-node-not-found' "$out"
@@ -648,10 +650,10 @@ out=$(tn 'view open '$LEFT'/f1.txt
 view menu
 quit
 ')
-# Меню просмотра — карта Lister (Файл, Правка, Вид, Кодировка), затем «Наше»; у TC-пунктов,
+# Меню просмотра — карта Lister (Файл, Правка, Вид, Кодировка), затем наш раздел «Дополнительно»; у TC-пунктов,
 # которых у нас нет, стоит `✗`, у наших — наша клавиша.
 expect 'меню просмотра: разделы как в Lister' 'Правка' "$out"
-expect 'меню просмотра: раздел «Наше»' 'Наше' "$out"
+expect 'меню просмотра: наш раздел' 'Дополнительно' "$out"
 expect 'меню просмотра: кодовая страница без декодера помечена' '✗ Греческая' "$out"
 expect 'меню просмотра: выбранная кодировка отмечена' '● Настроенная для текущего шрифта' "$out"
 expect 'меню просмотра: наш пункт жмёт нашу клавишу' 'Следующий файл' "$out"
@@ -1170,6 +1172,7 @@ expect 'сравнение — принято в очередь, а не сде�
 fresh save-selection
 out=$(tn 'mark apple.txt
 cmd save_selection_file
+wait
 quit
 ')
 expect 'выделение сохраняется в файл' 'ok' "$out"
@@ -1184,12 +1187,14 @@ expect 'выделение читается из файла' '"marks":{"count":1
 # чужой файл не затираем (`saving_selection_refuses_to_replace_an_existing_user_file`).
 out=$(tn 'mark apple.txt
 cmd save_selection_file_ansi
+wait
 quit
 ')
 expect 'ANSI поверх старого файла — честный отказ' 'already-exists' "$out"
 rm -f "$LEFT/tn-selection.txt"
 out=$(tn 'mark apple.txt
 cmd save_selection_file_ansi
+wait
 quit
 ')
 expect 'ANSI-вариант сохраняется' 'ok' "$out"
@@ -1237,7 +1242,7 @@ wait
 state
 quit
 ')
-expect 'поиск по маске видит подкаталоги' '"mask":"*.rs","content":"","subdirs":true,"hits":1' "$out"
+expect 'поиск по маске видит подкаталоги' '"mask":"*.rs","content":"","regex":false,"subdirs":true,"hits":1' "$out"
 out=$(tn 'search *.rs
 wait
 dialog
@@ -1264,7 +1269,7 @@ dialog
 quit
 ')
 expect 'поиск по содержимому: номер строки' ':2: // needle here' "$out"
-expect 'итог поиска в состоянии' '"content":"needle","subdirs":true,"hits":1' "$out"
+expect 'итог поиска в состоянии' '"content":"needle","regex":false,"subdirs":true,"hits":1' "$out"
 # Предел: 10 000 попаданий — фикстура из 10 001 файла (создаётся один раз).
 mkdir -p "$LEFT/many"
 i=0
@@ -1365,6 +1370,7 @@ esac
 out=$(tnm 'mark *.txt
 columns save
 columns save-ansi
+wait
 quit
 ')
 expect 'колонки сохранены в файл' 'ok' "$out"

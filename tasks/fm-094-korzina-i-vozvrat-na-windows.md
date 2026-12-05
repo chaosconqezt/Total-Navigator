@@ -2,7 +2,18 @@
 
 **Вид:** фича   **Тема:** операции   **Приоритет:** P1   **Ждёт:** FM-93   **Вместе с:** —   **Проверка:** тест
 
-**Статус:** [ ]
+**Статус:** [~] — в текущем заходе объём ограничен отправкой F8 в системную Recycle Bin Windows;
+список и восстановление в Total Navigator остаются незакрытой частью FM-94. Добавлен unit-тест с
+подменённым Shell-адаптером, не реальный Windows-прогон; отправка в живую Recycle Bin не проверена.
+
+**Решение объёма (пользователь):** выяснить, включить и проверить отправку удаляемых файлов в
+системную корзину Windows. Не обещать встроенный список/возврат, пока они отдельно не реализованы.
+
+**Решение по недоступной корзине (пользователь):** если preflight достоверно установил отказ до
+операции — обычный вопрос о безвозвратном удалении, с видимой «Отменой» и отказом по умолчанию.
+Если Shell отказала после попытки отправки — только явная ошибка, без fallback: результат может быть
+неясен. **На потом:** можно ли надёжно обнаружить недоступную Recycle Bin до вызова и стоит ли при
+таком сигнале предлагать permanent delete. Без Windows-прогона вопрос не закрывать.
 
 **Откуда:** заход 109 закрыл корзину на Unix (`archive/fm-092-...`). На Windows своей корзины нет:
 `trash-unavailable`, F8 спрашивает «удалить безвозвратно?» и по умолчанию отменяет — молчаливого
@@ -29,9 +40,12 @@
 
 ## Адреса
 
-`crates/tn-fs/src/trashbin.rs` (`Roots`, `put_exact`, `restore_one`), `crates/tn-fs/src/trashcan.rs`
+`crates/tn-fs/src/trashbin.rs` (`Roots`, `put_exact`, `restore_one`), `crates/tn-fs/src/ops.rs`
+(`tree_of` for exact directory snapshots), `crates/tn-fs/src/trashcan.rs`
 (`list`, `restore`), `crates/tn-fs/tests/{trash,trash_restore}.rs` (сейчас `#![cfg(unix)]`),
-`crates/tn-shell/src/editor.rs` и `crates/tn-tui/tests/protocol.rs` (F8-ветки по `cfg!(unix)`).
+`crates/tn-shell/src/dispatch.rs` (`ask_delete` и preflight F8), `crates/tn-shell/src/jobs.rs`
+(выполнение F8-задачи), `crates/tn-shell/src/editor.rs` и `crates/tn-tui/tests/protocol.rs`
+(платформенные тесты F8), `docs/FS-SAFETY.md`.
 
 ## Приёмка
 

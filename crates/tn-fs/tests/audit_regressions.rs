@@ -798,6 +798,9 @@ fn a_join_that_meets_a_directory_where_a_part_should_be_names_the_half_file() {
 
 /// Второй том для `EXDEV`: на Linux используем `/dev/shm`, если он доступен и отличается
 /// от временного каталога. Имя занимаем эксклюзивно, не удаляя чужие тестовые каталоги.
+/// На Windows второго локального тома у этой машины нет, а сетевой диск `M:` не трогаем:
+/// запись тестовых каталогов на чужой ресурс — не наше дело. Тесты сами скажут «не проверено».
+#[cfg(not(windows))]
 fn home_volume(name: &str) -> Option<PathBuf> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let base = if cfg!(target_os = "linux") { "/dev/shm" } else { "/home/user" };
@@ -814,6 +817,12 @@ fn home_volume(name: &str) -> Option<PathBuf> {
         }
     }
     Some(dir)
+}
+
+#[cfg(windows)]
+fn home_volume(name: &str) -> Option<PathBuf> {
+    let _ = name;
+    None
 }
 
 #[test]

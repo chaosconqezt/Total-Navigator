@@ -269,7 +269,9 @@ fn uncertain_delete_is_visible_in_state_even_with_zero_completed_items() {
     let state = shell.state_json();
     assert!(state.contains("\"state\":\"partial\""), "{state}");
     assert!(state.contains("\"possibly_changed\":"), "{state}");
-    assert!(state.contains(&path.display().to_string()), "{state}");
+    // В JSON обратные слэши пути экранированы; сравниваем с тем, что реально в строке.
+    let escaped = path.display().to_string().replace('\\', "\\\\");
+    assert!(state.contains(&escaped), "{state}");
     let _ = std::fs::remove_dir_all(dir);
 }
 

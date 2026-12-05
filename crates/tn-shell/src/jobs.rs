@@ -460,10 +460,12 @@ fn real_runner(work: &Work) -> Result<OpReport, FsError> {
         } else {
             ops::DeleteMode::Permanent
         };
-        if work.trash
-            && let Some(roots) = work.trash_roots.as_ref()
-        {
-            return tn_fs::trashbin::put_exact_in(roots, exact, control);
+        if work.trash {
+            let roots = match work.trash_roots.as_ref() {
+                Some(roots) => roots.clone(),
+                None => tn_fs::trashbin::Roots::from_env()?,
+            };
+            return tn_fs::trashbin::put_exact_in(&roots, exact, control);
         }
         return ops::remove_exact(exact, mode, control);
     }

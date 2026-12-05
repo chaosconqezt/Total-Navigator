@@ -838,6 +838,9 @@ fn batch_properties_show_shared_owner_and_mixed_symlink_targets() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `apply_patch_confirmed` намеренно поддержан только на Linux: на Windows нет безопасного
+/// применения свойств без гонки, и окно должно ответить `unsupported`, а не делать вид.
+#[cfg(target_os = "linux")]
 #[test]
 fn properties_dialog_supports_row_click_toggle_and_direct_date_typing() {
     let dir = work_dir("props-gui-controls");
@@ -886,10 +889,8 @@ fn properties_dialog_supports_row_click_toggle_and_direct_date_typing() {
         Some("2026-05-19 08:45")
     );
     assert!(shell.dialog().expect("открыт").dirty());
-    assert!(matches!(
-        shell.dialog_choose(tn_core::dialog::Choice::Apply),
-        Outcome::Question(_)
-    ));
+    let applied = shell.dialog_choose(tn_core::dialog::Choice::Apply);
+    assert!(matches!(applied, Outcome::Question(_)), "{applied:?}");
     assert!(
         !shell.dialog().expect("свойства перечитаны с диска").dirty(),
         "после Применить правка записана, dirty снят"

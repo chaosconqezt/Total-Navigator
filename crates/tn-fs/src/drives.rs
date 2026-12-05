@@ -210,9 +210,13 @@ mod tests {
         assert!(all.contains(&root), "корень {root:?} не из списка {all:?}");
         assert!(dir.starts_with(&root), "{dir:?} не внутри {root:?}");
         // Путь, которого нет, — всё равно внутри какого-то тома: корень не
-        // выдумывается, а берётся из списка.
-        let odd = Path::new("/nonexistent-tn-volume/x");
-        assert!(drives().contains(&volume_root(odd)));
+        // выдумывается, а берётся из списка. На Windows путь без буквы диска —
+        // не том, а путь относительно текущего диска; такого корня в списке нет.
+        #[cfg(unix)]
+        {
+            let odd = Path::new("/nonexistent-tn-volume/x");
+            assert!(drives().contains(&volume_root(odd)));
+        }
     }
 
     #[test]

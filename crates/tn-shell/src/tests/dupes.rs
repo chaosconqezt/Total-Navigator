@@ -37,14 +37,30 @@ fn the_job_finds_the_group_and_the_state_shows_it() {
     let names: Vec<String> = group
         .members
         .iter()
-        .map(|member| member.path.file_name().unwrap().to_string_lossy().into_owned())
+        .map(|member| {
+            member
+                .path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
         .collect();
-    assert!(names.contains(&"a.txt".to_string()) && names.contains(&"b.txt".to_string()), "{names:?}");
+    assert!(
+        names.contains(&"a.txt".to_string()) && names.contains(&"b.txt".to_string()),
+        "{names:?}"
+    );
     assert_eq!(report.state(), tn_fs::OpState::Done);
 
     let state = shell.state_json();
-    assert!(state.contains("\"dupes\":{\"state\":\"done\""), "блок в состоянии: {state}");
-    assert!(state.contains("a.txt") && state.contains("b.txt"), "пути видны машине");
+    assert!(
+        state.contains("\"dupes\":{\"state\":\"done\""),
+        "блок в состоянии: {state}"
+    );
+    assert!(
+        state.contains("a.txt") && state.contains("b.txt"),
+        "пути видны машине"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -54,7 +70,12 @@ fn the_search_changes_nothing_on_disk() {
     let before: Vec<(PathBuf, u64)> = std::fs::read_dir(&dir)
         .expect("каталог")
         .flatten()
-        .map(|entry| (entry.path(), entry.metadata().map(|meta| meta.len()).unwrap_or(0)))
+        .map(|entry| {
+            (
+                entry.path(),
+                entry.metadata().map(|meta| meta.len()).unwrap_or(0),
+            )
+        })
         .collect();
     let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
     shell.settle_scans();
@@ -62,7 +83,12 @@ fn the_search_changes_nothing_on_disk() {
     let mut after: Vec<(PathBuf, u64)> = std::fs::read_dir(&dir)
         .expect("каталог")
         .flatten()
-        .map(|entry| (entry.path(), entry.metadata().map(|meta| meta.len()).unwrap_or(0)))
+        .map(|entry| {
+            (
+                entry.path(),
+                entry.metadata().map(|meta| meta.len()).unwrap_or(0),
+            )
+        })
         .collect();
     let mut before = before;
     before.sort();
@@ -92,15 +118,28 @@ fn removing_a_duplicate_is_refused_until_fresh_copies_can_be_verified() {
         shell.remove_duplicates(&[first.clone(), second.clone()]),
         Outcome::Error(format!("last-copy: {}", first.display()))
     );
-    assert!(first.exists() && second.exists(), "после отказа не тронуто ничего");
+    assert!(
+        first.exists() && second.exists(),
+        "после отказа не тронуто ничего"
+    );
 
     // Пока нет фоновой повторной проверки, даже обычная уборка безопасно отказывается.
     // Подмена или исчезновение второй копии также не должны приводить к удалению первой.
     std::fs::remove_file(&second).expect("оставляемая копия исчезла");
     let outcome = shell.remove_duplicates(&[first.clone()]);
-    assert!(matches!(outcome, Outcome::Error(ref error) if error.starts_with("dupes-removal-unavailable")), "{outcome:?}");
-    assert_eq!(std::fs::read(&first).expect("первая копия цела"), b"same bytes");
-    assert_eq!(shell.duplicate_report().expect("отчёт").groups, report.groups, "отказ не меняет отчёт");
+    assert!(
+        matches!(outcome, Outcome::Error(ref error) if error.starts_with("dupes-removal-unavailable")),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        std::fs::read(&first).expect("первая копия цела"),
+        b"same bytes"
+    );
+    assert_eq!(
+        shell.duplicate_report().expect("отчёт").groups,
+        report.groups,
+        "отказ не меняет отчёт"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -119,7 +158,10 @@ fn a_hard_link_name_is_never_offered_as_a_duplicate_to_delete() {
         Outcome::Error("no-dupes-report".to_string())
     );
     let report = search(&mut shell, tn_fs::dupes::Confirm::Hash);
-    assert!(report.groups.is_empty(), "одна запись под двумя именами — не находка: {report:?}");
+    assert!(
+        report.groups.is_empty(),
+        "одна запись под двумя именами — не находка: {report:?}"
+    );
     // И в отчёте этого пути нет: второе имя — не дубликат, а та же запись.
     assert_eq!(
         shell.remove_duplicates(&[second.clone()]),

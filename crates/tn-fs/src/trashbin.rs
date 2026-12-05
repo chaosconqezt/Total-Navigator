@@ -14,21 +14,27 @@
 //! 2. Иначе ищется корень тома (подъём по родителям, пока `st_dev` тот же) и берётся
 //!    `$topdir/.Trash/$uid` (если администратор сделал `.Trash` каталогом с sticky-битом) либо
 //!    `$topdir/.Trash-$uid`. Оба варианта — из спецификации, а не из головы.
-//! 3. Каталог корзины проверяется: не ссылка, каталог, наш по владельцу. Не прошёл — корзины нет.
+//! 3. Каталог корзины проверяется: не ссылка, каталог, наш по владельцу и приватный (`0700`).
+//!    Не прошёл — корзины нет; существующие права не исправляются автоматически.
 //! 4. Для записи сначала создаётся `info/<имя>.trashinfo` эксклюзивно (это и резервирует имя),
 //!    потом одним `renameat` файл уезжает в `files/<имя>`. Неудача переноса убирает `.trashinfo`
-//!    за собой: запись «в корзине» без файла хуже, чем отказ.
+//!    за собой; если уборка не удалась, остаток и исходная ошибка называются явно.
 //! 5. `EXDEV` — отказ, а не копия. Копия теряет идентичность, права и время, и её пришлось бы
 //!    снимать отдельным проходом, который тоже может не дойти.
 //!
 //! Корзины нет — это не «удалить безвозвратно»: возвращается `trash-unavailable` с причиной и
-//! томом, а решение принимает человек (`FS-SAFETY.md` §7).
+//! томом, а операция требует явного подтверждения (`FS-SAFETY.md` §7).
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::error::FsError;
 use crate::ops::{self, Confirmed, Control, OpReport, Snapshot};
+
+/// `.trashinfo` обычно несколько килобайт; 64 KiB покрывают тройное URL-кодирование максимального
+/// практического пути и запас заголовков, но не позволяют раздуть запись до произвольного размера.
+#[cfg(unix)]
+const TRASHINFO_READ_LIMIT: u64 = 64 * 1024;
 
 /// Где лежит корзина домашнего тома. Тесты и оболочка передают свой корень явно: подменять
 /// переменные окружения в тестах нельзя — они общие на весь процесс.
@@ -58,14 +64,18 @@ impl Roots {
             // Относительный `XDG_DATA_HOME` спецификация велит игнорировать: иначе корзина
             // оказалась бы относительно текущего каталога.
             if dir.is_absolute() {
-                return Ok(Self { home: dir.join("Trash") });
+                return Ok(Self {
+                    home: dir.join("Trash"),
+                });
             }
         }
         for name in ["HOME", "USERPROFILE"] {
             if let Some(home) = env(name) {
                 let home = PathBuf::from(home);
                 if home.is_absolute() {
-                    return Ok(Self { home: home.join(".local").join("share").join("Trash") });
+                    return Ok(Self {
+                        home: home.join(".local").join("share").join("Trash"),
+                    });
                 }
             }
         }
@@ -116,7 +126,11 @@ pub fn put(paths: &[PathBuf], control: &dyn Control) -> Result<OpReport, FsError
     put_in(&Roots::from_env()?, paths, control)
 }
 
-pub fn put_in(roots: &Roots, paths: &[PathBuf], control: &dyn Control) -> Result<OpReport, FsError> {
+pub fn put_in(
+    roots: &Roots,
+    paths: &[PathBuf],
+    control: &dyn Control,
+) -> Result<OpReport, FsError> {
     let mut report = OpReport::default();
     for path in paths {
         if control.is_cancelled() {
@@ -157,7 +171,13 @@ pub fn put_exact_in(
             report.canceled = true;
             return Ok(report);
         }
-        match move_one(roots, &given.path, &given.shot, given.tree.as_deref(), control) {
+        match move_one(
+            roots,
+            &given.path,
+            &given.shot,
+            given.tree.as_deref(),
+            control,
+        ) {
             Ok(destination) => {
                 count(&mut report, &given.shot);
                 #[cfg(windows)]
@@ -175,8 +195,7 @@ pub fn put_exact_in(
 
 #[cfg(windows)]
 fn note_windows_bin(report: &mut OpReport) {
-    let note =
-        "Windows Shell отправила элементы в системную Recycle Bin; внутренние имена назначает Проводник";
+    let note = "Windows Shell отправила элементы в системную Recycle Bin; внутренние имена назначает Проводник";
     if !report.notes.iter().any(|existing| existing == note) {
         report.notes.push(note.to_string());
     }
@@ -199,7 +218,49 @@ struct Failure {
 
 impl From<FsError> for Failure {
     fn from(error: FsError) -> Self {
-        Self { error, changed: false, notes: Vec::new() }
+        Self {
+            error,
+            changed: false,
+            notes: Vec::new(),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn cleanup_reserved_info(
+    info_fd: &std::fs::File,
+    info_name: &std::ffi::OsStr,
+    info_path: &Path,
+) -> Result<(), FsError> {
+    cleanup_reserved_info_with(info_path, || {
+        rustix::fs::unlinkat(info_fd, info_name, rustix::fs::AtFlags::empty())
+    })
+}
+
+#[cfg(unix)]
+fn cleanup_reserved_info_with(
+    info_path: &Path,
+    unlink: impl FnOnce() -> Result<(), rustix::io::Errno>,
+) -> Result<(), FsError> {
+    match unlink() {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+        Err(error) => Err(FsError::from_io(
+            &std::io::Error::from_raw_os_error(error.raw_os_error()),
+            info_path,
+        )),
+    }
+}
+
+#[cfg(unix)]
+fn include_cleanup_failure(primary: FsError, info_path: &Path, cleanup: FsError) -> FsError {
+    FsError::WithTemporary {
+        cause: Box::new(FsError::Io {
+            path: Some(info_path.to_path_buf()),
+            message: format!(
+                "операция не выполнена: {primary}; не удалось удалить резервную запись .trashinfo: {cleanup}"
+            ),
+        }),
+        temporary: info_path.to_path_buf(),
     }
 }
 
@@ -242,7 +303,9 @@ fn location(roots: &Roots, source: &Path, create: bool) -> Result<Location, FsEr
     #[cfg(unix)]
     {
         if source.parent().is_none() {
-            return Err(no_trash("корень файловой системы в корзину не отправляется"));
+            return Err(no_trash(
+                "корень файловой системы в корзину не отправляется",
+            ));
         }
         let shot = ops::snapshot(source).map_err(|error| error)?;
         let parent = source
@@ -268,7 +331,10 @@ fn location(roots: &Roots, source: &Path, create: bool) -> Result<Location, FsEr
             } else {
                 check_creatable(&roots.home)?;
             }
-            return Ok(Location { dir: roots.home.clone(), topdir: None });
+            return Ok(Location {
+                dir: roots.home.clone(),
+                topdir: None,
+            });
         }
         // Другой том: корзина на его корне, как велит спецификация.
         let topdir = topdir_for(parent, parent_dev)?;
@@ -285,20 +351,26 @@ fn location(roots: &Roots, source: &Path, create: bool) -> Result<Location, FsEr
                 topdir.display()
             )));
         }
-        Ok(Location { dir: candidate, topdir: Some(topdir) })
+        Ok(Location {
+            dir: candidate,
+            topdir: Some(topdir),
+        })
     }
     #[cfg(not(unix))]
     {
         let _ = (roots, source, create);
         Err(FsError::TrashUnavailable {
-            message: "корзина пока реализована только на Unix: на Windows нужен Recycle Bin".to_string(),
+            message: "корзина пока реализована только на Unix: на Windows нужен Recycle Bin"
+                .to_string(),
         })
     }
 }
 
 #[cfg(unix)]
 fn no_trash(message: &str) -> FsError {
-    FsError::TrashUnavailable { message: message.to_string() }
+    FsError::TrashUnavailable {
+        message: message.to_string(),
+    }
 }
 
 #[cfg(unix)]
@@ -334,7 +406,9 @@ fn device_of_parent(path: &Path) -> Result<u64, FsError> {
 fn topdir_for(start: &Path, dev: u64) -> Result<PathBuf, FsError> {
     let mut current = start.to_path_buf();
     loop {
-        let Some(parent) = current.parent() else { break };
+        let Some(parent) = current.parent() else {
+            break;
+        };
         if parent.as_os_str().is_empty() {
             break;
         }
@@ -360,7 +434,7 @@ fn shared_dir(path: &Path) -> Option<()> {
     Some(())
 }
 
-/// Каталог корзины: свой по владельцу, настоящий каталог, не ссылка.
+/// Каталог корзины: настоящий каталог, без ссылки, свой по владельцу и с приватным режимом `0700`.
 #[cfg(unix)]
 fn verify_dir(dir: &Path) -> Result<(), FsError> {
     use std::os::unix::fs::MetadataExt;
@@ -373,6 +447,14 @@ fn verify_dir(dir: &Path) -> Result<(), FsError> {
             "{} принадлежит не нам (uid {}): в такую корзину не отправляем",
             dir.display(),
             meta.uid()
+        )));
+    }
+    let mode = meta.mode() & 0o777;
+    if mode != 0o700 {
+        return Err(no_trash(&format!(
+            "{} имеет режим {:04o}, требуется приватный 0700; права не менялись",
+            dir.display(),
+            mode
         )));
     }
     Ok(())
@@ -438,16 +520,15 @@ fn ensure_dir(dir: &Path) -> Result<(), FsError> {
 #[cfg(unix)]
 fn is_inside_trash(path: &Path) -> bool {
     let mut previous = OsString::new();
+    let mut before_previous = OsString::new();
     for part in path.components() {
         let name = part.as_os_str();
         let text = name.to_string_lossy();
-        if text == "Trash" && previous.to_string_lossy().ends_with(".local") {
+        if text == "Trash"
+            && previous.to_string_lossy() == "share"
+            && before_previous.to_string_lossy() == ".local"
+        {
             return true;
-        }
-        if text == "share" && previous.to_string_lossy().ends_with(".local") {
-            // `.local/share/Trash`: проверим следующий компонент.
-            previous = name.to_os_string();
-            continue;
         }
         if let Some(rest) = text.strip_prefix(".Trash-") {
             if rest.chars().all(|ch| ch.is_ascii_digit()) && !rest.is_empty() {
@@ -457,7 +538,7 @@ fn is_inside_trash(path: &Path) -> bool {
         if text == ".Trash" {
             return true;
         }
-        previous = name.to_os_string();
+        before_previous = std::mem::replace(&mut previous, name.to_os_string());
     }
     false
 }
@@ -557,36 +638,51 @@ fn move_one_unix(
     use std::io::Write;
     use std::os::unix::ffi::OsStrExt;
 
-    let name = path.file_name().ok_or_else(|| Failure::from(FsError::Io {
-        path: Some(path.to_path_buf()),
-        message: "у пути нет имени: переносить нечего".to_string(),
-    }))?;
+    let name = path.file_name().ok_or_else(|| {
+        Failure::from(FsError::Io {
+            path: Some(path.to_path_buf()),
+            message: "у пути нет имени: переносить нечего".to_string(),
+        })
+    })?;
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let io_error = |error: rustix::io::Errno| std::io::Error::from_raw_os_error(error.raw_os_error());
+    let io_error =
+        |error: rustix::io::Errno| std::io::Error::from_raw_os_error(error.raw_os_error());
 
     // Родитель закрепляем: имя переносится относительно него, а не относительно пути.
     let parent_fd = std::fs::File::from(
-        rustix::fs::open(parent, OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
-            .map_err(|error| Failure::from(FsError::from_io(&io_error(error), parent)))?,
+        rustix::fs::open(
+            parent,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|error| Failure::from(FsError::from_io(&io_error(error), parent)))?,
     );
     let parent_id = ops::snapshot(parent).map_err(Failure::from)?.id;
-    let parent_matches = || std::fs::metadata(parent).ok().is_some_and(|current| {
-        current.is_dir() && ops::snapshot_from_metadata(parent, &current).id == parent_id
-    });
+    let parent_matches = || {
+        std::fs::metadata(parent).ok().is_some_and(|current| {
+            current.is_dir() && ops::snapshot_from_metadata(parent, &current).id == parent_id
+        })
+    };
     if !parent_matches() {
-        return Err(Failure::from(FsError::ElementChanged { path: parent.to_path_buf() }));
+        return Err(Failure::from(FsError::ElementChanged {
+            path: parent.to_path_buf(),
+        }));
     }
     if let Some(tree) = tree {
         let now = ops::tree_of(path).map_err(Failure::from)?;
         if now != tree {
-            return Err(Failure::from(FsError::ElementChanged { path: path.to_path_buf() }));
+            return Err(Failure::from(FsError::ElementChanged {
+                path: path.to_path_buf(),
+            }));
         }
     }
     if !shot.same_element(&ops::snapshot(path).map_err(Failure::from)?) || !shot.still_same() {
-        return Err(Failure::from(FsError::ElementChanged { path: path.to_path_buf() }));
+        return Err(Failure::from(FsError::ElementChanged {
+            path: path.to_path_buf(),
+        }));
     }
 
     // Корзину создаём только после всех проверок: неудачная попытка не должна оставлять
@@ -595,21 +691,32 @@ fn move_one_unix(
     // различие между «не вышло перенести» и «здесь корзины не бывает».
     let unavailable = |error: FsError| match error {
         FsError::TrashUnavailable { .. } => error,
-        other => FsError::TrashUnavailable { message: format!("корзину не создать: {other}") },
+        other => FsError::TrashUnavailable {
+            message: format!("корзину не создать: {other}"),
+        },
     };
-    let location = location(roots, path, true).map_err(|error| Failure::from(unavailable(error)))?;
+    let location =
+        location(roots, path, true).map_err(|error| Failure::from(unavailable(error)))?;
     let files = location.dir.join("files");
     let info = location.dir.join("info");
     ensure_dir(&files).map_err(|error| Failure::from(unavailable(error)))?;
     ensure_dir(&info).map_err(|error| Failure::from(unavailable(error)))?;
 
     let files_fd = std::fs::File::from(
-        rustix::fs::open(&files, OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
-            .map_err(|error| Failure::from(FsError::from_io(&io_error(error), &files)))?,
+        rustix::fs::open(
+            &files,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|error| Failure::from(FsError::from_io(&io_error(error), &files)))?,
     );
     let info_fd = std::fs::File::from(
-        rustix::fs::open(&info, OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
-            .map_err(|error| Failure::from(FsError::from_io(&io_error(error), &info)))?,
+        rustix::fs::open(
+            &info,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|error| Failure::from(FsError::from_io(&io_error(error), &info)))?,
     );
 
     let stored = match location.topdir.as_deref() {
@@ -635,7 +742,8 @@ fn move_one_unix(
         if info_name.as_bytes().len() > 255 {
             return Err(Failure::from(FsError::Io {
                 path: Some(path.to_path_buf()),
-                message: "имя с расширением .trashinfo не помещается в предел файловой системы".to_string(),
+                message: "имя с расширением .trashinfo не помещается в предел файловой системы"
+                    .to_string(),
             }));
         }
         // Имя резервируется эксклюзивным созданием `.trashinfo`: пока запись не создана,
@@ -652,11 +760,17 @@ fn move_one_unix(
             Err(error) => return Err(Failure::from(FsError::from_io(&io_error(error), &info))),
         };
         let mut file = std::fs::File::from(descriptor);
-        let written = file.write_all(contents.as_bytes()).and_then(|()| file.sync_all());
+        let written = file
+            .write_all(contents.as_bytes())
+            .and_then(|()| file.sync_all());
         drop(file);
         if let Err(error) = written {
-            let _ = rustix::fs::unlinkat(&info_fd, info_name.as_os_str(), AtFlags::empty());
-            return Err(Failure::from(FsError::from_io(&error, &info)));
+            let primary = FsError::from_io(&error, &info);
+            let error = match cleanup_reserved_info(&info_fd, info_name.as_os_str(), &info) {
+                Ok(()) => primary,
+                Err(cleanup) => include_cleanup_failure(primary, &info, cleanup),
+            };
+            return Err(Failure::from(error));
         }
         match rustix::fs::renameat_with(
             &parent_fd,
@@ -667,8 +781,11 @@ fn move_one_unix(
         ) {
             Ok(()) => {
                 // Перенос сделан: имя в `files/` и запись в `info/` должны быть на месте.
-                let stored_ok = rustix::fs::statat(&files_fd, candidate.as_os_str(), AtFlags::SYMLINK_NOFOLLOW).is_ok();
-                let info_ok = rustix::fs::statat(&info_fd, info_name.as_os_str(), AtFlags::empty()).is_ok();
+                let stored_ok =
+                    rustix::fs::statat(&files_fd, candidate.as_os_str(), AtFlags::SYMLINK_NOFOLLOW)
+                        .is_ok();
+                let info_ok =
+                    rustix::fs::statat(&info_fd, info_name.as_os_str(), AtFlags::empty()).is_ok();
                 if !stored_ok || !info_ok {
                     return Err(Failure {
                         error: FsError::Io {
@@ -696,14 +813,25 @@ fn move_one_unix(
             }
             Err(rustix::io::Errno::EXIST) => {
                 // Имя заняли между проверкой и переносом: отзываем запись и пробуем следующее.
-                let _ = rustix::fs::unlinkat(&info_fd, info_name.as_os_str(), AtFlags::empty());
+                if let Err(cleanup) = cleanup_reserved_info(&info_fd, info_name.as_os_str(), &info)
+                {
+                    let primary = FsError::AlreadyExists {
+                        path: location.dir.join("files").join(&candidate),
+                    };
+                    return Err(Failure::from(include_cleanup_failure(
+                        primary, &info, cleanup,
+                    )));
+                }
                 continue;
             }
             Err(error) => {
-                let _ = rustix::fs::unlinkat(&info_fd, info_name.as_os_str(), AtFlags::empty());
-                let io = io_error(error);
+                let primary = FsError::from_io(&io_error(error), path);
+                let error = match cleanup_reserved_info(&info_fd, info_name.as_os_str(), &info) {
+                    Ok(()) => primary,
+                    Err(cleanup) => include_cleanup_failure(primary, &info, cleanup),
+                };
                 last = Some(Failure {
-                    error: FsError::from_io(&io, path),
+                    error,
                     changed: false,
                     notes: vec![format!(
                         "перенос в {} не выполнен; файл остался на месте",
@@ -714,10 +842,12 @@ fn move_one_unix(
             }
         }
     }
-    Err(last.unwrap_or_else(|| Failure::from(FsError::Io {
-        path: Some(path.to_path_buf()),
-        message: "в корзине не нашлось свободного имени: 64 попытки".to_string(),
-    })))
+    Err(last.unwrap_or_else(|| {
+        Failure::from(FsError::Io {
+            path: Some(path.to_path_buf()),
+            message: "в корзине не нашлось свободного имени: 64 попытки".to_string(),
+        })
+    }))
 }
 
 /// Содержимое `.trashinfo`: путь в форме URI и время удаления.
@@ -730,7 +860,11 @@ fn info_contents(path: &Path) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|one| one.as_secs())
         .unwrap_or(0);
-    format!("[Trash Info]\nPath={}\nDeletionDate={}\n", encode_path(path), deletion_date(now))
+    format!(
+        "[Trash Info]\nPath={}\nDeletionDate={}\n",
+        encode_path(path),
+        deletion_date(now)
+    )
 }
 
 #[cfg(unix)]
@@ -778,7 +912,11 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    (if m <= 2 { y + 1 } else { y }, u32::try_from(m).unwrap_or(1), u32::try_from(d).unwrap_or(1))
+    (
+        if m <= 2 { y + 1 } else { y },
+        u32::try_from(m).unwrap_or(1),
+        u32::try_from(d).unwrap_or(1),
+    )
 }
 
 // ---------------------------------------------------------------- возврат
@@ -813,18 +951,15 @@ pub(crate) fn restore_one(
         .parent()
         .ok_or_else(|| refuse("у каталога info нет корня корзины".to_string()))?;
     let files = root.join("files");
+    verify_dir(root).map_err(|error| refuse(error.to_string()))?;
+    verify_dir(info_dir).map_err(|error| refuse(error.to_string()))?;
     verify_dir(&files).map_err(|error| refuse(error.to_string()))?;
 
-    // Запись читается без следования ссылкам: это файл в общем каталоге корзины.
-    let text = crate::ops::open_regular_nofollow_read(info)
-        .and_then(|mut file| {
-            use std::io::Read;
-            let mut text = String::new();
-            file.read_to_string(&mut text)?;
-            Ok(text)
-        })
+    // Запись читается без следования ссылкам и с жёстким пределом; усечённый документ не парсим.
+    let text = crate::ops::read_regular_text_bounded(info, TRASHINFO_READ_LIMIT)
         .map_err(|error| refuse(format!("запись корзины не читается: {error}")))?;
-    let recorded = record_path(&text).ok_or_else(|| refuse("в записи корзины нет пути".to_string()))?;
+    let recorded =
+        record_path(&text).ok_or_else(|| refuse("в записи корзины нет пути".to_string()))?;
     let expected = if recorded.is_absolute() {
         recorded
     } else {
@@ -856,7 +991,7 @@ pub(crate) fn restore_one(
             return Err(refuse(format!(
                 "каталога назначения {} нет: {error}",
                 parent.display()
-            )))
+            )));
         }
     }
     // Занятое имя — отказ, а не «попробуем заменить»: там может быть чужая версия.
@@ -867,9 +1002,14 @@ pub(crate) fn restore_one(
     let shown = info_name.to_string_lossy().into_owned();
     let stored = match shown.strip_suffix(".trashinfo") {
         Some(prefix) => std::ffi::OsString::from(prefix),
-        None => return Err(refuse("имя записи не заканчивается на .trashinfo".to_string())),
+        None => {
+            return Err(refuse(
+                "имя записи не заканчивается на .trashinfo".to_string(),
+            ));
+        }
     };
-    let io_error = |error: rustix::io::Errno| std::io::Error::from_raw_os_error(error.raw_os_error());
+    let io_error =
+        |error: rustix::io::Errno| std::io::Error::from_raw_os_error(error.raw_os_error());
     let open_dir = |path: &Path| -> Result<std::fs::File, RestoreProblem> {
         rustix::fs::open(
             path,
@@ -902,7 +1042,7 @@ pub(crate) fn restore_one(
             return Err(refuse(format!(
                 "перенос из корзины не выполнен ({})",
                 io_error(error)
-            )))
+            )));
         }
     }
     // Запись убирается последней: пока она есть, возврат виден в списке как незавершённый.
@@ -945,6 +1085,7 @@ pub fn home_dir() -> Option<PathBuf> {
 mod restore_tests {
     //! Возврат на самодельной корзине тома: настоящая корзина не трогается, `XDG_*` не нужны.
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     struct Trash {
         top: PathBuf,
@@ -953,14 +1094,18 @@ mod restore_tests {
 
     impl Trash {
         fn new(name: &str) -> Self {
-            let top = std::env::temp_dir().join(format!(
-                "tn-restore-{}-{name}",
-                std::process::id()
-            ));
+            let top =
+                std::env::temp_dir().join(format!("tn-restore-{}-{name}", std::process::id()));
             let _ = std::fs::remove_dir_all(&top);
             let root = top.join(".Trash-1000");
-            std::fs::create_dir_all(root.join("files")).expect("files");
-            std::fs::create_dir_all(root.join("info")).expect("info");
+            let files = root.join("files");
+            let info = root.join("info");
+            std::fs::create_dir_all(&files).expect("files");
+            std::fs::create_dir_all(&info).expect("info");
+            for dir in [&root, &files, &info] {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                    .expect("private fixture");
+            }
             Self { top, root }
         }
 
@@ -986,6 +1131,51 @@ mod restore_tests {
         }
     }
 
+    #[test]
+    fn trashinfo_read_accepts_exact_limit_and_refuses_limit_plus_one_without_restoring() {
+        let trash = Trash::new("trashinfo-limit");
+        let target = trash.top.join("report.txt");
+        let info = trash.stage("report.txt", "report.txt");
+        let prefix = "[Trash Info]\nPath=report.txt\nDeletionDate=2026-12-02T10:00:00\n";
+        let padding = "#".repeat(TRASHINFO_READ_LIMIT as usize - prefix.len());
+        std::fs::write(&info, format!("{prefix}{padding}")).expect("ровно лимит");
+        restore_one(&info, &target).expect("ровно лимит принимается");
+        assert!(target.exists(), "файл вернулся");
+
+        let second_target = trash.top.join("another.txt");
+        let second_info = trash.stage("another.txt", "another.txt");
+        let prefix = "[Trash Info]\nPath=another.txt\nDeletionDate=2026-12-02T10:00:00\n";
+        let padding = "#".repeat(TRASHINFO_READ_LIMIT as usize + 1 - prefix.len());
+        std::fs::write(&second_info, format!("{prefix}{padding}")).expect("предел плюс один");
+        match restore_one(&second_info, &second_target) {
+            Err(crate::trashcan::RestoreProblem::Refused(detail)) => {
+                assert!(detail.contains("предел чтения"), "{detail}");
+            }
+            other => panic!("сверх лимита ожидался отказ, получено {other:?}"),
+        }
+        assert!(
+            trash.stored("another.txt").exists(),
+            "файл остался в корзине"
+        );
+        assert!(!second_target.exists(), "не было частичного восстановления");
+    }
+
+    #[test]
+    fn home_trash_path_is_recognized_without_matching_lookalikes() {
+        assert!(is_inside_trash(Path::new(
+            "/home/alice/.local/share/Trash/files/note.txt"
+        )));
+        assert!(!is_inside_trash(Path::new(
+            "/home/alice/.local/share/Trash-copy/files/note.txt"
+        )));
+        assert!(!is_inside_trash(Path::new(
+            "/home/alice/share/Trash/note.txt"
+        )));
+        assert!(is_inside_trash(Path::new(
+            "/volume/.Trash-1000/files/note.txt"
+        )));
+    }
+
     /// Что записано в `Path=`, то и прочитано: кодирование и разбор — одна пара.
     #[test]
     fn the_recorded_path_survives_encoding() {
@@ -996,10 +1186,18 @@ mod restore_tests {
         ] {
             let original = Path::new(path);
             let encoded = encode_path(original);
-            assert!(encoded.starts_with('/'), "разделители каталогов на месте: {encoded}");
+            assert!(
+                encoded.starts_with('/'),
+                "разделители каталогов на месте: {encoded}"
+            );
             assert!(!encoded.contains("%2F"), "слэш не закодирован: {encoded}");
-            let record = format!("[Trash Info]\nPath={encoded}\nDeletionDate=2026-12-02T10:00:00\n");
-            assert_eq!(record_path(&record), Some(original.to_path_buf()), "{encoded}");
+            let record =
+                format!("[Trash Info]\nPath={encoded}\nDeletionDate=2026-12-02T10:00:00\n");
+            assert_eq!(
+                record_path(&record),
+                Some(original.to_path_buf()),
+                "{encoded}"
+            );
         }
     }
 
@@ -1013,7 +1211,10 @@ mod restore_tests {
 
         restore_one(&info, &target).expect("возврат");
 
-        assert_eq!(std::fs::read_to_string(&target).expect("на месте"), "вернуть меня");
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("на месте"),
+            "вернуть меня"
+        );
         assert!(!trash.stored("weird.txt").exists(), "из files/ убрано");
         assert!(!info.exists(), "запись убрана последней");
     }
@@ -1030,8 +1231,43 @@ mod restore_tests {
             }
             other => panic!("ожидался отказ, получено {other:?}"),
         }
-        assert!(trash.stored("wanted.txt").exists(), "из корзины ничего не ушло");
+        assert!(
+            trash.stored("wanted.txt").exists(),
+            "из корзины ничего не ушло"
+        );
         assert!(!target.exists(), "и на место ничего не встало");
+    }
+
+    #[test]
+    fn restore_refuses_a_non_private_info_directory_without_moving_the_item() {
+        let trash = Trash::new("non-private-info");
+        let target = trash.top.join("report.txt");
+        let info = trash.stage("report.txt", "report.txt");
+        let info_dir = info.parent().expect("info directory");
+        std::fs::set_permissions(info_dir, std::fs::Permissions::from_mode(0o750))
+            .expect("chmod fixture");
+
+        match restore_one(&info, &target) {
+            Err(crate::trashcan::RestoreProblem::Refused(detail)) => {
+                assert!(detail.contains("требуется приватный 0700"), "{detail}");
+            }
+            other => panic!("ожидался отказ, получено {other:?}"),
+        }
+        assert!(
+            trash.stored("report.txt").exists(),
+            "файл остался в корзине"
+        );
+        assert!(!target.exists(), "назначение не изменено");
+        assert!(info.exists(), "запись корзины осталась");
+        assert_eq!(
+            std::fs::metadata(info_dir)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o750,
+            "чужой режим не исправлялся"
+        );
     }
 
     #[test]
@@ -1045,8 +1281,14 @@ mod restore_tests {
             restore_one(&info, &target),
             Err(crate::trashcan::RestoreProblem::Occupied)
         );
-        assert_eq!(std::fs::read_to_string(&target).expect("цел"), "новая версия");
-        assert!(trash.stored("report.txt").exists(), "запись в корзине осталась");
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("цел"),
+            "новая версия"
+        );
+        assert!(
+            trash.stored("report.txt").exists(),
+            "запись в корзине осталась"
+        );
     }
 
     #[test]
@@ -1063,12 +1305,11 @@ mod restore_tests {
     }
 }
 
-
 #[cfg(all(test, windows))]
 mod windows_tests {
-    use super::{move_one_windows_with, Failure};
-    use crate::ops::{self, CancelToken};
+    use super::{Failure, move_one_windows_with};
     use crate::FsError;
+    use crate::ops::{self, CancelToken};
     use std::path::PathBuf;
 
     fn fresh_dir() -> PathBuf {
@@ -1101,9 +1342,10 @@ mod windows_tests {
         assert!(called, "Windows backend must receive the source");
         assert!(file.exists(), "mock backend does not alter fixture");
 
-        let failed: Result<(), Failure> = move_one_windows_with(&file, &shot, None, &control, |_| {
-            Err("Recycle Bin unavailable".to_string())
-        });
+        let failed: Result<(), Failure> =
+            move_one_windows_with(&file, &shot, None, &control, |_| {
+                Err("Recycle Bin unavailable".to_string())
+            });
         let failure = failed.expect_err("shell error is returned");
         assert!(matches!(failure.error, FsError::TrashUnavailable { .. }));
         assert!(
@@ -1128,10 +1370,58 @@ mod windows_tests {
             called = true;
             Ok(())
         });
-        assert!(matches!(failed, Err(Failure { error: FsError::ElementChanged { .. }, .. })));
+        assert!(matches!(
+            failed,
+            Err(Failure {
+                error: FsError::ElementChanged { .. },
+                ..
+            })
+        ));
         assert!(!called, "stale source must not reach Shell");
-        assert_eq!(std::fs::read(&file).expect("replacement remains"), b"replacement with different length");
+        assert_eq!(
+            std::fs::read(&file).expect("replacement remains"),
+            b"replacement with different length"
+        );
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod cleanup_tests {
+    use super::{cleanup_reserved_info_with, include_cleanup_failure};
+    use crate::FsError;
+    use std::path::Path;
+
+    #[test]
+    fn missing_reservation_is_already_cleaned() {
+        let path = Path::new("/trash/info/item.trashinfo");
+        assert!(cleanup_reserved_info_with(path, || Err(rustix::io::Errno::NOENT)).is_ok());
+    }
+
+    #[test]
+    fn cleanup_failure_names_the_leftover_and_preserves_the_primary_error() {
+        let path = Path::new("/trash/info/item.trashinfo");
+        let cleanup = cleanup_reserved_info_with(path, || Err(rustix::io::Errno::ACCESS))
+            .expect_err("ошибка уборки должна быть видна");
+        let combined = include_cleanup_failure(
+            FsError::Io {
+                path: None,
+                message: "ошибка записи исходного .trashinfo".to_string(),
+            },
+            path,
+            cleanup,
+        );
+        let detail = combined.to_string();
+        assert_eq!(combined.temporary_path(), Some(path));
+        assert!(
+            detail.contains("ошибка записи исходного .trashinfo"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("не удалось удалить резервную запись .trashinfo"),
+            "{detail}"
+        );
+        assert!(detail.contains(path.to_str().unwrap()), "{detail}");
     }
 }
 
@@ -1162,14 +1452,34 @@ mod ensure_dir_tests {
     }
 
     #[test]
-    fn existing_directory_permissions_are_not_rewritten() {
-        let dir = fresh_dir("existing");
+    fn a_private_existing_directory_is_accepted_unchanged() {
+        let dir = fresh_dir("private-existing");
         std::fs::create_dir(&dir).expect("create");
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750)).expect("chmod");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod fixture");
         let before = std::fs::metadata(&dir).expect("metadata").ino();
-        ensure_dir(&dir).expect("existing directory");
+        ensure_dir(&dir).expect("existing private directory");
         let metadata = std::fs::metadata(&dir).expect("metadata after ensure");
-        assert_eq!(metadata.mode() & 0o777, 0o750);
+        assert_eq!(metadata.mode() & 0o777, 0o700);
+        assert_eq!(metadata.ino(), before);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_existing_non_private_directory_is_refused_without_chmod() {
+        let dir = fresh_dir("non-private-existing");
+        std::fs::create_dir(&dir).expect("create");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750))
+            .expect("chmod fixture");
+        let before = std::fs::metadata(&dir).expect("metadata").ino();
+        let error = ensure_dir(&dir).expect_err("режим 0750 не приватный");
+        assert!(error.to_string().contains("требуется приватный 0700"));
+        let metadata = std::fs::metadata(&dir).expect("metadata after refusal");
+        assert_eq!(
+            metadata.mode() & 0o777,
+            0o750,
+            "режим не исправлялся автоматически"
+        );
         assert_eq!(metadata.ino(), before);
         let _ = std::fs::remove_dir_all(dir);
     }

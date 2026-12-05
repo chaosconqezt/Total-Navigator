@@ -1179,6 +1179,7 @@ expect 'выделение сохраняется в файл' 'ok' "$out"
 expect 'файл выделения появился' 'apple.txt' "$(cat "$LEFT/tn-selection.txt" 2>/dev/null)"
 out=$(tn 'unmark all
 cmd load_selection_file
+wait
 state
 quit
 ')

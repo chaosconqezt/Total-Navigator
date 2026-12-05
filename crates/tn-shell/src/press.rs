@@ -53,8 +53,10 @@ impl Shell {
         if self.dialog.is_some() {
             // Модальный слой забирает и неизвестные клавиши: иначе Delete/F5/F6
             // с открытым списком управляли файлами скрытой панели.
-            return Some(self.press_in_dialog(text).unwrap_or_else(||
-                Outcome::Error("dialog-open".to_string())));
+            return Some(
+                self.press_in_dialog(text)
+                    .unwrap_or_else(|| Outcome::Error("dialog-open".to_string())),
+            );
         }
         if self.keys.is_some() {
             return Some(self.press_in_keys(text).unwrap_or(Outcome::Done));
@@ -113,10 +115,9 @@ impl Shell {
                 .dialog
                 .as_ref()
                 .is_some_and(|dialog| dialog.kind == tn_core::dialog::DialogKind::Pick);
-        let is_rename = self
-            .dialog
-            .as_ref()
-            .is_some_and(|dialog| dialog.kind == DialogKind::Name(tn_core::dialog::NameAction::Rename));
+        let is_rename = self.dialog.as_ref().is_some_and(|dialog| {
+            dialog.kind == DialogKind::Name(tn_core::dialog::NameAction::Rename)
+        });
         match text {
             // Список выбора: стрелки ходят по строкам, а не по кнопкам.
             "up" if is_pick => Some(self.dialog_pick_step(-1)),
@@ -171,7 +172,9 @@ impl Shell {
             // раньше `Tab` здесь молча глох (`None` → `Outcome::Done`), и человек не мог
             // уйти с поля на кнопки, не отпуская мышь (`FM-59`, дыра 7). Круг: поле → «Ок» →
             // «Отмена» → поле. У формы свой `Tab` выше, у карточки свой.
-            "tab" | "shift-tab" if has_input => Some(self.dialog_move_choice(if text == "tab" { 1 } else { -1 })),
+            "tab" | "shift-tab" if has_input => {
+                Some(self.dialog_move_choice(if text == "tab" { 1 } else { -1 }))
+            }
             "up" if !has_input => Some(self.dialog_move_choice(-1)),
             "right" if !has_input && !is_pick && !is_properties => Some(self.dialog_move_choice(1)),
             "left" if !has_input && !is_pick && !is_properties => Some(self.dialog_move_choice(-1)),
@@ -213,7 +216,10 @@ impl Shell {
                 let chord = Chord::parse(other)?;
                 match chord.key {
                     tn_core::keys::Key::Char(ch)
-                        if is_date_row && !chord.ctrl && !chord.alt && (ch.is_ascii_digit() || matches!(ch, '-' | ':')) =>
+                        if is_date_row
+                            && !chord.ctrl
+                            && !chord.alt
+                            && (ch.is_ascii_digit() || matches!(ch, '-' | ':')) =>
                     {
                         if let Some(dialog) = self.dialog.as_mut() {
                             dialog.append_row_date(ch);
@@ -221,7 +227,10 @@ impl Shell {
                         Some(Outcome::Done)
                     }
                     tn_core::keys::Key::Char(ch)
-                        if has_input && !chord.ctrl && !chord.alt && (ch.is_alphanumeric() || " ._-*?;".contains(ch)) =>
+                        if has_input
+                            && !chord.ctrl
+                            && !chord.alt
+                            && (ch.is_alphanumeric() || " ._-*?;".contains(ch)) =>
                     {
                         let typed = if chord.shift {
                             ch.to_uppercase().to_string()

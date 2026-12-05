@@ -61,7 +61,9 @@ where
 /// Один элемент каталога. `None` — элемент исчез или метаданные не читаются.
 fn entry_of(item: &std::fs::DirEntry) -> Option<FileEntry> {
     // Follow the target for navigation, but keep the original path for operations.
-    let metadata = std::fs::metadata(item.path()).or_else(|_| item.metadata()).ok()?;
+    let metadata = std::fs::metadata(item.path())
+        .or_else(|_| item.metadata())
+        .ok()?;
     let kind = if metadata.is_dir() {
         EntryKind::Dir
     } else {
@@ -100,38 +102,48 @@ pub fn scan_child_directories(path: &Path) -> Result<Vec<PathBuf>, FsError> {
     Ok(directories)
 }
 
-/// Предел вложенности обхода ветки: глубже — пропуск, но **сказанный** вслух:
-/// каталог попадает в `BranchScan::failed`, а не исчезает из списка молча.
+/// Предел вложенности обхода ветки: глубже — пропуск, но сказанный вслух.
 pub const MAX_BRANCH_DEPTH: usize = 32;
+/// Бюджеты защищают интерфейс и память от огромного дерева/потока ошибок.
+pub const MAX_BRANCH_ENTRIES: usize = 100_000;
+pub const MAX_BRANCH_FAILURES: usize = 1_000;
+/// Максимум корней в одном grouped-job; число дополнительных отмеченных папок показывается явно.
+pub const MAX_BRANCH_ROOTS: usize = 1_000;
+const BRANCH_CANCEL_EVERY: usize = 128;
 
 /// Что прочиталось при обходе ветки и что нет.
-/// Список неполон ровно тогда, когда `failed` не пуст, и человек вправе это знать: молча выпавший
-/// каталог — это «файлов нет», хотя они есть. Так же устроен поиск (`SearchReport::failed`), а TC
-/// рисует псевдо-строку `<Read error!>`, Far показывает ошибку.
 #[derive(Clone, Debug, Default)]
 pub struct BranchScan {
     /// Файлы вложенных каталогов, подпись — путь от корня (`sub/dir/file.txt`).
     pub entries: Vec<FileEntry>,
-    /// Каталоги, которые не удалось прочитать: путь от корня и причина.
+    /// Каталоги или записи, которые не удалось прочитать: путь от корня и причина.
     pub failed: Vec<(PathBuf, String)>,
+    /// Пропущенные подробности ошибок сверх `MAX_BRANCH_FAILURES`.
+    pub failed_omitted: usize,
+    /// Достигнут бюджет файлов: список заведомо неполон.
+    pub truncated: bool,
 }
 
 impl BranchScan {
-    /// Всё ли прочитано: пустой `failed` — да.
+    /// Всё ли прочитано: нет ошибок и не достигнут предел результата.
     pub fn is_complete(&self) -> bool {
-        self.failed.is_empty()
+        self.failed.is_empty() && self.failed_omitted == 0 && !self.truncated
     }
 }
 
-/// Ветка: все файлы вложенных каталогов плоским списком.
-///
-/// В имени стоит путь от корня (`sub/dir/file.txt`) — панель показывает его как имя,
-/// поэтому строка сама говорит, откуда файл. Разделитель — `/` на любой платформе: это
-/// подпись, а не путь. Каталоги в список не попадают (контейнеры, а не элементы),
-/// ссылки на каталоги не раскрываются — иначе обход зациклился бы на `a -> ..`.
-/// Корень, который не читается, — `Err`; некорректный вложенный каталог ошибкой не
-/// считается: он попадает в `BranchScan::failed`, а остальное дерево остаётся видно.
+/// Обход ветки без отмены — совместимая дверь для вызывающих, которым нечего отменять.
 pub fn scan_branch(path: &Path) -> Result<BranchScan, FsError> {
+    scan_branch_with_control(path, &NeverCancel, MAX_BRANCH_ENTRIES)
+}
+
+/// Обход ветки с кооперативной отменой и бюджетом результата. Внешняя оболочка может передать
+/// оставшийся общий бюджет, чтобы несколько выбранных корней не умножали предел.
+pub fn scan_branch_with_control(
+    path: &Path,
+    control: &dyn crate::ops::Control,
+    entry_limit: usize,
+) -> Result<BranchScan, FsError> {
+    let entry_limit = entry_limit.min(MAX_BRANCH_ENTRIES);
     if !path.is_dir() {
         return Err(FsError::from_io(
             &std::io::Error::new(std::io::ErrorKind::NotADirectory, "not a directory"),
@@ -139,62 +151,156 @@ pub fn scan_branch(path: &Path) -> Result<BranchScan, FsError> {
         ));
     }
     let mut scan = BranchScan::default();
-    walk_branch(path, Path::new(""), 0, &mut scan, true)?;
+    let mut failure_details = 0usize;
+    let mut visited = 0usize;
+    if entry_limit == 0 {
+        scan.truncated = true;
+    } else {
+        walk_branch(
+            path,
+            Path::new(""),
+            0,
+            &mut scan,
+            &mut failure_details,
+            &mut visited,
+            entry_limit,
+            true,
+            control,
+        )?;
+    }
+    if scan.failed_omitted > 0 {
+        scan.failed.push((
+            PathBuf::from("…"),
+            format!("подробности ещё {} ошибок опущены", scan.failed_omitted),
+        ));
+    }
+    if scan.truncated {
+        scan.failed.push((
+            PathBuf::from("…"),
+            format!("предел результата {entry_limit} файлов; ветка неполна"),
+        ));
+    }
     Ok(scan)
 }
 
-/// Обход ветки. `is_root` — отказ чтения корня уходит наверх ошибкой, отказ
-/// вложенного каталога записывается в `failed` и обход идёт дальше.
+struct NeverCancel;
+impl crate::ops::Control for NeverCancel {
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+}
+
+fn record_branch_failure(
+    out: &mut BranchScan,
+    details: &mut usize,
+    path: PathBuf,
+    message: String,
+) {
+    if *details < MAX_BRANCH_FAILURES.saturating_sub(2) {
+        out.failed.push((path, message));
+        *details += 1;
+    } else {
+        out.failed_omitted += 1;
+    }
+}
+
+/// Обход ветки. Отказ чтения корня уходит наверх; вложенные ошибки считаются и ограниченно
+/// сохраняются. Отмена возвращается ошибкой: частичный результат не должен применяться.
+#[allow(clippy::too_many_arguments)]
 fn walk_branch(
     root: &Path,
     relative: &Path,
     depth: usize,
     out: &mut BranchScan,
+    failure_details: &mut usize,
+    visited: &mut usize,
+    entry_limit: usize,
     is_root: bool,
+    control: &dyn crate::ops::Control,
 ) -> Result<(), FsError> {
     if depth > MAX_BRANCH_DEPTH {
-        out.failed.push((
+        record_branch_failure(
+            out,
+            failure_details,
             branch_path(relative),
             format!("глубже {MAX_BRANCH_DEPTH} уровней"),
-        ));
+        );
         return Ok(());
+    }
+    if control.is_cancelled() {
+        return Err(FsError::Canceled);
     }
     let read = match std::fs::read_dir(root) {
         Ok(read) => read,
         Err(error) if is_root => return Err(FsError::from_io(&error, root)),
         Err(error) => {
-            out.failed
-                .push((branch_path(relative), FsError::from_io(&error, root).to_string()));
+            record_branch_failure(
+                out,
+                failure_details,
+                branch_path(relative),
+                FsError::from_io(&error, root).to_string(),
+            );
             return Ok(());
         }
     };
     for item in read {
-        // Ошибка перечисления и непрочитанные метаданные — не «этого файла нет»: имя есть,
-        // а панель его не покажет. Молча выпавшая запись — это «файлов нет», хотя они есть,
-        // поэтому причина идёт в `failed` рядом с непрочитанными каталогами.
+        *visited += 1;
+        if (*visited).is_multiple_of(BRANCH_CANCEL_EVERY) && control.is_cancelled() {
+            return Err(FsError::Canceled);
+        }
+        // Ошибка перечисления и непрочитанные метаданные — не «этого файла нет».
         let item = match item {
             Ok(item) => item,
             Err(error) => {
-                out.failed.push((branch_path(relative), FsError::from_io(&error, root).to_string()));
+                record_branch_failure(
+                    out,
+                    failure_details,
+                    branch_path(relative),
+                    FsError::from_io(&error, root).to_string(),
+                );
                 continue;
             }
         };
         let Some(entry) = entry_of(&item) else {
-            out.failed.push((
+            record_branch_failure(
+                out,
+                failure_details,
                 branch_path(&relative.join(item.file_name())),
                 "метаданные не прочитались".to_string(),
-            ));
+            );
             continue;
         };
         let name = entry.name().to_string_lossy().into_owned();
         let child = relative.join(&name);
         if entry.is_dir() {
-            // Ссылка на каталог — не контейнер для обхода: она может вести наружу
-            // и обратно. Так же решено в первой версии.
+            // Каталожные ссылки не раскрываем — иначе обход может уйти наружу или зациклиться.
             if item.file_type().is_ok_and(|kind| kind.is_dir()) {
-                walk_branch(&item.path(), &child, depth + 1, out, false)?;
+                walk_branch(
+                    &item.path(),
+                    &child,
+                    depth + 1,
+                    out,
+                    failure_details,
+                    visited,
+                    entry_limit,
+                    false,
+                    control,
+                )?;
+                if out.truncated {
+                    return Ok(());
+                }
             }
             continue;
+        }
+        if out.entries.len() >= entry_limit {
+            out.truncated = true;
+            record_branch_failure(
+                out,
+                failure_details,
+                branch_path(relative),
+                format!("предел результата {entry_limit} файлов; ветка неполна"),
+            );
+            return Ok(());
         }
         out.entries.push(FileEntry::with_display_name(
             item.path(),
@@ -258,7 +364,11 @@ mod tests {
             (FIRST_BATCH, false),
             "первая партия — ровно экран с запасом"
         );
-        assert_eq!(batches.len(), 2, "450 файлов — это первая и последняя партия");
+        assert_eq!(
+            batches.len(),
+            2,
+            "450 файлов — это первая и последняя партия"
+        );
         assert_eq!(batches[1], (450 - FIRST_BATCH, true), "{batches:?}");
     }
 
@@ -297,11 +407,66 @@ mod tests {
         })
         .expect("скан партиями");
         assert_eq!(all.len(), together.len());
-        let mut left: Vec<_> = all.iter().map(|entry| entry.display().to_string()).collect();
-        let mut right: Vec<_> = together.iter().map(|entry| entry.display().to_string()).collect();
+        let mut left: Vec<_> = all
+            .iter()
+            .map(|entry| entry.display().to_string())
+            .collect();
+        let mut right: Vec<_> = together
+            .iter()
+            .map(|entry| entry.display().to_string())
+            .collect();
         left.sort();
         right.sort();
         assert_eq!(left, right);
+    }
+
+    #[test]
+    fn branch_scan_stops_at_its_entry_budget_and_reports_incompleteness() {
+        let path = dir("branch-budget", 8);
+        let report = scan_branch_with_control(&path, &NeverCancel, 3).expect("branch scan");
+        assert_eq!(report.entries.len(), 3);
+        assert!(report.truncated);
+        assert!(!report.is_complete());
+        assert!(
+            report
+                .failed
+                .iter()
+                .any(|(_, message)| message.contains("предел результата 3"))
+        );
+    }
+
+    #[test]
+    fn branch_scan_caps_error_details_and_counts_the_omitted_ones() {
+        let mut scan = BranchScan::default();
+        let mut stored = 0;
+        for index in 0..(MAX_BRANCH_FAILURES + 200) {
+            record_branch_failure(
+                &mut scan,
+                &mut stored,
+                PathBuf::from(format!("p{index}")),
+                "injected error".to_string(),
+            );
+        }
+        if scan.failed_omitted > 0 {
+            scan.failed.push((
+                PathBuf::from("…"),
+                format!("подробности ещё {} ошибок опущены", scan.failed_omitted),
+            ));
+        }
+        assert!(scan.failed.len() <= MAX_BRANCH_FAILURES);
+        assert_eq!(scan.failed_omitted, 202);
+        assert!(!scan.is_complete());
+    }
+
+    #[test]
+    fn branch_scan_observes_cancellation_before_starting() {
+        let path = dir("branch-cancel", 1);
+        let control = crate::ops::CancelToken::new();
+        control.cancel();
+        assert!(matches!(
+            scan_branch_with_control(&path, &control, 10),
+            Err(FsError::Canceled)
+        ));
     }
 
     #[test]

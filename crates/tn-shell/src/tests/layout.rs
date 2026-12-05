@@ -12,7 +12,11 @@ fn refused_close_of_a_partially_locked_tab_does_not_pollute_reopen_history() {
     tabs.open(base.join("second"));
     assert_eq!(tabs.toggle_lock(true), 2);
     assert!(!tabs.close(), "частичная блокировка запрещает закрытие");
-    assert_eq!(tabs.reopen(), None, "отказанная вкладка не попадает в историю закрытий");
+    assert_eq!(
+        tabs.reopen(),
+        None,
+        "отказанная вкладка не попадает в историю закрытий"
+    );
     let _ = std::fs::remove_dir_all(base);
 }
 
@@ -27,7 +31,11 @@ fn a_background_tab_loads_its_directory_when_first_activated() {
     assert_eq!(shell.dispatch(Command::NextTab), Outcome::Done);
     shell.settle_scans();
     assert!(
-        shell.pane(Side::Left).rows().iter().any(|entry| entry.name() == "visible.txt"),
+        shell
+            .pane(Side::Left)
+            .rows()
+            .iter()
+            .any(|entry| entry.name() == "visible.txt"),
         "фоновая вкладка загружена при первом выборе"
     );
     let _ = std::fs::remove_dir_all(dir);
@@ -45,8 +53,14 @@ fn swapping_active_panes_carries_side_owned_state_with_the_panes() {
     shell.watch_stamps[Side::Left.index()] = Some(stamp.clone());
     assert_eq!(shell.dispatch(Command::SwapPanes), Outcome::Done);
     assert!(shell.branch[Side::Right.index()]);
-    assert_eq!(shell.branch_failed[Side::Right.index()][0].0, left.join("nested"));
-    assert_eq!(shell.scan_failed[Side::Right.index()].as_deref(), Some("partial-left"));
+    assert_eq!(
+        shell.branch_failed[Side::Right.index()][0].0,
+        left.join("nested")
+    );
+    assert_eq!(
+        shell.scan_failed[Side::Right.index()].as_deref(),
+        Some("partial-left")
+    );
     assert_eq!(shell.watch_stamps[Side::Right.index()], Some(stamp));
     let _ = std::fs::remove_dir_all(left);
     let _ = std::fs::remove_dir_all(right);
@@ -517,14 +531,25 @@ fn command_output_is_capped_so_a_chatty_command_does_not_decide_our_memory() {
     let output = shell.command_output().expect("отчёт о команде");
 
     assert!(output.contains("вывод обрезан"), "{output:.200}");
-    assert!(output.contains("код возврата: 0"), "команда дошла до конца: {output:.200}");
+    assert!(
+        output.contains("код возврата: 0"),
+        "команда дошла до конца: {output:.200}"
+    );
     let shown = output
         .lines()
         .find(|line| line.starts_with('x'))
         .map(str::len)
         .expect("строка с выводом");
-    assert_eq!(shown, crate::compare::COMMAND_OUTPUT_CAP, "удержан ровно потолок, не больше");
-    assert!(output.len() < crate::compare::COMMAND_OUTPUT_CAP + 256, "хвост не удержан: {}", output.len());
+    assert_eq!(
+        shown,
+        crate::compare::COMMAND_OUTPUT_CAP,
+        "удержан ровно потолок, не больше"
+    );
+    assert!(
+        output.len() < crate::compare::COMMAND_OUTPUT_CAP + 256,
+        "хвост не удержан: {}",
+        output.len()
+    );
 }
 
 // ---- FM-51: панели, вкладки и фильтр — модель под мышь ------------------------
@@ -536,10 +561,17 @@ fn command_output_is_capped_so_a_chatty_command_does_not_decide_our_memory() {
 fn the_panel_split_is_model_state_and_refuses_the_edges() {
     let dir = work_dir("split");
     let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
-    assert_eq!(shell.layout().split, PANEL_SPLIT_EQUAL, "по умолчанию поровну");
+    assert_eq!(
+        shell.layout().split,
+        PANEL_SPLIT_EQUAL,
+        "по умолчанию поровну"
+    );
     assert!(matches!(shell.set_panel_split(0.7), Outcome::Done));
     assert_eq!(shell.layout().split, 0.7);
-    assert!(!shell.layout().equal, "сдвинутая граница — уже не «поровну»");
+    assert!(
+        !shell.layout().equal,
+        "сдвинутая граница — уже не «поровну»"
+    );
 
     // Края: 0.1 и 0.95 — отказ с тем же числом, что просили.
     match shell.set_panel_split(0.1) {
@@ -548,8 +580,14 @@ fn the_panel_split_is_model_state_and_refuses_the_edges() {
     }
     assert_eq!(shell.layout().split, 0.7, "отказ не двигает долю");
     // Границы включены: 0.2 и 0.8 — законные.
-    assert!(matches!(shell.set_panel_split(PANEL_SPLIT_MIN), Outcome::Done));
-    assert!(matches!(shell.set_panel_split(PANEL_SPLIT_MAX), Outcome::Done));
+    assert!(matches!(
+        shell.set_panel_split(PANEL_SPLIT_MIN),
+        Outcome::Done
+    ));
+    assert!(matches!(
+        shell.set_panel_split(PANEL_SPLIT_MAX),
+        Outcome::Done
+    ));
 
     // «Поровну» из меню — это и флаг, и само число: окно и `state` читают одно.
     assert!(matches!(
@@ -582,7 +620,10 @@ fn clicking_the_same_column_twice_flips_the_order() {
         shell.sort_column(Side::Left, SortKey::Size),
         Outcome::Done
     ));
-    assert!(!shell.pane(Side::Left).sort().ascending, "тот же столбец — переворот");
+    assert!(
+        !shell.pane(Side::Left).sort().ascending,
+        "тот же столбец — переворот"
+    );
     // Соседняя колонка начинает с возрастания, а не с унаследованного направления.
     assert!(matches!(
         shell.sort_column(Side::Left, SortKey::Name),
@@ -630,7 +671,11 @@ fn tabs_are_selected_and_moved_like_a_mouse_drag() {
     // Перестановка неактивной не уводит курсор с текущей.
     assert!(matches!(shell.tab_select(Side::Left, 0), Outcome::Done));
     assert!(matches!(shell.tab_move(Side::Left, 2, 3), Outcome::Done));
-    assert_eq!(shell.tabs(Side::Left).active_index(), 0, "активная осталась");
+    assert_eq!(
+        shell.tabs(Side::Left).active_index(),
+        0,
+        "активная осталась"
+    );
     assert_eq!(
         shell.tab_move(Side::Left, 0, 9),
         Outcome::Error("no-tab: 0 -> 9".to_string())
@@ -648,7 +693,10 @@ fn panel_drop_uses_the_existing_transfer_dialog() {
     std::fs::write(&source, b"payload").expect("источник");
     let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
     shell.settle_scans();
-    let row = shell.pane(Side::Left).rows().iter()
+    let row = shell
+        .pane(Side::Left)
+        .rows()
+        .iter()
         .position(|entry| entry.path() == source.as_path())
         .expect("строка источника");
     assert!(matches!(
@@ -674,7 +722,11 @@ fn the_filter_counts_what_is_shown_and_what_is_there() {
     assert_eq!((shown, total), (3, 3), "без фильтра показано всё");
     assert!(matches!(shell.set_filter("*.txt"), Outcome::Done));
     let (shown, total) = shell.pane(Side::Left).counts();
-    assert_eq!((shown, total), (2, 3), "фильтр сузил список, `..` не считается");
+    assert_eq!(
+        (shown, total),
+        (2, 3),
+        "фильтр сузил список, `..` не считается"
+    );
     assert!(matches!(shell.set_filter("*.png"), Outcome::Done));
     assert_eq!(
         shell.pane(Side::Left).counts(),
@@ -683,6 +735,10 @@ fn the_filter_counts_what_is_shown_and_what_is_there() {
     );
     shell.dispatch_switch(Side::Right);
     assert!(matches!(shell.clear_filter(Side::Left), Outcome::Done));
-    assert_eq!(shell.pane(Side::Left).filter(), "", "крестик сбрасывает указанную панель, не активную");
+    assert_eq!(
+        shell.pane(Side::Left).filter(),
+        "",
+        "крестик сбрасывает указанную панель, не активную"
+    );
     assert_eq!(shell.pane(Side::Left).counts(), (3, 3));
 }

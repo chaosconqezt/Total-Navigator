@@ -210,7 +210,7 @@ fn every_mutating_shell_call_in_the_window_has_a_way_from_the_protocol() {
     }
     // `Command` с клавишей: окно зовёт метод напрямую, `TUI` нажимает клавишу.
     let keys = read("crates/tn-core/src/keys.rs");
-    let bound: BTreeSet<&str> = {
+    let bound: BTreeSet<String> = {
         let mut set = BTreeSet::new();
         for line in keys.lines() {
             if !line.contains("bind(") {
@@ -223,7 +223,7 @@ fn every_mutating_shell_call_in_the_window_has_a_way_from_the_protocol() {
                     .take_while(|c| c.is_alphanumeric() || *c == '_')
                     .collect();
                 if !name.is_empty() {
-                    set.insert(name.as_str());
+                    set.insert(name);
                 }
             }
         }

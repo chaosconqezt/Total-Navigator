@@ -124,7 +124,10 @@ pub enum ReportWork {
     /// «Проверить CRC-суммы…»: файл-список `.sfv`.
     Verify(PathBuf),
     /// «Разбить файл…»: путь и размер части в байтах (строка поля уже разобрана).
-    Split { shot: tn_fs::ops::Snapshot, part: u64 },
+    Split {
+        shot: tn_fs::ops::Snapshot,
+        part: u64,
+    },
     /// «Собрать файлы…»: часть под курсором, с неё и идём.
     Join(tn_fs::ops::Snapshot),
     /// Снимок каталога (`FM-71`): снять и записать, или сравнить с записанным.
@@ -151,6 +154,22 @@ pub enum ReportWork {
         recursive: bool,
         hide_same: bool,
     },
+    /// Загрузить файл отметок в worker; ответ привязан к панели, вкладке и поколению списка.
+    ReadSelection {
+        source: PathBuf,
+        side: crate::Side,
+        tab_index: usize,
+        location: PathBuf,
+        epoch: u64,
+    },
+    /// Вернуть конкретные записи корзины в worker; отмена проверяется между целями.
+    TrashRestore {
+        targets: Vec<tn_fs::trashcan::RestoreTarget>,
+        /// GUI показывает стандартный диалог; headless забирает тот же отчёт по ID.
+        dialog: bool,
+    },
+    /// Прочитать файл для F4 вне UI-потока; поколение защищает от устаревшего ответа.
+    EditorOpen { request_id: u64 },
     /// Записать небольшой список путей/колонок без файлового I/O в UI-потоке.
     WriteFile {
         target: PathBuf,
@@ -165,6 +184,8 @@ pub enum ReportWork {
         tab_index: usize,
         location: PathBuf,
         roots: Vec<PathBuf>,
+        /// Отмеченные корни, которые оболочка не материализовала из-за бюджета.
+        roots_omitted: usize,
     },
 }
 
@@ -176,6 +197,25 @@ pub struct BranchDone {
     pub location: PathBuf,
     pub entries: Vec<tn_core::entry::FileEntry>,
     pub failed: Vec<(PathBuf, String)>,
+}
+
+/// Результат чтения списка отметок, вместе с привязкой к исходному состоянию панели.
+#[derive(Clone, Debug)]
+pub struct SelectionDone {
+    pub side: crate::Side,
+    pub tab_index: usize,
+    pub location: PathBuf,
+    pub epoch: u64,
+    pub paths: Vec<PathBuf>,
+}
+
+/// Файл правки, прочитанный worker; `Arc` делает кэш завершённой задачи дешёвым.
+#[derive(Clone, Debug)]
+pub struct EditorReadDone {
+    pub request_id: u64,
+    pub path: PathBuf,
+    pub file: Arc<tn_fs::textfile::TextFile>,
+    pub readonly: bool,
 }
 
 /// Итог работы с отчётом: что показать и что поменялось на диске.
@@ -195,6 +235,8 @@ pub struct ReportDone {
     pub report: Option<OpReport>,
     /// Данные для панели «ветка по отмеченным» — не пользовательский текстовый отчёт.
     pub branch: Option<BranchDone>,
+    /// Данные фоновой загрузки файла отметок.
+    pub selection: Option<SelectionDone>,
 }
 
 /// Живой прогресс задачи: байты, файлы и текущий файл, плюс кнопка «стоп».
@@ -305,6 +347,10 @@ pub struct Finished {
     pub confirmed: Option<Vec<tn_fs::Confirmed>>,
     /// Итог работы с отчётом: `None`, если это была не такая задача.
     pub report: Option<Result<ReportDone, FsError>>,
+    /// Идентичность запроса F4, в том числе при ошибке чтения.
+    pub editor_request: Option<(u64, PathBuf)>,
+    /// Содержимое F4 только в сообщении worker → UI; история хранит лишь `report`.
+    pub editor_open: Option<Result<EditorReadDone, FsError>>,
     /// Итог снимка каталога (`FM-71`): отчёт сравнения или подтверждение съёмки.
     pub dirsnapshot: Option<DirSnapshotDone>,
     /// Итог поиска одинаковых файлов: `None`, если это была не такая задача.
@@ -313,6 +359,16 @@ pub struct Finished {
 
 impl Finished {
     fn from_work(work: &Work, result: Result<OpReport, FsError>) -> Self {
+        let editor_request = match work.report.as_ref() {
+            Some(ReportWork::EditorOpen { request_id }) => {
+                work.sources.first().map(|path| (*request_id, path.clone()))
+            }
+            _ => None,
+        };
+        let editor_report = editor_request.as_ref().map(|(_, path)| match &result {
+            Ok(_) => Ok(editor_read_notice(path)),
+            Err(error) => Err(error.clone()),
+        });
         Self {
             id: work.id,
             kind: work.kind,
@@ -329,7 +385,9 @@ impl Finished {
             search: None,
             quick: None,
             thumbs: Vec::new(),
-            report: None,
+            report: editor_report,
+            editor_request,
+            editor_open: None,
             dupes: None,
             dirsnapshot: None,
         }
@@ -430,8 +488,7 @@ pub struct Current {
 
 /// Как движок исполняется. По умолчанию — настоящий `tn-fs`; тест подставляет
 /// свою функцию, чтобы увидеть очередь в середине работы, а не только в конце.
-pub type Runner =
-    Box<dyn Fn(&Work) -> Result<OpReport, FsError> + Send + 'static>;
+pub type Runner = Box<dyn Fn(&Work) -> Result<OpReport, FsError> + Send + 'static>;
 
 fn real_runner(work: &Work) -> Result<OpReport, FsError> {
     let control: &dyn Control = work.progress.as_ref();
@@ -645,11 +702,12 @@ fn run_work(
     // Счёт отменили или часть дерева не прочиталась: запускать перенос по заниженному
     // объёму нельзя — «мало места» и прогресс считались бы от вранья.
     if measured.cancelled {
-        return results.send(Event::Done(Box::new(Finished::from_work(
-            &work,
-            Err(FsError::Canceled),
-        ))))
-        .is_ok();
+        return results
+            .send(Event::Done(Box::new(Finished::from_work(
+                &work,
+                Err(FsError::Canceled),
+            ))))
+            .is_ok();
     }
     // Дерево не прочиталось: продолжаем, но заниженный объём назван оговоркой и не
     // выдаётся за итог (`FM-64D`); проверка места ниже увидит меньше, чем нужно, и это
@@ -814,7 +872,46 @@ fn run_dupes(work: &Work, dupes: &DupeWork) -> Finished {
 /// Работа с отчётом: чтение файлов — здесь, в рабочем потоке; окно только показывает итог.
 /// Отмена спрашивается там, где работа идёт по многим файлам или кускам (проверка `.sfv`,
 /// разбиение, сравнение); отказ по отмене — `Canceled`, как у копии.
+fn run_editor_open(work: &Work, request_id: u64) -> Finished {
+    let Some(path) = work.sources.first() else {
+        return Finished::from_work(
+            work,
+            Err(FsError::Io {
+                path: None,
+                message: "у F4-запроса нет пути".to_string(),
+            }),
+        );
+    };
+    let read = tn_fs::read_text_file(path, super::EDIT_LIMIT).map(|file| {
+        let readonly = file.truncated
+            || tn_fs::attributes::read(path)
+                .map(|attributes| attributes.readonly)
+                .unwrap_or(false);
+        EditorReadDone {
+            request_id,
+            path: path.clone(),
+            file: Arc::new(file),
+            readonly,
+        }
+    });
+    match read {
+        Ok(read) => {
+            let mut finished = Finished::from_work(work, Ok(OpReport::default()));
+            finished.editor_open = Some(Ok(read));
+            finished
+        }
+        Err(error) => {
+            let mut finished = Finished::from_work(work, Err(error.clone()));
+            finished.editor_open = Some(Err(error));
+            finished
+        }
+    }
+}
+
 fn run_report(work: &Work, report: &ReportWork) -> Finished {
+    if let ReportWork::EditorOpen { request_id } = report {
+        return run_editor_open(work, *request_id);
+    }
     let control: &dyn Control = work.progress.as_ref();
     // Снимок каталога (`FM-71`) идёт своим путём: у него не текст, а данные — отчёт
     // сравнения или снятый снимок, и запись на диск случается здесь же, в рабочем потоке.
@@ -878,9 +975,7 @@ fn run_dirsnapshot(
             }
             Ok(None) => {
                 done.error = Some(format!("снимка «{name}» нет: сначала снимите его"));
-                Err(FsError::NotFound {
-                    path: path.clone(),
-                })
+                Err(FsError::NotFound { path: path.clone() })
             }
             Err(error) => {
                 done.error = Some(error);
@@ -927,8 +1022,173 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+const SELECTION_V2_HEADER: &str = "#TN-SELECTION-2\n";
+
+fn decode_selection_file(text: &str) -> Result<Vec<PathBuf>, String> {
+    if let Some(payload) = text.strip_prefix(SELECTION_V2_HEADER) {
+        let paths: Vec<String> =
+            serde_json::from_str(payload).map_err(|_| "selection-format-invalid".to_string())?;
+        return Ok(paths.into_iter().map(PathBuf::from).collect());
+    }
+    // Legacy format: one path per line. Preserve leading/trailing spaces and tabs;
+    // only line terminators are syntax. Newline-containing names use v2 JSON.
+    Ok(text
+        .split_terminator('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .filter(|line| !line.is_empty())
+        .map(PathBuf::from)
+        .collect())
+}
+
+fn trash_restore_canceled_before_start(targets: usize, dialog: bool) -> ReportDone {
+    ReportDone {
+        title: "Возврат из корзины".to_string(),
+        body: format!(
+            "отменено до старта; записи остались в корзине\nне начато: {targets}\nstate: canceled"
+        ),
+        context: Some(format!("не начато: {targets}; отменено до старта")),
+        dialog,
+        refresh: false,
+        last_op: Some(("trash-restore", 0)),
+        report: Some(OpReport {
+            canceled: true,
+            ..OpReport::default()
+        }),
+        branch: None,
+        selection: None,
+    }
+}
+
+fn editor_read_notice(path: &Path) -> ReportDone {
+    ReportDone {
+        title: "Открытие F4".to_string(),
+        body: format!(
+            "прочитано для F4: {}",
+            safe_report_text(&path.display().to_string())
+        ),
+        context: None,
+        dialog: false,
+        refresh: false,
+        last_op: None,
+        report: None,
+        branch: None,
+        selection: None,
+    }
+}
+
+fn safe_report_text(text: &str) -> String {
+    text.replace('\r', "\\r").replace('\n', "\\n")
+}
+
+fn trash_restore_done(restored: tn_fs::trashcan::RestoreReport, dialog: bool) -> ReportDone {
+    let mut body = Vec::new();
+    for path in &restored.restored {
+        body.push(format!(
+            "возвращено: {}",
+            safe_report_text(&path.display().to_string())
+        ));
+    }
+    for failure in &restored.failed {
+        body.push(format!(
+            "не возвращено: {} — {}",
+            safe_report_text(&failure.path.display().to_string()),
+            safe_report_text(&failure.problem.text())
+        ));
+    }
+    for path in &restored.left {
+        body.push(format!(
+            "не начато: {}",
+            safe_report_text(&path.display().to_string())
+        ));
+    }
+    if restored.canceled {
+        body.push("отменено; уже возвращённые записи оставлены на месте".to_string());
+    }
+    if body.is_empty() {
+        body.push("записей не возвращено".to_string());
+    }
+    let mut operation = tn_fs::ops::OpReport {
+        files: restored.restored.len(),
+        canceled: restored.canceled,
+        ..tn_fs::ops::OpReport::default()
+    };
+    if let Some(failure) = restored.failed.first() {
+        operation.error = Some(FsError::Io {
+            path: Some(failure.path.clone()),
+            message: failure.problem.text(),
+        });
+    }
+    let state = match restored.state() {
+        tn_fs::ops::OpState::Done => "done",
+        tn_fs::ops::OpState::Partial => "partial",
+        tn_fs::ops::OpState::Failed => "failed",
+        tn_fs::ops::OpState::Canceled => "canceled",
+    };
+    body.push(format!("state: {state}"));
+    ReportDone {
+        title: "Возврат из корзины".to_string(),
+        body: body.join("\n"),
+        context: Some(format!(
+            "возвращено: {}, ошибок: {}, не начато: {}{}",
+            restored.restored.len(),
+            restored.failed.len(),
+            restored.left.len(),
+            if restored.canceled {
+                "; отменено"
+            } else {
+                ""
+            }
+        )),
+        dialog,
+        refresh: !restored.restored.is_empty(),
+        last_op: Some(("trash-restore", restored.restored.len())),
+        report: Some(operation),
+        branch: None,
+        selection: None,
+    }
+}
+
 fn run_report_task(report: &ReportWork, control: &dyn Control) -> Result<ReportDone, FsError> {
     match report {
+        ReportWork::TrashRestore { targets, dialog } => {
+            let restored = tn_fs::trashcan::restore_selected(targets, control)?;
+            Ok(trash_restore_done(restored, *dialog))
+        }
+        ReportWork::EditorOpen { .. } => Err(FsError::Io {
+            path: None,
+            message: "F4-read требует типизированного worker-результата".to_string(),
+        }),
+        ReportWork::ReadSelection {
+            source,
+            side,
+            tab_index,
+            location,
+            epoch,
+        } => {
+            const LIMIT: u64 = 1_048_576;
+            let text = tn_fs::ops::read_regular_text_bounded(source, LIMIT)?;
+            let paths = decode_selection_file(&text).map_err(|message| FsError::Io {
+                path: Some(source.clone()),
+                message,
+            })?;
+            Ok(ReportDone {
+                title: String::new(),
+                body: String::new(),
+                context: None,
+                dialog: false,
+                refresh: false,
+                last_op: None,
+                report: None,
+                branch: None,
+                selection: Some(SelectionDone {
+                    side: *side,
+                    tab_index: *tab_index,
+                    location: location.clone(),
+                    epoch: *epoch,
+                    paths,
+                }),
+            })
+        }
         // `run_report` routes snapshots through `run_dirsnapshot` because their result is
         // structured state, not a text-only `ReportDone`.
         ReportWork::Snapshot { .. } => unreachable!("snapshot work is handled by run_report"),
@@ -943,6 +1203,7 @@ fn run_report_task(report: &ReportWork, control: &dyn Control) -> Result<ReportD
                 last_op: None,
                 report: None,
                 branch: None,
+                selection: None,
             })
         }
         ReportWork::Verify(list) => {
@@ -963,7 +1224,9 @@ fn run_report_task(report: &ReportWork, control: &dyn Control) -> Result<ReportD
             };
             // Проверка, в которой часть списка не прочитана, не называется полной (`FM-55`, №13).
             if let Some(note) = checked.skipped_note() {
-                body.push_str(&format!("\n{note}\nпроверка неполная: эти строки не проверены"));
+                body.push_str(&format!(
+                    "\n{note}\nпроверка неполная: эти строки не проверены"
+                ));
             }
             Ok(ReportDone {
                 title: "Проверить CRC-суммы".to_string(),
@@ -974,6 +1237,7 @@ fn run_report_task(report: &ReportWork, control: &dyn Control) -> Result<ReportD
                 last_op: None,
                 report: None,
                 branch: None,
+                selection: None,
             })
         }
         ReportWork::Split { shot, part } => {
@@ -988,6 +1252,7 @@ fn run_report_task(report: &ReportWork, control: &dyn Control) -> Result<ReportD
                 last_op: Some(("split", report.created.len())),
                 report: Some(report),
                 branch: None,
+                selection: None,
             })
         }
         ReportWork::Join(shot) => {
@@ -1001,9 +1266,15 @@ fn run_report_task(report: &ReportWork, control: &dyn Control) -> Result<ReportD
                 last_op: Some(("join", report.created.len())),
                 report: Some(report),
                 branch: None,
+                selection: None,
             })
         }
-        ReportWork::WriteFile { target, text, kind, items } => {
+        ReportWork::WriteFile {
+            target,
+            text,
+            kind,
+            items,
+        } => {
             use std::io::Write;
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
@@ -1023,6 +1294,7 @@ fn run_report_task(report: &ReportWork, control: &dyn Control) -> Result<ReportD
                 last_op: Some((*kind, *items)),
                 report: None,
                 branch: None,
+                selection: None,
             })
         }
         ReportWork::BranchSelected {
@@ -1030,13 +1302,43 @@ fn run_report_task(report: &ReportWork, control: &dyn Control) -> Result<ReportD
             tab_index,
             location,
             roots,
+            roots_omitted,
         } => {
             let mut entries = Vec::new();
             let mut failed = Vec::new();
-            for root in roots {
-                let scan = tn_fs::scan_branch(root)?;
+            let mut failed_omitted = 0usize;
+            let root_count = roots.len();
+            let mut roots_processed = 0usize;
+            for root in roots.iter().take(tn_fs::MAX_BRANCH_ROOTS) {
+                roots_processed += 1;
+                let remaining = tn_fs::MAX_BRANCH_ENTRIES.saturating_sub(entries.len());
+                let scan = tn_fs::scan_branch_with_control(root, control, remaining)?;
                 entries.extend(scan.entries);
-                failed.extend(scan.failed);
+                for failure in scan.failed {
+                    if failed.len() < tn_fs::MAX_BRANCH_FAILURES.saturating_sub(3) {
+                        failed.push(failure);
+                    } else {
+                        failed_omitted += 1;
+                    }
+                }
+                if scan.truncated {
+                    break;
+                }
+            }
+            let unprocessed_roots = root_count
+                .saturating_sub(roots_processed)
+                .saturating_add(*roots_omitted);
+            if unprocessed_roots > 0 {
+                failed.push((
+                    PathBuf::from("…"),
+                    format!("корней не обработано: {unprocessed_roots}; результат неполон",),
+                ));
+            }
+            if failed_omitted > 0 {
+                failed.push((
+                    PathBuf::from("…"),
+                    format!("подробности ещё {failed_omitted} ошибок опущены",),
+                ));
             }
             Ok(ReportDone {
                 title: String::new(),
@@ -1053,6 +1355,7 @@ fn run_report_task(report: &ReportWork, control: &dyn Control) -> Result<ReportD
                     entries,
                     failed,
                 }),
+                selection: None,
             })
         }
         ReportWork::CompareDirs {
@@ -1067,7 +1370,10 @@ fn run_report_task(report: &ReportWork, control: &dyn Control) -> Result<ReportD
             if body.is_empty() {
                 body.push("совпадений нет: каталоги пусты или одинаковы".to_string());
             }
-            body.push(format!("итого: {} строк, расхождений {differs}", rows.len()));
+            body.push(format!(
+                "итого: {} строк, расхождений {differs}",
+                rows.len()
+            ));
             let title = if *recursive {
                 "Сравнить каталоги (с подкаталогами)"
             } else {
@@ -1082,6 +1388,7 @@ fn run_report_task(report: &ReportWork, control: &dyn Control) -> Result<ReportD
                 last_op: None,
                 report: None,
                 branch: None,
+                selection: None,
             })
         }
     }
@@ -1245,7 +1552,15 @@ impl Jobs {
         policy: ConflictPolicy,
         ignore_space: bool,
     ) -> u64 {
-        self.enqueue_transfer_seen(kind, moving, sources, destination, policy, ignore_space, None)
+        self.enqueue_transfer_seen(
+            kind,
+            moving,
+            sources,
+            destination,
+            policy,
+            ignore_space,
+            None,
+        )
     }
 
     /// То же, но с ожиданием: снимок того, что человек видел в диалоге конфликта (`FM-53`, №2).
@@ -1300,7 +1615,15 @@ impl Jobs {
         policy: ConflictPolicy,
         ignore_space: bool,
     ) -> u64 {
-        self.enqueue_transfer_confirmed_seen(kind, moving, confirmed, destination, policy, ignore_space, None)
+        self.enqueue_transfer_confirmed_seen(
+            kind,
+            moving,
+            confirmed,
+            destination,
+            policy,
+            ignore_space,
+            None,
+        )
     }
 
     /// Переносит снимки выбора вместе со снимком назначения из вопроса о конфликте.
@@ -1359,12 +1682,19 @@ impl Jobs {
             None,
             None,
             None,
-            None, None)
+            None,
+            None,
+        )
     }
 
     /// Задача «посчитать суммы»: файлы уже выбраны, работа — чтение в потоке.
     /// Работа с отчётом: исходные пути — для `state.jobs`, отчёт придёт окном.
-    pub fn enqueue_report(&mut self, kind: &'static str, sources: Vec<PathBuf>, report: ReportWork) -> u64 {
+    pub fn enqueue_report(
+        &mut self,
+        kind: &'static str,
+        sources: Vec<PathBuf>,
+        report: ReportWork,
+    ) -> u64 {
         self.next_id += 1;
         let work = Work {
             id: self.next_id,
@@ -1448,7 +1778,9 @@ impl Jobs {
             Some(files),
             None,
             None,
-            None, None)
+            None,
+            None,
+        )
     }
 
     /// Задача «быстрый просмотр»: прочитать первые строки файла в потоке.
@@ -1464,7 +1796,9 @@ impl Jobs {
             None,
             None,
             Some(path),
-            None, None)
+            None,
+            None,
+        )
     }
 
     /// Задача «эскизы»: декодировать миниатюры для пачки файлов.
@@ -1480,7 +1814,9 @@ impl Jobs {
             None,
             None,
             None,
-            Some(paths), None)
+            Some(paths),
+            None,
+        )
     }
 
     /// Задача «поиск файлов»: обход дерева в рабочем потоке, отмена — общий `Progress`.
@@ -1496,7 +1832,9 @@ impl Jobs {
             None,
             Some(query),
             None,
-            None, None)
+            None,
+            None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1513,7 +1851,8 @@ impl Jobs {
         search: Option<SearchQuery>,
         quick: Option<PathBuf>,
         thumbs: Option<Vec<(PathBuf, u64, Option<std::time::SystemTime>)>>,
-        exact: Option<Vec<tn_fs::Confirmed>>) -> u64 {
+        exact: Option<Vec<tn_fs::Confirmed>>,
+    ) -> u64 {
         self.next_id += 1;
         let files_total = sources.len();
         // Байты и файлы считает поток перед стартом; до этого в `current` нули —
@@ -1610,7 +1949,11 @@ impl Jobs {
                     continue;
                 }
                 Ok(Event::Done(finished)) => {
-                    self.finish((*finished).clone());
+                    let mut history = (*finished).clone();
+                    // Большой F4 `TextFile` нужен только до применения к модели; хранить его
+                    // ещё и в журнале последних завершений удвоило бы память без пользы.
+                    history.editor_open = None;
+                    self.finish(history);
                     // Освободившееся место сразу занимает следующая задача:
                     // иначе очередь стояла бы до следующего обращения.
                     self.pump();
@@ -1652,10 +1995,17 @@ impl Jobs {
                 }),
             );
             // Поиск, снятый до старта, отвечает честно: обход не начинался.
-            finished.search = work.search.as_ref().map(|_| SearchReport {
+            finished.search = work.search.as_ref().map(|query| SearchReport {
+                limit: query.limit,
                 cancelled: true,
                 ..SearchReport::default()
             });
+            if let Some(ReportWork::TrashRestore { targets, dialog }) = work.report.as_ref() {
+                finished.report = Some(Ok(trash_restore_canceled_before_start(
+                    targets.len(),
+                    *dialog,
+                )));
+            }
             self.finish(finished.clone());
             return Cancel::NeverStarted(Box::new(finished));
         }
@@ -1717,6 +2067,20 @@ impl Jobs {
     pub fn last_finished(&self) -> Option<&Finished> {
         self.finished.back()
     }
+
+    /// Найти завершённую задачу по ID, не смешивая её с глобальным «последним итогом».
+    pub fn finished_by_id(&self, id: u64) -> Option<&Finished> {
+        self.finished.iter().find(|finished| finished.id == id)
+    }
+
+    /// Забрать завершённую задачу по её ID; остальные результаты сохраняются в истории.
+    pub fn take_finished(&mut self, id: u64) -> Option<Finished> {
+        let index = self
+            .finished
+            .iter()
+            .position(|finished| finished.id == id)?;
+        self.finished.remove(index)
+    }
 }
 
 #[cfg(test)]
@@ -1724,6 +2088,65 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn trash_restore_report_keeps_partial_cancel_details_and_real_line_breaks() {
+        let done = trash_restore_done(
+            tn_fs::trashcan::RestoreReport {
+                restored: vec![PathBuf::from("/restored\nname.txt")],
+                failed: vec![tn_fs::trashcan::RestoreFailure {
+                    path: PathBuf::from("/occupied.txt"),
+                    problem: tn_fs::trashcan::RestoreProblem::Occupied,
+                }],
+                left: vec![PathBuf::from("/left.txt")],
+                canceled: true,
+            },
+            false,
+        );
+
+        assert!(!done.dialog, "headless consumer controls presentation");
+        assert!(done.refresh, "successful partial restores refresh panels");
+        assert_eq!(done.last_op, Some(("trash-restore", 1)));
+        assert!(done.body.contains("возвращено: /restored\\nname.txt\n"));
+        assert!(done.body.contains("не возвращено: /occupied.txt —"));
+        assert!(done.body.contains("не начато: /left.txt\n"));
+        assert!(
+            done.body
+                .contains("отменено; уже возвращённые записи оставлены на месте\nstate: partial")
+        );
+        assert_eq!(
+            done.body.lines().count(),
+            5,
+            "каждый итог — отдельная строка"
+        );
+        assert!(done.context.as_deref().unwrap_or("").contains("отменено"));
+        assert_eq!(
+            done.report.as_ref().map(tn_fs::ops::OpReport::state),
+            Some(tn_fs::ops::OpState::Partial)
+        );
+    }
+
+    #[test]
+    fn selection_file_decode_preserves_whitespace_and_v2_special_paths() {
+        let legacy =
+            decode_selection_file("  /tmp/leading and trailing  \r\n\t/tmp/tab\t\n").unwrap();
+        assert_eq!(
+            legacy,
+            vec![
+                PathBuf::from("  /tmp/leading and trailing  "),
+                PathBuf::from("\t/tmp/tab\t")
+            ]
+        );
+        let paths = vec!["/tmp/has\nnewline".to_string(), " /tmp/spaces ".to_string()];
+        let text = format!(
+            "{SELECTION_V2_HEADER}{}",
+            serde_json::to_string(&paths).unwrap()
+        );
+        assert_eq!(
+            decode_selection_file(&text).unwrap(),
+            paths.into_iter().map(PathBuf::from).collect::<Vec<_>>()
+        );
+    }
 
     fn work_dir(name: &str) -> PathBuf {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -1819,14 +2242,24 @@ mod tests {
         std::fs::write(&path, b"someone else, longer").expect("чужой файл");
 
         let mut queue = Jobs::production().expect("очередь");
-        queue.enqueue_delete(vec![tn_fs::Confirmed { path: path.clone(), shot, tree: None }], false);
+        queue.enqueue_delete(
+            vec![tn_fs::Confirmed {
+                path: path.clone(),
+                shot,
+                tree: None,
+            }],
+            false,
+        );
         wait_idle(&mut queue, Duration::from_secs(5));
 
         let finished = queue.last_finished().expect("итог");
         let error = finished.result.as_ref().expect_err("отказ, а не «удалено»");
         assert_eq!(error.code(), "element-changed", "{error:?}");
         assert!(path.exists(), "чужой файл цел");
-        assert_eq!(std::fs::read(&path).expect("байты"), b"someone else, longer");
+        assert_eq!(
+            std::fs::read(&path).expect("байты"),
+            b"someone else, longer"
+        );
     }
 
     #[test]
@@ -1857,13 +2290,19 @@ mod tests {
         wait_idle(&mut queue, Duration::from_secs(5));
 
         let finished = queue.last_finished().expect("итог");
-        let error = finished.result.as_ref().expect_err("отказ, а не перенос чужого файла");
+        let error = finished
+            .result
+            .as_ref()
+            .expect_err("отказ, а не перенос чужого файла");
         assert_eq!(error.code(), "element-changed", "{error:?}");
         assert_eq!(
             std::fs::read(&path).expect("чужой файл цел"),
             b"someone else wrote this"
         );
-        assert!(!right.join("a.txt").exists(), "в назначении ничего не появилось");
+        assert!(
+            !right.join("a.txt").exists(),
+            "в назначении ничего не появилось"
+        );
     }
 
     #[test]

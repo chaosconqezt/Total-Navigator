@@ -148,8 +148,14 @@ mod tests {
         cache.insert(path("b"), Stamp::new(1, None), thumb("PNG"));
         cache.insert(path("c"), Stamp::new(1, None), thumb("PNG"));
         assert_eq!(cache.len(), 2, "предел держится");
-        assert!(cache.get(&path("a"), Stamp::new(1, None)).is_none(), "старейшая ушла");
-        assert!(cache.get(&path("c"), Stamp::new(1, None)).is_some(), "новая на месте");
+        assert!(
+            cache.get(&path("a"), Stamp::new(1, None)).is_none(),
+            "старейшая ушла"
+        );
+        assert!(
+            cache.get(&path("c"), Stamp::new(1, None)).is_some(),
+            "новая на месте"
+        );
     }
 
     #[test]

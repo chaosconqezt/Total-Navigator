@@ -617,7 +617,9 @@ impl Shell {
             Command::CreateDir => self.dialog_open(Dialog::name(NameAction::CreateDir, "")),
             Command::CreateFile => self.dialog_open(Dialog::name(NameAction::CreateFile, "")),
             Command::Rename => {
-                let entry = self.pane(side).cursor_entry()
+                let entry = self
+                    .pane(side)
+                    .cursor_entry()
                     .filter(|entry| entry.kind() != EntryKind::Parent)
                     .cloned();
                 match entry {
@@ -626,7 +628,10 @@ impl Shell {
                         Err(error) => Outcome::Error(error.wire()),
                         Ok(shot) => {
                             self.rename_target = Some(shot);
-                            self.dialog_open(Dialog::name(NameAction::Rename, &entry.display().to_string()))
+                            self.dialog_open(Dialog::name(
+                                NameAction::Rename,
+                                &entry.display().to_string(),
+                            ))
                         }
                     },
                 }
@@ -800,7 +805,7 @@ impl Shell {
         };
         if action == ConfirmAction::TrashDelete {
             // Так делают все файловые менеджеры: в корзину — сразу, вопрос задаётся только там,
-            // где корзины нет. Безвозвратное удаление — решение человека, а не следствие отказа.
+            // где корзины нет. Безвозвратное удаление — проектное правило, а не следствие отказа.
             let available = match self.trash_roots() {
                 Ok(roots) => tn_fs::trashbin::availability_in(&roots, &paths),
                 Err(error) => Err(error),
@@ -809,7 +814,8 @@ impl Shell {
                 Ok(()) => self.delete_exact(targets, DeleteMode::Trash),
                 Err(error) => {
                     let names = selection_names(&paths);
-                    let outcome = self.dialog_open(Dialog::delete_without_trash(&names, &error.to_string()));
+                    let outcome =
+                        self.dialog_open(Dialog::delete_without_trash(&names, &error.to_string()));
                     if self.dialog.is_some() {
                         self.pending_delete = Some(targets);
                     }

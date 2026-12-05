@@ -359,7 +359,7 @@ fn copy_and_paste_move_text_through_the_protocol() {
         session.send(line);
     }
 
-    // Без выделения — честный отказ (решение человека от 02.12).
+    // Без выделения — честный отказ (зафиксированный контракт от 02.12).
     assert_eq!(session.send("editor copy").trim(), "error: nothing-selected");
     assert_eq!(session.send("editor cut").trim(), "error: nothing-selected");
 

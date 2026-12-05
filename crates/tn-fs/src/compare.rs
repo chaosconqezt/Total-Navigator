@@ -182,16 +182,28 @@ mod tests {
                 if self.given == self.data.len() {
                     return Ok(0);
                 }
-                let take = if self.given == 0 { self.first } else { buffer.len() }
-                    .min(self.data.len() - self.given);
+                let take = if self.given == 0 {
+                    self.first
+                } else {
+                    buffer.len()
+                }
+                .min(self.data.len() - self.given);
                 buffer[..take].copy_from_slice(&self.data[self.given..self.given + take]);
                 self.given += take;
                 Ok(take)
             }
         }
         let data: Vec<u8> = (0..200_000u32).map(|index| (index % 251) as u8).collect();
-        let mut left = Dribble { data: &data, given: 0, first: 100 };
-        let mut right = Dribble { data: &data, given: 0, first: 65_536 };
+        let mut left = Dribble {
+            data: &data,
+            given: 0,
+            first: 100,
+        };
+        let mut right = Dribble {
+            data: &data,
+            given: 0,
+            first: 65_536,
+        };
         let mut buffer_a = vec![0u8; CHUNK];
         let mut buffer_b = vec![0u8; CHUNK];
         let mut compared = 0usize;
@@ -199,11 +211,18 @@ mod tests {
             let read_a = fill(&mut left, &mut buffer_a, Path::new("left")).expect("чтение");
             let read_b = fill(&mut right, &mut buffer_b, Path::new("right")).expect("чтение");
             // Короткое чтение — не конец файла: оба дочитаны до одного размера.
-            assert_eq!(read_a, read_b, "кусочки разной длины объявлены разным размером");
+            assert_eq!(
+                read_a, read_b,
+                "кусочки разной длины объявлены разным размером"
+            );
             if read_a == 0 {
                 break;
             }
-            assert_eq!(&buffer_a[..read_a], &buffer_b[..read_b], "одинаковые байты — не расхождение");
+            assert_eq!(
+                &buffer_a[..read_a],
+                &buffer_b[..read_b],
+                "одинаковые байты — не расхождение"
+            );
             compared += read_a;
         }
         assert_eq!(compared, data.len(), "прочитано всё");
@@ -304,15 +323,9 @@ fn read_names(path: &Path) -> Result<std::collections::BTreeMap<Vec<u8>, Named>,
     let dir = std::fs::read_dir(path).map_err(|error| FsError::from_io(&error, path))?;
     for entry in dir {
         let entry = entry.map_err(|error| FsError::from_io(&error, path))?;
-        let is_dir = entry
-            .file_type()
-            .map(|kind| kind.is_dir())
-            .unwrap_or(false);
+        let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
         let name = entry.file_name();
-        map.insert(
-            crate::names::name_key(&name),
-            Named { name, is_dir },
-        );
+        map.insert(crate::names::name_key(&name), Named { name, is_dir });
     }
     Ok(map)
 }
@@ -356,7 +369,14 @@ fn compare_level(
                 if left_is_dir == Some(true) {
                     if recursive {
                         let mut nested = Vec::new();
-                        compare_level(&left_path, &right_path, &relative, recursive, hide_same, &mut nested)?;
+                        compare_level(
+                            &left_path,
+                            &right_path,
+                            &relative,
+                            recursive,
+                            hide_same,
+                            &mut nested,
+                        )?;
                         rows.extend(nested);
                     }
                     continue;
@@ -375,7 +395,10 @@ fn compare_level(
                     rows.push(DirDiffRow {
                         name: shown,
                         state: "differs",
-                        note: format!("байт {at}, размеры {} и {} Б", report.left_size, report.right_size),
+                        note: format!(
+                            "байт {at}, размеры {} и {} Б",
+                            report.left_size, report.right_size
+                        ),
                     });
                 }
             }
@@ -448,10 +471,17 @@ mod dir_tests {
         std::fs::write(left.join("sub/inner.txt"), b"abc").expect("файл");
         std::fs::write(right.join("sub/inner.txt"), b"abc").expect("файл");
         let flat = compare_dirs(&left, &right, false, false).expect("сравнение");
-        assert!(flat.is_empty(), "без рекурсии вложенное не сравнивается: {flat:?}");
+        assert!(
+            flat.is_empty(),
+            "без рекурсии вложенное не сравнивается: {flat:?}"
+        );
         let deep = compare_dirs(&left, &right, true, false).expect("сравнение");
         assert_eq!(deep.len(), 1, "{deep:?}");
-        assert!(deep[0].name.contains("sub"), "путь от корня: {}", deep[0].name);
+        assert!(
+            deep[0].name.contains("sub"),
+            "путь от корня: {}",
+            deep[0].name
+        );
         let _ = std::fs::remove_dir_all(left.parent().expect("корень"));
     }
 

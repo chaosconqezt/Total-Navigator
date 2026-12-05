@@ -43,9 +43,16 @@ pub(crate) struct Removed {
 #[derive(Debug)]
 pub(crate) enum Failure {
     /// Часть дерева снята, часть осталась; `error` объясняет, на чём встали.
-    Partial { error: Box<FsError>, removed: Removed, leftovers: Vec<PathBuf> },
+    Partial {
+        error: Box<FsError>,
+        removed: Removed,
+        leftovers: Vec<PathBuf>,
+    },
     /// Отменили посреди дерева: снятое перечислено, остальное названо.
-    Canceled { removed: Removed, leftovers: Vec<PathBuf> },
+    Canceled {
+        removed: Removed,
+        leftovers: Vec<PathBuf>,
+    },
 }
 
 /// Удалить каталог `name` внутри закреплённого `parent` со всем содержимым.
@@ -57,29 +64,41 @@ pub(crate) fn remove_tree(
     display: &Path,
     control: &dyn Control,
 ) -> Result<Removed, Failure> {
-    let root = std::fs::File::from(match rustix::fs::openat(
-        parent,
-        name,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(error) => {
-            return Err(Failure::Partial {
-                error: Box::new(io_error(error, display)),
-                removed: Removed::default(),
-                leftovers: vec![display.to_path_buf()],
-            })
-        }
-    });
-    let mut walk = Walk { control, removed: Removed::default(), leftovers: Vec::new(), canceled: false };
+    let root = std::fs::File::from(
+        match rustix::fs::openat(
+            parent,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(error) => {
+                return Err(Failure::Partial {
+                    error: Box::new(io_error(error, display)),
+                    removed: Removed::default(),
+                    leftovers: vec![display.to_path_buf()],
+                });
+            }
+        },
+    );
+    let mut walk = Walk {
+        control,
+        removed: Removed::default(),
+        leftovers: Vec::new(),
+        canceled: false,
+    };
     let inside = walk.walk(&root, display, 0);
     drop(root);
     match inside {
-        Err(error) => Err(Failure::Partial { error: Box::new(error), removed: walk.removed, leftovers: walk.leftovers }),
-        Ok(()) if walk.canceled => {
-            Err(Failure::Canceled { removed: walk.removed, leftovers: walk.leftovers })
-        }
+        Err(error) => Err(Failure::Partial {
+            error: Box::new(error),
+            removed: walk.removed,
+            leftovers: walk.leftovers,
+        }),
+        Ok(()) if walk.canceled => Err(Failure::Canceled {
+            removed: walk.removed,
+            leftovers: walk.leftovers,
+        }),
         Ok(()) => {
             // Каталог снят изнутри; если появился новый ребёнок — он остался, и это не успех.
             match rustix::fs::unlinkat(parent, name, AtFlags::REMOVEDIR) {
@@ -176,7 +195,9 @@ impl Walk<'_> {
             name,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
-        ).map(std::fs::File::from) {
+        )
+        .map(std::fs::File::from)
+        {
             Ok(fd) => fd,
             Err(Errno::NOENT) => return Ok(()),
             Err(_) => {
@@ -186,9 +207,8 @@ impl Walk<'_> {
             }
         };
         // Закрепили — сверяем: тот ли это каталог, который видели.
-        let matches = rustix::fs::fstat(&opened).is_ok_and(|now| {
-            now.st_dev == seen.st_dev && now.st_ino == seen.st_ino
-        });
+        let matches = rustix::fs::fstat(&opened)
+            .is_ok_and(|now| now.st_dev == seen.st_dev && now.st_ino == seen.st_ino);
         if !matches {
             self.leftovers.push(child.to_path_buf());
             return Ok(());

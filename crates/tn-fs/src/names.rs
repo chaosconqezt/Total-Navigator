@@ -52,8 +52,9 @@ pub enum NameProblem {
 }
 
 const WINDOWS_RESERVED: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6",
-    "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM1", "COM2", "COM3", "COM4", "COM5",
+    "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8",
+    "LPT9",
 ];
 
 /// Стебель до первой точки — именно его Windows сверяет с именами устройств.
@@ -137,22 +138,40 @@ mod tests {
 
     #[test]
     fn windows_device_names_are_reserved_in_any_case_with_any_extension() {
-        for name in ["CON", "con.txt", "Aux.tar.gz", "NUL", "COM1.log", "lpt9", "CONOUT$", " con"] {
+        for name in [
+            "CON",
+            "con.txt",
+            "Aux.tar.gz",
+            "NUL",
+            "COM1.log",
+            "lpt9",
+            "CONOUT$",
+            " con",
+        ] {
             assert_eq!(
                 check_windows_name(name),
                 Err(NameProblem::ReservedWindowsName),
                 "{name}"
             );
         }
-        assert_eq!(check_windows_name(" nul "), Err(NameProblem::TrailingDotOrSpace));
+        assert_eq!(
+            check_windows_name(" nul "),
+            Err(NameProblem::TrailingDotOrSpace)
+        );
         assert_eq!(check_windows_name("console.txt"), Ok(()));
         assert_eq!(check_windows_name("COM10.txt"), Ok(()));
     }
 
     #[test]
     fn windows_rejects_trailing_dot_or_space_and_forbidden_chars() {
-        assert_eq!(check_windows_name("name."), Err(NameProblem::TrailingDotOrSpace));
-        assert_eq!(check_windows_name("name "), Err(NameProblem::TrailingDotOrSpace));
+        assert_eq!(
+            check_windows_name("name."),
+            Err(NameProblem::TrailingDotOrSpace)
+        );
+        assert_eq!(
+            check_windows_name("name "),
+            Err(NameProblem::TrailingDotOrSpace)
+        );
         assert_eq!(
             check_windows_name("a<b.txt"),
             Err(NameProblem::ForbiddenChar('<'))
@@ -190,7 +209,12 @@ mod tests {
                 "Windows: имя {escape:?} открывает путь за пределы каталога"
             );
         }
-        for name in ["ordinary.txt", "с пробелом.txt", "точка.в.имени.txt", "...txt"] {
+        for name in [
+            "ordinary.txt",
+            "с пробелом.txt",
+            "точка.в.имени.txt",
+            "...txt",
+        ] {
             assert_eq!(check_windows_name(name), Ok(()), "{name}");
         }
 
@@ -244,7 +268,7 @@ pub fn check_name_bytes(bytes: &[u8]) -> Result<(), NameProblem> {
 
 #[cfg(test)]
 mod byte_tests {
-    use super::{check_name_bytes, NameProblem};
+    use super::{NameProblem, check_name_bytes};
 
     /// `FM-75`: байтовое имя проверяется байтовыми правилами, а не строковыми.
     #[test]

@@ -280,7 +280,10 @@ impl Shell {
     /// compare`: `search_run`-подобного второго механизма нет, только постановка задачи.
     pub fn dir_snapshot(&mut self) -> Outcome {
         let root = self.dirsnapshot_root();
-        let known = self.dirsnapshot_last.as_ref().is_some_and(|last| last.root == root);
+        let known = self
+            .dirsnapshot_last
+            .as_ref()
+            .is_some_and(|last| last.root == root);
         if known {
             return self.dirsnapshot_compare("", false);
         }
@@ -295,7 +298,11 @@ impl Shell {
     /// одно состояние, без второй копии.
     pub fn dir_snapshot_title(&self) -> &'static str {
         let root = self.dirsnapshot_root();
-        if self.dirsnapshot_last.as_ref().is_some_and(|last| last.root == root) {
+        if self
+            .dirsnapshot_last
+            .as_ref()
+            .is_some_and(|last| last.root == root)
+        {
             "Сравнить со снимком"
         } else {
             "Снять снимок каталога"
@@ -305,6 +312,8 @@ impl Shell {
     /// Есть ли снимок этого каталога — для подписи с `✓`, как у переключателей меню окна.
     pub fn dir_snapshot_ready(&self) -> bool {
         let root = self.dirsnapshot_root();
-        self.dirsnapshot_last.as_ref().is_some_and(|last| last.root == root)
+        self.dirsnapshot_last
+            .as_ref()
+            .is_some_and(|last| last.root == root)
     }
 }

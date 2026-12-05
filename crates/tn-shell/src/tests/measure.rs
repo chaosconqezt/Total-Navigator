@@ -71,9 +71,17 @@ fn viewing_a_large_file_costs_no_more_memory_than_the_limit() {
 
     let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
     let before = peak_kib();
-    assert_eq!(shell.open_view_path(&small), Outcome::Done, "8 МиБ открылись");
+    assert_eq!(
+        shell.open_view_path(&small),
+        Outcome::Done,
+        "8 МиБ открылись"
+    );
     let after_small = peak_kib();
-    assert_eq!(shell.open_view_path(&big), Outcome::Done, "100 МиБ открылись");
+    assert_eq!(
+        shell.open_view_path(&big),
+        Outcome::Done,
+        "100 МиБ открылись"
+    );
     let after_big = peak_kib();
 
     let cost_small = after_small.saturating_sub(before);

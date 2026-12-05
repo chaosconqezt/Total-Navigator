@@ -54,7 +54,10 @@ fn marks_from_three_catalogs_copy_to_the_other_pane() {
         shell.press("insert");
     }
     assert_eq!(shell.pane(Side::Left).marked_count(), 3);
-    assert!(matches!(shell.dispatch(Command::Copy), Outcome::Question(_)));
+    assert!(matches!(
+        shell.dispatch(Command::Copy),
+        Outcome::Question(_)
+    ));
     assert!(matches!(shell.dialog_accept(), Outcome::Queued(_)));
     shell.wait_jobs(std::time::Duration::from_secs(30));
     for folder in ["one", "two", "three"] {
@@ -94,7 +97,11 @@ fn sorting_moves_rows_but_not_marks() {
         .iter()
         .map(|entry| entry.path().to_path_buf())
         .collect();
-    assert_eq!(marks, vec![marked.clone()], "отметка уехала бы на чужой файл");
+    assert_eq!(
+        marks,
+        vec![marked.clone()],
+        "отметка уехала бы на чужой файл"
+    );
     let row = shell
         .pane(Side::Left)
         .rows()
@@ -114,7 +121,12 @@ fn enter_from_the_list_goes_to_the_real_catalog_and_the_list_closes() {
     panel_with_three(&mut shell);
     // Курсор на втором файле: `two/two.txt`.
     shell.press("down");
-    let path = shell.pane(Side::Left).cursor_entry().expect("строка").path().to_path_buf();
+    let path = shell
+        .pane(Side::Left)
+        .cursor_entry()
+        .expect("строка")
+        .path()
+        .to_path_buf();
     assert!(matches!(shell.press("enter"), Outcome::Done));
     shell.settle_scans();
     assert_eq!(
@@ -123,7 +135,10 @@ fn enter_from_the_list_goes_to_the_real_catalog_and_the_list_closes() {
         "Enter уводит в настоящий каталог файла, а не «внутрь папки из результата»"
     );
     assert_eq!(
-        shell.pane(Side::Left).cursor_entry().map(|entry| entry.path().to_path_buf()),
+        shell
+            .pane(Side::Left)
+            .cursor_entry()
+            .map(|entry| entry.path().to_path_buf()),
         Some(path.clone()),
         "курсор встал на найденный файл"
     );
@@ -152,7 +167,10 @@ fn the_list_has_no_dot_entries_and_refresh_repeats_the_search() {
     // после первого обхода, обязан попасть в обновлённый список: иначе «обновить» ничего не делает.
     std::fs::write(dir.join("two").join("late.txt"), b"late").expect("новый файл");
     let before = shell.pane(Side::Left).rows().len();
-    assert!(matches!(shell.dispatch(Command::Refresh), Outcome::Queued(_)));
+    assert!(matches!(
+        shell.dispatch(Command::Refresh),
+        Outcome::Queued(_)
+    ));
     shell.wait_jobs(std::time::Duration::from_secs(30));
     assert_eq!(
         shell.pane(Side::Left).rows().len(),
@@ -161,13 +179,17 @@ fn the_list_has_no_dot_entries_and_refresh_repeats_the_search() {
     );
     assert!(
         shell.dialog().is_none(),
-        "обновление не открывает окно попаданий: человек просил «обновить», а не новый список"
+        "обновление пересчитывает виртуальную панель без отдельного окна попаданий"
     );
     assert!(
         shell.state_json().contains("\"kind\":\"search\""),
         "панель всё ещё виртуальная"
     );
-    assert_eq!(shell.pane(Side::Left).location(), root, "каталог панели не уехал");
+    assert_eq!(
+        shell.pane(Side::Left).location(),
+        root,
+        "каталог панели не уехал"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -176,7 +198,10 @@ fn state_shows_the_real_paths_of_the_list_and_escape_returns_the_catalog() {
     let (mut shell, dir) = three_dirs("panel-state");
     panel_with_three(&mut shell);
     let state = shell.state_json();
-    assert!(state.contains("\"virtual\":{\"kind\":\"search\""), "блок списка есть: {state}");
+    assert!(
+        state.contains("\"virtual\":{\"kind\":\"search\""),
+        "блок списка есть: {state}"
+    );
     for folder in ["one", "two", "three"] {
         assert!(
             state.contains(&format!("{folder}.txt")),
@@ -229,12 +254,18 @@ fn a_saved_query_gives_the_same_report_after_a_restart() {
     assert!(matches!(shell.search_save_query(), Outcome::Question(_)));
     shell.dialog_type("все txt");
     assert!(matches!(shell.dialog_choose(Choice::Ok), Outcome::Done));
-    assert!(config.join("queries.json").exists(), "файл запросов записан");
+    assert!(
+        config.join("queries.json").exists(),
+        "файл запросов записан"
+    );
     assert_eq!(shell.saved_queries().len(), 1);
 
     // Перезапуск: новое состояние читает тот же файл и запускает тот же запрос.
-    let mut again = Shell::new_at(&shell.pane(Side::Left).location().to_path_buf(), &dir.join("target"))
-        .expect("оболочка после перезапуска");
+    let mut again = Shell::new_at(
+        &shell.pane(Side::Left).location().to_path_buf(),
+        &dir.join("target"),
+    )
+    .expect("оболочка после перезапуска");
     again.set_queries_path(config.join("queries.json"));
     again.load_saved_queries();
     again.settle_scans();
@@ -242,7 +273,11 @@ fn a_saved_query_gives_the_same_report_after_a_restart() {
     assert!(matches!(again.saved_query_run(&line), Outcome::Done));
     again.wait_jobs(std::time::Duration::from_secs(30));
     assert_eq!(
-        again.search_state().report.as_ref().map(|report| report.hits.len()),
+        again
+            .search_state()
+            .report
+            .as_ref()
+            .map(|report| report.hits.len()),
         Some(before.hits.len()),
         "тот же запрос на том же дереве даёт тот же отчёт"
     );
@@ -267,7 +302,11 @@ fn the_panel_root_follows_the_panel_at_launch_and_a_lost_path_is_named() {
     assert!(matches!(shell.saved_query_run(&line), Outcome::Done));
     shell.wait_jobs(std::time::Duration::from_secs(30));
     assert_eq!(
-        shell.search_state().report.as_ref().map(|report| report.hits.len()),
+        shell
+            .search_state()
+            .report
+            .as_ref()
+            .map(|report| report.hits.len()),
         Some(1),
         "в `one` лежит один файл — запрос пошёл по панели, а не по старому корню"
     );
@@ -292,7 +331,10 @@ fn a_broken_queries_file_does_not_break_the_start_and_is_named() {
     shell.load_saved_queries();
     assert!(shell.saved_queries().is_empty(), "старт не упал");
     let note = shell.queries_note().unwrap_or_default().to_string();
-    assert!(note.starts_with("файл запросов не прочитан:"), "причина видна: {note}");
+    assert!(
+        note.starts_with("файл запросов не прочитан:"),
+        "причина видна: {note}"
+    );
     assert!(
         shell.state_json().contains("файл запросов не прочитан"),
         "и в `state` она тоже есть"
@@ -312,19 +354,28 @@ fn a_saved_query_is_written_atomically_and_a_duplicate_asks_first() {
     // Второй раз с тем же именем: сначала вопрос, а не тихая замена.
     shell.search_save_query();
     shell.dialog_type("логи");
-    assert!(matches!(shell.dialog_choose(Choice::Ok), Outcome::Question(_)));
+    assert!(matches!(
+        shell.dialog_choose(Choice::Ok),
+        Outcome::Question(_)
+    ));
     assert_eq!(
         shell.saved_queries().len(),
         1,
         "до ответа файл не тронут: записей по-прежнему одна"
     );
     assert!(matches!(shell.dialog_choose(Choice::Yes), Outcome::Done));
-    assert_eq!(shell.saved_queries().len(), 1, "замена по имени, а не вторая запись");
+    assert_eq!(
+        shell.saved_queries().len(),
+        1,
+        "замена по имени, а не вторая запись"
+    );
 
     // Файл целиком разбирается: половины в нём не бывает.
     let text = std::fs::read_to_string(config.join("queries.json")).expect("файл запросов");
     assert_eq!(
-        tn_fs::search::parse_queries(&text).expect("файл целый").len(),
+        tn_fs::search::parse_queries(&text)
+            .expect("файл целый")
+            .len(),
         1
     );
     let left: Vec<String> = std::fs::read_dir(&config)
@@ -362,7 +413,9 @@ fn saving_from_the_list_keeps_a_path_and_a_panel_root_is_refused_there() {
     saved.root = tn_fs::search::Root::Panel;
     shell.saved_queries.push(saved.clone());
     match shell.saved_query_run(&saved.line()) {
-        Outcome::Error(code) => assert!(code.starts_with("panel-is-list"), "искал бы не там: {code}"),
+        Outcome::Error(code) => {
+            assert!(code.starts_with("panel-is-list"), "искал бы не там: {code}")
+        }
         other => panic!("запуск с корнем «текущая панель» из списка обязан отказать: {other:?}"),
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -376,4 +429,3 @@ fn the_keys_of_both_cards_are_bound_by_the_default_map() {
     assert_eq!(binding("ctrl-shift-s"), Some(Command::SearchSaveQuery));
     assert_eq!(binding("alt-shift-f7"), Some(Command::SearchQueries));
 }
-

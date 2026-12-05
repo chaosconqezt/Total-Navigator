@@ -10,8 +10,7 @@
 
 /// Имена вариантов из `Command::ALL` — в порядке объявления.
 fn all_commands() -> Vec<String> {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../tn-core/src/command.rs");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tn-core/src/command.rs");
     let source = std::fs::read_to_string(&path).expect("command.rs читается");
     let start = source.find("pub const ALL").expect("в реестре есть ALL");
     let body = &source[start..];
@@ -80,7 +79,11 @@ fn handled() -> Vec<String> {
 #[test]
 fn every_command_has_a_hand_in_dispatch() {
     let all = all_commands();
-    assert!(all.len() > 150, "разбор реестра сломался: {} команд", all.len());
+    assert!(
+        all.len() > 150,
+        "разбор реестра сломался: {} команд",
+        all.len()
+    );
     let hands: std::collections::BTreeSet<String> = handled().into_iter().collect();
     let silent: Vec<&String> = all.iter().filter(|name| !hands.contains(*name)).collect();
     assert!(

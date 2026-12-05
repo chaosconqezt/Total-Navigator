@@ -59,7 +59,10 @@ impl Shell {
     /// Поля берутся из своего источника у каждого окна, но наружу отдаются одинаково: заголовок,
     /// футер и `state.viewer`/`state.editor` печатают именно этот снимок, поэтому «в окне одно,
     /// в протоколе другое» больше не может случиться по построению.
-    pub fn text_header(&self, kind: tn_core::winmenu::WindowKind) -> Option<tn_core::textwin::TextHeader> {
+    pub fn text_header(
+        &self,
+        kind: tn_core::winmenu::WindowKind,
+    ) -> Option<tn_core::textwin::TextHeader> {
         match kind {
             tn_core::winmenu::WindowKind::Viewer => {
                 let viewer = self.viewer.as_ref()?;
@@ -219,7 +222,9 @@ impl Shell {
                     return false;
                 }
                 match tn_fs::file_stamp(viewer.path()) {
-                    Ok(stamp) => Some(stamp) != viewer.stamp() && Some(stamp) != viewer.ignored_stamp(),
+                    Ok(stamp) => {
+                        Some(stamp) != viewer.stamp() && Some(stamp) != viewer.ignored_stamp()
+                    }
                     // Файл исчез — это тоже изменение снаружи.
                     Err(_) => true,
                 }

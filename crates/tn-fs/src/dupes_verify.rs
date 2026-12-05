@@ -33,13 +33,20 @@ impl RemovalPlan {
     /// Весь набор проверяется заранее: нельзя оставить копию, чей inode выбран где-то ещё.
     pub fn new(report: &crate::dupes::DupeReport, targets: &[PathBuf]) -> Result<Self, FsError> {
         if targets.is_empty() {
-            return Err(FsError::Unsupported { what: "не выбраны дубликаты" });
+            return Err(FsError::Unsupported {
+                what: "не выбраны дубликаты",
+            });
         }
         let mut index = HashMap::new();
         for (group_id, group) in report.groups.iter().enumerate() {
             for member in &group.members {
-                if index.insert(member.path.as_path(), (group_id, member)).is_some() {
-                    return Err(FsError::Unsupported { what: "неоднозначный путь в отчёте дубликатов" });
+                if index
+                    .insert(member.path.as_path(), (group_id, member))
+                    .is_some()
+                {
+                    return Err(FsError::Unsupported {
+                        what: "неоднозначный путь в отчёте дубликатов",
+                    });
                 }
             }
         }
@@ -48,20 +55,36 @@ impl RemovalPlan {
         let mut selected = Vec::with_capacity(targets.len());
         for path in targets {
             if !selected_paths.insert(path.as_path()) {
-                return Err(FsError::Unsupported { what: "путь выбран больше одного раза" });
+                return Err(FsError::Unsupported {
+                    what: "путь выбран больше одного раза",
+                });
             }
-            let (group_id, member) = index.get(path.as_path())
+            let (group_id, member) = index
+                .get(path.as_path())
                 .ok_or_else(|| FsError::NotFound { path: path.clone() })?;
             if member.same_link {
-                return Err(FsError::Unsupported { what: "выбрано повторное имя той же записи" });
+                return Err(FsError::Unsupported {
+                    what: "выбрано повторное имя той же записи",
+                });
             }
-            let shot = report.snapshots.get(path).filter(|shot| shot.path == *path)
+            let shot = report
+                .snapshots
+                .get(path)
+                .filter(|shot| shot.path == *path)
                 .ok_or_else(|| changed(path))?;
-            if shot.is_dir || shot.is_symlink || !matches!(shot.id, FileId::Inode { .. }) || shot.modified.is_none() {
-                return Err(FsError::Unsupported { what: "нет надёжного снимка выбранного файла" });
+            if shot.is_dir
+                || shot.is_symlink
+                || !matches!(shot.id, FileId::Inode { .. })
+                || shot.modified.is_none()
+            {
+                return Err(FsError::Unsupported {
+                    what: "нет надёжного снимка выбранного файла",
+                });
             }
             if !selected_ids.insert(shot.id.clone()) {
-                return Err(FsError::Unsupported { what: "выбрано несколько имён одной записи" });
+                return Err(FsError::Unsupported {
+                    what: "выбрано несколько имён одной записи",
+                });
             }
             selected.push((shot, *group_id));
         }
@@ -73,12 +96,26 @@ impl RemovalPlan {
             let keeper = if let Some(keeper) = keepers.get(&group_id) {
                 *keeper
             } else {
-                let keeper = report.groups[group_id].members.iter()
+                let keeper = report.groups[group_id]
+                    .members
+                    .iter()
                     .filter(|member| !selected_paths.contains(member.path.as_path()))
-                    .filter_map(|member| report.snapshots.get(&member.path).filter(|shot| shot.path == member.path))
-                    .find(|shot| !shot.is_dir && !shot.is_symlink && shot.modified.is_some()
-                        && matches!(shot.id, FileId::Inode { .. }) && !selected_ids.contains(&shot.id))
-                    .ok_or(FsError::Unsupported { what: "нет отдельной оставляемой копии" })?;
+                    .filter_map(|member| {
+                        report
+                            .snapshots
+                            .get(&member.path)
+                            .filter(|shot| shot.path == member.path)
+                    })
+                    .find(|shot| {
+                        !shot.is_dir
+                            && !shot.is_symlink
+                            && shot.modified.is_some()
+                            && matches!(shot.id, FileId::Inode { .. })
+                            && !selected_ids.contains(&shot.id)
+                    })
+                    .ok_or(FsError::Unsupported {
+                        what: "нет отдельной оставляемой копии",
+                    })?;
                 keepers.insert(group_id, keeper);
                 keeper
             };
@@ -101,32 +138,58 @@ impl RemovalPlan {
     ) -> Result<OpReport, FsError> {
         let _guard = loop {
             if control.is_cancelled() {
-                return Ok(OpReport { canceled: true, ..OpReport::default() });
+                return Ok(OpReport {
+                    canceled: true,
+                    ..OpReport::default()
+                });
             }
             match REMOVAL_LOCK.try_lock() {
                 Ok(guard) => break guard,
-                Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(10)),
-                Err(std::sync::TryLockError::Poisoned(_)) => return Err(FsError::Io {
-                    path: None, message: "блокировка проверки дубликатов повреждена".to_string(),
-                }),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10))
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err(FsError::Io {
+                        path: None,
+                        message: "блокировка проверки дубликатов повреждена".to_string(),
+                    });
+                }
             }
         };
         let mut total = OpReport::default();
         for (target, keeper) in &self.pairs {
             let result = (|| {
-                if control.is_cancelled() { return Err(FsError::Canceled); }
+                if control.is_cancelled() {
+                    return Err(FsError::Canceled);
+                }
                 if !verify_pair(target, keeper, control)? {
-                    return Err(FsError::ChangedOnDisk { path: target.path.clone() });
+                    return Err(FsError::ChangedOnDisk {
+                        path: target.path.clone(),
+                    });
                 }
                 // Последняя проверка оставляемой копии перед корзиной; она не атомарна с ней.
-                if !keeper.still_same() { return Err(changed(&keeper.path)); }
-                if control.is_cancelled() { return Err(FsError::Canceled); }
-                let confirmed = Confirmed { path: target.path.clone(), shot: target.clone(), tree: None };
+                if !keeper.still_same() {
+                    return Err(changed(&keeper.path));
+                }
+                if control.is_cancelled() {
+                    return Err(FsError::Canceled);
+                }
+                let confirmed = Confirmed {
+                    path: target.path.clone(),
+                    shot: target.clone(),
+                    tree: None,
+                };
                 remove(&confirmed, control)
             })();
             match result {
-                Err(FsError::Canceled) => { total.canceled = true; return Ok(total); }
-                Err(error) if total.items() > 0 => { total.error = Some(error); return Ok(total); }
+                Err(FsError::Canceled) => {
+                    total.canceled = true;
+                    return Ok(total);
+                }
+                Err(error) if total.items() > 0 => {
+                    total.error = Some(error);
+                    return Ok(total);
+                }
                 Err(error) => return Err(error),
                 Ok(mut one) => {
                     total.files += one.files;
@@ -135,12 +198,26 @@ impl RemovalPlan {
                     total.removed.append(&mut one.removed);
                     total.possibly_changed.append(&mut one.possibly_changed);
                     total.notes.append(&mut one.notes);
-                    if one.canceled { total.canceled = true; return Ok(total); }
-                    if let Some(error) = one.error { total.error = Some(error); return Ok(total); }
+                    if one.canceled {
+                        total.canceled = true;
+                        return Ok(total);
+                    }
+                    if let Some(error) = one.error {
+                        total.error = Some(error);
+                        return Ok(total);
+                    }
                     // remove_exact для одного файла не должен вернуть пустой успех или конфликт.
-                    if one.pending.is_some() || one.files != 1 || total.removed.last() != Some(&target.path) {
-                        let error = FsError::Io { path: Some(target.path.clone()), message: "неполный ответ корзины".to_string() };
-                        if total.items() == 0 { return Err(error); }
+                    if one.pending.is_some()
+                        || one.files != 1
+                        || total.removed.last() != Some(&target.path)
+                    {
+                        let error = FsError::Io {
+                            path: Some(target.path.clone()),
+                            message: "неполный ответ корзины".to_string(),
+                        };
+                        if total.items() == 0 {
+                            return Err(error);
+                        }
                         total.error = Some(error);
                         return Ok(total);
                     }
@@ -151,7 +228,6 @@ impl RemovalPlan {
     }
 }
 
-
 /// Сравнить две *ранее выбранные* записи по байтам. `false` — содержимое не совпало;
 /// ошибка — объект изменился, не читается, отменён или безопасное открытие недоступно.
 /// Возвращаемый успех не делает последующее удаление атомарным с этой проверкой.
@@ -160,15 +236,23 @@ pub(crate) fn verify_pair(
     keeper: &Snapshot,
     control: &dyn Control,
 ) -> Result<bool, FsError> {
-    if control.is_cancelled() { return Err(FsError::Canceled); }
+    if control.is_cancelled() {
+        return Err(FsError::Canceled);
+    }
     if target.path == keeper.path || target.id == keeper.id {
-        return Err(FsError::Unsupported { what: "одна запись не может быть оставляемой копией самой себя" });
+        return Err(FsError::Unsupported {
+            what: "одна запись не может быть оставляемой копией самой себя",
+        });
     }
     // Без inode и времени изменения снимок слишком слаб для подтверждения удаления.
-    if !matches!(target.id, FileId::Inode { .. }) || !matches!(keeper.id, FileId::Inode { .. })
-        || target.modified.is_none() || keeper.modified.is_none()
+    if !matches!(target.id, FileId::Inode { .. })
+        || !matches!(keeper.id, FileId::Inode { .. })
+        || target.modified.is_none()
+        || keeper.modified.is_none()
     {
-        return Err(FsError::Unsupported { what: "нет проверяемой идентичности или времени изменения файла" });
+        return Err(FsError::Unsupported {
+            what: "нет проверяемой идентичности или времени изменения файла",
+        });
     }
     let mut a = open_snapshot(target)?;
     let mut b = open_snapshot(keeper)?;
@@ -177,7 +261,9 @@ pub(crate) fn verify_pair(
     let mut total = 0u64;
     let mut same = true;
     loop {
-        if control.is_cancelled() { return Err(FsError::Canceled); }
+        if control.is_cancelled() {
+            return Err(FsError::Canceled);
+        }
         let read_a = fill(&mut a, &mut left, &target.path, control)?;
         let read_b = fill(&mut b, &mut right, &keeper.path, control)?;
         total += read_a as u64;
@@ -186,13 +272,21 @@ pub(crate) fn verify_pair(
             same = false;
             break;
         }
-        if read_a == 0 { break; }
+        if read_a == 0 {
+            break;
+        }
     }
-    if control.is_cancelled() { return Err(FsError::Canceled); }
+    if control.is_cancelled() {
+        return Err(FsError::Canceled);
+    }
     check_opened(&a, target)?;
     check_opened(&b, keeper)?;
-    if !target.still_same() { return Err(changed(&target.path)); }
-    if !keeper.still_same() { return Err(changed(&keeper.path)); }
+    if !target.still_same() {
+        return Err(changed(&target.path));
+    }
+    if !keeper.still_same() {
+        return Err(changed(&keeper.path));
+    }
     if same && (total != target.size || total != keeper.size) {
         return Err(changed(&target.path));
     }
@@ -200,13 +294,22 @@ pub(crate) fn verify_pair(
 }
 
 fn changed(path: &Path) -> FsError {
-    FsError::ElementChanged { path: path.to_path_buf() }
+    FsError::ElementChanged {
+        path: path.to_path_buf(),
+    }
 }
 
-fn fill(file: &mut std::fs::File, buffer: &mut [u8], path: &Path, control: &dyn Control) -> Result<usize, FsError> {
+fn fill(
+    file: &mut std::fs::File,
+    buffer: &mut [u8],
+    path: &Path,
+    control: &dyn Control,
+) -> Result<usize, FsError> {
     let mut total = 0;
     while total < buffer.len() {
-        if control.is_cancelled() { return Err(FsError::Canceled); }
+        if control.is_cancelled() {
+            return Err(FsError::Canceled);
+        }
         match file.read(&mut buffer[total..]) {
             Ok(0) => break,
             Ok(size) => total += size,
@@ -218,10 +321,16 @@ fn fill(file: &mut std::fs::File, buffer: &mut [u8], path: &Path, control: &dyn 
 }
 
 fn check_opened(file: &std::fs::File, expected: &Snapshot) -> Result<(), FsError> {
-    let metadata = file.metadata().map_err(|error| FsError::from_io(&error, &expected.path))?;
-    if !metadata.file_type().is_file() { return Err(changed(&expected.path)); }
+    let metadata = file
+        .metadata()
+        .map_err(|error| FsError::from_io(&error, &expected.path))?;
+    if !metadata.file_type().is_file() {
+        return Err(changed(&expected.path));
+    }
     let actual = ops::snapshot_from_metadata(&expected.path, &metadata);
-    if !expected.same_element(&actual) { return Err(changed(&expected.path)); }
+    if !expected.same_element(&actual) {
+        return Err(changed(&expected.path));
+    }
     Ok(())
 }
 
@@ -231,27 +340,55 @@ fn open_snapshot(expected: &Snapshot) -> Result<std::fs::File, FsError> {
 }
 
 #[cfg(target_os = "linux")]
-fn open_snapshot_with(expected: &Snapshot, before_open: impl FnOnce()) -> Result<std::fs::File, FsError> {
-    use std::os::fd::AsRawFd;
+fn open_snapshot_with(
+    expected: &Snapshot,
+    before_open: impl FnOnce(),
+) -> Result<std::fs::File, FsError> {
     use rustix::fs::{self, Mode, OFlags};
+    use std::os::fd::AsRawFd;
 
     let path = &expected.path;
-    if expected.is_dir || expected.is_symlink || !expected.still_same() { return Err(changed(path)); }
+    if expected.is_dir || expected.is_symlink || !expected.still_same() {
+        return Err(changed(path));
+    }
     before_open();
-    let err = |error: rustix::io::Errno| FsError::from_io(&std::io::Error::from_raw_os_error(error.raw_os_error()), path);
+    let err = |error: rustix::io::Errno| {
+        FsError::from_io(
+            &std::io::Error::from_raw_os_error(error.raw_os_error()),
+            path,
+        )
+    };
     // O_PATH не открывает устройство и не ждёт FIFO. NOFOLLOW не разворачивает последнюю ссылку.
-    let fd = fs::open(path, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()).map_err(err)?;
+    let fd = fs::open(
+        path,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(err)?;
     let handle = std::fs::File::from(fd);
     check_opened(&handle, expected)?;
     // Якорим каталог /proc/self/fd и проверяем, что это действительно procfs, а не подмена пути.
-    let dir = fs::open("/proc/self/fd", OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).map_err(err)?;
+    let dir = fs::open(
+        "/proc/self/fd",
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(err)?;
     let stat = fs::fstatfs(&dir).map_err(err)?;
     const PROC_SUPER_MAGIC: u64 = 0x9fa0;
     if stat.f_type as u64 != PROC_SUPER_MAGIC {
-        return Err(FsError::Unsupported { what: "нет проверенного procfs для чтения дескриптора" });
+        return Err(FsError::Unsupported {
+            what: "нет проверенного procfs для чтения дескриптора",
+        });
     }
     let name = handle.as_raw_fd().to_string();
-    let fd = fs::openat(&dir, name.as_str(), OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC, Mode::empty()).map_err(err)?;
+    let fd = fs::openat(
+        &dir,
+        name.as_str(),
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(err)?;
     let file = std::fs::File::from(fd);
     check_opened(&file, expected)?;
     Ok(file)
@@ -259,7 +396,9 @@ fn open_snapshot_with(expected: &Snapshot, before_open: impl FnOnce()) -> Result
 
 #[cfg(not(target_os = "linux"))]
 fn open_snapshot(_expected: &Snapshot) -> Result<std::fs::File, FsError> {
-    Err(FsError::Unsupported { what: "безопасное открытие для проверки дубликатов на этой ОС пока недоступно" })
+    Err(FsError::Unsupported {
+        what: "безопасное открытие для проверки дубликатов на этой ОС пока недоступно",
+    })
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -273,7 +412,11 @@ mod tests {
     impl Temp {
         fn new() -> Self {
             static NEXT: AtomicU64 = AtomicU64::new(0);
-            let path = std::env::temp_dir().join(format!("tn-dupe-verify-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            let path = std::env::temp_dir().join(format!(
+                "tn-dupe-verify-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
             fs::create_dir(&path).unwrap();
             Self(path)
         }
@@ -283,24 +426,46 @@ mod tests {
             ops::snapshot(&path).unwrap()
         }
     }
-    impl Drop for Temp { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     fn report(shots: &[Snapshot]) -> crate::dupes::DupeReport {
         let mut report = crate::dupes::DupeReport::default();
         let mut seen = HashSet::new();
-        let members = shots.iter().map(|shot| {
-            report.snapshots.insert(shot.path.clone(), shot.clone());
-            crate::dupes::DupeMember { path: shot.path.clone(), same_link: !seen.insert(shot.id.clone()) }
-        }).collect();
-        report.groups.push(crate::dupes::DupeGroup { size: shots[0].size, sha256: String::new(), empty: false, members });
+        let members = shots
+            .iter()
+            .map(|shot| {
+                report.snapshots.insert(shot.path.clone(), shot.clone());
+                crate::dupes::DupeMember {
+                    path: shot.path.clone(),
+                    same_link: !seen.insert(shot.id.clone()),
+                }
+            })
+            .collect();
+        report.groups.push(crate::dupes::DupeGroup {
+            size: shots[0].size,
+            sha256: String::new(),
+            empty: false,
+            members,
+        });
         report
     }
 
     fn simulated_trash(target: &Confirmed, _: &dyn Control) -> Result<OpReport, FsError> {
         // Только тестовая подмена: настоящее выполнение сейчас отключено.
-        if !target.shot.still_same() { return Err(changed(&target.path)); }
+        if !target.shot.still_same() {
+            return Err(changed(&target.path));
+        }
         fs::remove_file(&target.path).map_err(|error| FsError::from_io(&error, &target.path))?;
-        Ok(OpReport { files: 1, bytes: target.shot.size, removed: vec![target.path.clone()], ..OpReport::default() })
+        Ok(OpReport {
+            files: 1,
+            bytes: target.shot.size,
+            removed: vec![target.path.clone()],
+            ..OpReport::default()
+        })
     }
 
     #[test]
@@ -312,14 +477,23 @@ mod tests {
         fs::hard_link(&a.path, &hard).unwrap();
         let hard = ops::snapshot(&hard).unwrap();
         let report = report(&[a.clone(), hard.clone(), b.clone()]);
-        assert!(RemovalPlan::new(&report, &[a.path.clone(), b.path.clone()]).is_err(), "не оставить за копию alias выбранной записи");
-        assert!(RemovalPlan::new(&report, &[hard.path.clone()]).is_err(), "same_link нельзя выбирать");
+        assert!(
+            RemovalPlan::new(&report, &[a.path.clone(), b.path.clone()]).is_err(),
+            "не оставить за копию alias выбранной записи"
+        );
+        assert!(
+            RemovalPlan::new(&report, &[hard.path.clone()]).is_err(),
+            "same_link нельзя выбирать"
+        );
         assert!(RemovalPlan::new(&report, &[a.path.clone(), a.path.clone()]).is_err());
         assert!(RemovalPlan::new(&report, &[dir.0.join("unknown")]).is_err());
         assert!(RemovalPlan::new(&report, &[a.path.clone()]).is_ok());
         let mut broken = report.clone();
         broken.snapshots.remove(&b.path);
-        assert!(RemovalPlan::new(&broken, &[a.path.clone()]).is_err(), "нет снимка независимой копии");
+        assert!(
+            RemovalPlan::new(&broken, &[a.path.clone()]).is_err(),
+            "нет снимка независимой копии"
+        );
     }
 
     #[test]
@@ -344,7 +518,10 @@ mod tests {
         let a = dir.file("a", b"abc");
         let b = dir.file("b", b"abc");
         let plan = RemovalPlan::new(&report(&[a.clone(), b.clone()]), &[a.path.clone()]).unwrap();
-        assert_eq!(plan.execute(&ops::CancelToken::new()).unwrap_err().code(), "unsupported");
+        assert_eq!(
+            plan.execute(&ops::CancelToken::new()).unwrap_err().code(),
+            "unsupported"
+        );
         assert_eq!(fs::read(a.path).unwrap(), b"abc");
         assert_eq!(fs::read(b.path).unwrap(), b"abc");
     }
@@ -355,8 +532,14 @@ mod tests {
         let a = dir.file("a", b"abc");
         let b = dir.file("b", b"abc");
         let c = dir.file("c", b"abc");
-        let plan = RemovalPlan::new(&report(&[a.clone(), b.clone(), c.clone()]), &[a.path.clone(), b.path.clone()]).unwrap();
-        let result = plan.execute_with(&ops::CancelToken::new(), simulated_trash).unwrap();
+        let plan = RemovalPlan::new(
+            &report(&[a.clone(), b.clone(), c.clone()]),
+            &[a.path.clone(), b.path.clone()],
+        )
+        .unwrap();
+        let result = plan
+            .execute_with(&ops::CancelToken::new(), simulated_trash)
+            .unwrap();
         assert_eq!(result.removed, vec![a.path.clone(), b.path.clone()]);
         assert_eq!(result.files, 2);
         assert_eq!(result.state(), ops::OpState::Done);
@@ -369,10 +552,16 @@ mod tests {
         let a = dir.file("a", b"abc");
         let b = dir.file("b", b"abd");
         let plan = RemovalPlan::new(&report(&[a.clone(), b.clone()]), &[a.path.clone()]).unwrap();
-        assert!(matches!(plan.execute_with(&ops::CancelToken::new(), simulated_trash), Err(FsError::ChangedOnDisk { .. })));
+        assert!(matches!(
+            plan.execute_with(&ops::CancelToken::new(), simulated_trash),
+            Err(FsError::ChangedOnDisk { .. })
+        ));
         assert!(a.path.exists());
         fs::remove_file(&b.path).unwrap();
-        assert!(plan.execute_with(&ops::CancelToken::new(), simulated_trash).is_err());
+        assert!(
+            plan.execute_with(&ops::CancelToken::new(), simulated_trash)
+                .is_err()
+        );
         assert!(a.path.exists());
     }
 
@@ -382,12 +571,18 @@ mod tests {
         let a = dir.file("a", b"abc");
         let b = dir.file("b", b"abc");
         let c = dir.file("c", b"abc");
-        let plan = RemovalPlan::new(&report(&[a.clone(), b.clone(), c.clone()]), &[a.path.clone(), b.path.clone()]).unwrap();
-        let result = plan.execute_with(&ops::CancelToken::new(), |target, control| {
-            let result = simulated_trash(target, control);
-            fs::write(&c.path, b"changed").unwrap();
-            result
-        }).unwrap();
+        let plan = RemovalPlan::new(
+            &report(&[a.clone(), b.clone(), c.clone()]),
+            &[a.path.clone(), b.path.clone()],
+        )
+        .unwrap();
+        let result = plan
+            .execute_with(&ops::CancelToken::new(), |target, control| {
+                let result = simulated_trash(target, control);
+                fs::write(&c.path, b"changed").unwrap();
+                result
+            })
+            .unwrap();
         assert_eq!(result.removed, vec![a.path.clone()]);
         assert_eq!(result.state(), ops::OpState::Partial);
         assert!(result.error.is_some());
@@ -400,11 +595,18 @@ mod tests {
         let a = dir.file("a", b"abc");
         let b = dir.file("b", b"abc");
         let plan = RemovalPlan::new(&report(&[a.clone(), b.clone()]), &[a.path.clone()]).unwrap();
-        let result = plan.execute_with(&ops::CancelToken::new(), |target, _| Ok(OpReport {
-            error: Some(FsError::Io { path: Some(target.path.clone()), message: "результат неизвестен".to_string() }),
-            possibly_changed: vec![target.path.clone()],
-            ..OpReport::default()
-        })).unwrap();
+        let result = plan
+            .execute_with(&ops::CancelToken::new(), |target, _| {
+                Ok(OpReport {
+                    error: Some(FsError::Io {
+                        path: Some(target.path.clone()),
+                        message: "результат неизвестен".to_string(),
+                    }),
+                    possibly_changed: vec![target.path.clone()],
+                    ..OpReport::default()
+                })
+            })
+            .unwrap();
         assert_eq!(result.state(), ops::OpState::Partial);
         assert_eq!(result.possibly_changed, vec![a.path.clone()]);
         assert!(result.removed.is_empty());
@@ -417,13 +619,19 @@ mod tests {
         let a = dir.file("a", b"abc");
         let b = dir.file("b", b"abc");
         let c = dir.file("c", b"abc");
-        let plan = RemovalPlan::new(&report(&[a.clone(), b.clone(), c.clone()]), &[a.path.clone(), b.path.clone()]).unwrap();
+        let plan = RemovalPlan::new(
+            &report(&[a.clone(), b.clone(), c.clone()]),
+            &[a.path.clone(), b.path.clone()],
+        )
+        .unwrap();
         let token = ops::CancelToken::new();
-        let result = plan.execute_with(&token, |target, control| {
-            let result = simulated_trash(target, control);
-            token.cancel();
-            result
-        }).unwrap();
+        let result = plan
+            .execute_with(&token, |target, control| {
+                let result = simulated_trash(target, control);
+                token.cancel();
+                result
+            })
+            .unwrap();
         assert_eq!(result.removed, vec![a.path.clone()]);
         assert!(result.canceled);
         assert!(b.path.exists() && c.path.exists());
@@ -441,18 +649,28 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let (second_tx, second_rx) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
-            let thread = scope.spawn(move || first.execute_with(&ops::CancelToken::new(), |target, control| {
-                entered_tx.send(()).unwrap();
-                release_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
-                simulated_trash(target, control)
-            }));
-            entered_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            let thread = scope.spawn(move || {
+                first.execute_with(&ops::CancelToken::new(), |target, control| {
+                    entered_tx.send(()).unwrap();
+                    release_rx
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap();
+                    simulated_trash(target, control)
+                })
+            });
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
             let other = scope.spawn(|| {
                 let outcome = second.execute_with(&ops::CancelToken::new(), simulated_trash);
                 second_tx.send(()).unwrap();
                 outcome
             });
-            assert!(second_rx.recv_timeout(std::time::Duration::from_millis(100)).is_err());
+            assert!(
+                second_rx
+                    .recv_timeout(std::time::Duration::from_millis(100))
+                    .is_err()
+            );
             release_tx.send(()).unwrap();
             assert!(thread.join().unwrap().is_ok());
             assert!(other.join().unwrap().is_err());
@@ -472,12 +690,18 @@ mod tests {
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
-            let owner = scope.spawn(move || first.execute_with(&ops::CancelToken::new(), |target, control| {
-                entered_tx.send(()).unwrap();
-                release_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
-                simulated_trash(target, control)
-            }));
-            entered_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            let owner = scope.spawn(move || {
+                first.execute_with(&ops::CancelToken::new(), |target, control| {
+                    entered_tx.send(()).unwrap();
+                    release_rx
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap();
+                    simulated_trash(target, control)
+                })
+            });
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
             let waiter = scope.spawn(|| second.execute_with(&token, simulated_trash));
             token.cancel();
             let result = waiter.join().unwrap().unwrap();
@@ -494,17 +718,30 @@ mod tests {
         let a = dir.file("a", b"abc");
         let b = dir.file("b", b"abc");
         let c = dir.file("c", b"abc");
-        let plan = RemovalPlan::new(&report(&[a.clone(), b.clone(), c.clone()]), &[a.path.clone(), b.path.clone()]).unwrap();
+        let plan = RemovalPlan::new(
+            &report(&[a.clone(), b.clone(), c.clone()]),
+            &[a.path.clone(), b.path.clone()],
+        )
+        .unwrap();
         let mut calls = 0;
-        let result = plan.execute_with(&ops::CancelToken::new(), |target, control| {
-            calls += 1;
-            if calls == 1 { simulated_trash(target, control) } else {
-                Err(FsError::TrashUnavailable { message: "test".to_string() })
-            }
-        }).unwrap();
+        let result = plan
+            .execute_with(&ops::CancelToken::new(), |target, control| {
+                calls += 1;
+                if calls == 1 {
+                    simulated_trash(target, control)
+                } else {
+                    Err(FsError::TrashUnavailable {
+                        message: "test".to_string(),
+                    })
+                }
+            })
+            .unwrap();
         assert_eq!(result.removed, vec![a.path.clone()]);
         assert_eq!(result.state(), ops::OpState::Partial);
-        assert!(matches!(result.error, Some(FsError::TrashUnavailable { .. })));
+        assert!(matches!(
+            result.error,
+            Some(FsError::TrashUnavailable { .. })
+        ));
         assert!(b.path.exists() && c.path.exists());
     }
 
@@ -516,8 +753,14 @@ mod tests {
         let report = report(&[a.clone(), b.clone()]);
         let first = RemovalPlan::new(&report, &[a.path.clone()]).unwrap();
         let second = RemovalPlan::new(&report, &[b.path.clone()]).unwrap();
-        first.execute_with(&ops::CancelToken::new(), simulated_trash).unwrap();
-        assert!(second.execute_with(&ops::CancelToken::new(), simulated_trash).is_err());
+        first
+            .execute_with(&ops::CancelToken::new(), simulated_trash)
+            .unwrap();
+        assert!(
+            second
+                .execute_with(&ops::CancelToken::new(), simulated_trash)
+                .is_err()
+        );
         assert_eq!(fs::read(&b.path).unwrap(), b"abc");
     }
 
@@ -567,16 +810,31 @@ mod tests {
         fs::rename(&saved, &original.path).unwrap();
         let result = open_snapshot_with(&original, || {
             fs::rename(&original.path, &saved).unwrap();
-            rustix::fs::mkfifoat(rustix::fs::CWD, &original.path, rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR).unwrap();
+            rustix::fs::mkfifoat(
+                rustix::fs::CWD,
+                &original.path,
+                rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            )
+            .unwrap();
         });
-        assert!(result.is_err(), "FIFO не открыт для чтения и не блокирует поток");
+        assert!(
+            result.is_err(),
+            "FIFO не открыт для чтения и не блокирует поток"
+        );
     }
 
-    struct ChangeDuringRead { path: PathBuf, done: AtomicBool }
+    struct ChangeDuringRead {
+        path: PathBuf,
+        done: AtomicBool,
+    }
     impl Control for ChangeDuringRead {
-        fn is_cancelled(&self) -> bool { false }
+        fn is_cancelled(&self) -> bool {
+            false
+        }
         fn add_bytes(&self, _: u64) {
-            if !self.done.swap(true, Ordering::SeqCst) { fs::write(&self.path, b"new contents").unwrap(); }
+            if !self.done.swap(true, Ordering::SeqCst) {
+                fs::write(&self.path, b"new contents").unwrap();
+            }
         }
     }
     #[test]
@@ -584,14 +842,24 @@ mod tests {
         let dir = Temp::new();
         let a = dir.file("a", &vec![1; CHUNK * 2]);
         let b = dir.file("b", &vec![1; CHUNK * 2]);
-        let control = ChangeDuringRead { path: b.path.clone(), done: AtomicBool::new(false) };
-        assert!(matches!(verify_pair(&a, &b, &control), Err(FsError::ElementChanged { .. })));
+        let control = ChangeDuringRead {
+            path: b.path.clone(),
+            done: AtomicBool::new(false),
+        };
+        assert!(matches!(
+            verify_pair(&a, &b, &control),
+            Err(FsError::ElementChanged { .. })
+        ));
     }
 
     struct CancelDuringRead(AtomicBool);
     impl Control for CancelDuringRead {
-        fn is_cancelled(&self) -> bool { self.0.load(Ordering::SeqCst) }
-        fn add_bytes(&self, _: u64) { self.0.store(true, Ordering::SeqCst); }
+        fn is_cancelled(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+        fn add_bytes(&self, _: u64) {
+            self.0.store(true, Ordering::SeqCst);
+        }
     }
     #[test]
     fn cancellation_during_comparison_is_propagated() {

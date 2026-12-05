@@ -8,16 +8,19 @@
 //! смотрит панель. Скан, которого никто не ждёт, — норма.
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
 use tn_core::entry::FileEntry;
-use tn_fs::FsError;
+use tn_fs::{CancelToken, FsError};
 
 /// Как читается каталог: партиями, `emit(элементы, последняя)`. По умолчанию — настоящий `tn-fs`;
 /// тест подставляет свою функцию, чтобы уйти с каталога до ответа, проверить поколения и получать
 /// партии тогда, когда их хочет тест, а не когда успел диск.
-pub type Scanner =
-    Box<dyn Fn(&Path, &mut dyn FnMut(Vec<FileEntry>, bool) -> bool) -> Result<(), FsError> + Send + 'static>;
+pub type Scanner = Box<
+    dyn Fn(&Path, &mut dyn FnMut(Vec<FileEntry>, bool) -> bool) -> Result<(), FsError>
+        + Send
+        + 'static,
+>;
 
 struct Request {
     path: PathBuf,
@@ -26,6 +29,8 @@ struct Request {
     branch: bool,
     /// Дерево: только непосредственные дочерние каталоги.
     tree: bool,
+    /// Отмена устаревшего запроса: не только отбросить ответ, но и прекратить обход.
+    cancel: CancelToken,
 }
 
 /// Одна партия прочитанного: `last` — чтение каталога закончено.
@@ -100,7 +105,10 @@ impl Default for ScanPool {
 }
 
 /// Читатель настоящих каталогов: партиями, как `tn_fs::scan_dir_batched`.
-fn scan_real(path: &Path, emit: &mut dyn FnMut(Vec<FileEntry>, bool) -> bool) -> Result<(), FsError> {
+fn scan_real(
+    path: &Path,
+    emit: &mut dyn FnMut(Vec<FileEntry>, bool) -> bool,
+) -> Result<(), FsError> {
     tn_fs::scan_dir_batched(path, emit)
 }
 
@@ -126,22 +134,38 @@ impl ScanPool {
             .spawn(move || {
                 // Поток живёт, пока жива оболочка: закроется отправитель — выйдет и он.
                 while let Ok(request) = requests.recv() {
-                    let path = request.path;
-                    let epoch = request.epoch;
-                    if request.tree {
-                        let result = tn_fs::scan_child_directories(&path).map(|directories| Batch {
-                            entries: Vec::new(),
-                            last: true,
-                            failed: Vec::new(),
-                            directories: Some(directories),
+                    let Request {
+                        path,
+                        epoch,
+                        branch,
+                        tree,
+                        cancel,
+                    } = request;
+                    if tree {
+                        let result =
+                            tn_fs::scan_child_directories(&path).map(|directories| Batch {
+                                entries: Vec::new(),
+                                last: true,
+                                failed: Vec::new(),
+                                directories: Some(directories),
+                            });
+                        let _ = answers.send(Answer {
+                            path,
+                            epoch,
+                            tree: true,
+                            result,
                         });
-                        let _ = answers.send(Answer { path, epoch, tree: true, result });
                         continue;
                     }
                     // Ветка читается целиком, одной партией: обход вложенных
                     // каталогов — одна задача, а не поток партий.
-                    if request.branch {
-                        let result = tn_fs::scan_branch(&path).map(|scan| Batch {
+                    if branch {
+                        let result = tn_fs::scan_branch_with_control(
+                            &path,
+                            &cancel,
+                            tn_fs::MAX_BRANCH_ENTRIES,
+                        )
+                        .map(|scan| Batch {
                             entries: scan.entries,
                             last: true,
                             failed: scan.failed,
@@ -159,6 +183,9 @@ impl ScanPool {
                     // дожидаясь конца каталога. Если приёмник закрылся, обход
                     // прекращается на середине.
                     let mut emit = |batch: Vec<FileEntry>, last: bool| {
+                        if cancel.is_cancelled() {
+                            return false;
+                        }
                         answers
                             .send(Answer {
                                 path: path.clone(),
@@ -173,8 +200,13 @@ impl ScanPool {
                             })
                             .is_ok()
                     };
-                    if let Err(error) = scanner(&path, &mut emit) {
-                        // Ошибка приходит отдельным ответом и закрывает запрос.
+                    let result = match scanner(&path, &mut emit) {
+                        Err(error) => Some(error),
+                        Ok(()) if cancel.is_cancelled() => Some(FsError::Canceled),
+                        Ok(()) => None,
+                    };
+                    if let Some(error) = result {
+                        // Ошибка, включая устаревший обход, закрывает запись запроса.
                         let _ = answers.send(Answer {
                             path,
                             epoch,
@@ -201,17 +233,41 @@ impl ScanPool {
 
     /// То же, но с выбором режима: обычный каталог или ветка (`Ctrl+B`).
     pub fn request_mode(&mut self, path: PathBuf, epoch: u64, branch: bool) {
-        self.send_request(path, epoch, branch, false);
+        self.request_mode_cancelable(path, epoch, branch, CancelToken::new());
+    }
+
+    /// То же, но оболочка может остановить работу, когда панель/вкладка меняется.
+    pub fn request_mode_cancelable(
+        &mut self,
+        path: PathBuf,
+        epoch: u64,
+        branch: bool,
+        cancel: CancelToken,
+    ) {
+        self.send_request(path, epoch, branch, false, cancel);
     }
 
     /// Прочитать непосредственные дочерние каталоги одного узла дерева.
     pub fn request_tree(&mut self, path: PathBuf, epoch: u64) {
-        self.send_request(path, epoch, false, true);
+        self.send_request(path, epoch, false, true, CancelToken::new());
     }
 
-    fn send_request(&mut self, path: PathBuf, epoch: u64, branch: bool, tree: bool) {
+    fn send_request(
+        &mut self,
+        path: PathBuf,
+        epoch: u64,
+        branch: bool,
+        tree: bool,
+        cancel: CancelToken,
+    ) {
         if let Some(sender) = &self.to_worker {
-            let _ = sender.send(Request { path, epoch, branch, tree });
+            let _ = sender.send(Request {
+                path,
+                epoch,
+                branch,
+                tree,
+                cancel,
+            });
         }
     }
 
@@ -247,8 +303,8 @@ pub fn accepts(answer_epoch: u64, current_epoch: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     fn wait_answer(pool: &mut ScanPool, limit: Duration) -> Vec<Answer> {
@@ -307,7 +363,8 @@ mod tests {
         pool.request(PathBuf::from("/tmp/many"), 3);
         let deadline = Instant::now();
         let mut batches: Vec<(usize, bool)> = Vec::new();
-        while Instant::now().duration_since(deadline) < Duration::from_secs(5) && batches.len() < 3 {
+        while Instant::now().duration_since(deadline) < Duration::from_secs(5) && batches.len() < 3
+        {
             for answer in pool.poll() {
                 let Ok(batch) = answer.result else {
                     panic!("ожидалась партия, пришла ошибка");
@@ -316,7 +373,11 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(batches, vec![(1, false), (1, false), (0, true)], "{batches:?}");
+        assert_eq!(
+            batches,
+            vec![(1, false), (1, false), (0, true)],
+            "{batches:?}"
+        );
     }
 
     #[test]
@@ -333,6 +394,54 @@ mod tests {
         let answers = wait_answer(&mut pool, Duration::from_secs(5));
         assert_eq!(answers.len(), 1);
         assert!(answers[0].result.is_err(), "ошибка не теряется");
+    }
+
+    #[test]
+    fn a_cancelled_branch_scan_returns_an_answer_so_its_request_closes() {
+        let path = std::env::temp_dir().join(format!("tn-scan-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("каталог");
+        let mut pool = ScanPool::new(Box::new(|_, _| Ok(())));
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        pool.request_mode_cancelable(path.clone(), 3, true, cancel);
+        let answers = wait_answer(&mut pool, Duration::from_secs(5));
+        assert_eq!(answers.len(), 1);
+        assert!(matches!(answers[0].result, Err(FsError::Canceled)));
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn canceling_a_running_scan_stops_delivery_and_closes_its_request() {
+        let started = Arc::new(AtomicBool::new(false));
+        let started_in_worker = started.clone();
+        let gate = Arc::new(AtomicBool::new(false));
+        let gate_in_worker = gate.clone();
+        let mut pool = ScanPool::new(Box::new(
+            move |path: &Path, emit: &mut dyn FnMut(Vec<FileEntry>, bool) -> bool| {
+                started_in_worker.store(true, Ordering::SeqCst);
+                while !gate_in_worker.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                emit(vec![entry(path, "stale.txt")], true);
+                Ok(())
+            },
+        ));
+        let cancel = CancelToken::new();
+        pool.request_mode_cancelable(PathBuf::from("/tmp/stale"), 4, false, cancel.clone());
+        let start = Instant::now();
+        while !started.load(Ordering::SeqCst) {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "worker did not start"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        cancel.cancel();
+        gate.store(true, Ordering::SeqCst);
+        let answers = wait_answer(&mut pool, Duration::from_secs(5));
+        assert_eq!(answers.len(), 1);
+        assert!(matches!(answers[0].result, Err(FsError::Canceled)));
     }
 
     #[test]
@@ -364,6 +473,9 @@ mod tests {
         // Правило I3 в чистом виде: ответ на прошлое поколение отбрасывается.
         assert!(accepts(3, 3));
         assert!(!accepts(2, 3), "старое поколение не применяется");
-        assert!(!accepts(0, 1), "самый первый ответ тоже подчиняется правилу");
+        assert!(
+            !accepts(0, 1),
+            "самый первый ответ тоже подчиняется правилу"
+        );
     }
 }

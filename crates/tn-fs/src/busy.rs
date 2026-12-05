@@ -15,7 +15,10 @@ pub fn busy_note(path: impl AsRef<Path>) -> Option<String> {
     let path = path.as_ref();
     // Каталог «занят» ровно тогда, когда занят кто-то внутри: проверять его
     // самим открытием на запись бессмысленно, а на Windows — ещё и вредно.
-    if std::fs::metadata(path).map(|meta| meta.is_dir()).unwrap_or(false) {
+    if std::fs::metadata(path)
+        .map(|meta| meta.is_dir())
+        .unwrap_or(false)
+    {
         return None;
     }
     imp::busy_note(path)

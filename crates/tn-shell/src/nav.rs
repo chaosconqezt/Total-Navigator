@@ -32,7 +32,9 @@ impl Shell {
     pub(crate) fn cursor_page(&mut self, side: Side, direction: isize) -> Outcome {
         let page = self.window_rows as isize * direction;
         if self.pane(side).tree_mode() {
-            self.pane_mut(side).directory_tree_mut().move_selection(page);
+            self.pane_mut(side)
+                .directory_tree_mut()
+                .move_selection(page);
         } else {
             self.pane_mut(side).move_cursor(page);
         }
@@ -65,7 +67,10 @@ impl Shell {
         if self.active != side {
             self.dispatch_switch(side);
         }
-        let toggled = self.pane_mut(side).directory_tree_mut().toggle_expanded(path);
+        let toggled = self
+            .pane_mut(side)
+            .directory_tree_mut()
+            .toggle_expanded(path);
         match toggled {
             Some(_) => {
                 self.request_tree_pending(side);
@@ -77,7 +82,9 @@ impl Shell {
 
     /// Двигать выделение по видимым узлам дерева.
     pub fn tree_move(&mut self, side: Side, delta: isize) -> Outcome {
-        self.pane_mut(side).directory_tree_mut().move_selection(delta);
+        self.pane_mut(side)
+            .directory_tree_mut()
+            .move_selection(delta);
         Outcome::Done
     }
 
@@ -87,22 +94,39 @@ impl Shell {
         let (selected, row) = {
             let tree = self.pane(side).directory_tree();
             let selected = tree.selected().to_path_buf();
-            let row = tree.visible_rows().into_iter().find(|row| row.path == selected);
+            let row = tree
+                .visible_rows()
+                .into_iter()
+                .find(|row| row.path == selected);
             (selected, row)
         };
         let Some(row) = row else { return Outcome::Done };
         if right {
             if row.expanded {
-                if let Some(child) = self.pane(side).directory_tree().visible_rows().into_iter()
-                    .find(|candidate| candidate.depth == row.depth + 1 && candidate.path.parent() == Some(selected.as_path()))
+                if let Some(child) = self
+                    .pane(side)
+                    .directory_tree()
+                    .visible_rows()
+                    .into_iter()
+                    .find(|candidate| {
+                        candidate.depth == row.depth + 1
+                            && candidate.path.parent() == Some(selected.as_path())
+                    })
                 {
                     self.pane_mut(side).directory_tree_mut().select(&child.path);
                 }
-            } else if self.pane_mut(side).directory_tree_mut().toggle_expanded(&selected).is_some() {
+            } else if self
+                .pane_mut(side)
+                .directory_tree_mut()
+                .toggle_expanded(&selected)
+                .is_some()
+            {
                 self.request_tree_pending(side);
             }
         } else if row.expanded {
-            self.pane_mut(side).directory_tree_mut().toggle_expanded(&selected);
+            self.pane_mut(side)
+                .directory_tree_mut()
+                .toggle_expanded(&selected);
         } else if let Some(parent) = selected.parent() {
             self.pane_mut(side).directory_tree_mut().select(parent);
         }
@@ -328,7 +352,9 @@ impl Shell {
         let side = self.active;
         let rows = self.window_rows;
         if self.pane(side).tree_mode() {
-            self.pane_mut(side).directory_tree_mut().move_selection(delta);
+            self.pane_mut(side)
+                .directory_tree_mut()
+                .move_selection(delta);
         } else {
             self.pane_mut(side).scroll_by(delta, rows);
         }
@@ -352,7 +378,8 @@ impl Shell {
         let visible = visible_rows.max(1);
         if self.pane(side).tree_mode() {
             let rows = self.pane(side).directory_tree().visible_rows();
-            let Some(first) = tn_core::textwin::scroll_for_fraction(rows.len(), visible, fraction) else {
+            let Some(first) = tn_core::textwin::scroll_for_fraction(rows.len(), visible, fraction)
+            else {
                 return Outcome::Error("invalid-scroll-fraction".to_string());
             };
             // Метрика дерева строит окно вокруг выделенного узла; чтобы доля полосы
@@ -468,8 +495,10 @@ impl Shell {
         if self.dialog.is_some() {
             return Outcome::Error("dialog-already-open".to_string());
         }
-        let mut parts: Vec<PathBuf> = [Side::Left, Side::Right].into_iter()
-            .flat_map(|side| self.leftover_parts(side)).collect();
+        let mut parts: Vec<PathBuf> = [Side::Left, Side::Right]
+            .into_iter()
+            .flat_map(|side| self.leftover_parts(side))
+            .collect();
         parts.sort();
         parts.dedup();
         self.ask_clean_parts(parts, "parts-none")

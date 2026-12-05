@@ -36,8 +36,12 @@ impl Shell {
         if !matches!(dialog.kind, DialogKind::Name(NameAction::Rename)) {
             self.rename_target = None;
         }
-        if !matches!(dialog.kind, DialogKind::Split) { self.split_target = None; }
-        if !matches!(dialog.kind, DialogKind::Attributes) { self.attributes_target = None; }
+        if !matches!(dialog.kind, DialogKind::Split) {
+            self.split_target = None;
+        }
+        if !matches!(dialog.kind, DialogKind::Attributes) {
+            self.attributes_target = None;
+        }
         if !matches!(dialog.kind, DialogKind::Properties) {
             self.properties_targets.clear();
             self.properties_snapshots.clear();
@@ -305,7 +309,8 @@ impl Shell {
     /// (`EditorIntent::Close`). Намерение помнится до конца цепочки вопросов (аудит 03.12).
     pub(crate) fn finish_editor_question(&mut self) -> Outcome {
         match self.editor_intent.take() {
-            Some(EditorIntent::Open(path)) => self.open_edit_path_now(&path),
+            Some(EditorIntent::Open(path)) => self.open_edit_path_sync_now(&path),
+            Some(EditorIntent::OpenBackground(path)) => self.open_edit_path_now(&path),
             Some(EditorIntent::Close) | None => self.close_editor_now(),
         }
     }
@@ -470,8 +475,10 @@ impl Shell {
                 } else {
                     saved
                 }
-            },
-            DialogKind::OpenEditorPath => self.open_edit_path_from_dialog(Path::new(dialog.text.trim())),
+            }
+            DialogKind::OpenEditorPath => {
+                self.open_edit_path_from_dialog(Path::new(dialog.text.trim()))
+            }
             DialogKind::Transfer { moving } => {
                 let target = dialog.text.trim();
                 if target.is_empty() {
@@ -595,7 +602,9 @@ impl Shell {
                             return Outcome::Error(code);
                         }
                         if self.dialog().is_some() {
-                            return Outcome::Question(self.dialog().map(|d| d.title.clone()).unwrap_or_default());
+                            return Outcome::Question(
+                                self.dialog().map(|d| d.title.clone()).unwrap_or_default(),
+                            );
                         }
                         self.resume_editor_intent()
                     }
@@ -734,7 +743,7 @@ impl Shell {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod path_field_tests {
     use super::normalize_panel_path;
     use std::path::Path;

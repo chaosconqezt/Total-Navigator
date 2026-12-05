@@ -324,7 +324,11 @@ impl Shell {
             text.push_str(&line);
             text.push_str(if ansi { "\r\n" } else { "\n" });
         }
-        let kind = if ansi { "columns-save-ansi" } else { "columns-save" };
+        let kind = if ansi {
+            "columns-save-ansi"
+        } else {
+            "columns-save"
+        };
         let id = self.jobs.enqueue_report(
             kind,
             vec![target.clone()],
@@ -369,9 +373,9 @@ impl Shell {
         self.last_clipboard.as_deref()
     }
 
-    /// «Сохранить выделение в файл»: пути отмеченного, по одному в строке. `ansi` — концы
-    /// строк `\r\n` и только ASCII: так файл читают старые редакторы Windows. Настоящей CP1251
-    /// у нас нет, поэтому не-ASCII буквы заменяются на `?` — честнее, чем писать UTF-8 под именем ANSI.
+    /// «Сохранить выделение в файл»: обычный режим пишет версионированный JSON-список путей,
+    /// чтобы пробелы и переводы строк в именах сохранялись. `ansi` оставляет совместимый старый
+    /// построчный ASCII-формат с CRLF; настоящей CP1251 нет, поэтому не-ASCII заменяются на `?`.
     pub fn save_selection_file(&mut self, ansi: bool) -> Outcome {
         let side = self.active;
         let paths = self.pane(side).mark_paths();
@@ -379,18 +383,29 @@ impl Shell {
             return Outcome::Error("nothing-selected".to_string());
         }
         let target = self.pane(side).location().join(SELECTION_FILE);
-        let mut text = String::new();
-        for path in &paths {
-            let mut line = path.display().to_string();
-            if ansi {
-                line = line
-                    .chars()
-                    .map(|ch| if ch.is_ascii() { ch } else { '?' })
-                    .collect();
+        let text = if ansi {
+            // Explicit ANSI compatibility mode remains the historical, intentionally lossy form.
+            let mut text = String::new();
+            for path in &paths {
+                let line = path.display().to_string();
+                text.extend(line.chars().map(|ch| if ch.is_ascii() { ch } else { '?' }));
+                text.push_str("\r\n");
             }
-            text.push_str(&line);
-            text.push_str(if ansi { "\r\n" } else { "\n" });
-        }
+            text
+        } else {
+            let mut encoded = Vec::with_capacity(paths.len());
+            for path in &paths {
+                let Some(path) = path.to_str() else {
+                    return Outcome::Error("selection-path-not-utf8".to_string());
+                };
+                encoded.push(path);
+            }
+            let json = match serde_json::to_string(&encoded) {
+                Ok(json) => json,
+                Err(error) => return Outcome::Error(format!("selection-encode: {error}")),
+            };
+            format!("#TN-SELECTION-2\n{json}")
+        };
         let kind = "save-selection";
         let id = self.jobs.enqueue_report(
             kind,
@@ -405,33 +420,28 @@ impl Shell {
         Outcome::Queued(id)
     }
 
-    /// «Загрузить выделение из файла»: отметить те пути, что ещё на месте.
+    /// «Загрузить выделение из файла»: чтение идёт в worker, ответ привязан к панели и вкладке.
     pub fn load_selection_file(&mut self) -> Outcome {
         let side = self.active;
-        let source = self.pane(side).location().join(SELECTION_FILE);
-        let text = match std::fs::read_to_string(&source) {
-            Ok(text) => text,
-            Err(error) => {
-                return Outcome::Error(format!(
-                    "{}: {error}",
-                    tn_fs::FsError::from_io(&error, &source).code()
-                ));
-            }
+        let location = self.pane(side).location().to_path_buf();
+        let source = location.join(SELECTION_FILE);
+        let tab_index = match side {
+            Side::Left => self.left.active_index(),
+            Side::Right => self.right.active_index(),
         };
-        let paths: Vec<PathBuf> = text
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(PathBuf::from)
-            .collect();
-        if paths.is_empty() {
-            return Outcome::Error("selection-empty".to_string());
-        }
-        let count = self.pane_mut(side).restore_marks(&paths);
-        if count == 0 {
-            return Outcome::Error("nothing-restored".to_string());
-        }
-        Outcome::Done
+        let epoch = self.scan_epoch[side.index()];
+        let id = self.jobs.enqueue_report(
+            "load-selection",
+            vec![source.clone()],
+            jobs::ReportWork::ReadSelection {
+                source,
+                side,
+                tab_index,
+                location,
+                epoch,
+            },
+        );
+        Outcome::Queued(id)
     }
 
     /// «Загрузить выделение из буфера»: наш буфер путей.
@@ -553,7 +563,9 @@ impl Shell {
         };
         let mut text = String::new();
         for reader in readers {
-            let captured = reader.and_then(|reader| reader.join().ok()).unwrap_or_default();
+            let captured = reader
+                .and_then(|reader| reader.join().ok())
+                .unwrap_or_default();
             let shown = String::from_utf8_lossy(&captured.shown);
             let trimmed = shown.trim_end();
             if !trimmed.is_empty() {

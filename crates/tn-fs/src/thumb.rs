@@ -73,28 +73,44 @@ fn thumbnail_with(path: &Path, max: u32, after_read: impl FnOnce()) -> Result<Th
     let max = max.max(1);
     // Читаем один проверенный объект с жёстким пределом, включая случай роста во время чтения.
     let file = crate::ops::open_regular_for_copy(path)?;
-    let metadata = file.metadata().map_err(|error| FsError::from_io(&error, path))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| FsError::from_io(&error, path))?;
     if metadata.len() > MAX_SOURCE_BYTES {
-        return Err(FsError::Unsupported { what: "картинка больше 64 МБ" });
+        return Err(FsError::Unsupported {
+            what: "картинка больше 64 МБ",
+        });
     }
     let before = crate::ops::snapshot_from_metadata(path, &metadata);
     let mut bytes = Vec::new();
-    (&file).take(MAX_SOURCE_BYTES + 1).read_to_end(&mut bytes)
+    (&file)
+        .take(MAX_SOURCE_BYTES + 1)
+        .read_to_end(&mut bytes)
         .map_err(|error| FsError::from_io(&error, path))?;
     if bytes.len() as u64 > MAX_SOURCE_BYTES {
-        return Err(FsError::Unsupported { what: "картинка больше 64 МБ" });
+        return Err(FsError::Unsupported {
+            what: "картинка больше 64 МБ",
+        });
     }
     after_read();
-    let after = file.metadata().map_err(|error| FsError::from_io(&error, path))?;
-    let current = std::fs::metadata(path).map_err(|_| FsError::ElementChanged { path: path.to_path_buf() })?;
+    let after = file
+        .metadata()
+        .map_err(|error| FsError::from_io(&error, path))?;
+    let current = std::fs::metadata(path).map_err(|_| FsError::ElementChanged {
+        path: path.to_path_buf(),
+    })?;
     if bytes.len() as u64 != metadata.len()
         || !before.same_element(&crate::ops::snapshot_from_metadata(path, &after))
         || !before.same_element(&crate::ops::snapshot_from_metadata(path, &current))
     {
-        return Err(FsError::ElementChanged { path: path.to_path_buf() });
+        return Err(FsError::ElementChanged {
+            path: path.to_path_buf(),
+        });
     }
     // И подпись, и декодер получают один и тот же ограниченный буфер, а не заново открытое имя.
-    let format = crate::image::info_of(&bytes).map(|info| info.format).unwrap_or("?");
+    let format = crate::image::info_of(&bytes)
+        .map(|info| info.format)
+        .unwrap_or("?");
     // Проверяем размер в пикселях до развёртывания изображения. Ограничение памяти image
     // не строгое для всех декодеров, поэтому оно дополняет, а не заменяет проверку заголовка.
     let mut limits = image::Limits::default();
@@ -102,19 +118,25 @@ fn thumbnail_with(path: &Path, max: u32, after_read: impl FnOnce()) -> Result<Th
     limits.max_image_height = Some(MAX_SOURCE_SIDE);
     limits.max_alloc = Some(MAX_DECODER_ALLOC);
     let mut probe = image::ImageReader::new(std::io::Cursor::new(bytes.as_slice()))
-        .with_guessed_format().map_err(|error| FsError::from_io(&error, path))?;
+        .with_guessed_format()
+        .map_err(|error| FsError::from_io(&error, path))?;
     probe.limits(limits.clone());
     let dimensions = probe.into_dimensions().map_err(|_| FsError::Unsupported {
         what: "не удалось проверить размеры картинки",
     })?;
-    if dimensions.0 == 0 || dimensions.1 == 0
-        || dimensions.0 > MAX_SOURCE_SIDE || dimensions.1 > MAX_SOURCE_SIDE
+    if dimensions.0 == 0
+        || dimensions.1 == 0
+        || dimensions.0 > MAX_SOURCE_SIDE
+        || dimensions.1 > MAX_SOURCE_SIDE
         || u64::from(dimensions.0) * u64::from(dimensions.1) > MAX_SOURCE_PIXELS
     {
-        return Err(FsError::Unsupported { what: "картинка превышает предел размеров или пикселей" });
+        return Err(FsError::Unsupported {
+            what: "картинка превышает предел размеров или пикселей",
+        });
     }
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes.as_slice()))
-        .with_guessed_format().map_err(|error| FsError::from_io(&error, path))?;
+        .with_guessed_format()
+        .map_err(|error| FsError::from_io(&error, path))?;
     reader.limits(limits);
     let decoded = reader.decode().map_err(|error| match error {
         image::ImageError::Limits(_) => FsError::Unsupported {
@@ -126,7 +148,9 @@ fn thumbnail_with(path: &Path, max: u32, after_read: impl FnOnce()) -> Result<Th
     })?;
     let source = (decoded.width(), decoded.height());
     if source != dimensions {
-        return Err(FsError::Unsupported { what: "размеры картинки изменились при декодировании" });
+        return Err(FsError::Unsupported {
+            what: "размеры картинки изменились при декодировании",
+        });
     }
     if source.0 == 0 || source.1 == 0 {
         return Err(FsError::Unsupported {
@@ -143,7 +167,9 @@ fn thumbnail_with(path: &Path, max: u32, after_read: impl FnOnce()) -> Result<Th
         decoded.to_rgba8()
     } else {
         let (width, height) = fit(source, max);
-        decoded.resize_exact(width, height, FilterType::Triangle).to_rgba8()
+        decoded
+            .resize_exact(width, height, FilterType::Triangle)
+            .to_rgba8()
     };
     Ok(Thumb {
         width: scaled.width(),
@@ -187,7 +213,9 @@ mod tests {
         for (x, _y, pixel) in image.enumerate_pixels_mut() {
             *pixel = image::Rgb([(x % 256) as u8, 128, 255 - (x % 256) as u8]);
         }
-        image.save_with_format(path, format).expect("картинка записана");
+        image
+            .save_with_format(path, format)
+            .expect("картинка записана");
     }
 
     #[test]
@@ -216,7 +244,11 @@ mod tests {
         assert_eq!((thumb.width, thumb.height), (96, 48), "пропорции 2:1");
         assert_eq!(thumb.pixels.len(), 96 * 48 * 4, "RGBA8");
         assert_eq!(thumb.format, "PNG");
-        assert!(thumb.label().starts_with("PNG 200×100 → 96×48"), "{}", thumb.label());
+        assert!(
+            thumb.label().starts_with("PNG 200×100 → 96×48"),
+            "{}",
+            thumb.label()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -311,7 +343,10 @@ mod tests {
         let dir = work_dir("pixel-area");
         let path = dir.join("wide.png");
         std::fs::write(&path, png_header(5000, 5000)).unwrap();
-        assert!(matches!(thumbnail(&path, THUMB_MAX), Err(FsError::Unsupported { .. })));
+        assert!(matches!(
+            thumbnail(&path, THUMB_MAX),
+            Err(FsError::Unsupported { .. })
+        ));
         let _ = std::fs::remove_dir_all(dir);
     }
 

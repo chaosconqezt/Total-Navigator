@@ -10,7 +10,10 @@ fn editor_key_input_preserves_layout_symbols_spaces_and_uppercase() {
     let (mut shell, _path) = shell_with_editor("typed-symbols", b"");
     let window = tn_core::winmenu::WindowKind::Editor;
     for key in ["A", " ", "+", "-", "*", "/"] {
-        assert!(matches!(shell.press_in(window, key), Outcome::Done), "{key:?}");
+        assert!(
+            matches!(shell.press_in(window, key), Outcome::Done),
+            "{key:?}"
+        );
     }
     assert_eq!(
         shell.editor().map(|editor| editor.buffer().text()),
@@ -51,8 +54,14 @@ fn changing_encoding_in_an_unnamed_empty_buffer_does_not_read_a_fake_path() {
     let mut shell = Shell::new(&dir).expect("оболочка");
     assert!(matches!(shell.editor_new(), Outcome::Done));
     let encoding = tn_fs::TextEncoding::Utf16Le;
-    assert!(matches!(shell.editor_set_encoding(encoding.label()), Outcome::Done));
-    assert_eq!(shell.editor().map(|editor| editor.encoding()), Some(encoding));
+    assert!(matches!(
+        shell.editor_set_encoding(encoding.label()),
+        Outcome::Done
+    ));
+    assert_eq!(
+        shell.editor().map(|editor| editor.encoding()),
+        Some(encoding)
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -61,8 +70,14 @@ fn choosing_the_current_line_ending_clears_mixed_state() {
     let (mut shell, _path) = shell_with_editor("clear-mixed-eol", b"one\r\ntwo\n");
     let current = shell.editor().expect("правка").line_ending().label();
     assert!(shell.editor().expect("правка").mixed());
-    assert!(matches!(shell.editor_set_line_ending(current), Outcome::Done));
-    assert!(!shell.editor().expect("правка").mixed(), "смешанный режим снят");
+    assert!(matches!(
+        shell.editor_set_line_ending(current),
+        Outcome::Done
+    ));
+    assert!(
+        !shell.editor().expect("правка").mixed(),
+        "смешанный режим снят"
+    );
     assert!(shell.editor().expect("правка").is_dirty());
 }
 
@@ -215,7 +230,11 @@ fn a_truncated_file_opens_read_only_and_says_so() {
     assert!(editor.truncated(), "усечение видно в модели");
     assert!(shell.editor_read_only(), "усечённый файл — только чтение");
     // Число строк названо правдой: прочитанное, а всего — `null`, а не догадка.
-    assert_eq!(editor.lines_total(), None, "целого числа строк не знает никто");
+    assert_eq!(
+        editor.lines_total(),
+        None,
+        "целого числа строк не знает никто"
+    );
     assert_eq!(
         shell.editor_type("X"),
         Outcome::Error("read-only".to_string()),
@@ -278,7 +297,11 @@ fn mixed_line_endings_are_named_and_asked_about_on_save() {
     assert_eq!(dialog.choices.len(), 3, "у вопроса есть «Отмена» кнопкой");
     // «Отмена» — ничего не записано.
     assert!(matches!(shell.dialog_cancel(), Outcome::Done));
-    assert_eq!(std::fs::read(&path).expect("файл"), contents, "файл не тронут");
+    assert_eq!(
+        std::fs::read(&path).expect("файл"),
+        contents,
+        "файл не тронут"
+    );
 
     // «Оставить как было» — запись теми же концами строк, что были в файле, по строкам:
     // смесь остаётся смесью, файл не переписан одним стилем молча.
@@ -328,7 +351,11 @@ fn save_as_writes_a_new_file_and_never_overwrites() {
         shell.editor_save_as(&busy),
         Outcome::Error(ref code) if code.starts_with("already-exists")
     ));
-    assert_eq!(std::fs::read(&busy).expect("файл"), b"keep\n", "чужой файл цел");
+    assert_eq!(
+        std::fs::read(&busy).expect("файл"),
+        b"keep\n",
+        "чужой файл цел"
+    );
 
     let target = dir.join("copy.txt");
     assert!(matches!(shell.editor_save_as(&target), Outcome::Done));
@@ -344,7 +371,12 @@ fn save_as_writes_a_new_file_and_never_overwrites() {
         Some(target.clone())
     );
     assert!(shell.state_json().contains("copy.txt"));
-    assert!(!shell.editor().map(|editor| editor.is_dirty()).unwrap_or(true));
+    assert!(
+        !shell
+            .editor()
+            .map(|editor| editor.is_dirty())
+            .unwrap_or(true)
+    );
     // Диалог пути у пункта меню — тот же самый.
     assert!(matches!(shell.open_editor_save_as(), Outcome::Question(_)));
     assert!(matches!(
@@ -394,7 +426,10 @@ fn a_plain_move_drops_the_selection_while_the_mouse_drag_keeps_it() {
 
     // Второе нажатие без протяжки — новый якорь: старое выделение заменено, а не продлено.
     assert!(matches!(shell.editor_pointer_down(1, 0), Outcome::Done));
-    assert!(shell.editor_selection().is_none(), "клик начинает выделение заново");
+    assert!(
+        shell.editor_selection().is_none(),
+        "клик начинает выделение заново"
+    );
     // Снимать нечего — дверь так и отвечает, а не молчит `ok` (`select clear`).
     assert_eq!(
         shell.editor_clear_selection(),
@@ -402,14 +437,16 @@ fn a_plain_move_drops_the_selection_while_the_mouse_drag_keeps_it() {
     );
 }
 
-
 #[test]
 fn switching_to_a_codepage_that_cannot_read_the_bytes_is_refused() {
     // Аудит к `FM-73`: в открытом окне смена кодировки шла через мягкий разбор, и первый же `F2`
     // положил бы на диск `U+FFFD` вместо байта 0xE9.
     let (mut shell, path) = shell_with_editor("encoding-strict", b"caf\xE9 au lait\n");
     // Файл открылся как 1252 — иначе текст не прочитать.
-    assert!(matches!(shell.editor_set_encoding("windows-1252"), Outcome::Done));
+    assert!(matches!(
+        shell.editor_set_encoding("windows-1252"),
+        Outcome::Done
+    ));
     let before = shell
         .editor()
         .map(|editor| editor.buffer().text())
@@ -475,7 +512,10 @@ fn a_truncated_buffer_refuses_to_become_a_new_file() {
         }
         other => panic!("копия усечённого буфера обязана быть отклонена: {other:?}"),
     }
-    assert!(!target.exists(), "файла не появилось: половина не выдана за целое");
+    assert!(
+        !target.exists(),
+        "файла не появилось: половина не выдана за целое"
+    );
     // Дверь называет причину одним кодом, и в `state` она видна: агент не гадает.
     assert!(shell.state_json().contains("\"truncated\":true"));
     let _ = std::fs::remove_dir_all(&dir);
@@ -484,8 +524,8 @@ fn a_truncated_buffer_refuses_to_become_a_new_file() {
 #[test]
 fn cancelling_the_second_question_keeps_the_window_and_the_file() {
     // Приёмка `FM-90`, пункт 4: «Отмена» на втором вопросе оставляет и окно, и файл как были.
-    // Заодно проверяется, что намерение снято: иначе следующее `F2` неожиданно закрыло бы окно,
-    // которого человек уже не просил закрывать.
+    // Заодно проверяется, что намерение снято: иначе следующее `F2` неожиданно закрыло бы окно
+    // после отмены операции закрытия.
     let (mut shell, path) = shell_with_editor("cancel-second-question", b"one\n");
     shell.editor_type("X");
     // Чужая правка: запись обязана спросить (`I14б`).
@@ -540,7 +580,10 @@ fn closing_an_editor_goes_through_the_second_question() {
     shell.editor_type("X");
     // Чужая правка: другая длина — запись обязана спросить, а не затереть (`I14б`).
     std::fs::write(&path, b"two two two\n").expect("правка снаружи");
-    assert!(matches!(shell.editor_close(), Outcome::Question(_)), "вопрос о сохранении");
+    assert!(
+        matches!(shell.editor_close(), Outcome::Question(_)),
+        "вопрос о сохранении"
+    );
     let outcome = shell.dialog_choose(Choice::Save);
     assert!(
         matches!(outcome, Outcome::Question(_)),
@@ -564,7 +607,10 @@ fn opening_another_file_goes_through_the_second_question() {
     shell.editor_type("X");
     std::fs::write(&path, b"two two two\n").expect("правка снаружи");
     assert!(matches!(shell.open_edit_path(&other), Outcome::Question(_)));
-    assert!(matches!(shell.dialog_choose(Choice::Save), Outcome::Question(_)));
+    assert!(matches!(
+        shell.dialog_choose(Choice::Save),
+        Outcome::Question(_)
+    ));
     let outcome = shell.dialog_choose(Choice::Overwrite);
     expect_clean_save(&mut shell, outcome);
     assert_eq!(
@@ -653,7 +699,10 @@ fn a_long_line_is_broken_by_width_only_when_wrap_is_on() {
     );
 
     // С переносом: та же строка файла даёт несколько строк окна.
-    assert!(matches!(shell.wrap_toggle(), Outcome::Done), "перенос включается");
+    assert!(
+        matches!(shell.wrap_toggle(), Outcome::Done),
+        "перенос включается"
+    );
     let wrapped = shell.editor_rows();
     assert!(
         wrapped.len() > flat.len(),
@@ -666,7 +715,12 @@ fn a_long_line_is_broken_by_width_only_when_wrap_is_on() {
     let numbers: Vec<&str> = wrapped.iter().map(|row| row.number.trim()).collect();
     assert_eq!(numbers[0], "1", "начало длинной строки — номер 1");
     assert!(
-        numbers.iter().skip(1).take_while(|number| number.is_empty()).count() > 0,
+        numbers
+            .iter()
+            .skip(1)
+            .take_while(|number| number.is_empty())
+            .count()
+            > 0,
         "у продолжения переноса номера нет: {numbers:?}"
     );
     // И текст продолжений собирается в исходную строку: перенос режет, а не теряет.
@@ -675,6 +729,10 @@ fn a_long_line_is_broken_by_width_only_when_wrap_is_on() {
         .take_while(|row| row.number.trim() != "2")
         .map(|row| row.text.clone())
         .collect();
-    assert_eq!(glued.trim_end(), long, "перенос режет строку, а не теряет знаки");
+    assert_eq!(
+        glued.trim_end(),
+        long,
+        "перенос режет строку, а не теряет знаки"
+    );
     let _ = std::fs::remove_dir_all(path.parent().expect("каталог теста"));
 }

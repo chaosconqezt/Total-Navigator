@@ -9,7 +9,8 @@ use super::*;
 /// Двойной клик в правке выделяет слово, протяжка после него растёт по словам.
 #[test]
 fn a_double_click_in_the_editor_takes_the_word_and_the_drag_grows_by_words() {
-    let (mut shell, _path) = shell_with_editor("pointer-editor-word", "alpha beta gamma\n".as_bytes());
+    let (mut shell, _path) =
+        shell_with_editor("pointer-editor-word", "alpha beta gamma\n".as_bytes());
     assert_eq!(shell.editor_pointer_click(0, 7, 2), Outcome::Done);
     assert_eq!(
         shell.editor_selection(),
@@ -125,7 +126,9 @@ fn a_click_in_the_viewer_turns_the_caret_on_and_takes_words_and_lines() {
     assert_eq!(shell.viewer_pointer_click(0, 8, 2), Outcome::Done);
     assert!(shell.viewer_cursor().is_some(), "клик включает каретку");
     assert_eq!(
-        shell.viewer_selection().map(|selection| (selection.start, selection.end)),
+        shell
+            .viewer_selection()
+            .map(|selection| (selection.start, selection.end)),
         Some(((0, 6), (0, 10))),
         "слово `beta`"
     );
@@ -133,7 +136,9 @@ fn a_click_in_the_viewer_turns_the_caret_on_and_takes_words_and_lines() {
     // Протяжка: разряд от двойного клика — выделение растёт по словам.
     assert_eq!(shell.viewer_pointer_drag(0, 12), Outcome::Done);
     assert_eq!(
-        shell.viewer_selection().map(|selection| (selection.start, selection.end)),
+        shell
+            .viewer_selection()
+            .map(|selection| (selection.start, selection.end)),
         Some(((0, 6), (0, 16))),
         "beta и gamma целиком"
     );
@@ -141,13 +146,17 @@ fn a_click_in_the_viewer_turns_the_caret_on_and_takes_words_and_lines() {
     // Тройной клик — строка; клик за концом строки не падает.
     assert_eq!(shell.viewer_pointer_click(1, 40, 3), Outcome::Done);
     assert_eq!(
-        shell.viewer_selection().map(|selection| (selection.start, selection.end)),
+        shell
+            .viewer_selection()
+            .map(|selection| (selection.start, selection.end)),
         Some(((1, 0), (1, 5))),
         "последняя строка без выдуманного перевода"
     );
     assert_eq!(shell.viewer_pointer_click(1, 999, 2), Outcome::Done);
     assert_eq!(
-        shell.viewer_selection().map(|selection| (selection.start, selection.end)),
+        shell
+            .viewer_selection()
+            .map(|selection| (selection.start, selection.end)),
         Some(((1, 0), (1, 5))),
         "клик за концом строки зажимается к строке"
     );
@@ -165,13 +174,17 @@ fn dragging_backwards_after_word_or_line_click_keeps_the_clicked_unit_selected()
     assert_eq!(shell.viewer_pointer_click(0, 7, 2), Outcome::Done);
     assert_eq!(shell.viewer_pointer_drag(0, 2), Outcome::Done);
     assert_eq!(
-        shell.viewer_selection().map(|selection| (selection.start, selection.end)),
+        shell
+            .viewer_selection()
+            .map(|selection| (selection.start, selection.end)),
         Some(((0, 0), (0, 10))),
         "обратная протяжка включает целиком и прежнее, и новое слово"
     );
     assert_eq!(shell.viewer_pointer_drag(0, 13), Outcome::Done);
     assert_eq!(
-        shell.viewer_selection().map(|selection| (selection.start, selection.end)),
+        shell
+            .viewer_selection()
+            .map(|selection| (selection.start, selection.end)),
         Some(((0, 6), (0, 16))),
         "смена направления всё ещё отсчитывается от слова, с которого начали"
     );
@@ -186,7 +199,9 @@ fn dragging_backwards_after_word_or_line_click_keeps_the_clicked_unit_selected()
     assert_eq!(shell.viewer_pointer_click(1, 2, 3), Outcome::Done);
     assert_eq!(shell.viewer_pointer_drag(0, 2), Outcome::Done);
     assert_eq!(
-        shell.viewer_selection().map(|selection| (selection.start, selection.end)),
+        shell
+            .viewer_selection()
+            .map(|selection| (selection.start, selection.end)),
         Some(((0, 0), (2, 0))),
         "обратная протяжка включает исходную логическую строку"
     );
@@ -219,7 +234,11 @@ fn ctrl_c_copies_what_the_mouse_selected() {
     assert_eq!(viewer.open_view_path(&path), Outcome::Done);
     assert_eq!(viewer.viewer_pointer_click(0, 1, 2), Outcome::Done);
     assert_eq!(viewer.press("ctrl-c"), Outcome::Done);
-    assert_eq!(viewer.last_clipboard(), Some("раз"), "кириллица копируется целиком");
+    assert_eq!(
+        viewer.last_clipboard(),
+        Some("раз"),
+        "кириллица копируется целиком"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -240,7 +259,10 @@ fn a_click_in_the_rendered_markdown_takes_the_shown_word() {
     // Показанная строка — «• Never spawn subagents»: колонки считаются по ней, а не по исходнику.
     let shown = "• Never spawn subagents";
     // Колонка — в **знаках**, а не в байтах: `•` занимает три байта, а выделение считает знаки.
-    let spawn = shown.chars().position(|ch| ch == 's').expect("слово в показанной строке");
+    let spawn = shown
+        .chars()
+        .position(|ch| ch == 's')
+        .expect("слово в показанной строке");
     assert_eq!(shell.viewer_pointer_click(0, spawn + 1, 2), Outcome::Done);
     assert_eq!(
         shell

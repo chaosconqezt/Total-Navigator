@@ -48,13 +48,11 @@ pub struct SpokenRow {
 pub fn row(row: &SpokenRow) -> String {
     let mut parts: Vec<String> = Vec::new();
     parts.push(format!("«{}»", row.name));
-    parts.push(
-        match row.kind {
-            EntryKind::Parent => "на уровень выше".to_string(),
-            EntryKind::Dir => "каталог".to_string(),
-            EntryKind::File => "файл".to_string(),
-        },
-    );
+    parts.push(match row.kind {
+        EntryKind::Parent => "на уровень выше".to_string(),
+        EntryKind::Dir => "каталог".to_string(),
+        EntryKind::File => "файл".to_string(),
+    });
     if row.cursor {
         parts.push("курсор".to_string());
     }
@@ -165,7 +163,12 @@ mod tests {
         assert!(row(&hidden).contains("скрытый"));
 
         // `..` начинается с точки, но скрытым не бывает: это выход наверх.
-        let up = row_of(&FileEntry::parent_row(std::path::Path::new("/tmp")), false, false, false);
+        let up = row_of(
+            &FileEntry::parent_row(std::path::Path::new("/tmp")),
+            false,
+            false,
+            false,
+        );
         assert!(!up.hidden, "«..» — не скрытый файл");
         assert_eq!(up.name, "на уровень выше");
         assert!(!up.truncated);
@@ -245,11 +248,7 @@ pub fn say(shell: &crate::Shell, what: &str) -> Option<String> {
             let active_dialog = shell.dialog()?;
             // Главная кнопка — та, которую нажмёт `Enter`, а не первая в списке.
             let default = active_dialog.selected_choice().map(|choice| choice.title());
-            Some(dialog(
-                &active_dialog.title,
-                &active_dialog.prompt,
-                default,
-            ))
+            Some(dialog(&active_dialog.title, &active_dialog.prompt, default))
         }
         _ => None,
     }

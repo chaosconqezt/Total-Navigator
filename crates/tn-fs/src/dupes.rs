@@ -437,12 +437,7 @@ pub fn find(
         .filter(|(_, members)| members.len() > 1)
         .map(|((size, sha), members)| (size, sha, members))
         .collect();
-    groups.sort_by(|left, right| {
-        right
-            .0
-            .cmp(&left.0)
-            .then_with(|| left.1.cmp(&right.1))
-    });
+    groups.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
 
     for (size, sha, members) in groups {
         let mut seen: Vec<FileId> = Vec::new();
@@ -472,7 +467,8 @@ pub fn find(
         }
         // Запоминаем именно исходные снимки участников готовой группы, не переснимая путь:
         // позже он мог указывать на чужой файл. Для отброшенных кандидатов снимки не нужны.
-        let kept_paths: std::collections::HashSet<&Path> = kept.iter().map(|member| member.path.as_path()).collect();
+        let kept_paths: std::collections::HashSet<&Path> =
+            kept.iter().map(|member| member.path.as_path()).collect();
         for index in &members {
             let (path, shot) = &candidates[*index];
             if kept_paths.contains(path.as_path()) {

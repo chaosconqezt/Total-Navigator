@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use crate::entry::{EntryKind, FileEntry};
 use crate::filter;
 use crate::mask::MaskSet;
-use crate::sort::{compare_entries, extension_of, SortKey, SortSpec};
+use crate::sort::{SortKey, SortSpec, compare_entries, extension_of};
 use crate::tree::DirectoryTree;
 
 /// Как панель показывает строки: пункты TC «Краткий» (`Ctrl+F1`) и «Подробный»
@@ -260,7 +260,10 @@ impl Pane {
         if entries.is_empty() {
             return;
         }
-        let cursor_path = self.rows.get(self.cursor).map(|entry| entry.path().to_path_buf());
+        let cursor_path = self
+            .rows
+            .get(self.cursor)
+            .map(|entry| entry.path().to_path_buf());
         let scroll = self.scroll;
         self.entries.extend(entries);
         self.rebuild(false);
@@ -572,9 +575,11 @@ impl Pane {
     }
 
     pub fn toggle_mark_at_cursor(&mut self) -> bool {
-        let Some(path) = self.rows.get(self.cursor).map(|entry| {
-            (entry.kind(), entry.path().to_path_buf())
-        }) else {
+        let Some(path) = self
+            .rows
+            .get(self.cursor)
+            .map(|entry| (entry.kind(), entry.path().to_path_buf()))
+        else {
             return false;
         };
         if path.0 == EntryKind::Parent {
@@ -666,9 +671,7 @@ impl Pane {
         self.clear_range();
         let mut count = 0;
         for entry in &self.rows {
-            if entry.kind() != EntryKind::Parent
-                && self.marks.insert(entry.path().to_path_buf())
-            {
+            if entry.kind() != EntryKind::Parent && self.marks.insert(entry.path().to_path_buf()) {
                 count += 1;
             }
         }
@@ -849,7 +852,10 @@ impl Pane {
 
     /// Отметки как список путей — «Сохранить выделение».
     pub fn mark_paths(&self) -> Vec<PathBuf> {
-        self.marked().iter().map(|entry| entry.path().to_path_buf()).collect()
+        self.marked()
+            .iter()
+            .map(|entry| entry.path().to_path_buf())
+            .collect()
     }
 
     /// «Восстановить выделение»: отметить то, что ещё существует в списке.
@@ -996,18 +1002,35 @@ impl Pane {
     pub fn marked(&self) -> Vec<&FileEntry> {
         self.rows
             .iter()
-            .filter(|entry| {
-                entry.kind() != EntryKind::Parent && self.marks.contains(entry.path())
-            })
+            .filter(|entry| entry.kind() != EntryKind::Parent && self.marks.contains(entry.path()))
             .collect()
+    }
+
+    /// Отмеченные каталоги в порядке строк, с ограничением материалации.
+    /// Возвращаемый счётчик — сколько корней не вошло в `limit`.
+    pub fn marked_directories_limited(&self, limit: usize) -> (Vec<PathBuf>, usize) {
+        let mut paths = Vec::with_capacity(limit.min(64));
+        let mut omitted = 0usize;
+        for entry in &self.rows {
+            if entry.kind() == EntryKind::Parent
+                || !entry.is_dir()
+                || !self.marks.contains(entry.path())
+            {
+                continue;
+            }
+            if paths.len() < limit {
+                paths.push(entry.path().to_path_buf());
+            } else {
+                omitted = omitted.saturating_add(1);
+            }
+        }
+        (paths, omitted)
     }
 
     pub fn marked_count(&self) -> usize {
         self.rows
             .iter()
-            .filter(|entry| {
-                entry.kind() != EntryKind::Parent && self.marks.contains(entry.path())
-            })
+            .filter(|entry| entry.kind() != EntryKind::Parent && self.marks.contains(entry.path()))
             .count()
     }
 
@@ -1055,9 +1078,7 @@ impl Pane {
     pub fn marked_bytes(&self) -> u64 {
         self.rows
             .iter()
-            .filter(|entry| {
-                entry.kind() == EntryKind::File && self.marks.contains(entry.path())
-            })
+            .filter(|entry| entry.kind() == EntryKind::File && self.marks.contains(entry.path()))
             .map(FileEntry::size)
             .sum()
     }
@@ -1065,7 +1086,9 @@ impl Pane {
     /// Пересобрать проекцию. `keep_cursor` — сохранять позицию по пути.
     fn rebuild(&mut self, keep_cursor: bool) {
         let previous = if keep_cursor {
-            self.rows.get(self.cursor).map(|entry| entry.path().to_path_buf())
+            self.rows
+                .get(self.cursor)
+                .map(|entry| entry.path().to_path_buf())
         } else {
             None
         };
@@ -1093,7 +1116,6 @@ impl Pane {
             rows.insert(0, FileEntry::parent_row(&self.location));
         }
 
-
         self.rows = rows;
 
         // Цель из поиска важнее прежней строки: пользователь шёл к файлу. Не снимаем её,
@@ -1107,8 +1129,8 @@ impl Pane {
             return;
         }
         // Файла в списке нет (удалён / скрыт фильтром) — цель будет снята по окончании скана.
-        let found = previous
-            .and_then(|path| self.rows.iter().position(|entry| entry.path() == path));
+        let found =
+            previous.and_then(|path| self.rows.iter().position(|entry| entry.path() == path));
         self.cursor = match found {
             Some(index) => index,
             None => previous_index.min(self.rows.len().saturating_sub(1)),
@@ -1130,11 +1152,23 @@ mod tests {
     use crate::entry::EntryKind;
 
     fn entry(name: &str) -> FileEntry {
-        FileEntry::new(PathBuf::from("/tmp").join(name), EntryKind::File, 0, None, None)
+        FileEntry::new(
+            PathBuf::from("/tmp").join(name),
+            EntryKind::File,
+            0,
+            None,
+            None,
+        )
     }
 
     fn dir(name: &str) -> FileEntry {
-        FileEntry::new(PathBuf::from("/tmp").join(name), EntryKind::Dir, 0, None, None)
+        FileEntry::new(
+            PathBuf::from("/tmp").join(name),
+            EntryKind::Dir,
+            0,
+            None,
+            None,
+        )
     }
 
     fn pane() -> Pane {
@@ -1151,11 +1185,20 @@ mod tests {
         assert!(!right.tree_mode());
         assert!(left.toggle_tree_mode());
         assert!(left.tree_mode());
-        assert!(!right.tree_mode(), "режим левой панели не включает дерево справа");
+        assert!(
+            !right.tree_mode(),
+            "режим левой панели не включает дерево справа"
+        );
 
         left.navigate_to(PathBuf::from("/work/project/tests"));
-        assert_eq!(left.directory_tree().current(), Path::new("/work/project/tests"));
-        assert_eq!(left.directory_tree().selected(), Path::new("/work/project/tests"));
+        assert_eq!(
+            left.directory_tree().current(),
+            Path::new("/work/project/tests")
+        );
+        assert_eq!(
+            left.directory_tree().selected(),
+            Path::new("/work/project/tests")
+        );
     }
 
     /// Перенос по кругу — это не «шаг назад/вперёд», а полный круг.
@@ -1265,7 +1308,13 @@ mod tests {
                 None,
                 None,
             ),
-            FileEntry::new(PathBuf::from("/tmp/two.txt"), EntryKind::File, 1024, None, None),
+            FileEntry::new(
+                PathBuf::from("/tmp/two.txt"),
+                EntryKind::File,
+                1024,
+                None,
+                None,
+            ),
             dir("alpha"),
             dir("beta"),
         ]);
@@ -1336,7 +1385,11 @@ mod tests {
         pane.scroll_by(20, 10);
         assert_eq!(pane.scroll(), 20);
         pane.set_entries(vec![entry("only.txt")]);
-        assert_eq!(pane.scroll(), 1, "в списке две строки — окно не дальше второй");
+        assert_eq!(
+            pane.scroll(),
+            1,
+            "в списке две строки — окно не дальше второй"
+        );
     }
 
     #[test]
@@ -1358,7 +1411,11 @@ mod tests {
         let mut pane = pane();
         pane.set_cursor(2); // beta.txt
         let path = pane.cursor_path().unwrap().to_path_buf();
-        pane.set_sort(SortSpec { key: SortKey::Size, ascending: false, ..SortSpec::default() });
+        pane.set_sort(SortSpec {
+            key: SortKey::Size,
+            ascending: false,
+            ..SortSpec::default()
+        });
         assert_eq!(pane.cursor_path(), Some(path.as_path()));
     }
 
@@ -1444,7 +1501,11 @@ mod tests {
         pane.mark_all();
         assert_eq!(pane.marked_count(), 2);
         pane.invert_marks();
-        assert_eq!(pane.marked_count(), 0, "инверсия видимого сняла видимые, а .log не задела");
+        assert_eq!(
+            pane.marked_count(),
+            0,
+            "инверсия видимого сняла видимые, а .log не задела"
+        );
     }
 
     #[test]
@@ -1458,7 +1519,11 @@ mod tests {
         assert_eq!(pane.history_forward(), Some(PathBuf::from("/tmp/a")));
 
         pane.navigate_to(PathBuf::from("/tmp/c"));
-        assert_eq!(pane.history_forward(), None, "новая ветка отбрасывает «вперёд»");
+        assert_eq!(
+            pane.history_forward(),
+            None,
+            "новая ветка отбрасывает «вперёд»"
+        );
         assert_eq!(
             pane.history(),
             &[
@@ -1519,7 +1584,11 @@ mod tests {
         ]);
         // Первая строка списка — `..`: курсор встаёт на первый файл.
         pane.set_cursor(1);
-        assert_eq!(pane.mark_same_parent(), 2, "два файла корня, вложенный не тронут");
+        assert_eq!(
+            pane.mark_same_parent(),
+            2,
+            "два файла корня, вложенный не тронут"
+        );
         assert_eq!(pane.marked_count(), 2);
         assert_eq!(pane.unmark_same_parent(), 2);
         assert_eq!(pane.marked_count(), 0);
@@ -1579,7 +1648,10 @@ mod tests {
         // Строка 0 — `..`, файлы со строки 1.
         pane.set_cursor(3);
         pane.extend_marks(1);
-        assert!(pane.is_marked_row(3) && pane.is_marked_row(4), "первый диапазон");
+        assert!(
+            pane.is_marked_row(3) && pane.is_marked_row(4),
+            "первый диапазон"
+        );
         pane.move_cursor(-3);
         assert_eq!(pane.cursor(), 1);
         assert_eq!(pane.mark_anchor(), None, "якорь снят обычным движением");
@@ -1622,7 +1694,11 @@ mod tests {
         let mut all = setup();
         all.mark_all();
         all.extend_marks(1);
-        assert_eq!(all.marked_count(), 4, "отмечено всё видимое, и снимок не мешает");
+        assert_eq!(
+            all.marked_count(),
+            4,
+            "отмечено всё видимое, и снимок не мешает"
+        );
 
         let mut inverted = setup();
         inverted.invert_marks();
@@ -1634,15 +1710,27 @@ mod tests {
     }
 
     #[test]
+    fn marked_directory_roots_are_materialized_only_to_the_requested_limit() {
+        let mut pane = Pane::new(PathBuf::from("/tmp"));
+        pane.set_entries(vec![
+            FileEntry::new("/tmp/a".into(), EntryKind::Dir, 0, None, None),
+            FileEntry::new("/tmp/b".into(), EntryKind::Dir, 0, None, None),
+            FileEntry::new("/tmp/c.txt".into(), EntryKind::File, 1, None, None),
+        ]);
+        for name in ["a", "b", "c.txt"] {
+            pane.toggle_mark_path(&PathBuf::from("/tmp").join(name));
+        }
+        let (roots, omitted) = pane.marked_directories_limited(1);
+        assert_eq!(roots, vec![PathBuf::from("/tmp/a")]);
+        assert_eq!(omitted, 1, "marked files are not roots");
+    }
+
+    #[test]
     fn going_back_to_the_parent_row_leaves_nothing_marked() {
         // `Shift+↓` от `..` и обратно: `..` не отмечается, и на возврате не
         // остаётся отмеченной первая же строка.
         let mut pane = Pane::new(PathBuf::from("/tmp"));
-        pane.set_entries(vec![
-            entry("a.txt"),
-            entry("b.txt"),
-            entry("c.txt"),
-        ]);
+        pane.set_entries(vec![entry("a.txt"), entry("b.txt"), entry("c.txt")]);
         // Строка 0 — `..`: её ставит сам `Pane` при сборке строк.
         assert_eq!(pane.rows()[0].kind(), EntryKind::Parent);
         pane.set_cursor(0);
@@ -1712,7 +1800,7 @@ mod tests {
             pane.set_entries(batch);
             let spent = start.elapsed();
             // Строка `..` — тоже строка списка: сравниваем не «ровно 100 000», а «не меньше».
-        assert!(pane.rows().len() >= 100_000, "строки построены");
+            assert!(pane.rows().len() >= 100_000, "строки построены");
             runs.push(spent);
         }
         let fact = median_of_five(runs);

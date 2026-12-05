@@ -139,7 +139,8 @@ fn webp_size(bytes: &[u8]) -> Option<(u32, u32)> {
     let chunk = bytes.get(12..16)?;
     match chunk {
         b"VP8X" => {
-            let width = 1 + u32::from_le_bytes([*bytes.get(24)?, *bytes.get(25)?, *bytes.get(26)?, 0]);
+            let width =
+                1 + u32::from_le_bytes([*bytes.get(24)?, *bytes.get(25)?, *bytes.get(26)?, 0]);
             let height =
                 1 + u32::from_le_bytes([*bytes.get(27)?, *bytes.get(28)?, *bytes.get(29)?, 0]);
             Some((width, height))
@@ -202,7 +203,10 @@ fn attr_px(tag: &str, name: &str) -> Option<u32> {
         while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
             cursor += 1;
         }
-        if bytes.get(cursor).is_some_and(|byte| *byte == b'"' || *byte == b'\'') {
+        if bytes
+            .get(cursor)
+            .is_some_and(|byte| *byte == b'"' || *byte == b'\'')
+        {
             cursor += 1;
         }
         let start = cursor;
@@ -263,7 +267,10 @@ mod tests {
 
     #[test]
     fn detects_common_image_signatures() {
-        assert_eq!(info_of(b"\x89PNG\r\n\x1a\nrest").map(|i| i.format), Some("PNG"));
+        assert_eq!(
+            info_of(b"\x89PNG\r\n\x1a\nrest").map(|i| i.format),
+            Some("PNG")
+        );
         assert_eq!(info_of(b"\xFF\xD8\xFFrest").map(|i| i.format), Some("JPEG"));
         assert_eq!(info_of(b"GIF89arest").map(|i| i.format), Some("GIF"));
         assert_eq!(

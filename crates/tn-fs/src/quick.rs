@@ -71,7 +71,10 @@ fn directory_view(path: &Path) -> Result<QuickView, FsError> {
         let entry = entry.map_err(|error| FsError::from_io(&error, path))?;
         total += 1;
         let name = entry.file_name().to_string_lossy().to_string();
-        let is_dir = entry.file_type().map_err(|error| FsError::from_io(&error, &entry.path()))?.is_dir();
+        let is_dir = entry
+            .file_type()
+            .map_err(|error| FsError::from_io(&error, &entry.path()))?
+            .is_dir();
         names.push(if is_dir { format!("{name}/") } else { name });
     }
     names.sort();
@@ -112,7 +115,8 @@ fn hex_view(path: &Path, size: u64) -> Result<QuickView, FsError> {
     let mut bytes = Vec::new();
     // Отказ чтения не выдаём за пустой hex; Linux открывает проверенный объект.
     let file = crate::ops::open_regular_for_copy(path)?;
-    file.take(SHOWN as u64).read_to_end(&mut bytes)
+    file.take(SHOWN as u64)
+        .read_to_end(&mut bytes)
         .map_err(|error| FsError::from_io(&error, path))?;
     let lines: Vec<String> = bytes
         .chunks(16)
@@ -187,7 +191,11 @@ mod tests {
         std::fs::write(&path, [0u8, 1, 2, 3, b'A', b'B', 255, 0, 9]).expect("файл");
         let view = quick_view(&path).expect("просмотр");
         assert_eq!(view.kind, "hex");
-        assert!(view.lines[0].starts_with("00000000  00 01 02 03"), "{}", view.lines[0]);
+        assert!(
+            view.lines[0].starts_with("00000000  00 01 02 03"),
+            "{}",
+            view.lines[0]
+        );
         assert!(view.lines[0].contains("|....AB...|"), "{}", view.lines[0]);
         assert!(view.note.contains("9 байт"), "{}", view.note);
         let _ = std::fs::remove_dir_all(&dir);

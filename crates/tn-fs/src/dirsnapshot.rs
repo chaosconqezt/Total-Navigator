@@ -69,7 +69,12 @@ impl DirSnapshot {
 
 /// Сколько байт дерева в снимке (только файлы).
 pub fn snapshot_bytes(snapshot: &DirSnapshot) -> u64 {
-    snapshot.entries.iter().filter(|e| e.is_file).map(|e| e.size).sum()
+    snapshot
+        .entries
+        .iter()
+        .filter(|e| e.is_file)
+        .map(|e| e.size)
+        .sum()
 }
 
 /// Снять снимок каталога.
@@ -78,7 +83,21 @@ pub fn snapshot_bytes(snapshot: &DirSnapshot) -> u64 {
 /// сортировка нужна только для читаемого файла снимка (её делает `to_json`).
 /// Символические ссылки **не разворачиваются**: снимок про то, что лежит в каталоге, а разворот
 /// увёл бы в чужое дерево и дал бы дубли.
+type DirEntries = Box<dyn Iterator<Item = std::io::Result<std::fs::DirEntry>>>;
+
 pub fn take(root: &Path, now: u64, control: &dyn Control) -> Result<DirSnapshot, FsError> {
+    take_with_reader(root, now, control, |directory| {
+        std::fs::read_dir(directory).map(|entries| Box::new(entries) as DirEntries)
+    })
+}
+
+/// Internal seam for deterministic iterator-error coverage. Production always supplies `read_dir`.
+fn take_with_reader(
+    root: &Path,
+    now: u64,
+    control: &dyn Control,
+    mut read_dir: impl FnMut(&Path) -> std::io::Result<DirEntries>,
+) -> Result<DirSnapshot, FsError> {
     let mut snapshot = DirSnapshot {
         root: root.to_path_buf(),
         taken_at: now,
@@ -87,7 +106,8 @@ pub fn take(root: &Path, now: u64, control: &dyn Control) -> Result<DirSnapshot,
         incomplete: false,
     };
     // Проверяем корень отдельно: «нет каталога» — это ошибка, а не пустой снимок.
-    let metadata = std::fs::symlink_metadata(root).map_err(|error| FsError::from_io(&error, root))?;
+    let metadata =
+        std::fs::symlink_metadata(root).map_err(|error| FsError::from_io(&error, root))?;
     if !metadata.is_dir() {
         // Каталога нет — `NotFound` (путь существует, но это файл — `NotADirectory`).
         return Err(if metadata.is_file() {
@@ -107,7 +127,7 @@ pub fn take(root: &Path, now: u64, control: &dyn Control) -> Result<DirSnapshot,
             // Отмена — не «пустой каталог»: снимок не отдаём вовсе.
             return Err(FsError::Canceled);
         }
-        let reader = match std::fs::read_dir(&directory) {
+        let reader = match read_dir(&directory) {
             Ok(reader) => reader,
             Err(_) => {
                 // Каталог не прочитался: часть дерева останется неизвестной. Это не повод
@@ -117,7 +137,16 @@ pub fn take(root: &Path, now: u64, control: &dyn Control) -> Result<DirSnapshot,
             }
         };
         let mut children: Vec<PathBuf> = Vec::new();
-        for entry in reader.flatten() {
+        for entry in reader {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => {
+                    // Ошибка итерации — неизвестная часть дерева, а не отсутствие записи.
+                    // Не выдаём снимок за полный.
+                    snapshot.incomplete = true;
+                    continue;
+                }
+            };
             if control.is_cancelled() {
                 return Err(FsError::Canceled);
             }
@@ -197,8 +226,10 @@ impl DiffReport {
             self.removed.len(),
             self.modified.len()
         );
-        if self.changes() == 0 {
+        if self.changes() == 0 && self.failed.is_empty() && self.notes.is_empty() {
             text.push_str(" · каталог не менялся");
+        } else if self.changes() == 0 {
+            text.push_str(" · изменения не подтверждены");
         }
         if !self.failed.is_empty() {
             text.push_str(&format!(" · не проверено: {}", self.failed.len()));
@@ -235,7 +266,11 @@ impl DiffReport {
             lines.push(format!("  ? {}: {why}", path.display()));
         }
         if lines.is_empty() {
-            lines.push("каталог не менялся".to_string());
+            if self.changes() == 0 && self.failed.is_empty() && self.notes.is_empty() {
+                lines.push("каталог не менялся".to_string());
+            } else if self.changes() == 0 {
+                lines.push("изменения не подтверждены".to_string());
+            }
         }
         lines.push(self.summary());
         lines
@@ -260,9 +295,9 @@ pub fn compare(
         ));
     }
     if snapshot.incomplete {
-        report
-            .notes
-            .push("снимок неполон: часть дерева не прочиталась, возможны ложные изменения".to_string());
+        report.notes.push(
+            "снимок неполон: часть дерева не прочиталась, возможны ложные изменения".to_string(),
+        );
     }
 
     // Собираем, что есть сейчас: тем же обходом, но без хранения в структуре — сравниваем сразу.
@@ -274,10 +309,9 @@ pub fn compare(
             return report;
         }
         let Ok(reader) = std::fs::read_dir(&directory) else {
-            report.failed.push((
-                directory.clone(),
-                "каталог не прочитан".to_string(),
-            ));
+            report
+                .failed
+                .push((directory.clone(), "каталог не прочитан".to_string()));
             continue;
         };
         for entry in reader.flatten() {
@@ -312,9 +346,10 @@ pub fn compare(
                         ),
                     );
                 }
-                Err(_) => report
-                    .failed
-                    .push((relative.to_path_buf(), "метаданные не прочитаны".to_string())),
+                Err(_) => report.failed.push((
+                    relative.to_path_buf(),
+                    "метаданные не прочитаны".to_string(),
+                )),
             }
         }
     }
@@ -336,8 +371,12 @@ pub fn compare(
                 if before.is_file != *is_file {
                     report.modified.push((
                         path.clone(),
-                        if *is_file { "был каталог, стал файл" } else { "был файл, стал каталог" }
-                            .to_string(),
+                        if *is_file {
+                            "был каталог, стал файл"
+                        } else {
+                            "был файл, стал каталог"
+                        }
+                        .to_string(),
                     ));
                     continue;
                 }
@@ -353,23 +392,16 @@ pub fn compare(
                 if time_changed {
                     why.push("время");
                 }
-                let mut reason = why.join(" и ");
-                // По содержимому сверяем только то, что по мете совпало: иначе платить
-                // полным чтением за файл, у которого и так видно изменение, незачем.
+                let reason = why.join(" и ");
+                // Снимок содержит только метаданные, не прежние байты или их digest.
+                // Перечитать текущий файл и проверить его размер — не значит сравнить его
+                // с прошлым содержимым. Не выдаём это за успешную content-проверку.
                 if verify_content && why.is_empty() {
-                    match same_content(&root.join(path), before.size) {
-                        Ok(true) => continue,
-                        Ok(false) => reason = "содержимое".to_string(),
-                        Err(error) => {
-                            report.failed.push((path.clone(), error));
-                            continue;
-                        }
-                    }
-                } else if verify_content && size_changed && !time_changed {
-                    // Размер другой, а время то же — подозрительно; содержимое ответит точнее.
-                    if let Ok(true) = same_content(&root.join(path), before.size) {
-                        continue;
-                    }
+                    report.failed.push((
+                        path.clone(),
+                        "снимок не содержит контрольную сумму содержимого".to_string(),
+                    ));
+                    continue;
                 }
                 if !reason.is_empty() {
                     report.modified.push((path.clone(), reason));
@@ -386,22 +418,6 @@ pub fn compare(
         );
     }
     report
-}
-
-/// Совпадает ли содержимое файла с длиной из снимка и осталось ли оно читаемым.
-///
-/// Возвращает `Ok(false)` только когда файл прочитан целиком и содержимое **другое**; отказ
-/// чтения — `Err` с причиной, чтобы «не смогли прочитать» не выглядело как «изменено».
-fn same_content(path: &Path, expected_size: u64) -> Result<bool, String> {
-    let metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
-    if !metadata.file_type().is_file() {
-        return Err("не обычный файл".to_string());
-    }
-    if metadata.len() != expected_size {
-        return Ok(false);
-    }
-    // Читаем целиком: это опция по требованию, а не поведение по умолчанию.
-    std::fs::read(path).map(|_| true).map_err(|error| error.to_string())
 }
 
 /// Миллисекунды от эпохи: `None` — времени нет или оно раньше эпохи (бывает у странных ФС).
@@ -483,10 +499,29 @@ pub fn to_json(snapshot: &DirSnapshot) -> String {
 /// Разобрать снимок. Ошибка — строкой: она поедет в `state` целиком, как у файла запросов.
 pub fn from_json(text: &str) -> Result<DirSnapshot, String> {
     let value: serde_json::Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
+    let version = value
+        .get("version")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| "снимок без корректной версии".to_string())?;
+    if version != 1 {
+        return Err(format!("неподдерживаемая версия снимка: {version}"));
+    }
     let root = value
         .get("root")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| "снимок без корня".to_string())?;
+    let taken_at = value
+        .get("taken_at")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| "снимок без корректного времени".to_string())?;
+    let truncated = value
+        .get("truncated")
+        .and_then(serde_json::Value::as_bool)
+        .ok_or_else(|| "снимок без корректного признака обрезки".to_string())?;
+    let incomplete = value
+        .get("incomplete")
+        .and_then(serde_json::Value::as_bool)
+        .ok_or_else(|| "снимок без корректного признака полноты".to_string())?;
     let entries = value
         .get("entries")
         .and_then(serde_json::Value::as_array)
@@ -496,35 +531,37 @@ pub fn from_json(text: &str) -> Result<DirSnapshot, String> {
         let path = item
             .get("path")
             .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| format!("запись {index}: нет пути"))?;
+            .ok_or_else(|| format!("запись {index}: нет корректного пути"))?;
+        let is_file = item
+            .get("file")
+            .and_then(serde_json::Value::as_bool)
+            .ok_or_else(|| format!("запись {index}: нет корректного типа"))?;
+        let size = item
+            .get("size")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| format!("запись {index}: нет корректного размера"))?;
+        let modified_ms = match item.get("modified") {
+            Some(serde_json::Value::Null) => None,
+            Some(value) => Some(
+                value
+                    .as_u64()
+                    .ok_or_else(|| format!("запись {index}: некорректное время изменения"))?,
+            ),
+            None => return Err(format!("запись {index}: нет времени изменения")),
+        };
         out.push(SnapshotEntry {
             path: PathBuf::from(path),
-            is_file: item
-                .get("file")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false),
-            size: item
-                .get("size")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0),
-            modified_ms: item.get("modified").and_then(serde_json::Value::as_u64),
+            is_file,
+            size,
+            modified_ms,
         });
     }
     Ok(DirSnapshot {
         root: PathBuf::from(root),
-        taken_at: value
-            .get("taken_at")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0),
+        taken_at,
         entries: out,
-        truncated: value
-            .get("truncated")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false),
-        incomplete: value
-            .get("incomplete")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false),
+        truncated,
+        incomplete,
     })
 }
 
@@ -570,6 +607,84 @@ mod tests {
     }
 
     #[test]
+    fn an_entry_iterator_error_marks_the_snapshot_incomplete() {
+        let dir = work_dir("iterator-error");
+        write(&dir.join("visible.bin"), 3);
+        let actual = std::fs::read_dir(&dir)
+            .expect("read directory")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("directory entries");
+        let injected: Vec<std::io::Result<std::fs::DirEntry>> = actual
+            .into_iter()
+            .map(Ok)
+            .chain(std::iter::once(Err(std::io::Error::other(
+                "injected iterator error",
+            ))))
+            .collect();
+        let mut root_entries = Some(injected.into_iter());
+
+        let snapshot = take_with_reader(&dir, 1000, &NeverCancel, |directory| {
+            if directory == dir {
+                Ok(Box::new(root_entries.take().expect("root reader")) as DirEntries)
+            } else {
+                std::fs::read_dir(directory).map(|entries| Box::new(entries) as DirEntries)
+            }
+        })
+        .expect("partial snapshot is reported, not discarded");
+
+        assert!(snapshot.incomplete, "iterator error means unknown entries");
+        assert!(
+            !snapshot.truncated,
+            "iterator failure is not a budget limit"
+        );
+        assert!(
+            snapshot
+                .entries
+                .iter()
+                .any(|entry| entry.path == Path::new("visible.bin"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn content_check_refuses_to_claim_success_without_a_saved_digest() {
+        let dir = work_dir("content-unverifiable");
+        let file = dir.join("same.bin");
+        std::fs::write(&file, b"old").expect("исходное содержимое");
+        let mut snapshot = take(&dir, 1000, &NeverCancel).expect("снимок без digest");
+
+        // Имитируем файл с теми же размером и временем, но другими байтами. Сам формат
+        // снимка хранит только метаданные, поэтому положительное сравнение здесь невозможно.
+        std::fs::write(&file, b"new").expect("изменить байты");
+        let modified = std::fs::metadata(&file)
+            .expect("метаданные")
+            .modified()
+            .ok();
+        snapshot.entries[0].modified_ms = modified_ms(modified);
+
+        let report = compare(&snapshot, &dir, true, &NeverCancel);
+        assert_eq!(report.changes(), 0);
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].0, PathBuf::from("same.bin"));
+        assert!(report.failed[0].1.contains("контрольную сумму"));
+        assert!(report.summary().contains("изменения не подтверждены"));
+        assert!(!report.summary().contains("каталог не менялся"));
+        assert!(
+            report
+                .lines()
+                .last()
+                .is_some_and(|line| line.contains("изменения не подтверждены"))
+        );
+        assert!(
+            !report
+                .lines()
+                .iter()
+                .any(|line| line == "каталог не менялся")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn added_removed_and_modified_are_named_by_group() {
         let dir = work_dir("diff");
         write(&dir.join("keep.bin"), 10);
@@ -594,7 +709,10 @@ mod tests {
         );
         // И оговорка про переименование на месте — карточка требует её словами.
         assert!(
-            report.notes.iter().any(|note| note.contains("переименование")),
+            report
+                .notes
+                .iter()
+                .any(|note| note.contains("переименование")),
             "{:?}",
             report.notes
         );
@@ -653,8 +771,26 @@ mod tests {
         // Битый файл — не «каталог не менялся»: молчание здесь было бы ложью.
         assert!(from_json("{ не json").is_err());
         assert!(from_json(r#"{"version":1}"#).is_err(), "нет корня — ошибка");
-        let _ = from_json(r#"{"version":1,"root":"/x","entries":[]}"#)
-            .expect("пустой список — законный снимок");
+        assert!(
+            from_json(r#"{"version":1,"root":"/x","entries":[]}"#).is_err(),
+            "обязательные поля не подставляются по умолчанию"
+        );
+        let _ = from_json(
+            r#"{"version":1,"root":"/x","taken_at":1,"truncated":false,"incomplete":false,"entries":[]}"#,
+        )
+        .expect("пустой список с полным набором полей — законный снимок");
+    }
+
+    #[test]
+    fn a_snapshot_parser_rejects_unknown_version_and_invalid_entry_fields() {
+        for text in [
+            r#"{"version":2,"root":"/x","taken_at":1,"truncated":false,"incomplete":false,"entries":[]}"#,
+            r#"{"version":1,"root":"/x","taken_at":1,"truncated":false,"incomplete":false,"entries":[{"path":"a","size":1,"file":"true","modified":null}]}"#,
+            r#"{"version":1,"root":"/x","taken_at":1,"truncated":false,"incomplete":false,"entries":[{"path":"a","size":"1","file":true,"modified":null}]}"#,
+            r#"{"version":1,"root":"/x","taken_at":1,"truncated":false,"incomplete":false,"entries":[{"path":"a","size":1,"file":true,"modified":"yesterday"}]}"#,
+        ] {
+            assert!(from_json(text).is_err(), "принят неверный снимок: {text}");
+        }
     }
 
     #[test]
@@ -697,7 +833,12 @@ mod tests {
                 entry.path
             );
         }
-        assert!(snapshot.entries.iter().any(|e| e.path == Path::new("sub/deep/a.bin")));
+        assert!(
+            snapshot
+                .entries
+                .iter()
+                .any(|e| e.path == Path::new("sub/deep/a.bin"))
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -71,6 +71,12 @@ pub(crate) fn mass_rename_text(plan: &tn_fs::massrename::RenamePlan) -> String {
         return "Нечего переименовывать.".to_string();
     }
     let mut lines = Vec::new();
+    if plan.case_sensitivity == tn_fs::massrename::CaseSensitivity::Unknown {
+        lines.push(
+            "! Регистр тома неизвестен; возможна коллизия. No-replace может дать частичный итог."
+                .to_string(),
+        );
+    }
     for item in plan.items.iter().take(MASS_RENAME_PREVIEW) {
         let mark = match item.status {
             RenameStatus::Change => "→",

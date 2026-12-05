@@ -241,7 +241,8 @@ impl Shell {
             return Outcome::Error("menu-closed".to_string());
         }
         let count = tn_core::winmenu::menus(kind).len();
-        let next = (self.window_menu_section(kind) as isize + delta).rem_euclid(count as isize) as usize;
+        let next =
+            (self.window_menu_section(kind) as isize + delta).rem_euclid(count as isize) as usize;
         self.window_menu_open_section(kind, next)
     }
 
@@ -335,12 +336,7 @@ impl Shell {
 
     /// Нажать пункт меню окна: раздел по имени, пункт по номеру в разделе. Номер считается по всем
     /// строкам раздела, включая разделители — ровно так, как их видит человек в меню.
-    pub fn window_menu_choose(
-        &mut self,
-        kind: WindowKind,
-        section: &str,
-        index: usize,
-    ) -> Outcome {
+    pub fn window_menu_choose(&mut self, kind: WindowKind, section: &str, index: usize) -> Outcome {
         let Some(menu) = tn_core::winmenu::menus(kind)
             .iter()
             .find(|menu| menu.id == section)
@@ -365,7 +361,7 @@ impl Shell {
                 } else {
                     this.press_in(kind, chord)
                 }
-            },
+            }
             WindowEntry::Action { id, .. } => this.window_action_for(kind, id),
             // Пункт-состояние только показывает: нажимать в нём нечего.
             WindowEntry::State { .. } => Outcome::Done,
@@ -373,9 +369,7 @@ impl Shell {
             WindowEntry::Toggle { chord, .. } => this.press_in(kind, chord),
             // «Один из нескольких» — дверь протокола; отметку подпись берёт из состояния.
             WindowEntry::Radio { id, .. } => this.window_action(id),
-            WindowEntry::Missing { label, .. } => {
-                Outcome::Error(format!("menu-missing: {label}"))
-            }
+            WindowEntry::Missing { label, .. } => Outcome::Error(format!("menu-missing: {label}")),
             WindowEntry::Separator => Outcome::Error("menu-separator".to_string()),
         })
     }
@@ -496,7 +490,9 @@ impl Shell {
             }
             // Авто называет то, что показано; выбранный из «Вида» — себя (`hex`, `двоичный`, `html`).
             (WindowKind::Viewer, "mode") => match self.viewer.as_ref() {
-                Some(viewer) if viewer.mode() != ViewerMode::Auto => viewer.mode().label().to_string(),
+                Some(viewer) if viewer.mode() != ViewerMode::Auto => {
+                    viewer.mode().label().to_string()
+                }
                 Some(viewer) if viewer.is_image() => "картинка".to_string(),
                 Some(viewer) if viewer.binary() => "hex".to_string(),
                 Some(viewer) if viewer.raw() => "исходник".to_string(),

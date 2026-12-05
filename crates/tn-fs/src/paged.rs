@@ -126,7 +126,9 @@ impl PagedFile {
     }
 
     fn read_snapshot(&self, file: &std::fs::File) -> Result<crate::ops::Snapshot, FsError> {
-        let meta = file.metadata().map_err(|error| FsError::from_io(&error, &self.path))?;
+        let meta = file
+            .metadata()
+            .map_err(|error| FsError::from_io(&error, &self.path))?;
         let shot = crate::ops::snapshot_from_metadata(&self.path, &meta);
         if meta.len() != self.size
             || !self.path_matches(&shot)
@@ -135,22 +137,33 @@ impl PagedFile {
                 .as_ref()
                 .is_some_and(|expected| !expected.same_element(&shot))
         {
-            return Err(FsError::ElementChanged { path: self.path.clone() });
+            return Err(FsError::ElementChanged {
+                path: self.path.clone(),
+            });
         }
         Ok(shot)
     }
 
     fn path_matches(&self, shot: &crate::ops::Snapshot) -> bool {
-        std::fs::metadata(&self.path).ok().is_some_and(|meta|
-            shot.same_element(&crate::ops::snapshot_from_metadata(&self.path, &meta)))
+        std::fs::metadata(&self.path).ok().is_some_and(|meta| {
+            shot.same_element(&crate::ops::snapshot_from_metadata(&self.path, &meta))
+        })
     }
 
-    fn check_read_snapshot(&self, file: &std::fs::File, before: &crate::ops::Snapshot) -> Result<(), FsError> {
-        let after = file.metadata().map_err(|error| FsError::from_io(&error, &self.path))?;
+    fn check_read_snapshot(
+        &self,
+        file: &std::fs::File,
+        before: &crate::ops::Snapshot,
+    ) -> Result<(), FsError> {
+        let after = file
+            .metadata()
+            .map_err(|error| FsError::from_io(&error, &self.path))?;
         if !before.same_element(&crate::ops::snapshot_from_metadata(&self.path, &after))
             || !self.path_matches(before)
         {
-            return Err(FsError::ElementChanged { path: self.path.clone() });
+            return Err(FsError::ElementChanged {
+                path: self.path.clone(),
+            });
         }
         Ok(())
     }
@@ -275,4 +288,3 @@ fn strip_newline(bytes: &[u8], encoding: TextEncoding) -> &[u8] {
         },
     }
 }
-

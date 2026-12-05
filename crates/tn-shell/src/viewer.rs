@@ -699,7 +699,12 @@ impl Viewer {
     /// Клик мышью в тексте просмотра: каретка включается сама (иначе выделение нечем снять),
     /// `1` клик — точка под курсором, `2` — слово, `3` — логическая строка целиком.
     /// Строки и колонки — те же, что видит окно: `shown_line` с уже скрытыми маркерами.
-    pub fn pointer_down(&mut self, row: usize, col: usize, granularity: tn_core::edit::Granularity) -> bool {
+    pub fn pointer_down(
+        &mut self,
+        row: usize,
+        col: usize,
+        granularity: tn_core::edit::Granularity,
+    ) -> bool {
         // Нажатие — начало протяжки (`FM-49`): автопрокрутка за краем опирается на это.
         self.dragging = true;
         if !self.can_have_cursor() {
@@ -736,7 +741,12 @@ impl Viewer {
 
     /// Протяжка мышью: тот же разряд, что у нажатия — по знакам, словам или строкам.
     /// Каретка идёт за курсором, якорь остаётся на месте нажатия.
-    pub fn pointer_drag(&mut self, row: usize, col: usize, granularity: tn_core::edit::Granularity) {
+    pub fn pointer_drag(
+        &mut self,
+        row: usize,
+        col: usize,
+        granularity: tn_core::edit::Granularity,
+    ) {
         if !self.cursor || !self.can_have_cursor() {
             return;
         }
@@ -1383,7 +1393,11 @@ impl Shell {
         // Справка — тот же `Viewer`, только без файла: общий конструктор
         // (`Viewer::blank`) держит умолчания в одном месте, чтобы новое поле не
         // пришлось прописывать в двух литералах.
-        let widest = lines.iter().map(|line| line.chars().count()).max().unwrap_or(0);
+        let widest = lines
+            .iter()
+            .map(|line| line.chars().count())
+            .max()
+            .unwrap_or(0);
         self.viewer = Some(Viewer {
             lines,
             classes,
@@ -1918,7 +1932,11 @@ impl Shell {
             _ if viewer.binary() && viewer.image.is_none() => {
                 let visible = self.viewer_rows_count();
                 viewer
-                    .rows(visible, self.text_wrap, self.text_cols_count(tn_core::winmenu::WindowKind::Viewer))
+                    .rows(
+                        visible,
+                        self.text_wrap,
+                        self.text_cols_count(tn_core::winmenu::WindowKind::Viewer),
+                    )
                     .iter()
                     .map(|row| row.text.as_str())
                     .collect::<Vec<_>>()
@@ -2274,7 +2292,10 @@ impl Shell {
     /// человеку нужно знать про показанное.
     pub fn viewer_title(&self) -> Option<String> {
         // Шапка печатается из снимка модели — того же, что уходит в `state` (`F4-19`).
-        Some(self.text_header(tn_core::winmenu::WindowKind::Viewer)?.title())
+        Some(
+            self.text_header(tn_core::winmenu::WindowKind::Viewer)?
+                .title(),
+        )
     }
 
     /// Картинка в просмотре: путь и формат с размерами — окно рисует её саму,
@@ -2402,7 +2423,8 @@ impl Shell {
         let Some(viewer) = self.viewer.as_mut() else {
             return Outcome::Error("no-viewer".to_string());
         };
-        let Some(top) = tn_core::textwin::scroll_for_fraction(viewer.line_count(), visible, fraction)
+        let Some(top) =
+            tn_core::textwin::scroll_for_fraction(viewer.line_count(), visible, fraction)
         else {
             return Outcome::Error("invalid-scroll-fraction".to_string());
         };
@@ -4484,9 +4506,12 @@ mod tests {
     /// а не просто выделение. Считает модель — окно только красит.
     #[test]
     fn a_double_click_counts_the_occurrences_of_the_word() {
-        let (mut shell, _) =
-            shell_with_viewer("viewer-word", b"foo bar\nfoo\nbaz foo\n");
-        assert_eq!(shell.viewer_pointer_click(0, 1, 2), Outcome::Done, "двойной клик по foo");
+        let (mut shell, _) = shell_with_viewer("viewer-word", b"foo bar\nfoo\nbaz foo\n");
+        assert_eq!(
+            shell.viewer_pointer_click(0, 1, 2),
+            Outcome::Done,
+            "двойной клик по foo"
+        );
         let (word, matches) = shell.viewer_word().expect("слово под выделением");
         assert_eq!(word, "foo");
         assert_eq!(matches.len(), 3, "три вхождения: {matches:?}");
@@ -4503,10 +4528,13 @@ mod tests {
     /// `FM-49`, п. 4: строки для рисок на треке берутся из совпадений поиска — без повторов.
     #[test]
     fn the_track_marks_are_the_lines_of_the_search_matches() {
-        let (mut shell, _) =
-            shell_with_viewer("viewer-track-marks", b"foo foo\nbar\nfoo\n");
+        let (mut shell, _) = shell_with_viewer("viewer-track-marks", b"foo foo\nbar\nfoo\n");
         assert_eq!(shell.viewer_search("foo"), Outcome::Done);
-        assert_eq!(shell.viewer_track_lines(), vec![0, 2], "две строки, три вхождения");
+        assert_eq!(
+            shell.viewer_track_lines(),
+            vec![0, 2],
+            "две строки, три вхождения"
+        );
         let state = shell.state_json();
         assert!(state.contains("\"track\":{\"matches\":[0,2]"), "{state}");
     }
@@ -4564,7 +4592,10 @@ mod tests {
         assert_eq!(shell.viewer_outline_column_set(true), Outcome::Done);
         assert!(shell.viewer_outline_column());
         assert_eq!(shell.viewer_outline_column_set(true), Outcome::Done);
-        assert!(shell.viewer_outline_column(), "повторное `on` — не переключение");
+        assert!(
+            shell.viewer_outline_column(),
+            "повторное `on` — не переключение"
+        );
         assert_eq!(shell.viewer_outline_column_set(false), Outcome::Done);
         assert!(!shell.viewer_outline_column());
         assert_eq!(shell.viewer_close(), Outcome::Done);
@@ -4573,5 +4604,4 @@ mod tests {
             Outcome::Error("no-viewer".to_string())
         );
     }
-
 }

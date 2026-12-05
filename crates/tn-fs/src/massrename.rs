@@ -1,12 +1,12 @@
 //! Массовое переименование: правило, превью и проверка коллизий.
 //! Модель чистая: имена и соседи приходят снаружи, поэтому диалог пересчитывает превью на каждое
 //! нажатие, не обращаясь к диску из отрисовки. Правило работает с именем в одном каталоге:
-//! расширение сохраняется, поиск-замена без учёта регистра, смена только регистра изменением не
-//! считается (Windows). Имя проверяет `crate::names::check_name` (I18).
+//! расширение сохраняется, поиск-замена без учёта регистра. Default preview не угадывает
+//! чувствительность регистра места назначения; явные rules доступны только вызывающему коду,
+//! который располагает подтверждённым знанием. Имя проверяет `crate::names::check_name` (I18).
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ops::NameRules;
 use std::path::PathBuf;
 
 use crate::names::check_name;
@@ -78,6 +78,15 @@ impl RenameSource {
     }
 }
 
+/// Насколько надёжно известно правило сравнения имён в каталоге назначения.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CaseSensitivity {
+    Sensitive,
+    Insensitive,
+    #[default]
+    Unknown,
+}
+
 /// Судьба одной строки плана.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RenameStatus {
@@ -118,10 +127,11 @@ impl RenamePlanItem {
     }
 }
 
-/// Готовый план: все строки превью и признак блокировки.
+/// Готовый план: все строки превью, знание о регистре каталога и признак блокировки.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RenamePlan {
     pub items: Vec<RenamePlanItem>,
+    pub case_sensitivity: CaseSensitivity,
 }
 
 impl RenamePlan {
@@ -165,27 +175,25 @@ impl RenamePlan {
     }
 }
 
-/// Строит план по выбранным элементам и именам, которые уже есть в каталоге.
-/// `existing` — имена всех соседей в нижнем регистре, включая сами выбранные и скрытые. Занятым
-/// считается имя другого элемента, даже если тот тоже переименовывается: так план не зависит от
-/// порядка выполнения и не требует временных имён.
+/// Строит план с неизвестной чувствительностью регистра: процесс не делает вывод о свойствах
+/// каталога только из `cfg!(windows)`. Превью показывает точные совпадения, а пользователь получает
+/// предупреждение, что возможны case-fold коллизии; применение использует no-replace.
 pub fn plan(sources: &[RenameSource], existing: &HashSet<String>, rule: &RenameRule) -> RenamePlan {
-    plan_for(sources, existing, NameRules::Current, rule)
+    plan_for(sources, existing, CaseSensitivity::Unknown, rule)
 }
 
-/// То же, но правила имени заданы явно: регистр берётся у **места назначения** (`FS-SAFETY.md` §5),
-/// а не у платформы, на которой случайно запущен процесс (`FM-55`, №9). Отсюда у `plan` появился
-/// параметр: на Linux `A.txt → a.txt` — законное переименование, а `README.txt` и `Readme.txt` —
-/// разные имена; на Windows наоборот.
+/// Строит превью с явным знанием о чувствительности регистра каталога. Вызывающий должен передать
+/// факт, а не выводить его из типа ОС; `Unknown` сравнивает только точное написание.
 pub fn plan_for(
     sources: &[RenameSource],
     existing: &HashSet<String>,
-    rules: NameRules,
+    sensitivity: CaseSensitivity,
     rule: &RenameRule,
 ) -> RenamePlan {
-    // Соседи сравниваются в том же регистре, что и цель: иначе на Windows `README.txt` против
-    // соседа `Readme.txt` выглядел бы свободным именем (`FM-55`, №9).
-    let existing: HashSet<String> = existing.iter().map(|name| fold(name, rules)).collect();
+    let existing: HashSet<String> = existing
+        .iter()
+        .map(|name| fold(name, sensitivity))
+        .collect();
 
     let mut items: Vec<RenamePlanItem> = sources
         .iter()
@@ -197,7 +205,7 @@ pub fn plan_for(
                 return byte_item(source, raw, rule, index);
             }
             let to = renamed(source, rule, index);
-            let status = if is_unchanged(&source.name, &to, rules) {
+            let status = if is_unchanged(&source.name, &to, sensitivity) {
                 RenameStatus::Unchanged
             } else if check_name(&to).is_err() {
                 RenameStatus::Invalid
@@ -215,14 +223,14 @@ pub fn plan_for(
 
     let mut counts: HashMap<String, usize> = HashMap::new();
     for item in items.iter().filter(|item| item.is_change()) {
-        *counts.entry(fold(&item.to, rules)).or_default() += 1;
+        *counts.entry(fold(&item.to, sensitivity)).or_default() += 1;
     }
 
     for item in &mut items {
         if !item.is_change() {
             continue;
         }
-        let key = fold(&item.to, rules);
+        let key = fold(&item.to, sensitivity);
         item.status = if counts.get(&key).copied().unwrap_or_default() > 1 {
             RenameStatus::Duplicate
         } else if existing.contains(&key) {
@@ -232,7 +240,10 @@ pub fn plan_for(
         };
     }
 
-    RenamePlan { items }
+    RenamePlan {
+        items,
+        case_sensitivity: sensitivity,
+    }
 }
 
 /// Строка плана для имени, которое не читается как UTF-8.
@@ -343,26 +354,21 @@ fn replace_ascii_ignore_case(haystack: &[u8], needle: &[u8], replacement: &[u8])
     result
 }
 
-/// Имя не меняется, если совпадает целиком — или, у тома без учёта регистра, отличается только им.
-fn is_unchanged(from: &str, to: &str, rules: NameRules) -> bool {
-    from == to || fold(from, rules) == fold(to, rules)
+/// Имя не меняется, если оно точно совпадает — или правило каталога известно как нечувствительное.
+fn is_unchanged(from: &str, to: &str, sensitivity: CaseSensitivity) -> bool {
+    from == to
+        || (sensitivity == CaseSensitivity::Insensitive
+            && fold(from, sensitivity) == fold(to, sensitivity))
 }
 
-/// Регистр, в котором сравниваются имена на этом томе. У `NameRules::Windows` — всегда без учёта
-/// регистра, у `Unix` — всегда с ним, у `Current` — по платформе.
-fn fold(name: &str, rules: NameRules) -> String {
-    if ignores_case(rules) {
+/// При неизвестном правиле сравниваем только точное написание: расхождения показываются как
+/// возможная коллизия в предупреждении, но не выдаются за занятое имя. No-replace остаётся защитой
+/// при применении. Известное нечувствительное правило использует Unicode lower-case key.
+fn fold(name: &str, sensitivity: CaseSensitivity) -> String {
+    if sensitivity == CaseSensitivity::Insensitive {
         name.to_lowercase()
     } else {
         name.to_string()
-    }
-}
-
-fn ignores_case(rules: NameRules) -> bool {
-    match rules {
-        NameRules::Windows => true,
-        NameRules::Unix => false,
-        NameRules::Current => cfg!(windows),
     }
 }
 
@@ -527,7 +533,7 @@ mod tests {
         let plan = plan_for(
             &[source("a.txt")],
             &existing(&["a.txt"]),
-            NameRules::Windows,
+            CaseSensitivity::Insensitive,
             &rule,
         );
 
@@ -576,7 +582,7 @@ mod tests {
         let plan = plan_for(
             &[source("a.txt"), source("A.TXT")],
             &existing(&["a.txt", "A.TXT"]),
-            NameRules::Windows,
+            CaseSensitivity::Insensitive,
             &rule,
         );
 
@@ -682,10 +688,12 @@ mod tests {
             None,
             "цель по-прежнему не текст"
         );
-        assert!(by_bytes.items[0]
-            .target_name()
-            .to_string_lossy()
-            .starts_with("tea"));
+        assert!(
+            by_bytes.items[0]
+                .target_name()
+                .to_string_lossy()
+                .starts_with("tea")
+        );
 
         let text_only = RenameRule {
             find: "кафе".to_string(),
@@ -712,16 +720,50 @@ mod tests {
             replace: "A".to_string(),
             ..RenameRule::default()
         };
-        let unix = plan_for(&[source.clone()], &HashSet::new(), NameRules::Unix, &rule);
+        let unix = plan_for(
+            &[source.clone()],
+            &HashSet::new(),
+            CaseSensitivity::Sensitive,
+            &rule,
+        );
         assert_eq!(unix.items[0].status, RenameStatus::Change);
         assert_eq!(unix.items[0].to, "A.txt");
 
-        let windows = plan_for(&[source], &HashSet::new(), NameRules::Windows, &rule);
+        let windows = plan_for(
+            &[source],
+            &HashSet::new(),
+            CaseSensitivity::Insensitive,
+            &rule,
+        );
         assert_eq!(
             windows.items[0].status,
             RenameStatus::Unchanged,
             "на Windows регистр — не изменение имени"
         );
+    }
+
+    #[test]
+    fn unknown_case_sensitivity_warns_without_claiming_a_case_only_name_is_taken() {
+        let source = source("notes.txt");
+        let existing = existing(&["Readme.txt"]);
+        let rule = RenameRule {
+            find: "notes".to_string(),
+            replace: "README".to_string(),
+            ..RenameRule::default()
+        };
+
+        let unknown = plan_for(
+            &[source.clone()],
+            &existing,
+            CaseSensitivity::Unknown,
+            &rule,
+        );
+        assert_eq!(unknown.case_sensitivity, CaseSensitivity::Unknown);
+        assert_eq!(unknown.items[0].status, RenameStatus::Change);
+        assert!(!unknown.is_blocked(), "Unknown не превращается в запрет");
+
+        let known_insensitive = plan_for(&[source], &existing, CaseSensitivity::Insensitive, &rule);
+        assert_eq!(known_insensitive.items[0].status, RenameStatus::Taken);
     }
 
     /// `FM-55`, №9: занятость имени тоже решается правилами тома.
@@ -736,7 +778,12 @@ mod tests {
             ..RenameRule::default()
         };
 
-        let unix = plan_for(&[source.clone()], &existing, NameRules::Unix, &rule);
+        let unix = plan_for(
+            &[source.clone()],
+            &existing,
+            CaseSensitivity::Sensitive,
+            &rule,
+        );
         assert_eq!(
             unix.items[0].status,
             RenameStatus::Change,
@@ -744,7 +791,7 @@ mod tests {
             unix.items[0]
         );
 
-        let windows = plan_for(&[source], &existing, NameRules::Windows, &rule);
+        let windows = plan_for(&[source], &existing, CaseSensitivity::Insensitive, &rule);
         assert_eq!(
             windows.items[0].status,
             RenameStatus::Taken,
@@ -761,14 +808,21 @@ mod tests {
             prefix: "keep-".to_string(),
             ..RenameRule::default()
         };
-        let unix = plan_for(&sources, &HashSet::new(), NameRules::Unix, &rule);
+        let unix = plan_for(&sources, &HashSet::new(), CaseSensitivity::Sensitive, &rule);
         assert!(
-            unix.items.iter().all(|item| item.status == RenameStatus::Change),
+            unix.items
+                .iter()
+                .all(|item| item.status == RenameStatus::Change),
             "на Linux оба имени законны: {:?}",
             unix.items
         );
 
-        let windows = plan_for(&sources, &HashSet::new(), NameRules::Windows, &rule);
+        let windows = plan_for(
+            &sources,
+            &HashSet::new(),
+            CaseSensitivity::Insensitive,
+            &rule,
+        );
         assert!(
             windows
                 .items

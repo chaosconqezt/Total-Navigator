@@ -342,7 +342,7 @@ fn the_window_menus_are_the_same_dropdown_as_the_panels() {
     };
     let windows = [source("windows/mod.rs"), source("windows/viewer.rs"), source("windows/editor.rs")].join("\n");
     assert!(
-        windows.contains("use crate::dropdown::{dropdown, menu_bar};"),
+        windows.contains("use crate::dropdown::{dropdown, dropdown_height, dropdown_layer, menu_bar};"),
         "окна должны рисовать полосу и раскрывашку общим модулем `dropdown`"
     );
     assert!(
@@ -365,9 +365,10 @@ fn the_window_menus_are_the_same_dropdown_as_the_panels() {
         "меню окна вызывается ровно из просмотра и из правки"
     );
     assert!(
-        windows.contains("menu_open")
-            && (windows.contains(".child(menu_bar)")
-                || windows.contains(".children((!reading).then_some(menu_bar))")),
+        windows.contains("let menu_open = shown.then")
+            && windows.contains("(bar, menu_open)")
+            && windows.contains(".then_some(menu_bar)")
+            && windows.contains(".children(menu_open)"),
         "полоса разделов — в потоке, раскрывашка — поверх содержимого"
     );
 }
@@ -500,7 +501,7 @@ fn dialogs_controls_and_buttons_come_strictly_from_gpui_kit_and_theme() {
         // Разрешённые `.on_mouse_down(` — только строки списков и холст текста (даже F1..F10 — `Button`).
         let allowed_mouse_downs = match name.as_str() {
             "dialog.rs" => 3,   // фокус поля формы, строка Pick/Outline, фокус поля даты
-            "dropdown.rs" => 3, // раздел, строка меню и подложка закрытия по клику вне
+            "dropdown.rs" => 4, // раздел, строка меню и подложка закрытия по левому/правому клику
             // Список файлов, трек прокрутки, заголовки колонок и разделитель панелей.
             // Заголовки — семантические столбцы, разделитель — ручка размера; кнопок из div нет.
             "gui/mod.rs" => 5,

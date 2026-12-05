@@ -35,6 +35,35 @@ fn an_empty_trash_is_an_honest_refusal_not_an_empty_list() {
 /// До захода 137 `pending_pick` оставался `TrashRestore`, и выбор в **чужом** списке
 /// вернул бы из корзины файл, которого человек не выбирал.
 #[test]
+fn trash_restore_from_the_ui_is_queued_and_can_be_cancelled_before_start() {
+    let dir = work_dir("screens-trash-restore-queued");
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    shell.settle_scans();
+
+    shell.pause_jobs();
+    let outcome = shell.queue_trash_restore_selected(
+        &[tn_fs::trashcan::RestoreTarget::Id("test-id".to_string())],
+        true,
+    );
+    let Outcome::Queued(id) = outcome else {
+        panic!("возврат UI ставится в общую очередь: {outcome:?}");
+    };
+    assert!(matches!(shell.cancel_job(id), Outcome::Error(error) if error == "canceled"));
+    let report = shell
+        .wait_report_job(id, std::time::Duration::from_secs(1))
+        .expect("отмена до старта имеет ответ именно этого задания");
+    assert!(report.body.contains("отменено до старта"));
+    assert!(report.body.contains("не начато: 1"));
+    assert!(report.body.contains("state: canceled"));
+    assert_eq!(
+        shell.wait_jobs(std::time::Duration::from_secs(5)),
+        Outcome::Done
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_cancelled_list_does_not_leave_its_intent_behind() {
     let dir = work_dir("screens-cancel-intent");
     let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");

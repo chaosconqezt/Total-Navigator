@@ -254,11 +254,7 @@ impl Shell {
 
     /// Текущий режим строкой — для двери `search regex` без аргумента.
     pub fn search_regex_text(&self) -> &'static str {
-        if self.search.regex {
-            "on"
-        } else {
-            "off"
-        }
+        if self.search.regex { "on" } else { "off" }
     }
 
     /// Поиск по содержимому сразу в режиме выражения — короткий путь без переключения режима.
@@ -460,13 +456,9 @@ impl Shell {
             self.request_scan(side, &path, false, true);
             return Outcome::Done;
         }
-        let roots: Vec<PathBuf> = self
+        let (roots, roots_omitted) = self
             .pane(side)
-            .marked()
-            .iter()
-            .filter(|entry| entry.is_dir())
-            .map(|entry| entry.path().to_path_buf())
-            .collect();
+            .marked_directories_limited(tn_fs::MAX_BRANCH_ROOTS);
         if roots.is_empty() {
             self.branch_jobs[side.index()] = None;
             self.branch_selected = false;
@@ -485,6 +477,7 @@ impl Shell {
                 tab_index,
                 location,
                 roots,
+                roots_omitted,
             },
         );
         self.branch_jobs[side.index()] = Some(id);

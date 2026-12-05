@@ -46,10 +46,17 @@ pub(super) fn handle(
                 let _ = writeln!(out, "error: usage: key [@viewer|@editor] <chord> [repeat]");
             } else {
                 for _ in 0..repeat {
-                    match kind {
-                        Some(kind) => report(&mut out, shell.press_in(kind, code)),
-                        None => report(&mut out, shell.press(code)),
-                    }
+                    let outcome = match kind {
+                        Some(kind) => shell.press_in(kind, code),
+                        None => shell.press(code),
+                    };
+                    let outcome = match outcome {
+                        Outcome::Queued(id) if shell.is_pending_editor_open_job(id) => {
+                            shell.wait_editor_open_job(id, std::time::Duration::from_secs(30))
+                        }
+                        other => other,
+                    };
+                    report(&mut out, outcome);
                     if shell.has_quit() {
                         break;
                     }
@@ -147,7 +154,10 @@ pub(super) fn handle(
                 }
                 "run" => report(&mut out, shell.command_line_exec()),
                 other => {
-                    let _ = writeln!(out, "error: usage: cmdline [set <текст>|run] (было {other})");
+                    let _ = writeln!(
+                        out,
+                        "error: usage: cmdline [set <текст>|run] (было {other})"
+                    );
                 }
             }
         }

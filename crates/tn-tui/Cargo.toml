@@ -14,8 +14,9 @@ path = "src/main.rs"
 [dependencies]
 tn-shell.workspace = true
 tn-core.workspace = true
+tn-fs.workspace = true
+serde_json.workspace = true
 
 # Тесты протокола разбирают `state` как JSON: сравнивать модель целиком строкой
 # нельзя — порядок ключей и пути двух прогонов разные (`FM-59`, п. 1).
 [dev-dependencies]
-serde_json.workspace = true

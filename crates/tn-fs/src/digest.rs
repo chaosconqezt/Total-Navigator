@@ -13,6 +13,9 @@ use crate::error::FsError;
 
 /// Сколько байт читается за раз: файл в гигабайт не должен попасть в память.
 const CHUNK: usize = 64 * 1024;
+/// SFV обычно содержит одну строку на файл; 16 MiB покрывают сотни тысяч записей, сохраняя
+/// конечный объём памяти при случайно переданном чужом/повреждённом документе.
+const SFV_LIST_LIMIT: u64 = 16 * 1024 * 1024;
 
 /// Суммы одного файла.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -209,8 +212,12 @@ impl VerifyRow {
     pub fn line(&self) -> String {
         match self.problem {
             None => format!("ok   {}", self.name),
-            Some(problem) => format!("{problem:<4} {}: ждали {}, получили {}", self.name, self.expected,
-                self.actual.clone().unwrap_or_else(|| "-".to_string())),
+            Some(problem) => format!(
+                "{problem:<4} {}: ждали {}, получили {}",
+                self.name,
+                self.expected,
+                self.actual.clone().unwrap_or_else(|| "-".to_string())
+            ),
         }
     }
 }
@@ -258,12 +265,14 @@ pub fn verify_sfv_with(
     control: &dyn crate::ops::Control,
 ) -> Result<VerifyReport, FsError> {
     let list = list.as_ref();
-    let mut list_file = crate::ops::open_regular_for_copy(list)?;
-    let mut text = String::new();
-    list_file.read_to_string(&mut text).map_err(|error| FsError::from_io(&error, list))?;
-    let base: PathBuf = list.parent().filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new(".")).to_path_buf();
-    let canonical_base = std::fs::canonicalize(&base).map_err(|error| FsError::from_io(&error, &base))?;
+    let text = crate::ops::read_regular_text_bounded(list, SFV_LIST_LIMIT)?;
+    let base: PathBuf = list
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .to_path_buf();
+    let canonical_base =
+        std::fs::canonicalize(&base).map_err(|error| FsError::from_io(&error, &base))?;
     let parsed = parse_sfv_detailed(&text);
     let mut rows = Vec::new();
     for entry in parsed.entries {
@@ -271,18 +280,33 @@ pub fn verify_sfv_with(
             return Err(FsError::Canceled);
         }
         let Some(relative) = sfv_relative_path(&entry.name) else {
-            rows.push(VerifyRow { name: entry.name, expected: entry.crc32, actual: None, problem: Some("путь") });
+            rows.push(VerifyRow {
+                name: entry.name,
+                expected: entry.crc32,
+                actual: None,
+                problem: Some("путь"),
+            });
             continue;
         };
         let path = canonical_base.join(relative);
         let resolved = match std::fs::canonicalize(&path) {
             Ok(resolved) if resolved.starts_with(&canonical_base) => resolved,
             Ok(_) => {
-                rows.push(VerifyRow { name: entry.name, expected: entry.crc32, actual: None, problem: Some("путь") });
+                rows.push(VerifyRow {
+                    name: entry.name,
+                    expected: entry.crc32,
+                    actual: None,
+                    problem: Some("путь"),
+                });
                 continue;
             }
             Err(_) => {
-                rows.push(VerifyRow { name: entry.name, expected: entry.crc32, actual: None, problem: Some("нет") });
+                rows.push(VerifyRow {
+                    name: entry.name,
+                    expected: entry.crc32,
+                    actual: None,
+                    problem: Some("нет"),
+                });
                 continue;
             }
         };
@@ -312,23 +336,36 @@ pub fn verify_sfv_with(
 }
 
 #[cfg(target_os = "linux")]
-fn checksums_sfv_file(path: &Path, control: &dyn crate::ops::Control) -> Result<Checksums, FsError> {
-    let metadata = std::fs::symlink_metadata(path).map_err(|error| FsError::from_io(&error, path))?;
+fn checksums_sfv_file(
+    path: &Path,
+    control: &dyn crate::ops::Control,
+) -> Result<Checksums, FsError> {
+    let metadata =
+        std::fs::symlink_metadata(path).map_err(|error| FsError::from_io(&error, path))?;
     if !metadata.file_type().is_file() {
-        return Err(FsError::ElementChanged { path: path.to_path_buf() });
+        return Err(FsError::ElementChanged {
+            path: path.to_path_buf(),
+        });
     }
     let shot = crate::ops::snapshot_from_metadata(path, &metadata);
     let file = crate::ops::open_regular_snapshot_read(&shot)?;
     let result = checksums_from_reader(&file, path, control)?;
-    let after = file.metadata().map_err(|error| FsError::from_io(&error, path))?;
+    let after = file
+        .metadata()
+        .map_err(|error| FsError::from_io(&error, path))?;
     if !shot.same_element(&crate::ops::snapshot_from_metadata(path, &after)) || !shot.still_same() {
-        return Err(FsError::ElementChanged { path: path.to_path_buf() });
+        return Err(FsError::ElementChanged {
+            path: path.to_path_buf(),
+        });
     }
     Ok(result)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn checksums_sfv_file(path: &Path, control: &dyn crate::ops::Control) -> Result<Checksums, FsError> {
+fn checksums_sfv_file(
+    path: &Path,
+    control: &dyn crate::ops::Control,
+) -> Result<Checksums, FsError> {
     checksums_with(path, control)
 }
 
@@ -341,10 +378,18 @@ fn sfv_relative_path(name: &str) -> Option<PathBuf> {
         return None;
     }
     let path = Path::new(&normalized);
-    if path.components().any(|component| !matches!(component, Component::Normal(_) | Component::CurDir)) {
+    if path
+        .components()
+        .any(|component| !matches!(component, Component::Normal(_) | Component::CurDir))
+    {
         return None;
     }
-    if !path.components().any(|component| matches!(component, Component::Normal(_))) { return None; }
+    if !path
+        .components()
+        .any(|component| matches!(component, Component::Normal(_)))
+    {
+        return None;
+    }
     Some(path.to_path_buf())
 }
 
@@ -360,6 +405,21 @@ mod tests {
     }
 
     #[test]
+    fn sfv_list_accepts_exact_limit_and_refuses_limit_plus_one() {
+        let root = dir("sfv-limit");
+        let list = root.join("large.sfv");
+        std::fs::write(&list, vec![b';'; SFV_LIST_LIMIT as usize]).expect("точный предел");
+        let report = verify_sfv(&list).expect("ровно лимит разбирается");
+        assert!(report.rows.is_empty());
+        assert!(report.skipped.is_empty());
+
+        std::fs::write(&list, vec![b';'; SFV_LIST_LIMIT as usize + 1]).expect("предел плюс один");
+        let error = verify_sfv(&list).expect_err("сверх лимита — отказ до разбора");
+        assert!(error.to_string().contains("предел чтения"), "{error}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn sfv_rejects_absolute_and_parent_paths_without_reading_them() {
         let root = dir("sfv-outside");
         let inside = root.join("inside");
@@ -367,10 +427,22 @@ mod tests {
         let foreign = root.join("foreign.txt");
         std::fs::write(&foreign, b"123456789").unwrap();
         let list = inside.join("list.sfv");
-        std::fs::write(&list, format!("../foreign.txt CBF43926\n{} CBF43926\nC:\\foreign.txt CBF43926\n", foreign.display())).unwrap();
+        std::fs::write(
+            &list,
+            format!(
+                "../foreign.txt CBF43926\n{} CBF43926\nC:\\foreign.txt CBF43926\n",
+                foreign.display()
+            ),
+        )
+        .unwrap();
         let report = verify_sfv(&list).unwrap();
         assert_eq!(report.rows.len(), 3);
-        assert!(report.rows.iter().all(|row| row.problem == Some("путь") && row.actual.is_none()));
+        assert!(
+            report
+                .rows
+                .iter()
+                .all(|row| row.problem == Some("путь") && row.actual.is_none())
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

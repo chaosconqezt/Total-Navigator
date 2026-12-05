@@ -39,8 +39,14 @@ fn a_long_unicode_operation_in_the_journal_cannot_crash_history() {
     journal_at(&mut shell, &dir);
     // Первый байт 100-го символа — 199-й: позиция 200 внутри буквы.
     assert!(shell.journal.intent(&journal::Intent {
-        id: 1, op: format!("x{}", "я".repeat(120)), sources: Vec::new(),
-        destination: None, trash: false, at: journal::now(), pid: 1, token: journal::Token::Legacy,
+        id: 1,
+        op: format!("x{}", "я".repeat(120)),
+        sources: Vec::new(),
+        destination: None,
+        trash: false,
+        at: journal::now(),
+        pid: 1,
+        token: journal::Token::Legacy,
     }));
     let text = shell.history_text();
     assert!(text.contains("незавершённое"), "{text}");
@@ -68,7 +74,10 @@ fn what_was_done_is_visible_after_a_restart() {
         shell.delete_exact(vec![target], DeleteMode::Permanent),
         Outcome::Queued(_)
     ));
-    assert_eq!(shell.wait_jobs(std::time::Duration::from_secs(30)), Outcome::Done);
+    assert_eq!(
+        shell.wait_jobs(std::time::Duration::from_secs(30)),
+        Outcome::Done
+    );
 
     let mut restarted = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
     restarted.journal = journal::Journal::at(path);
@@ -77,7 +86,10 @@ fn what_was_done_is_visible_after_a_restart() {
         text.contains("удаление окончательное"),
         "операция названа: {text}"
     );
-    assert!(text.contains("сделано") || text.contains("остановлено"), "{text}");
+    assert!(
+        text.contains("сделано") || text.contains("остановлено"),
+        "{text}"
+    );
     assert!(
         text.contains(&dir.display().to_string()),
         "путь виден: {text}"
@@ -100,7 +112,8 @@ fn an_interrupted_operation_goes_first_and_is_not_called_a_success() {
         destination: Some(dir.join("to")),
         trash: false,
         at: journal::now(),
-        pid: 1, token: journal::Token::Legacy,
+        pid: 1,
+        token: journal::Token::Legacy,
     });
     journal.result(1, "done");
     journal.intent(&journal::Intent {
@@ -110,7 +123,8 @@ fn an_interrupted_operation_goes_first_and_is_not_called_a_success() {
         destination: Some(dir.join("right")),
         trash: false,
         at: journal::now(),
-        pid: 1, token: journal::Token::Legacy,
+        pid: 1,
+        token: journal::Token::Legacy,
     });
 
     let text = shell.history_text();
@@ -120,8 +134,14 @@ fn an_interrupted_operation_goes_first_and_is_not_called_a_success() {
     // В группе незавершённого — именно прерванный `move`, а не закрытый `copy`: иначе «итог не
     // записан» где-то в тексте ещё ничего не доказывает.
     let group = &text[unfinished..finished];
-    assert!(group.contains("move"), "прерванная операция в группе: {group}");
-    assert!(!group.contains("copy"), "закрытая операция не выдаётся за прерванную: {group}");
+    assert!(
+        group.contains("move"),
+        "прерванная операция в группе: {group}"
+    );
+    assert!(
+        !group.contains("copy"),
+        "закрытая операция не выдаётся за прерванную: {group}"
+    );
     assert!(group.contains("итог не записан"), "{group}");
     assert!(
         text.contains("источник: ") && text.contains("назначение: "),
@@ -149,14 +169,18 @@ fn the_history_command_changes_nothing_on_disk() {
         destination: Some(dir.join("sub")),
         trash: false,
         at: journal::now(),
-        pid: 1, token: journal::Token::Legacy,
+        pid: 1,
+        token: journal::Token::Legacy,
     });
     let before = walk(&dir);
     let journal_before = std::fs::read(&journal).expect("журнал");
     let _ = shell.history_text();
     let _ = shell.history_entries();
     let after = walk(&dir);
-    assert_eq!(before, after, "история не создала, не удалила и не перенесла ничего");
+    assert_eq!(
+        before, after,
+        "история не создала, не удалила и не перенесла ничего"
+    );
     assert_eq!(
         journal_before,
         std::fs::read(&journal).expect("журнал"),
@@ -179,7 +203,11 @@ fn canceling_a_queued_copy_is_not_recorded_as_done() {
     shell.settle_scans();
     shell.pause_jobs();
     let Outcome::Queued(id) = shell.transfer(
-        "copy", &[source.clone()], &right, tn_fs::ops::ConflictPolicy::Ask, false,
+        "copy",
+        &[source.clone()],
+        &right,
+        tn_fs::ops::ConflictPolicy::Ask,
+        false,
     ) else {
         panic!("ожидали задачу");
     };
@@ -199,6 +227,9 @@ fn an_empty_or_unreadable_journal_says_so_instead_of_inventing_history() {
     journal_at(&mut shell, &dir);
     let text = shell.history_text();
     assert!(text.contains("история пуста"), "{text}");
-    assert!(text.contains("ничего не меняет"), "обещание названо: {text}");
+    assert!(
+        text.contains("ничего не меняет"),
+        "обещание названо: {text}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -26,24 +26,41 @@ impl Shell {
             Err(error) => return self.journal_read_error(&error),
         };
         let mut lines = vec![format!("журнал: {}", self.journal.path().display())];
-        if let Some(warning) = &warning { lines.push(warning.clone()); }
+        if let Some(warning) = &warning {
+            lines.push(warning.clone());
+        }
         if entries.is_empty() {
-            lines.push(if warning.is_some() { "читаемых записей истории нет; полнота неизвестна" } else { "история пуста: операций в журнале нет" }.to_string());
+            lines.push(
+                if warning.is_some() {
+                    "читаемых записей истории нет; полнота неизвестна"
+                } else {
+                    "история пуста: операций в журнале нет"
+                }
+                .to_string(),
+            );
             lines.push("история ничего не меняет: это отчёт, а не отмена".to_string());
             return lines.join("\n");
         }
         let interrupted: Vec<&journal::HistoryEntry> =
             entries.iter().filter(|entry| entry.interrupted()).collect();
         if interrupted.is_empty() {
-            if entries.iter().any(|entry| entry.state.as_deref() == Some("dismissed")) {
-                lines.push("нет видимых незавершённых записей; скрытые записи остаются ниже".to_string());
+            if entries
+                .iter()
+                .any(|entry| entry.state.as_deref() == Some("dismissed"))
+            {
+                lines.push(
+                    "нет видимых незавершённых записей; скрытые записи остаются ниже".to_string(),
+                );
             } else if warning.is_some() {
                 lines.push("видимых незавершённых записей нет; полнота неизвестна".to_string());
             } else {
                 lines.push("незавершённых операций нет".to_string());
             }
         } else {
-            lines.push(format!("незавершённое или частичное — требует проверки ({}):", interrupted.len()));
+            lines.push(format!(
+                "незавершённое или частичное — требует проверки ({}):",
+                interrupted.len()
+            ));
             for entry in &interrupted {
                 lines.push(format!("  {}", describe(entry)));
                 for path in &entry.sources {
@@ -55,7 +72,10 @@ impl Shell {
             }
         }
         lines.push(String::new());
-        lines.push(format!("история ({} записей, свежее сверху):", entries.len()));
+        lines.push(format!(
+            "история ({} записей, свежее сверху):",
+            entries.len()
+        ));
         for entry in &entries {
             lines.push(format!("  {}", describe(entry)));
         }

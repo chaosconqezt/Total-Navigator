@@ -527,8 +527,7 @@ pub fn default_bindings() -> Vec<(Chord, Command)> {
     bind("ctrl-tab", Command::NextTab);
     bind("ctrl-shift-tab", Command::PrevTab);
 
-    // По просьбе пользователя (round 50): `F2` — переименование, как во всех
-    // файловых менеджерах Windows, а перечитывание уходит на `Ctrl+R`.
+    // В Total Commander `F2` открывает переименование, а `Ctrl+R` перечитывает каталог.
     bind("ctrl-r", Command::Refresh);
     bind("ctrl-h", Command::ToggleHidden);
 

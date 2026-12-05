@@ -2,7 +2,7 @@
 //!
 //! Две записи на операцию: `intent` до первого байта и `result` после. Между ними падение и
 //! означает «прервано». Журнал — **отчёт, а не обещание отмены**: `Ctrl+Z` для файловых операций
-//! выпилен (заход 77), автоматического откатa нет и не будет — решает человек.
+//! выпилен (заход 77), автоматического откатa нет и не будет — требуется явный выбор.
 //!
 //! Решения по вилкам карточки (приняты человеком 03.12):
 //! - **A:** журнал живёт в каталоге настроек (`config::dir()`): один путь на приложение уже есть;
@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// Имя файла журнала в каталоге настроек.
 pub(crate) const JOURNAL_NAME: &str = "operations.jsonl";
@@ -46,14 +46,22 @@ impl Key {
 
     fn generate_with(fill: impl FnOnce(&mut [u8]) -> bool) -> Option<Self> {
         let mut nonce = [0u8; 16];
-        if !fill(&mut nonce) { return None; }
+        if !fill(&mut nonce) {
+            return None;
+        }
         let mut id_bytes = [0u8; 8];
         id_bytes.copy_from_slice(&nonce[..8]);
-        Some(Self { id: u64::from_le_bytes(id_bytes) & ((1u64 << 53) - 1), nonce })
+        Some(Self {
+            id: u64::from_le_bytes(id_bytes) & ((1u64 << 53) - 1),
+            nonce,
+        })
     }
 
     pub(crate) fn token(self) -> String {
-        self.nonce.iter().map(|byte| format!("{byte:02x}")).collect()
+        self.nonce
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
     }
 }
 
@@ -68,17 +76,31 @@ pub(crate) enum Token {
 fn parse_token(value: &Value) -> Token {
     match value.get("token") {
         None => Token::Legacy,
-        Some(Value::String(text)) if text.len() == 32 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) => Token::Tagged(text.clone()),
+        Some(Value::String(text))
+            if text.len() == 32
+                && text
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+        {
+            Token::Tagged(text.clone())
+        }
         Some(other) => Token::Invalid(other.clone()),
     }
 }
 
 fn result_state(value: &Value) -> Option<&str> {
-    value["state"].as_str().filter(|state| matches!(*state, "done" | "failed" | "partial" | "canceled" | "pending" | "cleaned"))
+    value["state"].as_str().filter(|state| {
+        matches!(
+            *state,
+            "done" | "failed" | "partial" | "canceled" | "pending" | "cleaned"
+        )
+    })
 }
 
 fn matches_result(id: u64, token: &Token, value: &Value) -> bool {
-    if value["id"].as_u64() != Some(id) { return false; }
+    if value["id"].as_u64() != Some(id) {
+        return false;
+    }
     match (token, parse_token(value)) {
         (Token::Legacy, Token::Legacy) => true,
         (Token::Tagged(a), Token::Tagged(b)) => *a == b,
@@ -115,7 +137,7 @@ impl Interrupted {
         for source in &self.intent.sources {
             match path_presence(source) {
                 Some(true) => sources_left += 1,
-                Some(false) => {},
+                Some(false) => {}
                 None => sources_unknown += 1,
             }
         }
@@ -199,7 +221,11 @@ impl HistoryEntry {
 
     /// Частичный итог требует ручной проверки: подробный отчёт в журнал не записывается.
     pub(crate) fn interrupted(&self) -> bool {
-        self.state.is_none() || matches!(self.state.as_deref(), Some("pending" | "cleaned" | "partial"))
+        self.state.is_none()
+            || matches!(
+                self.state.as_deref(),
+                Some("pending" | "cleaned" | "partial")
+            )
     }
 }
 
@@ -234,7 +260,11 @@ fn open_journal_append(path: &Path, create: bool) -> std::io::Result<std::fs::Fi
 
 #[cfg(not(target_os = "linux"))]
 fn open_journal_append(path: &Path, create: bool) -> std::io::Result<std::fs::File> {
-    std::fs::OpenOptions::new().create(create).read(true).append(true).open(path)
+    std::fs::OpenOptions::new()
+        .create(create)
+        .read(true)
+        .append(true)
+        .open(path)
 }
 
 impl Journal {
@@ -257,7 +287,8 @@ impl Journal {
     /// человека, а свой путь ставят себе сами.
     pub(crate) fn muted() -> Self {
         Journal {
-            path: std::env::temp_dir().join(format!("tn-journal-{}-{JOURNAL_NAME}", std::process::id())),
+            path: std::env::temp_dir()
+                .join(format!("tn-journal-{}-{JOURNAL_NAME}", std::process::id())),
             writable: false,
         }
     }
@@ -277,7 +308,7 @@ impl Journal {
                 let mut text = String::new();
                 file.read_to_string(&mut text)?;
                 Ok(text)
-            },
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
             Err(error) => Err(error),
         }
@@ -286,25 +317,45 @@ impl Journal {
     /// Повреждённая строка может быть намерением, результатом или отметкой. Её нельзя
     /// молча превращать в доказательство того, что незавершённых операций нет.
     fn damaged_lines(text: &str) -> usize {
-        text.lines().filter(|line| {
-            if line.trim().is_empty() { return false; }
-            let Ok(value) = serde_json::from_str::<Value>(line) else { return true; };
-            match value["kind"].as_str() {
-                Some("intent") => parse_intent(&value).is_none()
-                    || matches!(parse_token(&value), Token::Invalid(_))
-                    || value.get("sources").is_some_and(|sources| sources.as_array()
-                        .is_none_or(|items| items.iter().any(|item| !item.is_string())))
-                    || value.get("op").is_some_and(|op| !op.is_string())
-                    || value.get("destination").is_some_and(|destination| !destination.is_null() && !destination.is_string())
-                    || value.get("trash").is_some_and(|trash| !trash.is_boolean())
-                    || value.get("at").is_some_and(|at| at.as_u64().is_none())
-                    || value.get("pid").is_some_and(|pid| pid.as_u64().and_then(|pid| u32::try_from(pid).ok()).is_none()),
-                Some("result") => value["id"].as_u64().is_none() || result_state(&value).is_none()
-                    || matches!(parse_token(&value), Token::Invalid(_)),
-                Some("dismiss") => parse_dismiss_target(&value["target"]).is_none(),
-                _ => true,
-            }
-        }).count()
+        text.lines()
+            .filter(|line| {
+                if line.trim().is_empty() {
+                    return false;
+                }
+                let Ok(value) = serde_json::from_str::<Value>(line) else {
+                    return true;
+                };
+                match value["kind"].as_str() {
+                    Some("intent") => {
+                        parse_intent(&value).is_none()
+                            || matches!(parse_token(&value), Token::Invalid(_))
+                            || value.get("sources").is_some_and(|sources| {
+                                sources
+                                    .as_array()
+                                    .is_none_or(|items| items.iter().any(|item| !item.is_string()))
+                            })
+                            || value.get("op").is_some_and(|op| !op.is_string())
+                            || value.get("destination").is_some_and(|destination| {
+                                !destination.is_null() && !destination.is_string()
+                            })
+                            || value.get("trash").is_some_and(|trash| !trash.is_boolean())
+                            || value.get("at").is_some_and(|at| at.as_u64().is_none())
+                            || value.get("pid").is_some_and(|pid| {
+                                pid.as_u64()
+                                    .and_then(|pid| u32::try_from(pid).ok())
+                                    .is_none()
+                            })
+                    }
+                    Some("result") => {
+                        value["id"].as_u64().is_none()
+                            || result_state(&value).is_none()
+                            || matches!(parse_token(&value), Token::Invalid(_))
+                    }
+                    Some("dismiss") => parse_dismiss_target(&value["target"]).is_none(),
+                    _ => true,
+                }
+            })
+            .count()
     }
 
     pub(crate) fn damaged_count(&self) -> std::io::Result<usize> {
@@ -326,7 +377,9 @@ impl Journal {
     }
 
     pub(crate) fn result_key(&self, key: Key, state: &str) -> bool {
-        self.append(json!({"kind":"result", "id":key.id, "token":key.token(), "state":state, "at":now()}))
+        self.append(
+            json!({"kind":"result", "id":key.id, "token":key.token(), "state":state, "at":now()}),
+        )
     }
 
     /// Неоконченные намерения, включая скрытые: скрытие не должно менять сопоставление итогов.
@@ -334,7 +387,9 @@ impl Journal {
         let mut open: Vec<(Intent, bool)> = Vec::new();
         let mut legacy_seen: HashMap<u64, usize> = HashMap::new();
         for line in text.lines() {
-            let Ok(value) = serde_json::from_str::<Value>(line) else { continue; };
+            let Ok(value) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
             match value["kind"].as_str() {
                 Some("intent") => {
                     if let Some(intent) = parse_intent(&value) {
@@ -345,23 +400,41 @@ impl Journal {
                         open.push((intent, false));
                     }
                 }
-                Some("result") if result_state(&value).is_some_and(|state| state != "pending" && state != "cleaned" && state != "partial") => {
+                Some("result")
+                    if result_state(&value).is_some_and(|state| {
+                        state != "pending" && state != "cleaned" && state != "partial"
+                    }) =>
+                {
                     // После повторного старого ID итог мог прийти от предыдущей операции,
                     // даже если она уже закрыта. Лучше оставить исход неизвестным.
                     if matches!(parse_token(&value), Token::Legacy)
-                        && value["id"].as_u64().is_some_and(|id| legacy_seen.get(&id).copied().unwrap_or(0) > 1)
-                    { continue; }
-                    let candidates: Vec<usize> = open.iter().enumerate()
-                        .filter_map(|(index, (intent, _))| matches_result(intent.id, &intent.token, &value).then_some(index))
+                        && value["id"]
+                            .as_u64()
+                            .is_some_and(|id| legacy_seen.get(&id).copied().unwrap_or(0) > 1)
+                    {
+                        continue;
+                    }
+                    let candidates: Vec<usize> = open
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, (intent, _))| {
+                            matches_result(intent.id, &intent.token, &value).then_some(index)
+                        })
                         .collect();
-                    if candidates.len() == 1 { open.remove(candidates[0]); }
+                    if candidates.len() == 1 {
+                        open.remove(candidates[0]);
+                    }
                 }
                 Some("dismiss") => {
                     if let Some(target) = parse_dismiss_target(&value["target"]) {
-                        let candidates: Vec<usize> = open.iter().enumerate()
+                        let candidates: Vec<usize> = open
+                            .iter()
+                            .enumerate()
                             .filter_map(|(index, (intent, _))| (intent == &target).then_some(index))
                             .collect();
-                        if candidates.len() == 1 { open[candidates[0]].1 = true; }
+                        if candidates.len() == 1 {
+                            open[candidates[0]].1 = true;
+                        }
                     }
                 }
                 _ => {}
@@ -378,7 +451,8 @@ impl Journal {
     /// не подменяет увиденное. При любом изменении журнала до ответа потребуется новый вопрос.
     pub(crate) fn dismiss_view(&self) -> std::io::Result<(Vec<Interrupted>, String)> {
         let text = self.read()?;
-        let visible = Self::unresolved_text(&text).into_iter()
+        let visible = Self::unresolved_text(&text)
+            .into_iter()
             .filter_map(|(intent, hidden)| (!hidden).then_some(Interrupted { intent }))
             .collect();
         Ok((visible, text))
@@ -386,9 +460,11 @@ impl Journal {
 
     /// Скрытые записи остаются в журнале и участвуют в связывании итогов, но не в отчёте.
     pub(crate) fn interrupted(&self) -> std::io::Result<Vec<Interrupted>> {
-        Ok(self.unresolved()?.into_iter().filter_map(|(intent, hidden)| {
-            (!hidden).then_some(Interrupted { intent })
-        }).collect())
+        Ok(self
+            .unresolved()?
+            .into_iter()
+            .filter_map(|(intent, hidden)| (!hidden).then_some(Interrupted { intent }))
+            .collect())
     }
 
     pub(crate) fn has_hidden(&self) -> std::io::Result<bool> {
@@ -398,14 +474,27 @@ impl Journal {
     /// Под кооперативным замком ещё раз сверить показанное намерение и дописать только отметку
     /// скрытия; файл операции не меняется, окончания операции эта отметка не доказывает.
     pub(crate) fn dismiss(&self, expected: &Intent, shown: &str) -> Result<(), &'static str> {
-        if !self.writable { return Err("recovery-journal-unavailable"); }
-        if expected.pid == std::process::id() { return Err("recovery-current-process"); }
-        let Some(_guard) = self.try_write_lock() else { return Err("recovery-journal-busy"); };
+        if !self.writable {
+            return Err("recovery-journal-unavailable");
+        }
+        if expected.pid == std::process::id() {
+            return Err("recovery-current-process");
+        }
+        let Some(_guard) = self.try_write_lock() else {
+            return Err("recovery-journal-busy");
+        };
         let current = self.read().map_err(|_| "recovery-journal-read-failed")?;
-        if current != shown { return Err("recovery-changed"); }
-        if Self::damaged_lines(&current) > 0 { return Err("recovery-journal-corrupt"); }
+        if current != shown {
+            return Err("recovery-changed");
+        }
+        if Self::damaged_lines(&current) > 0 {
+            return Err("recovery-journal-corrupt");
+        }
         let open = Self::unresolved_text(&current);
-        let matches: Vec<_> = open.iter().filter(|(intent, _)| intent == expected).collect();
+        let matches: Vec<_> = open
+            .iter()
+            .filter(|(intent, _)| intent == expected)
+            .collect();
         match matches.as_slice() {
             [(_, false)] => {}
             [] => return Err("recovery-changed"),
@@ -431,18 +520,31 @@ impl Journal {
             };
             if value["kind"].as_str() == Some("dismiss") {
                 if let Some(target) = parse_dismiss_target(&value["target"]) {
-                    let matches: Vec<usize> = entries.iter().enumerate()
-                        .filter_map(|(index, entry)| (entry.awaits_result()
-                            && entry.id == target.id && entry.token == target.token && entry.pid == target.pid && entry.at == target.at
-                            && entry.op == target.op && entry.sources == target.sources
-                            && entry.destination == target.destination && entry.trash == target.trash)
-                            .then_some(index))
+                    let matches: Vec<usize> = entries
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, entry)| {
+                            (entry.awaits_result()
+                                && entry.id == target.id
+                                && entry.token == target.token
+                                && entry.pid == target.pid
+                                && entry.at == target.at
+                                && entry.op == target.op
+                                && entry.sources == target.sources
+                                && entry.destination == target.destination
+                                && entry.trash == target.trash)
+                                .then_some(index)
+                        })
                         .collect();
-                    if matches.len() == 1 { entries[matches[0]].state = Some("dismissed".to_string()); }
+                    if matches.len() == 1 {
+                        entries[matches[0]].state = Some("dismissed".to_string());
+                    }
                 }
                 continue;
             }
-            let Some(id) = value["id"].as_u64() else { continue; };
+            let Some(id) = value["id"].as_u64() else {
+                continue;
+            };
             match value["kind"].as_str() {
                 Some("intent") => {
                     if parse_token(&value) == Token::Legacy {
@@ -465,23 +567,34 @@ impl Journal {
                         destination: value["destination"].as_str().map(PathBuf::from),
                         trash: value["trash"].as_bool().unwrap_or(false),
                         at: value["at"].as_u64().unwrap_or(0),
-                        pid: value["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok()).unwrap_or(0),
+                        pid: value["pid"]
+                            .as_u64()
+                            .and_then(|pid| u32::try_from(pid).ok())
+                            .unwrap_or(0),
                         state: None,
                     });
                 }
                 Some("result") if result_state(&value).is_some() => {
                     if matches!(parse_token(&value), Token::Legacy)
                         && legacy_seen.get(&id).copied().unwrap_or(0) > 1
-                    { continue; }
-                    let candidates: Vec<usize> = entries.iter().enumerate()
+                    {
+                        continue;
+                    }
+                    let candidates: Vec<usize> = entries
+                        .iter()
+                        .enumerate()
                         .filter_map(|(index, entry)| {
-                            (entry.awaits_result() && matches_result(entry.id, &entry.token, &value)).then_some(index)
+                            (entry.awaits_result()
+                                && matches_result(entry.id, &entry.token, &value))
+                            .then_some(index)
                         })
                         .collect();
                     if candidates.len() == 1 {
                         let entry = &mut entries[candidates[0]];
                         let state = value["state"].as_str();
-                        if !(entry.state.as_deref() == Some("dismissed") && matches!(state, Some("pending" | "cleaned" | "partial"))) {
+                        if !(entry.state.as_deref() == Some("dismissed")
+                            && matches!(state, Some("pending" | "cleaned" | "partial")))
+                        {
                             entry.state = state.map(str::to_string);
                         }
                     }
@@ -520,10 +633,16 @@ impl Journal {
         {
             use std::os::unix::fs::MetadataExt;
             // Журнала нет — нет и вопроса; открытие без последней ссылки не оставляет следов.
-            let Ok(mut file) = open_journal_read(&self.path) else { return };
+            let Ok(mut file) = open_journal_read(&self.path) else {
+                return;
+            };
             let Ok(opened) = file.metadata() else { return };
-            if !opened.is_file() { return; }
-            let Ok(named) = std::fs::symlink_metadata(&self.path) else { return };
+            if !opened.is_file() {
+                return;
+            }
+            let Ok(named) = std::fs::symlink_metadata(&self.path) else {
+                return;
+            };
             // Ровно тот же файл, что открыли: ссылку, каталог и подменённое имя не трогаем.
             if !named.file_type().is_file()
                 || named.dev() != opened.dev()
@@ -532,12 +651,20 @@ impl Journal {
                 return;
             }
             let mut text = String::new();
-            if file.read_to_string(&mut text).is_err() { return; }
-            if !Self::trimmable(&text) { return; }
-            let Some(body) = Self::trimmed_body(&text, opened.len()) else { return };
+            if file.read_to_string(&mut text).is_err() {
+                return;
+            }
+            if !Self::trimmable(&text) {
+                return;
+            }
+            let Some(body) = Self::trimmed_body(&text, opened.len()) else {
+                return;
+            };
             let expected = (opened.dev(), opened.ino());
             // Замок берём только когда есть что заменять: подрезка не создаёт файлов зря.
-            let Some(_guard) = self.try_write_lock() else { return };
+            let Some(_guard) = self.try_write_lock() else {
+                return;
+            };
             let _ = self.replace(&body, expected);
         }
         // На остальных ОС открытие следует ссылкам и inode не сверить: журнал остаётся как есть.
@@ -571,7 +698,9 @@ impl Journal {
                     .is_some_and(|at| at >= limit)
             })
             .collect();
-        if !too_big && fresh.len() == text.lines().count() { return None; }
+        if !too_big && fresh.len() == text.lines().count() {
+            return None;
+        }
         let mut bytes = fresh.iter().map(|line| line.len() + 1).sum::<usize>();
         let mut first = 0;
         while first + 1 < fresh.len() && bytes as u64 > JOURNAL_LIMIT {
@@ -579,7 +708,9 @@ impl Journal {
             first += 1;
         }
         let mut body = fresh[first..].join("\n");
-        if !body.is_empty() { body.push('\n'); }
+        if !body.is_empty() {
+            body.push('\n');
+        }
         Some(body)
     }
 
@@ -594,13 +725,21 @@ impl Journal {
             static NEXT: AtomicU64 = AtomicU64::new(0);
             for _ in 0..64 {
                 let suffix = NEXT.fetch_add(1, Ordering::Relaxed);
-                let spare = self.path.with_extension(format!("jsonl.tmp-{}-{suffix}", std::process::id()));
-                let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(&spare) {
+                let spare = self
+                    .path
+                    .with_extension(format!("jsonl.tmp-{}-{suffix}", std::process::id()));
+                let mut file = match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&spare)
+                {
                     Ok(file) => file,
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
                     Err(error) => return Err(error),
                 };
-                let result = file.write_all(body.as_bytes()).and_then(|()| file.sync_all());
+                let result = file
+                    .write_all(body.as_bytes())
+                    .and_then(|()| file.sync_all());
                 drop(file);
                 if let Err(error) = result {
                     let _ = std::fs::remove_file(&spare);
@@ -615,14 +754,25 @@ impl Journal {
                 });
                 if !same {
                     let _ = std::fs::remove_file(&spare);
-                    return Err(std::io::Error::other("журнал по имени изменился; подрезка отменена"));
+                    return Err(std::io::Error::other(
+                        "журнал по имени изменился; подрезка отменена",
+                    ));
                 }
                 return std::fs::rename(&spare, &self.path);
             }
-            Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "не удалось занять временное имя журнала"))
+            Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "не удалось занять временное имя журнала",
+            ))
         }
         #[cfg(not(unix))]
-        { let _ = (body, expected); Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "подрезка журнала на этой ОС не поддержана")) }
+        {
+            let _ = (body, expected);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "подрезка журнала на этой ОС не поддержана",
+            ))
+        }
     }
 
     /// Дописать строку и сбросить её на диск.
@@ -644,7 +794,9 @@ impl Journal {
             return false;
         }
         // Не ждём занятый замок в потоке оболочки: запись не подтверждена и будет предупреждение.
-        let Some(_guard) = self.try_write_lock() else { return false; };
+        let Some(_guard) = self.try_write_lock() else {
+            return false;
+        };
         self.append_locked_with_sync(value, sync, None)
     }
 
@@ -653,12 +805,15 @@ impl Journal {
     where
         F: FnOnce(&std::fs::File) -> std::io::Result<()>,
     {
-        let Ok(mut file) = open_journal_append(&self.path, expected.is_none()) else { return false; };
+        let Ok(mut file) = open_journal_append(&self.path, expected.is_none()) else {
+            return false;
+        };
         // Для скрытия сравниваем показанное с тем же дескриптором, в который пойдёт отметка.
         // Это не исключает параллельные записи некооперативного процесса после сравнения.
         if let Some(expected) = expected {
             let mut contents = String::new();
-            if file.seek(SeekFrom::Start(0)).is_err() || file.read_to_string(&mut contents).is_err()
+            if file.seek(SeekFrom::Start(0)).is_err()
+                || file.read_to_string(&mut contents).is_err()
                 || contents != expected
             {
                 return false;
@@ -667,13 +822,21 @@ impl Journal {
         // После обрыва последняя строка может не иметь перевода строки. Следующая запись
         // не должна приклеиваться к ней и исчезать при разборе. Осмотр и дописывание идут
         // под одним кооперативным замком; если хвост прочитать нельзя, запись не подтверждаем.
-        let Ok(length) = file.metadata().map(|metadata| metadata.len()) else { return false; };
+        let Ok(length) = file.metadata().map(|metadata| metadata.len()) else {
+            return false;
+        };
         let mut line = String::new();
         if length > 0 {
-            if file.seek(SeekFrom::End(-1)).is_err() { return false; }
+            if file.seek(SeekFrom::End(-1)).is_err() {
+                return false;
+            }
             let mut last = [0u8; 1];
-            if file.read_exact(&mut last).is_err() { return false; }
-            if last[0] != b'\n' { line.push('\n'); }
+            if file.read_exact(&mut last).is_err() {
+                return false;
+            }
+            if last[0] != b'\n' {
+                line.push('\n');
+            }
         }
         line.push_str(&value.to_string());
         line.push('\n');
@@ -710,12 +873,23 @@ fn parse_intent(value: &Value) -> Option<Intent> {
         id: value["id"].as_u64()?,
         token: parse_token(value),
         op: value["op"].as_str().unwrap_or("?").to_string(),
-        sources: value["sources"].as_array().map(|items| items.iter()
-            .filter_map(|item| item.as_str()).map(PathBuf::from).collect()).unwrap_or_default(),
+        sources: value["sources"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str())
+                    .map(PathBuf::from)
+                    .collect()
+            })
+            .unwrap_or_default(),
         destination: value["destination"].as_str().map(PathBuf::from),
         trash: value["trash"].as_bool().unwrap_or(false),
         at: value["at"].as_u64().unwrap_or(0),
-        pid: value["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok()).unwrap_or(0),
+        pid: value["pid"]
+            .as_u64()
+            .and_then(|pid| u32::try_from(pid).ok())
+            .unwrap_or(0),
     })
 }
 
@@ -794,7 +968,11 @@ mod tests {
         let path = dir.join(JOURNAL_NAME);
         std::fs::write(&path, b"another journal\n").unwrap();
         let journal = Journal::at(path.clone());
-        let written = journal.append_locked_with_sync(json!({"kind": "dismiss"}), |file| file.sync_data(), Some("shown\n"));
+        let written = journal.append_locked_with_sync(
+            json!({"kind": "dismiss"}),
+            |file| file.sync_data(),
+            Some("shown\n"),
+        );
         assert!(!written);
         assert_eq!(std::fs::read(&path).unwrap(), b"another journal\n");
         let _ = std::fs::remove_dir_all(dir);
@@ -807,8 +985,15 @@ mod tests {
         let written = journal.append_with_sync(json!({"kind": "intent", "id": 1}), |_| {
             Err(std::io::Error::other("сбой сброса"))
         });
-        assert!(!written, "записанные, но не сброшенные байты не подтверждены");
-        assert!(std::fs::read_to_string(journal.path()).expect("строка записана").contains("intent"));
+        assert!(
+            !written,
+            "записанные, но не сброшенные байты не подтверждены"
+        );
+        assert!(
+            std::fs::read_to_string(journal.path())
+                .expect("строка записана")
+                .contains("intent")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -836,11 +1021,24 @@ mod tests {
         assert!(journal.result(1, "done"));
         assert!(journal.intent(&intent(1, vec![dir.join("new")])));
         let open = journal.interrupted().expect("чтение журнала");
-        assert_eq!(open.len(), 1, "новое намерение осталось без итога: {open:?}");
+        assert_eq!(
+            open.len(),
+            1,
+            "новое намерение осталось без итога: {open:?}"
+        );
         assert_eq!(open[0].intent.sources, vec![dir.join("new")]);
         let history = journal.history().expect("чтение журнала");
-        assert!(history.iter().any(|entry| entry.sources == vec![dir.join("new")] && entry.state.is_none()));
-        assert!(history.iter().any(|entry| entry.sources == vec![dir.join("old")] && entry.state.as_deref() == Some("done")));
+        assert!(
+            history
+                .iter()
+                .any(|entry| entry.sources == vec![dir.join("new")] && entry.state.is_none())
+        );
+        assert!(
+            history
+                .iter()
+                .any(|entry| entry.sources == vec![dir.join("old")]
+                    && entry.state.as_deref() == Some("done"))
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -850,13 +1048,20 @@ mod tests {
         let journal = Journal::at(dir.join(JOURNAL_NAME));
         assert!(journal.intent(&intent(1, vec![dir.join("source")])));
         assert!(journal.result(1, "pending"));
-        assert_eq!(journal.interrupted().expect("чтение журнала").len(), 1, "ожидание не закрывает операцию");
+        assert_eq!(
+            journal.interrupted().expect("чтение журнала").len(),
+            1,
+            "ожидание не закрывает операцию"
+        );
         let history = journal.history().expect("чтение журнала");
         assert_eq!(history.len(), 1);
         assert!(history[0].interrupted());
         assert_eq!(history[0].state.as_deref(), Some("pending"));
         assert!(journal.result(1, "done"));
-        assert!(journal.interrupted().expect("чтение журнала").is_empty(), "окончательный итог закрывает намерение");
+        assert!(
+            journal.interrupted().expect("чтение журнала").is_empty(),
+            "окончательный итог закрывает намерение"
+        );
         let history = journal.history().expect("чтение журнала");
         assert_eq!(history[0].state.as_deref(), Some("done"));
         assert!(!history[0].interrupted());
@@ -870,8 +1075,18 @@ mod tests {
         assert!(journal.intent(&intent(1, vec![dir.join("first")])));
         assert!(journal.intent(&intent(1, vec![dir.join("second")])));
         assert!(journal.result(1, "done"));
-        assert_eq!(journal.interrupted().expect("чтение журнала").len(), 2, "неизвестно, к какому намерению относится итог");
-        assert!(journal.history().expect("чтение журнала").iter().all(|entry| entry.state.is_none()));
+        assert_eq!(
+            journal.interrupted().expect("чтение журнала").len(),
+            2,
+            "неизвестно, к какому намерению относится итог"
+        );
+        assert!(
+            journal
+                .history()
+                .expect("чтение журнала")
+                .iter()
+                .all(|entry| entry.state.is_none())
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -887,26 +1102,52 @@ mod tests {
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].intent.sources, vec![dir.join("new")]);
         let history = journal.history().expect("история");
-        assert!(history.iter().any(|entry| entry.sources == vec![dir.join("new")] && entry.interrupted()));
-        assert!(history.iter().any(|entry| entry.sources == vec![dir.join("old")] && entry.state.as_deref() == Some("done")));
+        assert!(
+            history
+                .iter()
+                .any(|entry| entry.sources == vec![dir.join("new")] && entry.interrupted())
+        );
+        assert!(
+            history
+                .iter()
+                .any(|entry| entry.sources == vec![dir.join("old")]
+                    && entry.state.as_deref() == Some("done"))
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn random_key_generation_refuses_entropy_failure() {
         assert!(Key::generate_with(|_| false).is_none());
-        let key = Key::generate_with(|bytes| { bytes.fill(255); true }).expect("токен");
-        assert_eq!(key.id, (1u64 << 53) - 1, "число точно представимо в JSON клиентах");
+        let key = Key::generate_with(|bytes| {
+            bytes.fill(255);
+            true
+        })
+        .expect("токен");
+        assert_eq!(
+            key.id,
+            (1u64 << 53) - 1,
+            "число точно представимо в JSON клиентах"
+        );
         assert_eq!(key.token(), "f".repeat(32));
-        assert!(Key::generate().is_some(), "источник случайности доступен на испытанной ОС");
+        assert!(
+            Key::generate().is_some(),
+            "источник случайности доступен на испытанной ОС"
+        );
     }
 
     #[test]
     fn tagged_results_close_only_the_exact_key_even_when_ids_collide() {
         let dir = dir("tagged-collision");
         let journal = Journal::at(dir.join(JOURNAL_NAME));
-        let first_key = Key { id: 9, nonce: [1; 16] };
-        let second_key = Key { id: 9, nonce: [2; 16] };
+        let first_key = Key {
+            id: 9,
+            nonce: [1; 16],
+        };
+        let second_key = Key {
+            id: 9,
+            nonce: [2; 16],
+        };
         let mut first = intent(9, vec![dir.join("first")]);
         first.token = Token::Tagged(first_key.token());
         let mut second = intent(9, vec![dir.join("second")]);
@@ -918,15 +1159,30 @@ mod tests {
         assert!(journal.result_key(first_key, "done"));
         assert!(journal.result_key(first_key, "done")); // поздний повтор не относится к другим
         let open = journal.interrupted().expect("журнал");
-        assert_eq!(open.iter().map(|i| &i.intent).collect::<Vec<_>>(), vec![&second, &legacy]);
+        assert_eq!(
+            open.iter().map(|i| &i.intent).collect::<Vec<_>>(),
+            vec![&second, &legacy]
+        );
         assert!(journal.result(9, "failed"));
         assert_eq!(journal.interrupted().expect("журнал")[0].intent, second);
         assert!(journal.result_key(second_key, "done"));
         assert!(journal.interrupted().expect("журнал").is_empty());
         let history = journal.history().expect("история");
-        assert!(history.iter().any(|e| e.sources == first.sources && e.state.as_deref() == Some("done")));
-        assert!(history.iter().any(|e| e.sources == second.sources && e.state.as_deref() == Some("done")));
-        assert!(history.iter().any(|e| e.sources == legacy.sources && e.state.as_deref() == Some("failed")));
+        assert!(
+            history
+                .iter()
+                .any(|e| e.sources == first.sources && e.state.as_deref() == Some("done"))
+        );
+        assert!(
+            history
+                .iter()
+                .any(|e| e.sources == second.sources && e.state.as_deref() == Some("done"))
+        );
+        assert!(
+            history
+                .iter()
+                .any(|e| e.sources == legacy.sources && e.state.as_deref() == Some("failed"))
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -934,8 +1190,14 @@ mod tests {
     fn a_late_repeated_result_cannot_close_a_later_operation_with_the_same_id() {
         let dir = dir("tagged-late-result");
         let journal = Journal::at(dir.join(JOURNAL_NAME));
-        let old_key = Key { id: 19, nonce: [5; 16] };
-        let new_key = Key { id: 19, nonce: [6; 16] };
+        let old_key = Key {
+            id: 19,
+            nonce: [5; 16],
+        };
+        let new_key = Key {
+            id: 19,
+            nonce: [6; 16],
+        };
         let mut old = intent(19, vec![dir.join("old")]);
         old.token = Token::Tagged(old_key.token());
         let mut new = intent(19, vec![dir.join("new")]);
@@ -949,7 +1211,11 @@ mod tests {
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].intent, new);
         let history = journal.history().expect("история");
-        assert!(history.iter().any(|e| e.sources == new.sources && e.interrupted()));
+        assert!(
+            history
+                .iter()
+                .any(|e| e.sources == new.sources && e.interrupted())
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -957,7 +1223,10 @@ mod tests {
     fn dismiss_targets_the_complete_tagged_identity() {
         let dir = dir("dismiss-tagged");
         let journal = Journal::at(dir.join(JOURNAL_NAME));
-        let key = Key { id: 20, nonce: [7; 16] };
+        let key = Key {
+            id: 20,
+            nonce: [7; 16],
+        };
         let mut item = intent(20, vec![dir.join("source")]);
         item.token = Token::Tagged(key.token());
         assert!(journal.intent(&item));
@@ -965,9 +1234,15 @@ mod tests {
         assert_eq!(visible[0].intent, item);
         assert_eq!(journal.dismiss(&item, &shown), Ok(()));
         assert!(journal.interrupted().expect("журнал").is_empty());
-        assert_eq!(journal.history().expect("история")[0].state.as_deref(), Some("dismissed"));
+        assert_eq!(
+            journal.history().expect("история")[0].state.as_deref(),
+            Some("dismissed")
+        );
         assert!(journal.result_key(key, "done"));
-        assert_eq!(journal.history().expect("история")[0].state.as_deref(), Some("done"));
+        assert_eq!(
+            journal.history().expect("история")[0].state.as_deref(),
+            Some("done")
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -975,14 +1250,25 @@ mod tests {
     fn legacy_or_malformed_results_do_not_close_a_tagged_intent() {
         let dir = dir("tagged-corrupt");
         let journal = Journal::at(dir.join(JOURNAL_NAME));
-        let key = Key { id: 10, nonce: [3; 16] };
+        let key = Key {
+            id: 10,
+            nonce: [3; 16],
+        };
         let mut tagged = intent(10, vec![dir.join("tagged")]);
         tagged.token = Token::Tagged(key.token());
         assert!(journal.intent(&tagged));
         assert!(journal.result(10, "done"));
-        assert!(journal.append(json!({"kind":"result", "id":10, "token": null, "state":"done", "at":now()})));
-        assert!(journal.append(json!({"kind":"result", "id":10, "token": key.token(), "at":now()})));
-        assert!(journal.append(json!({"kind":"result", "id":10, "token": key.token(), "state":"dismissed", "at":now()})));
+        assert!(
+            journal.append(
+                json!({"kind":"result", "id":10, "token": null, "state":"done", "at":now()})
+            )
+        );
+        assert!(
+            journal.append(json!({"kind":"result", "id":10, "token": key.token(), "at":now()}))
+        );
+        assert!(journal.append(
+            json!({"kind":"result", "id":10, "token": key.token(), "state":"dismissed", "at":now()})
+        ));
         assert_eq!(journal.interrupted().expect("журнал")[0].intent, tagged);
         assert!(journal.history().expect("история")[0].state.is_none());
         assert!(journal.result_key(key, "done"));
@@ -1002,7 +1288,11 @@ mod tests {
         assert!(journal.result(98, "not-a-real-outcome"));
         assert_eq!(journal.interrupted().unwrap().len(), 1);
         assert_eq!(journal.damaged_count().unwrap(), 1);
-        assert!(journal.history().unwrap()[0].mark().contains("исход операции неизвестен"));
+        assert!(
+            journal.history().unwrap()[0]
+                .mark()
+                .contains("исход операции неизвестен")
+        );
         assert!(journal.result(98, "done"));
         assert!(journal.interrupted().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(dir);
@@ -1016,11 +1306,17 @@ mod tests {
         assert!(journal.intent(&item));
         assert!(journal.result(item.id, "partial"));
         assert_eq!(journal.interrupted().unwrap()[0].intent, item);
-        assert_eq!(journal.history().unwrap()[0].state.as_deref(), Some("partial"));
+        assert_eq!(
+            journal.history().unwrap()[0].state.as_deref(),
+            Some("partial")
+        );
         let (open, shown) = journal.dismiss_view().unwrap();
         journal.dismiss(&open[0].intent, &shown).unwrap();
         assert!(journal.interrupted().unwrap().is_empty());
-        assert_eq!(journal.history().unwrap()[0].state.as_deref(), Some("dismissed"));
+        assert_eq!(
+            journal.history().unwrap()[0].state.as_deref(),
+            Some("dismissed")
+        );
         assert!(journal.result(item.id, "done"));
         assert!(journal.interrupted().unwrap().is_empty());
         assert_eq!(journal.history().unwrap()[0].state.as_deref(), Some("done"));
@@ -1036,7 +1332,10 @@ mod tests {
         assert!(journal.append(json!({"kind":"future-record", "id":102})));
         assert_eq!(journal.damaged_count().unwrap(), 1);
         let (open, shown) = journal.dismiss_view().unwrap();
-        assert_eq!(journal.dismiss(&open[0].intent, &shown), Err("recovery-journal-corrupt"));
+        assert_eq!(
+            journal.dismiss(&open[0].intent, &shown),
+            Err("recovery-journal-corrupt")
+        );
         assert_eq!(journal.interrupted().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1045,12 +1344,20 @@ mod tests {
     fn malformed_intent_fields_are_visible_as_journal_damage() {
         let dir = dir("invalid-fields");
         let journal = Journal::at(dir.join(JOURNAL_NAME));
-        assert!(journal.append(json!({"kind":"intent", "id":1, "pid":4294967297u64, "destination":42})));
+        assert!(
+            journal.append(json!({"kind":"intent", "id":1, "pid":4294967297u64, "destination":42}))
+        );
         assert_eq!(journal.damaged_count().unwrap(), 1);
         let (open, shown) = journal.dismiss_view().unwrap();
         assert_eq!(open.len(), 1);
-        assert_eq!(open[0].intent.pid, 0, "повреждённый PID не обрезается до другого процесса");
-        assert_eq!(journal.dismiss(&open[0].intent, &shown), Err("recovery-journal-corrupt"));
+        assert_eq!(
+            open[0].intent.pid, 0,
+            "повреждённый PID не обрезается до другого процесса"
+        );
+        assert_eq!(
+            journal.dismiss(&open[0].intent, &shown),
+            Err("recovery-journal-corrupt")
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1063,7 +1370,9 @@ mod tests {
             json!({"kind":"result", "id":99, "at":now()}),
             json!({"kind":"result", "id":99, "state":null, "at":now()}),
             json!({"kind":"result", "id":99, "state":"", "at":now()}),
-        ] { assert!(journal.append(value)); }
+        ] {
+            assert!(journal.append(value));
+        }
         assert_eq!(journal.interrupted().expect("журнал").len(), 1);
         assert!(journal.history().expect("история")[0].interrupted());
         let _ = std::fs::remove_dir_all(dir);
@@ -1073,9 +1382,15 @@ mod tests {
     fn malformed_tagged_intent_remains_visible_and_cannot_match_a_result() {
         let dir = dir("tagged-invalid-intent");
         let journal = Journal::at(dir.join(JOURNAL_NAME));
-        assert!(journal.append(json!({"kind":"intent", "id":11, "token":null, "at":now(), "pid":1})));
+        assert!(
+            journal.append(json!({"kind":"intent", "id":11, "token":null, "at":now(), "pid":1}))
+        );
         assert!(journal.result(11, "done"));
-        assert!(journal.append(json!({"kind":"result", "id":11, "token":null, "state":"done", "at":now()})));
+        assert!(
+            journal.append(
+                json!({"kind":"result", "id":11, "token":null, "state":"done", "at":now()})
+            )
+        );
         let open = journal.interrupted().expect("журнал");
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].intent.token, Token::Invalid(Value::Null));
@@ -1087,7 +1402,10 @@ mod tests {
     fn duplicate_tagged_keys_are_not_guessed() {
         let dir = dir("tagged-duplicate-key");
         let journal = Journal::at(dir.join(JOURNAL_NAME));
-        let key = Key { id: 12, nonce: [4; 16] };
+        let key = Key {
+            id: 12,
+            nonce: [4; 16],
+        };
         let mut first = intent(12, vec![dir.join("first")]);
         first.token = Token::Tagged(key.token());
         let mut second = first.clone();
@@ -1096,7 +1414,13 @@ mod tests {
         assert!(journal.intent(&second));
         assert!(journal.result_key(key, "done"));
         assert_eq!(journal.interrupted().expect("журнал").len(), 2);
-        assert!(journal.history().expect("история").iter().all(HistoryEntry::interrupted));
+        assert!(
+            journal
+                .history()
+                .expect("история")
+                .iter()
+                .all(HistoryEntry::interrupted)
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1106,15 +1430,24 @@ mod tests {
         let journal = Journal::at(dir.join(JOURNAL_NAME));
         let item = intent(71, vec![dir.join("source")]);
         assert!(journal.intent(&item));
-        assert_eq!(journal.dismiss(&item, &journal.read().expect("журнал")), Ok(()));
+        assert_eq!(
+            journal.dismiss(&item, &journal.read().expect("журнал")),
+            Ok(())
+        );
         assert!(journal.interrupted().expect("журнал").is_empty());
         let history = journal.history().expect("история");
         assert_eq!(history[0].mark(), "скрыто человеком; исход неизвестен");
         assert!(journal.result(71, "pending"));
         assert!(journal.interrupted().expect("журнал").is_empty());
-        assert_eq!(journal.history().expect("история")[0].state.as_deref(), Some("dismissed"));
+        assert_eq!(
+            journal.history().expect("история")[0].state.as_deref(),
+            Some("dismissed")
+        );
         assert!(journal.result(71, "done"));
-        assert_eq!(journal.history().expect("история")[0].state.as_deref(), Some("done"));
+        assert_eq!(
+            journal.history().expect("история")[0].state.as_deref(),
+            Some("done")
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1126,14 +1459,27 @@ mod tests {
         let second = intent(72, vec![dir.join("second")]);
         assert!(journal.intent(&first));
         assert!(journal.intent(&second));
-        assert_eq!(journal.dismiss(&first, &journal.read().expect("журнал")), Ok(()));
+        assert_eq!(
+            journal.dismiss(&first, &journal.read().expect("журнал")),
+            Ok(())
+        );
         assert!(journal.result(72, "done"));
         let open = journal.interrupted().expect("журнал");
         assert_eq!(open.len(), 1);
-        assert_eq!(open[0].intent, second, "чужое намерение не закрыто неоднозначным итогом");
+        assert_eq!(
+            open[0].intent, second,
+            "чужое намерение не закрыто неоднозначным итогом"
+        );
         let history = journal.history().expect("история");
-        assert!(history.iter().any(|entry| entry.sources == first.sources && entry.state.as_deref() == Some("dismissed")));
-        assert!(history.iter().any(|entry| entry.sources == second.sources && entry.state.is_none()));
+        assert!(
+            history.iter().any(|entry| entry.sources == first.sources
+                && entry.state.as_deref() == Some("dismissed"))
+        );
+        assert!(
+            history
+                .iter()
+                .any(|entry| entry.sources == second.sources && entry.state.is_none())
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1144,17 +1490,29 @@ mod tests {
         let item = intent(73, vec![dir.join("source")]);
         assert!(journal.intent(&item));
         let guard = journal.try_write_lock().expect("замок");
-        assert_eq!(journal.dismiss(&item, &journal.read().expect("журнал")), Err("recovery-journal-busy"));
+        assert_eq!(
+            journal.dismiss(&item, &journal.read().expect("журнал")),
+            Err("recovery-journal-busy")
+        );
         drop(guard);
         let mut current = intent(74, vec![dir.join("current")]);
         current.pid = std::process::id();
         assert!(journal.intent(&current));
-        assert_eq!(journal.dismiss(&current, &journal.read().expect("журнал")), Err("recovery-current-process"));
+        assert_eq!(
+            journal.dismiss(&current, &journal.read().expect("журнал")),
+            Err("recovery-current-process")
+        );
         assert!(journal.intent(&item));
-        assert_eq!(journal.dismiss(&item, &journal.read().expect("журнал")), Err("recovery-ambiguous"));
+        assert_eq!(
+            journal.dismiss(&item, &journal.read().expect("журнал")),
+            Err("recovery-ambiguous")
+        );
         let mut changed = item.clone();
         changed.sources = vec![dir.join("different")];
-        assert_eq!(journal.dismiss(&changed, &journal.read().expect("журнал")), Err("recovery-changed"));
+        assert_eq!(
+            journal.dismiss(&changed, &journal.read().expect("журнал")),
+            Err("recovery-changed")
+        );
         assert_eq!(journal.interrupted().expect("журнал").len(), 3);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1166,7 +1524,9 @@ mod tests {
         let mut item = intent(76, vec![]);
         item.op = "?".to_string();
         assert!(journal.intent(&item));
-        assert!(journal.append(json!({"kind":"dismiss", "at":now(), "target":{"id":76,"at":item.at,"pid":item.pid}})));
+        assert!(journal.append(
+            json!({"kind":"dismiss", "at":now(), "target":{"id":76,"at":item.at,"pid":item.pid}})
+        ));
         assert_eq!(journal.interrupted().expect("журнал").len(), 1);
         assert!(journal.history().expect("история")[0].interrupted());
         let _ = std::fs::remove_dir_all(dir);
@@ -1181,7 +1541,10 @@ mod tests {
         let (_, shown) = journal.dismiss_view().expect("снимок");
         assert!(journal.result(75, "done"));
         assert_eq!(journal.dismiss(&item, &shown), Err("recovery-changed"));
-        assert_eq!(journal.history().expect("история")[0].state.as_deref(), Some("done"));
+        assert_eq!(
+            journal.history().expect("история")[0].state.as_deref(),
+            Some("done")
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1224,18 +1587,36 @@ mod tests {
         let path = dir.join(JOURNAL_NAME);
         let journal = Journal::at(path.clone());
         assert!(journal.intent(&intent(7, vec![dir.join("old")])));
-        let mut file = std::fs::OpenOptions::new().append(true).open(&path).expect("журнал");
-        file.write_all(b"{\"kind\":\"result\",\"id\":7,\"sta").expect("обрывок");
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("журнал");
+        file.write_all(b"{\"kind\":\"result\",\"id\":7,\"sta")
+            .expect("обрывок");
         drop(file);
         assert!(journal.intent(&intent(8, vec![dir.join("new")])));
         let open = journal.interrupted().expect("журнал");
-        assert_eq!(open.iter().map(|item| item.intent.id).collect::<Vec<_>>(), vec![7, 8]);
+        assert_eq!(
+            open.iter().map(|item| item.intent.id).collect::<Vec<_>>(),
+            vec![7, 8]
+        );
         assert!(journal.result(8, "done"));
         let open = journal.interrupted().expect("журнал");
-        assert_eq!(open.iter().map(|item| item.intent.id).collect::<Vec<_>>(), vec![7]);
+        assert_eq!(
+            open.iter().map(|item| item.intent.id).collect::<Vec<_>>(),
+            vec![7]
+        );
         let history = journal.history().expect("история");
-        assert!(history.iter().any(|entry| entry.id == 8 && entry.state.as_deref() == Some("done")));
-        assert!(history.iter().any(|entry| entry.id == 7 && entry.interrupted()));
+        assert!(
+            history
+                .iter()
+                .any(|entry| entry.id == 8 && entry.state.as_deref() == Some("done"))
+        );
+        assert!(
+            history
+                .iter()
+                .any(|entry| entry.id == 7 && entry.interrupted())
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1250,7 +1631,10 @@ mod tests {
         std::fs::write(&path, body).expect("строка без перевода");
         assert!(journal.intent(&intent(2, vec![dir.join("second")])));
         let open = journal.interrupted().expect("журнал");
-        assert_eq!(open.iter().map(|item| item.intent.id).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(
+            open.iter().map(|item| item.intent.id).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1263,8 +1647,17 @@ mod tests {
         old.at = now().saturating_sub(JOURNAL_AGE + 60);
         assert!(journal.intent(&old));
         journal.trim();
-        assert_eq!(journal.interrupted().expect("чтение журнала")[0].intent, old);
-        assert!(journal.history().expect("история").iter().any(|entry| entry.id == old.id));
+        assert_eq!(
+            journal.interrupted().expect("чтение журнала")[0].intent,
+            old
+        );
+        assert!(
+            journal
+                .history()
+                .expect("история")
+                .iter()
+                .any(|entry| entry.id == old.id)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1283,8 +1676,15 @@ mod tests {
         let mut visible = intent(second_key.id, vec![dir.join("visible")]);
         visible.token = Token::Tagged(second_key.token());
         assert!(journal.intent(&visible));
-        let filler = format!("{{\"kind\":\"other\",\"at\":{},\"padding\":\"{}\"}}\n", now(), "x".repeat(JOURNAL_LIMIT as usize));
-        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let filler = format!(
+            "{{\"kind\":\"other\",\"at\":{},\"padding\":\"{}\"}}\n",
+            now(),
+            "x".repeat(JOURNAL_LIMIT as usize)
+        );
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
         file.write_all(filler.as_bytes()).unwrap();
         drop(file);
         let before = std::fs::read(&path).unwrap();
@@ -1293,7 +1693,13 @@ mod tests {
         assert!(journal.has_hidden().unwrap());
         assert_eq!(journal.interrupted().unwrap()[0].intent, visible);
         assert!(journal.result_key(key, "done"));
-        assert!(journal.history().unwrap().iter().any(|entry| entry.id == item.id && entry.state.as_deref() == Some("done")));
+        assert!(
+            journal
+                .history()
+                .unwrap()
+                .iter()
+                .any(|entry| entry.id == item.id && entry.state.as_deref() == Some("done"))
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1304,13 +1710,28 @@ mod tests {
         let first = intent(7, vec![dir.join("first")]);
         assert!(journal.intent(&first));
         assert!(journal.result(7, "done"));
-        let mut file = std::fs::OpenOptions::new().append(true).open(journal.path()).unwrap();
-        file.write_all(format!("{{\"at\":{},\"padding\":\"{}\"}}\n", now(), "x".repeat(JOURNAL_LIMIT as usize)).as_bytes()).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(journal.path())
+            .unwrap();
+        file.write_all(
+            format!(
+                "{{\"at\":{},\"padding\":\"{}\"}}\n",
+                now(),
+                "x".repeat(JOURNAL_LIMIT as usize)
+            )
+            .as_bytes(),
+        )
+        .unwrap();
         drop(file);
         journal.trim();
         assert!(journal.intent(&intent(7, vec![dir.join("later")])));
         assert!(journal.result(7, "done"));
-        assert_eq!(journal.interrupted().unwrap().len(), 1, "поздний итог неоднозначен");
+        assert_eq!(
+            journal.interrupted().unwrap().len(),
+            1,
+            "поздний итог неоднозначен"
+        );
         let damaged_path = dir.join("damaged");
         let damaged = Journal::at(damaged_path.clone());
         std::fs::write(&damaged_path, "{broken\n").unwrap();
@@ -1325,14 +1746,23 @@ mod tests {
         let path = dir.join(JOURNAL_NAME);
         let first = Journal::at(path.clone());
         let second = Journal::at(path.clone());
-        let body = format!("{{\"kind\":\"intent\",\"id\":1,\"op\":\"copy\",\"at\":{}}}\n", now());
+        let body = format!(
+            "{{\"kind\":\"intent\",\"id\":1,\"op\":\"copy\",\"at\":{}}}\n",
+            now()
+        );
         std::fs::write(&path, &body).expect("журнал");
         let guard = first.try_write_lock().expect("замок");
-        assert!(!second.intent(&intent(2, vec![dir.join("source")])), "занятый замок — отказ записи");
+        assert!(
+            !second.intent(&intent(2, vec![dir.join("source")])),
+            "занятый замок — отказ записи"
+        );
         second.trim();
         assert_eq!(std::fs::read_to_string(&path).expect("журнал"), body);
         drop(guard);
-        assert!(second.intent(&intent(2, vec![dir.join("source")])), "после освобождения запись возможна");
+        assert!(
+            second.intent(&intent(2, vec![dir.join("source")])),
+            "после освобождения запись возможна"
+        );
         assert_eq!(first.interrupted().expect("журнал").len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1343,16 +1773,31 @@ mod tests {
         let dir = dir("trim-symlink");
         let path = dir.join(JOURNAL_NAME);
         let victim = dir.join("victim");
-        let line = format!("{{\"kind\":\"result\",\"id\":1,\"state\":\"done\",\"at\":{}}}\n", now());
+        let line = format!(
+            "{{\"kind\":\"result\",\"id\":1,\"state\":\"done\",\"at\":{}}}\n",
+            now()
+        );
         let body = line.repeat(JOURNAL_LIMIT as usize / line.len() + 2);
         std::fs::write(&victim, &body).unwrap();
         std::os::unix::fs::symlink(&victim, &path).unwrap();
         let journal = Journal::at(path.clone());
         journal.trim();
-        assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), body);
-        let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
-        assert_eq!(entries.len(), 2, "нет даже временного файла или блокировки: {entries:?}");
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            entries.len(),
+            2,
+            "нет даже временного файла или блокировки: {entries:?}"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1367,7 +1812,10 @@ mod tests {
         // Больше предела: завершённые записи без старых ID и свежее завершённое намерение.
         let mut body = String::new();
         for id in 0..40_000 {
-            body.push_str(&format!("{{\"kind\":\"result\",\"id\":{id},\"state\":\"done\",\"at\":{}}}\n", now()));
+            body.push_str(&format!(
+                "{{\"kind\":\"result\",\"id\":{id},\"state\":\"done\",\"at\":{}}}\n",
+                now()
+            ));
         }
         std::fs::write(&path, body).expect("журнал");
         assert!(std::fs::metadata(&path).expect("файл").len() > JOURNAL_LIMIT);
@@ -1381,13 +1829,23 @@ mod tests {
         let after = std::fs::metadata(&path).expect("файл").len();
         assert!(after <= JOURNAL_LIMIT, "журнал подрезан: {after}");
         let history = journal.history().expect("чтение журнала");
-        assert!(history.iter().any(|entry| entry.id == key.id && entry.state.as_deref() == Some("done")), "свежая запись уцелела: {history:?}");
+        assert!(
+            history
+                .iter()
+                .any(|entry| entry.id == key.id && entry.state.as_deref() == Some("done")),
+            "свежая запись уцелела: {history:?}"
+        );
         // Ни одного временного имени после подрезки: замена идёт через временное и уходит.
-        let leftovers: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten()
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .filter(|name| name.contains(".tmp-"))
             .collect();
-        assert!(leftovers.is_empty(), "временных имён не осталось: {leftovers:?}");
+        assert!(
+            leftovers.is_empty(),
+            "временных имён не осталось: {leftovers:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1401,7 +1859,10 @@ mod tests {
         let journal = Journal::at(path.clone());
         let mut body = String::new();
         for id in 0..40_000 {
-            body.push_str(&format!("{{\"kind\":\"result\",\"id\":{id},\"state\":\"done\",\"at\":{}}}\n", now()));
+            body.push_str(&format!(
+                "{{\"kind\":\"result\",\"id\":{id},\"state\":\"done\",\"at\":{}}}\n",
+                now()
+            ));
         }
         body.push_str(&format!(
             "{{\"kind\":\"intent\",\"id\":999999,\"op\":\"move\",\"sources\":[\"{}\"] ,\"token\":\"legacy\",\"at\":{}}}\n",
@@ -1411,7 +1872,11 @@ mod tests {
         let before = std::fs::read(&path).expect("журнал до подрезки");
         assert!(before.len() as u64 > JOURNAL_LIMIT, "журнал больше предела");
         journal.trim();
-        assert_eq!(std::fs::read(&path).expect("журнал после подрезки"), before, "незавершённое не тронуто");
+        assert_eq!(
+            std::fs::read(&path).expect("журнал после подрезки"),
+            before,
+            "незавершённое не тронуто"
+        );
         assert_eq!(journal.interrupted().expect("чтение").len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }

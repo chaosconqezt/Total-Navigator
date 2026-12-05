@@ -530,8 +530,14 @@ fn the_branch_of_the_selection_shows_only_the_chosen_folders() {
     );
     cursor_to(&mut shell, "keep");
     shell.press("insert");
-    assert!(matches!(shell.dispatch(Command::BranchSelected), Outcome::Queued(_)));
-    assert_eq!(shell.wait_jobs(std::time::Duration::from_secs(30)), Outcome::Done);
+    assert!(matches!(
+        shell.dispatch(Command::BranchSelected),
+        Outcome::Queued(_)
+    ));
+    assert_eq!(
+        shell.wait_jobs(std::time::Duration::from_secs(30)),
+        Outcome::Done
+    );
     let names: Vec<String> = shell
         .pane(Side::Left)
         .rows()
@@ -560,8 +566,14 @@ fn a_branch_scan_does_not_replace_a_panel_after_navigation() {
     shell.settle_scans();
     cursor_to(&mut shell, "keep");
     shell.press("insert");
-    assert!(matches!(shell.dispatch(Command::BranchSelected), Outcome::Queued(_)));
-    assert_eq!(shell.navigate(Side::Left, &dir.join("elsewhere")), Outcome::Done);
+    assert!(matches!(
+        shell.dispatch(Command::BranchSelected),
+        Outcome::Queued(_)
+    ));
+    assert_eq!(
+        shell.navigate(Side::Left, &dir.join("elsewhere")),
+        Outcome::Done
+    );
     shell.wait_jobs(std::time::Duration::from_secs(30));
 
     let names: Vec<String> = shell
@@ -570,9 +582,18 @@ fn a_branch_scan_does_not_replace_a_panel_after_navigation() {
         .iter()
         .map(|entry| entry.display().to_string())
         .collect();
-    assert!(names.iter().any(|name| name.contains("current.txt")), "{names:?}");
-    assert!(!names.iter().any(|name| name.contains("inner.txt")), "{names:?}");
-    assert!(!shell.branch_selected(), "устаревший результат не оставляет режим ветки включённым");
+    assert!(
+        names.iter().any(|name| name.contains("current.txt")),
+        "{names:?}"
+    );
+    assert!(
+        !names.iter().any(|name| name.contains("inner.txt")),
+        "{names:?}"
+    );
+    assert!(
+        !shell.branch_selected(),
+        "устаревший результат не оставляет режим ветки включённым"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -622,6 +643,9 @@ fn a_cancelled_size_job_leaves_no_number_at_all() {
     shell.settle_scans();
     cursor_to(&mut shell, "folder");
 
+    // Пауза удерживает задание в очереди: отмена ниже детерминированно происходит до старта,
+    // а не соревнуется с быстрым worker на маленьком временном каталоге.
+    shell.pause_jobs();
     let outcome = shell.dispatch(Command::DirSize);
     let Outcome::Queued(id) = outcome else {
         panic!("счёт ставится в очередь: {outcome:?}");
@@ -683,7 +707,10 @@ fn low_disk_space_warns_before_copy_and_respects_cancel_or_yes() {
     let _ = shell.mark_mask("*.bin");
 
     // 1. Первая попытка копирования встаёт на предупреждении, не создав файл и `.tn-part-*`.
-    assert!(matches!(shell.copy_selection(ConflictPolicy::Ask), Outcome::Queued(_)));
+    assert!(matches!(
+        shell.copy_selection(ConflictPolicy::Ask),
+        Outcome::Queued(_)
+    ));
     let paused = shell.wait_jobs(std::time::Duration::from_secs(10));
     assert_eq!(
         paused,
@@ -695,7 +722,10 @@ fn low_disk_space_warns_before_copy_and_respects_cancel_or_yes() {
         "до ответа человека ничего не копируется"
     );
     let entries: Vec<_> = std::fs::read_dir(&right).expect("чтение").collect();
-    assert!(entries.is_empty(), "никаких .tn-part не создано: {entries:?}");
+    assert!(
+        entries.is_empty(),
+        "никаких .tn-part не создано: {entries:?}"
+    );
 
     // По умолчанию выбрана «Отмена»: слепой Enter отменяет операцию, а не забивает диск.
     assert_eq!(
@@ -708,7 +738,10 @@ fn low_disk_space_warns_before_copy_and_respects_cancel_or_yes() {
     assert_eq!(shell.open_jobs(), 0, "висящей задачи не осталось");
 
     // 2. Вторая попытка + явное «Да» (`Choice::Yes`) принудительно завершает копию.
-    assert!(matches!(shell.copy_selection(ConflictPolicy::Ask), Outcome::Queued(_)));
+    assert!(matches!(
+        shell.copy_selection(ConflictPolicy::Ask),
+        Outcome::Queued(_)
+    ));
     let paused = shell.wait_jobs(std::time::Duration::from_secs(10));
     assert_eq!(paused, Outcome::Question("Мало места на диске".to_string()));
     let resumed = shell.dialog_choose(Choice::Yes);
@@ -716,7 +749,9 @@ fn low_disk_space_warns_before_copy_and_respects_cancel_or_yes() {
     let done = shell.wait_jobs(std::time::Duration::from_secs(10));
     assert_eq!(done, Outcome::Done, "{done:?}");
     assert_eq!(
-        std::fs::metadata(right.join("big.bin")).expect("скопирован").len(),
+        std::fs::metadata(right.join("big.bin"))
+            .expect("скопирован")
+            .len(),
         4096
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -737,9 +772,16 @@ fn same_volume_move_does_not_warn_when_free_space_is_low() {
     shell.set_free_space_probe(std::sync::Arc::new(|_| Some(64)));
     let _ = shell.mark_mask("*.bin");
 
-    assert!(matches!(shell.move_selection(ConflictPolicy::Ask), Outcome::Queued(_)));
+    assert!(matches!(
+        shell.move_selection(ConflictPolicy::Ask),
+        Outcome::Queued(_)
+    ));
     let done = shell.wait_jobs(std::time::Duration::from_secs(10));
-    assert_eq!(done, Outcome::Done, "перенос внутри тома не должен спрашивать: {done:?}");
+    assert_eq!(
+        done,
+        Outcome::Done,
+        "перенос внутри тома не должен спрашивать: {done:?}"
+    );
     assert!(shell.dialog().is_none());
     assert!(right.join("big.bin").exists());
     assert!(!left.join("big.bin").exists());
@@ -756,7 +798,8 @@ impl tn_fs::ops::Control for CancelAfter {
         self.files.load(std::sync::atomic::Ordering::Relaxed) >= self.limit
     }
     fn add_file(&self) {
-        self.files.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.files
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -817,7 +860,10 @@ fn a_failed_first_step_does_not_send_the_rest_of_the_operation() {
     // Ответ получен, но работа ещё стоит: подменяем **источник** первого шага — сверка выбора
     // обязана отказать (`FM-89`), а остаток после отказа ехать не должен.
     shell.pause_jobs();
-    assert!(matches!(shell.dialog_choose(Choice::Overwrite), Outcome::Queued(_) | Outcome::Done));
+    assert!(matches!(
+        shell.dialog_choose(Choice::Overwrite),
+        Outcome::Queued(_) | Outcome::Done
+    ));
     std::fs::write(left.join("a.txt"), b"someone else wrote this").expect("подмена источника");
     shell.resume_jobs();
     let _ = shell.wait_jobs(std::time::Duration::from_secs(30));
@@ -851,13 +897,19 @@ fn the_rest_of_a_move_carries_the_snapshots_of_the_selection() {
     let mut shell = Shell::with_scans(&left, &right, ScanPool::default()).expect("оболочка");
     shell.settle_scans();
     assert_eq!(shell.dispatch(Command::MarkFiles), Outcome::Done);
-    assert!(matches!(shell.move_selection(tn_fs::ops::ConflictPolicy::Ask), Outcome::Queued(_)));
+    assert!(matches!(
+        shell.move_selection(tn_fs::ops::ConflictPolicy::Ask),
+        Outcome::Queued(_)
+    ));
     assert!(matches!(
         shell.wait_jobs(std::time::Duration::from_secs(30)),
         Outcome::Question(_)
     ));
     shell.pause_jobs();
-    assert!(matches!(shell.dialog_choose(Choice::Overwrite), Outcome::Queued(_) | Outcome::Done));
+    assert!(matches!(
+        shell.dialog_choose(Choice::Overwrite),
+        Outcome::Queued(_) | Outcome::Done
+    ));
     // Второй файл подменили, пока человек отвечал.
     std::fs::write(left.join("b.txt"), b"someone else entirely").expect("подмена второго");
     shell.resume_jobs();
@@ -925,10 +977,15 @@ fn a_second_question_waits_its_turn_instead_of_evicting_the_first() {
     assert!(
         shell.dialog().is_some_and(|dialog| {
             dialog.prompt.contains("a.txt")
-                || dialog.context.as_deref().is_some_and(|path| path.contains("a.txt"))
+                || dialog
+                    .context
+                    .as_deref()
+                    .is_some_and(|path| path.contains("a.txt"))
         }),
         "первый вопрос про a.txt: {:?}",
-        shell.dialog().map(|dialog| (dialog.prompt.clone(), dialog.context.clone()))
+        shell
+            .dialog()
+            .map(|dialog| (dialog.prompt.clone(), dialog.context.clone()))
     );
     // Вторая задача успевает закончиться и хочет свой вопрос: `wait_jobs` выходит на открытом
     // диалоге, поэтому доводим очередь до конца сами — итог обязан **встать в очередь**, а не
@@ -945,10 +1002,15 @@ fn a_second_question_waits_its_turn_instead_of_evicting_the_first() {
     assert!(
         shell.dialog().is_some_and(|dialog| {
             dialog.prompt.contains("a.txt")
-                || dialog.context.as_deref().is_some_and(|path| path.contains("a.txt"))
+                || dialog
+                    .context
+                    .as_deref()
+                    .is_some_and(|path| path.contains("a.txt"))
         }),
         "первый вопрос не подменён вторым: {:?}",
-        shell.dialog().map(|dialog| (dialog.prompt.clone(), dialog.context.clone()))
+        shell
+            .dialog()
+            .map(|dialog| (dialog.prompt.clone(), dialog.context.clone()))
     );
 
     // Ответ на первый показывает второй — а не теряет его.
@@ -960,12 +1022,20 @@ fn a_second_question_waits_its_turn_instead_of_evicting_the_first() {
     assert!(
         shell.dialog().is_some_and(|dialog| {
             dialog.prompt.contains("b.txt")
-                || dialog.context.as_deref().is_some_and(|path| path.contains("b.txt"))
+                || dialog
+                    .context
+                    .as_deref()
+                    .is_some_and(|path| path.contains("b.txt"))
         }),
         "второй вопрос про свой файл: {:?}",
-        shell.dialog().map(|dialog| (dialog.prompt.clone(), dialog.context.clone()))
+        shell
+            .dialog()
+            .map(|dialog| (dialog.prompt.clone(), dialog.context.clone()))
     );
-    assert!(left.join("one/a.txt").exists(), "первый файл остался (пропущен)");
+    assert!(
+        left.join("one/a.txt").exists(),
+        "первый файл остался (пропущен)"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -979,7 +1049,11 @@ fn overwriting_after_a_conflict_checks_the_destination_for_copy_and_move() {
         (false, Choice::Overwrite, false),
         (true, Choice::Overwrite, false),
     ] {
-        let dir = work_dir(if moving { "conflict-seen-move" } else { "conflict-seen-copy" });
+        let dir = work_dir(if moving {
+            "conflict-seen-move"
+        } else {
+            "conflict-seen-copy"
+        });
         let left = dir.join("left");
         let right = dir.join("right");
         std::fs::create_dir_all(&left).expect("источник");
@@ -990,8 +1064,20 @@ fn overwriting_after_a_conflict_checks_the_destination_for_copy_and_move() {
         std::fs::write(&target, b"old target").expect("назначение");
         let mut shell = Shell::with_scans(&left, &right, ScanPool::default()).expect("оболочка");
         shell.settle_scans();
-        assert!(matches!(shell.transfer("test-transfer", &[source.clone()], &right, tn_fs::ops::ConflictPolicy::Ask, moving), Outcome::Queued(_)));
-        assert!(matches!(shell.wait_jobs(std::time::Duration::from_secs(30)), Outcome::Question(_)));
+        assert!(matches!(
+            shell.transfer(
+                "test-transfer",
+                &[source.clone()],
+                &right,
+                tn_fs::ops::ConflictPolicy::Ask,
+                moving
+            ),
+            Outcome::Queued(_)
+        ));
+        assert!(matches!(
+            shell.wait_jobs(std::time::Duration::from_secs(30)),
+            Outcome::Question(_)
+        ));
         shell.pause_jobs();
         std::fs::rename(&target, right.join("old-target")).expect("прежняя запись");
         if replace {
@@ -1001,17 +1087,26 @@ fn overwriting_after_a_conflict_checks_the_destination_for_copy_and_move() {
         shell.resume_jobs();
         let result = shell.wait_jobs(std::time::Duration::from_secs(30));
         if replace {
-            assert!(matches!(result, Outcome::Error(_)), "подмена должна быть отклонена: {result:?}");
+            assert!(
+                matches!(result, Outcome::Error(_)),
+                "подмена должна быть отклонена: {result:?}"
+            );
             assert_eq!(std::fs::read(&target).expect("назначение"), b"new target");
             assert_eq!(std::fs::read(&source).expect("источник"), b"source");
         } else {
             // Исчезнувшее назначение — свободное имя, а не согласие заменить новый объект.
-            assert_eq!(std::fs::read(&target).expect("новая копия или перенесённый файл"), b"source");
+            assert_eq!(
+                std::fs::read(&target).expect("новая копия или перенесённый файл"),
+                b"source"
+            );
             if !moving {
                 assert_eq!(result, Outcome::Done);
                 assert_eq!(std::fs::read(&source).expect("источник копии"), b"source");
             } else if source.exists() {
-                assert!(matches!(result, Outcome::Error(ref text) if text.contains("источник не удалён")), "копирующий перенос: {result:?}");
+                assert!(
+                    matches!(result, Outcome::Error(ref text) if text.contains("источник не удалён")),
+                    "копирующий перенос: {result:?}"
+                );
                 assert_eq!(std::fs::read(&source).unwrap(), b"source");
             } else {
                 assert_eq!(result, Outcome::Done, "атомарный перенос: {result:?}");
@@ -1035,17 +1130,41 @@ fn overwrite_all_still_checks_confirmed_sources() {
     std::fs::write(right.join("a.txt"), b"occupied").expect("конфликт");
     let mut shell = Shell::with_scans(&left, &right, ScanPool::default()).expect("оболочка");
     shell.settle_scans();
-    assert!(matches!(shell.transfer("move", &[first.clone(), second.clone()], &right, tn_fs::ops::ConflictPolicy::Ask, true), Outcome::Queued(_)));
-    assert!(matches!(shell.wait_jobs(std::time::Duration::from_secs(30)), Outcome::Question(_)));
+    assert!(matches!(
+        shell.transfer(
+            "move",
+            &[first.clone(), second.clone()],
+            &right,
+            tn_fs::ops::ConflictPolicy::Ask,
+            true
+        ),
+        Outcome::Queued(_)
+    ));
+    assert!(matches!(
+        shell.wait_jobs(std::time::Duration::from_secs(30)),
+        Outcome::Question(_)
+    ));
     shell.pause_jobs();
     std::fs::rename(&second, left.join("old-second")).expect("прежний источник");
     std::fs::write(&second, b"new second").expect("подмена источника");
-    assert!(matches!(shell.dialog_choose(Choice::OverwriteAll), Outcome::Queued(_)));
+    assert!(matches!(
+        shell.dialog_choose(Choice::OverwriteAll),
+        Outcome::Queued(_)
+    ));
     shell.resume_jobs();
     let result = shell.wait_jobs(std::time::Duration::from_secs(30));
-    assert!(matches!(result, Outcome::Error(_)), "должен быть отказ: {result:?}");
-    assert_eq!(std::fs::read(&second).expect("подменённый источник"), b"new second");
-    assert!(!right.join("b.txt").exists(), "подменённый файл не перенесён");
+    assert!(
+        matches!(result, Outcome::Error(_)),
+        "должен быть отказ: {result:?}"
+    );
+    assert_eq!(
+        std::fs::read(&second).expect("подменённый источник"),
+        b"new second"
+    );
+    assert!(
+        !right.join("b.txt").exists(),
+        "подменённый файл не перенесён"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1063,22 +1182,45 @@ fn a_search_result_waits_for_an_existing_conflict_question() {
     shell.settle_scans();
     shell.pause_jobs();
     assert!(matches!(
-        shell.transfer("copy", &[source.clone()], &right, tn_fs::ops::ConflictPolicy::Ask, false),
+        shell.transfer(
+            "copy",
+            &[source.clone()],
+            &right,
+            tn_fs::ops::ConflictPolicy::Ask,
+            false
+        ),
         Outcome::Queued(_)
     ));
     assert_eq!(shell.search_start("*.txt", "", false), Outcome::Done);
     shell.resume_jobs();
 
-    assert!(matches!(shell.wait_jobs(std::time::Duration::from_secs(30)), Outcome::Question(_)));
+    assert!(matches!(
+        shell.wait_jobs(std::time::Duration::from_secs(30)),
+        Outcome::Question(_)
+    ));
     let start = std::time::Instant::now();
     while shell.held_results.is_empty() && start.elapsed() < std::time::Duration::from_secs(30) {
         let _ = shell.drain_jobs();
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    assert!(!shell.held_results.is_empty(), "поиск ждёт ответа на конфликт");
-    assert!(shell.dialog().is_some_and(|dialog| matches!(&dialog.kind, DialogKind::Conflict)));
-    assert!(matches!(shell.dialog_choose(Choice::Skip), Outcome::Question(_)));
-    assert!(shell.dialog().is_some_and(|dialog| matches!(&dialog.kind, DialogKind::Pick)));
+    assert!(
+        !shell.held_results.is_empty(),
+        "поиск ждёт ответа на конфликт"
+    );
+    assert!(
+        shell
+            .dialog()
+            .is_some_and(|dialog| matches!(&dialog.kind, DialogKind::Conflict))
+    );
+    assert!(matches!(
+        shell.dialog_choose(Choice::Skip),
+        Outcome::Question(_)
+    ));
+    assert!(
+        shell
+            .dialog()
+            .is_some_and(|dialog| matches!(&dialog.kind, DialogKind::Pick))
+    );
     assert!(source.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1098,7 +1240,13 @@ fn mass_rename_applies_the_rule_to_the_bytes_of_a_name_that_is_not_utf8() {
     assert_eq!(shell.dispatch(Command::MarkFiles), Outcome::Done);
     let opened = shell.open_mass_rename();
     assert!(matches!(opened, Outcome::Question(_)), "{opened:?}");
-    let fields = ["new-".to_string(), String::new(), String::new(), String::new(), String::new()];
+    let fields = [
+        "new-".to_string(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+    ];
     let applied = shell.apply_mass_rename(&fields);
     assert!(matches!(applied, Outcome::Done), "{applied:?}");
 
@@ -1116,7 +1264,9 @@ fn mass_rename_applies_the_rule_to_the_bytes_of_a_name_that_is_not_utf8() {
         "прежнего имени нет: {names:?}"
     );
     assert!(
-        !names.iter().any(|name| name.windows(3).any(|w| w == b"\xEF\xBF\xBD")),
+        !names
+            .iter()
+            .any(|name| name.windows(3).any(|w| w == b"\xEF\xBF\xBD")),
         "ни одного заменителя U+FFFD в именах: {names:?}"
     );
     assert_eq!(
@@ -1141,7 +1291,10 @@ fn continuing_after_the_low_space_question_checks_the_selected_element() {
     shell.settle_scans();
     shell.set_free_space_probe(std::sync::Arc::new(|_| Some(512)));
     assert_eq!(shell.dispatch(Command::MarkFiles), Outcome::Done);
-    assert!(matches!(shell.copy_selection(ConflictPolicy::Ask), Outcome::Queued(_)));
+    assert!(matches!(
+        shell.copy_selection(ConflictPolicy::Ask),
+        Outcome::Queued(_)
+    ));
     assert_eq!(
         shell.wait_jobs(std::time::Duration::from_secs(30)),
         Outcome::Question("Мало места на диске".to_string())
@@ -1153,7 +1306,10 @@ fn continuing_after_the_low_space_question_checks_the_selected_element() {
     // «тем же элементом», и тест краснел бы через раз — а правило говорит про **элемент**, не про
     // байты (аудит `FM-89`, №1).
     shell.pause_jobs();
-    assert!(matches!(shell.dialog_choose(Choice::Yes), Outcome::Queued(_)));
+    assert!(matches!(
+        shell.dialog_choose(Choice::Yes),
+        Outcome::Queued(_)
+    ));
     let fresh = left.join("big.bin.new");
     std::fs::write(&fresh, vec![9u8; 4096]).expect("новая запись");
     std::fs::rename(&fresh, left.join("big.bin")).expect("подмена источника");
@@ -1171,11 +1327,11 @@ fn continuing_after_the_low_space_question_checks_the_selected_element() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
-fn mass_rename_judges_case_by_the_volume_not_by_the_process() {
-    // `FM-55`, №9. На Linux `README.txt` и `Readme.txt` — разные имена, и панель прежде сама
-    // опускала соседей в нижний регистр, объявляя имя занятым. Правила теперь берутся у тома.
+fn mass_rename_marks_unknown_case_sensitivity_and_uses_no_replace() {
+    // `FM-105`: unknown preview must warn instead of inheriting `cfg!(windows)`; on the
+    // case-sensitive Linux test filesystem the target is free and is applied without replacement.
     let dir = work_dir("mass-rename-case");
     std::fs::write(dir.join("Readme.txt"), b"neighbour").expect("сосед");
     std::fs::write(dir.join("notes.txt"), b"mine").expect("свой");
@@ -1187,6 +1343,14 @@ fn mass_rename_judges_case_by_the_volume_not_by_the_process() {
     shell.pane_mut(Side::Left).set_cursor_to_path(&target);
     assert_eq!(shell.dispatch(Command::MarkFiles), Outcome::Done);
     assert!(matches!(shell.open_mass_rename(), Outcome::Question(_)));
+    assert!(
+        shell
+            .dialog()
+            .expect("диалог переименования")
+            .prompt
+            .contains("Регистр тома неизвестен"),
+        "превью не приписывает каталогу правило ОС"
+    );
     let fields = [
         String::new(),
         String::new(),
@@ -1197,8 +1361,14 @@ fn mass_rename_judges_case_by_the_volume_not_by_the_process() {
     let applied = shell.apply_mass_rename(&fields);
     assert!(matches!(applied, Outcome::Done), "{applied:?}");
 
-    assert!(dir.join("README.txt").exists(), "новое имя заняло своё место");
-    assert!(dir.join("Readme.txt").exists(), "сосед с другим регистром цел");
+    assert!(
+        dir.join("README.txt").exists(),
+        "новое имя заняло своё место"
+    );
+    assert!(
+        dir.join("Readme.txt").exists(),
+        "сосед с другим регистром цел"
+    );
     assert!(!dir.join("notes.txt").exists(), "прежнее имя сменилось");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1256,12 +1426,24 @@ fn the_verify_option_is_a_setting_of_the_transfer_not_a_fact_about_it() {
     let mut shell = Shell::with_scans(&left, &right, ScanPool::default()).expect("оболочка");
     shell.settle_scans();
     assert_eq!(shell.verify_mode(), tn_fs::ops::VerifyMode::Off);
-    assert!(shell.state_json().contains("\"transfer\":{\"verify\":\"off\"}"));
+    assert!(
+        shell
+            .state_json()
+            .contains("\"transfer\":{\"verify\":\"off\"}")
+    );
 
     assert_eq!(shell.set_verify("crc32"), Outcome::Done);
     assert_eq!(shell.verify_mode(), tn_fs::ops::VerifyMode::SizeCrc32);
-    assert!(shell.state_json().contains("\"transfer\":{\"verify\":\"size-crc32\"}"));
-    assert_eq!(shell.jobs.verify(), shell.verify_mode(), "очередь знает то же");
+    assert!(
+        shell
+            .state_json()
+            .contains("\"transfer\":{\"verify\":\"size-crc32\"}")
+    );
+    assert_eq!(
+        shell.jobs.verify(),
+        shell.verify_mode(),
+        "очередь знает то же"
+    );
 
     // Неизвестное имя — отказ, а не «понял как смог»: настройка, которую нельзя проверить,
     // молча оставила бы человека без проверки.
@@ -1278,12 +1460,24 @@ fn the_verify_option_is_a_setting_of_the_transfer_not_a_fact_about_it() {
     // а `state` показывает то, с чем уйдёт следующая копия.
     assert_eq!(shell.cycle_verify(), Outcome::Done);
     assert_eq!(shell.verify_mode(), tn_fs::ops::VerifyMode::Size);
-    assert!(shell.state_json().contains("\"transfer\":{\"verify\":\"size\"}"));
-    assert_eq!(shell.jobs.verify(), shell.verify_mode(), "очередь знает то же");
+    assert!(
+        shell
+            .state_json()
+            .contains("\"transfer\":{\"verify\":\"size\"}")
+    );
+    assert_eq!(
+        shell.jobs.verify(),
+        shell.verify_mode(),
+        "очередь знает то же"
+    );
     for expected in ["size-crc32", "size-sha256", "off"] {
         assert_eq!(shell.cycle_verify(), Outcome::Done);
         assert_eq!(shell.verify_mode().id(), expected);
-        assert_eq!(shell.jobs.verify(), shell.verify_mode(), "очередь знает то же");
+        assert_eq!(
+            shell.jobs.verify(),
+            shell.verify_mode(),
+            "очередь знает то же"
+        );
     }
     let _ = std::fs::remove_dir_all(&left);
     let _ = std::fs::remove_dir_all(&right);
@@ -1300,15 +1494,15 @@ fn a_copy_with_verification_succeeds_and_says_nothing_about_failures() {
     shell.settle_scans();
     assert_eq!(shell.set_verify("sha256"), Outcome::Done);
     assert!(matches!(shell.dispatch(Command::MarkFiles), Outcome::Done));
-    assert!(matches!(shell.copy_selection(ConflictPolicy::Ask), Outcome::Queued(_)));
+    assert!(matches!(
+        shell.copy_selection(ConflictPolicy::Ask),
+        Outcome::Queued(_)
+    ));
     assert_eq!(
         shell.wait_jobs(std::time::Duration::from_secs(30)),
         Outcome::Done
     );
-    assert_eq!(
-        std::fs::read(right.join("a.txt")).expect("копия"),
-        b"aaa"
-    );
+    assert_eq!(std::fs::read(right.join("a.txt")).expect("копия"), b"aaa");
     let last = shell.last_op().expect("итог операции");
     assert!(last.report.verify_failed.is_empty(), "{:?}", last.report);
     assert_eq!(last.report.files, 1);
@@ -1341,7 +1535,11 @@ fn progress_reports_measured_totals_and_current_file() {
     progress.start_file(std::path::Path::new("/tmp/second.bin"), 512);
     assert_eq!(progress.current_file().as_deref(), Some("second.bin"));
     assert_eq!(progress.file_total(), 512);
-    assert_eq!(progress.file_done(), 0, "новый файл сбрасывает счётчик файла");
+    assert_eq!(
+        progress.file_done(),
+        0,
+        "новый файл сбрасывает счётчик файла"
+    );
     progress.add_bytes(512);
     progress.add_file();
     assert_eq!(progress.files(), 1);

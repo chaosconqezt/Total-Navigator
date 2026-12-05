@@ -593,12 +593,16 @@ impl Shell {
     /// Прокрутка окна: своя у каждого, но спрашивается одним именем.
     fn text_scroll(&self, kind: tn_core::winmenu::WindowKind) -> usize {
         match kind {
-            tn_core::winmenu::WindowKind::Viewer => {
-                self.viewer.as_ref().map(|viewer| viewer.scroll()).unwrap_or(0)
-            }
-            tn_core::winmenu::WindowKind::Editor => {
-                self.editor.as_ref().map(|editor| editor.scroll()).unwrap_or(0)
-            }
+            tn_core::winmenu::WindowKind::Viewer => self
+                .viewer
+                .as_ref()
+                .map(|viewer| viewer.scroll())
+                .unwrap_or(0),
+            tn_core::winmenu::WindowKind::Editor => self
+                .editor
+                .as_ref()
+                .map(|editor| editor.scroll())
+                .unwrap_or(0),
         }
     }
 
@@ -606,12 +610,16 @@ impl Shell {
     /// человек правил бы текст, которого не видит.
     fn text_hscroll(&self, kind: tn_core::winmenu::WindowKind) -> usize {
         match kind {
-            tn_core::winmenu::WindowKind::Viewer => {
-                self.viewer.as_ref().map(|viewer| viewer.hscroll()).unwrap_or(0)
-            }
-            tn_core::winmenu::WindowKind::Editor => {
-                self.editor.as_ref().map(|editor| editor.effective_hscroll()).unwrap_or(0)
-            }
+            tn_core::winmenu::WindowKind::Viewer => self
+                .viewer
+                .as_ref()
+                .map(|viewer| viewer.hscroll())
+                .unwrap_or(0),
+            tn_core::winmenu::WindowKind::Editor => self
+                .editor
+                .as_ref()
+                .map(|editor| editor.effective_hscroll())
+                .unwrap_or(0),
         }
     }
 
@@ -666,11 +674,12 @@ impl Shell {
         );
         map.insert(
             "outline".to_string(),
-            json!(self
-                .viewer_outline_rows()
-                .into_iter()
-                .map(|(line, level, text)| json!({"line": line, "level": level, "title": text}))
-                .collect::<Vec<_>>()),
+            json!(
+                self.viewer_outline_rows()
+                    .into_iter()
+                    .map(|(line, level, text)| json!({"line": line, "level": level, "title": text}))
+                    .collect::<Vec<_>>()
+            ),
         );
         // По чему искали: `shown` — по показанному тексту (разметка маркеров не показывает),
         // `source` — по исходнику (`F3-23`). Без этого поля `no-match` выглядит ошибкой модели.
@@ -756,7 +765,10 @@ impl Shell {
         });
         // Строка о том, что случилось: ошибка файла запросов главнее события списка — её человек
         // ещё не видел.
-        let note = self.queries_note.clone().or_else(|| self.search.note.clone());
+        let note = self
+            .queries_note
+            .clone()
+            .or_else(|| self.search.note.clone());
         match &self.search.report {
             Some(report) => json!({
                 "running": self.search.job.is_some(),
@@ -768,8 +780,11 @@ impl Shell {
                 "hits": report.hits.len(),
                 "scanned": report.scanned,
                 "truncated": report.truncated,
+                "budget_exhausted": report.budget_exhausted,
+                "directories_omitted": report.directories_omitted,
                 "cancelled": report.cancelled,
-                "failed": report.failed.len(),
+                "failed": report.failed_count(),
+                "failed_details_omitted": report.failed_omitted,
                 // Битое выражение: поиск не выполнялся, и пустой список — не «ничего нет».
                 "pattern_error": report.pattern_error,
                 "saved": saved,
@@ -865,8 +880,11 @@ fn pane_json(
                 "subdirs": panel.query.subdirs,
                 "hits": panel.report.hits.len(),
                 "truncated": panel.report.truncated,
+                "budget_exhausted": panel.report.budget_exhausted,
+                "directories_omitted": panel.report.directories_omitted,
                 "cancelled": panel.report.cancelled,
-                "failed": panel.report.failed.len(),
+                "failed": panel.report.failed_count(),
+                "failed_details_omitted": panel.report.failed_omitted,
                 // Список сейчас пересчитывается: строки ещё старые, но это не «обновилось».
                 "updating": panel.job.is_some(),
                 "rows": pane.rows().iter().map(|entry| json!({

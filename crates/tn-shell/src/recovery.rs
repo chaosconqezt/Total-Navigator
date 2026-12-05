@@ -1,7 +1,7 @@
 //! Восстановление после аварийного завершения (`FM-62`): журнал на диске, отчёт и явные действия.
 //!
 //! Автоматического откатa нет и не будет. Журнал отвечает на вопрос «что успело начаться до
-//! падения», а что с этим делать — решает человек: проверить, убрать временные файлы, восстановить
+//! падения», а что с этим делать — требуется явный выбор: проверить, убрать временные файлы, восстановить
 //! то, что вернуть безопасно. Обещаний отмены после перезапуска здесь не появляется.
 
 use std::path::PathBuf;
@@ -51,14 +51,19 @@ impl Shell {
 
     /// Закрыть только записанное намерение: чужой старый ID нельзя закрывать после сбоя записи.
     pub(crate) fn journal_result(&mut self, id: Option<journal::Key>, state: &str) {
-        if let Some(id) = id && !self.journal.result_key(id, state) {
+        if let Some(id) = id
+            && !self.journal.result_key(id, state)
+        {
             self.warn_journal_write();
         }
     }
 
     /// Разбор при старте: намерения без итога и то, что видно по путям сейчас.
-    pub(crate) fn recovery_items(&self) -> std::io::Result<Vec<(journal::Interrupted, journal::Known)>> {
-        Ok(self.journal
+    pub(crate) fn recovery_items(
+        &self,
+    ) -> std::io::Result<Vec<(journal::Interrupted, journal::Known)>> {
+        Ok(self
+            .journal
             .interrupted()?
             .into_iter()
             .map(|item| {
@@ -69,14 +74,19 @@ impl Shell {
     }
 
     pub(crate) fn journal_read_error(&self, error: &std::io::Error) -> String {
-        format!("не удалось прочитать журнал {}: {error}; состояние операций неизвестно", self.journal.path().display())
+        format!(
+            "не удалось прочитать журнал {}: {error}; состояние операций неизвестно",
+            self.journal.path().display()
+        )
     }
 
     /// Предупреждения о текущем сбое записи и о неразобранных строках журнала.
     pub(crate) fn journal_warnings(&self) -> std::io::Result<Option<String>> {
         let damaged = self.journal.damaged_count()?;
         let mut warnings = Vec::new();
-        if let Some(warning) = &self.journal_warning { warnings.push(warning.clone()); }
+        if let Some(warning) = &self.journal_warning {
+            warnings.push(warning.clone());
+        }
         if damaged > 0 {
             warnings.push(format!("повреждённых строк журнала: {damaged}; история и состояние операций могут быть неполными"));
         }
@@ -95,9 +105,13 @@ impl Shell {
             Err(error) => return self.journal_read_error(&error),
         };
         if items.is_empty() {
-            if let Some(warning) = warning { return warning; }
+            if let Some(warning) = warning {
+                return warning;
+            }
             return match self.journal.has_hidden() {
-                Ok(true) => "нет видимых записей для разбора; скрытые записи остаются в истории".to_string(),
+                Ok(true) => {
+                    "нет видимых записей для разбора; скрытые записи остаются в истории".to_string()
+                }
                 Ok(false) => "незавершённых операций нет".to_string(),
                 Err(error) => self.journal_read_error(&error),
             };
@@ -118,7 +132,10 @@ impl Shell {
                     .unwrap_or_else(|| "время неизвестно".to_string()),
                 "требует проверки; подробный итог в журнале не хранится"
             ));
-            lines.push(format!("   id {} pid {} at {}", intent.id, intent.pid, intent.at));
+            lines.push(format!(
+                "   id {} pid {} at {}",
+                intent.id, intent.pid, intent.at
+            ));
             lines.push(format!(
                 "   пути: источников {} — имён на месте {}, неизвестно {}, назначение {} (идентичность не проверена)",
                 known.sources_total,
@@ -184,7 +201,11 @@ impl Shell {
     }
 
     /// Общий вопрос для остатка панели и восстановления; префикс не удостоверяет владение.
-    pub(crate) fn ask_clean_parts(&mut self, parts: Vec<PathBuf>, empty_error: &'static str) -> Outcome {
+    pub(crate) fn ask_clean_parts(
+        &mut self,
+        parts: Vec<PathBuf>,
+        empty_error: &'static str,
+    ) -> Outcome {
         if self.dialog.is_some() {
             return Outcome::Error("dialog-already-open".to_string());
         }
@@ -194,7 +215,10 @@ impl Shell {
         // Диалог без проверенной прокрутки: не подтверждаем длинный список, который может не
         // поместиться на экране. Кандидаты можно разобрать вручную по одному.
         if parts.len() > 5 {
-            return Outcome::Error("too-many-parts: больше пяти кандидатов; проверьте и удалите нужные вручную".to_string());
+            return Outcome::Error(
+                "too-many-parts: больше пяти кандидатов; проверьте и удалите нужные вручную"
+                    .to_string(),
+            );
         }
         let mut confirmed = Vec::with_capacity(parts.len());
         for path in &parts {
@@ -206,7 +230,11 @@ impl Shell {
             if let Err(error) = tn_fs::ops::regular_file(path) {
                 return Outcome::Error(error.wire());
             }
-            confirmed.push(tn_fs::Confirmed { path: path.clone(), shot, tree: None });
+            confirmed.push(tn_fs::Confirmed {
+                path: path.clone(),
+                shot,
+                tree: None,
+            });
         }
         let names: Vec<String> = parts.iter().map(|path| format!("{path:?}")).collect();
         let outcome = self.dialog_open(Dialog::confirm(ConfirmAction::RecoveryClean, &names));
@@ -232,14 +260,17 @@ impl Shell {
     /// Явно скрыть одно намерение по трём показанным числам, затем спросить человека.
     /// Это действие не доказывает, что другой процесс уже завершился.
     pub fn recovery_dismiss(&mut self, id: u64, pid: u32, at: u64) -> Outcome {
-        if self.dialog.is_some() { return Outcome::Error("dialog-already-open".to_string()); }
+        if self.dialog.is_some() {
+            return Outcome::Error("dialog-already-open".to_string());
+        }
         let (items, shown) = match self.journal.dismiss_view() {
             Ok(view) => view,
             Err(error) => return Outcome::Error(self.journal_read_error(&error)),
         };
-        let matches: Vec<_> = items.into_iter().filter(|item| {
-            item.intent.id == id && item.intent.pid == pid && item.intent.at == at
-        }).collect();
+        let matches: Vec<_> = items
+            .into_iter()
+            .filter(|item| item.intent.id == id && item.intent.pid == pid && item.intent.at == at)
+            .collect();
         let item = match matches.as_slice() {
             [one] => &one.intent,
             [] => return Outcome::Error("recovery-not-found".to_string()),
@@ -248,8 +279,15 @@ impl Shell {
         if item.pid == std::process::id() {
             return Outcome::Error("recovery-current-process".to_string());
         }
-        let mut details = vec![format!("{} · id {} pid {} at {}", item.op, item.id, item.pid, item.at)];
-        details.extend(item.sources.iter().map(|p| format!("источник: {}", p.display())));
+        let mut details = vec![format!(
+            "{} · id {} pid {} at {}",
+            item.op, item.id, item.pid, item.at
+        )];
+        details.extend(
+            item.sources
+                .iter()
+                .map(|p| format!("источник: {}", p.display())),
+        );
         if let Some(path) = &item.destination {
             details.push(format!("назначение: {}", path.display()));
         }
@@ -264,7 +302,9 @@ impl Shell {
         match self.journal.dismiss(&item, &shown) {
             Ok(()) => Outcome::Done,
             Err(error) => {
-                if error == "recovery-journal-write-failed" { self.warn_journal_write(); }
+                if error == "recovery-journal-write-failed" {
+                    self.warn_journal_write();
+                }
                 Outcome::Error(error.to_string())
             }
         }
@@ -300,17 +340,21 @@ impl Shell {
     pub(crate) fn recovery_json(&self) -> serde_json::Value {
         let items = match self.recovery_items() {
             Ok(items) => items,
-            Err(error) => return serde_json::json!({
-                "count": null, "ops": [], "error": self.journal_read_error(&error),
-                "warning": self.journal_warning.as_ref(),
-            }),
+            Err(error) => {
+                return serde_json::json!({
+                    "count": null, "ops": [], "error": self.journal_read_error(&error),
+                    "warning": self.journal_warning.as_ref(),
+                });
+            }
         };
         let warning = match self.journal_warnings() {
             Ok(warning) => warning,
-            Err(error) => return serde_json::json!({
-                "count": null, "ops": [], "error": self.journal_read_error(&error),
-                "warning": self.journal_warning.as_ref(),
-            }),
+            Err(error) => {
+                return serde_json::json!({
+                    "count": null, "ops": [], "error": self.journal_read_error(&error),
+                    "warning": self.journal_warning.as_ref(),
+                });
+            }
         };
         if items.is_empty() && warning.is_none() {
             return serde_json::Value::Null;

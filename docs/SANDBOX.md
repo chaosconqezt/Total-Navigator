@@ -91,7 +91,7 @@ git clone https://github.com/chaosconqezt/gpui-kit-theme.git ../gpui-kit-theme
 Живое окно, скриншоты и визуальная приёмка — человек (`docs/GUI.md`). Агент запускает `cargo check`,
 `cargo clippy` и тесты; запуск окна — не его работа, даже если сборка прошла.
 
-### 4а. Запрет на компиляцию GUI (слово человека, 02.12.2026)
+### 4а. Запрет на компиляцию GUI (отдельное согласование, 02.12.2026)
 
 **GUI в песочнице не собирается вовсе**: ни `cargo check`, ни `clippy`, ни тесты с `--features gui`,
 ни `cargo test -p tn-gui-tests`. Причина — сборка `tn-app`/`tn-ui` тянет `gpui-pre` и `wgpu-hal`,
@@ -106,7 +106,7 @@ git clone https://github.com/chaosconqezt/gpui-kit-theme.git ../gpui-kit-theme
 - гейты `AGENTS.md` §6, требующие окна (`cargo check -p tn-app --features gui`,
   `cargo clippy -q -p tn-ui --features gui`), исполняет человек на своей машине;
 - `scripts/check.sh` гонять как `TN_NO_GUI=1 scripts/check.sh` или с `--docs` / `--crate <не-GUI>`;
-- отменяет запрет только явное слово человека.
+- отменяет запрет только явное отдельное согласование.
 
 ## 4б. Чужая платформа без чужой машины: `scripts/check-windows.sh`
 

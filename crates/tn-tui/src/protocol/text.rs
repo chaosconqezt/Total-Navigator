@@ -63,9 +63,7 @@ pub(super) fn handle(
                 "" | "toggle" => shell.cycle_text_paper(),
                 name => match tn_core::textwin::TextPaper::parse(name) {
                     Some(paper) => shell.set_text_paper(paper),
-                    None => Outcome::Error(format!(
-                        "usage: paper [system|dark|light] (не {name})"
-                    )),
+                    None => Outcome::Error(format!("usage: paper [system|dark|light] (не {name})")),
                 },
             };
             report(&mut out, outcome);
@@ -129,7 +127,10 @@ pub(super) fn handle(
             "refresh" => report(&mut out, shell.dispatch(Command::ThumbsRefresh)),
             "wait" => {
                 // Миниатюры считает очередь задач: ждём её, потом показываем.
-                report(&mut out, shell.wait_jobs(std::time::Duration::from_secs(30)));
+                report(
+                    &mut out,
+                    shell.wait_jobs(std::time::Duration::from_secs(30)),
+                );
                 for (path, label) in shell.thumbs_labels() {
                     let _ = writeln!(out, "{path}\t{label}");
                 }
@@ -413,11 +414,7 @@ pub(super) fn handle(
             // Режим окна замены (`FM-67`): без аргумента печатает, с аргументом переключает —
             // как `verify` у копии. Глагол один, чтобы агент не держал в голове два имени.
             "replace-regex" => {
-                let _ = writeln!(
-                    out,
-                    "replace-regex: {}",
-                    shell.editor_replace_regex_text()
-                );
+                let _ = writeln!(out, "replace-regex: {}", shell.editor_replace_regex_text());
             }
             "save" => report(&mut out, shell.editor_save()),
             "close" => report(&mut out, shell.editor_close()),
@@ -460,7 +457,14 @@ pub(super) fn handle(
                         }
                     }
                 } else if let Some(path) = other.strip_prefix("open ") {
-                    report(&mut out, shell.open_edit_path(Path::new(path.trim())));
+                    let outcome = shell.open_edit_path_background(Path::new(path.trim()));
+                    match outcome {
+                        Outcome::Queued(id) if shell.is_pending_editor_open_job(id) => report(
+                            &mut out,
+                            shell.wait_editor_open_job(id, std::time::Duration::from_secs(30)),
+                        ),
+                        other => report(&mut out, other),
+                    }
                 } else if let Some(text) = other.strip_prefix("type ") {
                     report(&mut out, shell.editor_type(text));
                 } else if let Some(query) = other.strip_prefix("search ") {

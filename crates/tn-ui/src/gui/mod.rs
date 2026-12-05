@@ -2346,7 +2346,7 @@ fn menu_panel(
         self.status = status_text(&outcome);
     }
 
-    /// Сознательная перезапись из баннера: файл изменён снаружи, человек решил.
+    /// Перезапись после явного подтверждения из баннера об изменении файла снаружи.
     pub(crate) fn editor_overwrite(&mut self) {
         let outcome = self.shell.editor_overwrite();
         self.status = status_text(&outcome);

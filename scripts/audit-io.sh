@@ -114,6 +114,8 @@ analyse() { # analyse <путь к логу>
     COPY_WRITES="$(grep -vE "^$MAIN " "$log" | grep -c "\.tn-part-" || true)"
     SCANS="$(grep -vE "^$MAIN " "$log" | grep -cE "O_DIRECTORY" || true)"
     [ "$COPY_READS" -gt 0 ] || { echo "ПРОВАЛ: копия не читает источник ни в одном потоке" >&2; return 1; }
+    [ "$COPY_WRITES" -gt 0 ] || { echo "ПРОВАЛ: копия не пишет временный файл ни в одном потоке" >&2; return 1; }
+    [ "$SCANS" -gt 0 ] || { echo "ПРОВАЛ: файловый обход не зафиксирован ни в одном рабочем потоке" >&2; return 1; }
     echo "ок: копия в рабочем потоке (чтений источника: $COPY_READS, временных имён: $COPY_WRITES)"
     echo "ок: каталоги читает поток чтения (openat O_DIRECTORY: $SCANS)"
     return 0

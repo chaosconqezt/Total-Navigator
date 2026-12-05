@@ -123,7 +123,10 @@ fn columns_save_ansi_writes_crlf_and_ascii_only() {
         shell.dispatch(Command::ColumnsSaveAnsi),
         Outcome::Queued(_)
     ));
-    assert_eq!(shell.wait_jobs(std::time::Duration::from_secs(30)), Outcome::Done);
+    assert_eq!(
+        shell.wait_jobs(std::time::Duration::from_secs(30)),
+        Outcome::Done
+    );
     let bytes = std::fs::read(dir.join(COLUMNS_FILE_ANSI)).expect("файл колонок");
     assert!(bytes.iter().all(|byte| *byte <= 127), "только ASCII");
     assert_eq!(bytes.iter().filter(|byte| **byte == b'\r').count(), 1);
@@ -144,14 +147,22 @@ fn cut_paste_conflict_keeps_only_the_unmoved_remainder_in_the_clipboard() {
     let mut shell = Shell::with_scans(&left, &right, ScanPool::default()).expect("оболочка");
     shell.settle_scans();
     for name in ["a.txt", "b.txt", "c.txt"] {
-        shell.pane_mut(Side::Left).toggle_mark_path(&left.join(name));
+        shell
+            .pane_mut(Side::Left)
+            .toggle_mark_path(&left.join(name));
     }
     assert_eq!(shell.clipboard_set(true), Outcome::Done);
     assert_eq!(shell.dispatch(Command::SwitchPane), Outcome::Done);
     assert!(matches!(shell.dispatch(Command::Paste), Outcome::Queued(_)));
     let _ = shell.wait_jobs(std::time::Duration::from_secs(30));
-    assert_eq!(shell.dialog().map(|dialog| dialog.kind), Some(tn_core::dialog::DialogKind::Conflict));
-    assert!(right.join("a.txt").exists(), "успешный префикс уже перенесён");
+    assert_eq!(
+        shell.dialog().map(|dialog| dialog.kind),
+        Some(tn_core::dialog::DialogKind::Conflict)
+    );
+    assert!(
+        right.join("a.txt").exists(),
+        "успешный префикс уже перенесён"
+    );
     assert!(!left.join("a.txt").exists());
     assert_eq!(
         shell.clipboard().map(|clipboard| clipboard.paths.clone()),
@@ -178,8 +189,14 @@ fn replacement_after_cut_is_not_moved_by_paste() {
     std::fs::rename(&source, left.join("saved")).unwrap();
     std::fs::write(&source, b"replacement").unwrap();
     assert_eq!(shell.dispatch(Command::SwitchPane), Outcome::Done);
-    assert!(matches!(shell.paste(ConflictPolicy::Ask), Outcome::Queued(_)));
-    assert!(matches!(shell.wait_jobs(std::time::Duration::from_secs(30)), Outcome::Error(_)));
+    assert!(matches!(
+        shell.paste(ConflictPolicy::Ask),
+        Outcome::Queued(_)
+    ));
+    assert!(matches!(
+        shell.wait_jobs(std::time::Duration::from_secs(30)),
+        Outcome::Error(_)
+    ));
     assert_eq!(std::fs::read(&source).unwrap(), b"replacement");
     assert_eq!(std::fs::read(left.join("saved")).unwrap(), b"chosen");
     assert!(!right.join("a.txt").exists());

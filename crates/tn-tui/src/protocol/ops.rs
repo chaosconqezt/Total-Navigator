@@ -151,7 +151,10 @@ pub(super) fn handle(
         }
         "parts" => {
             let mut any = false;
-            for (side, label) in [(tn_shell::Side::Left, "left"), (tn_shell::Side::Right, "right")] {
+            for (side, label) in [
+                (tn_shell::Side::Left, "left"),
+                (tn_shell::Side::Right, "right"),
+            ] {
                 for path in shell.leftover_parts(side) {
                     any = true;
                     let _ = writeln!(out, "{label}\t{}", path.display());
@@ -175,9 +178,10 @@ pub(super) fn handle(
                         .map(|size| size.to_string())
                         .or_else(|| item.entries.map(|entries| format!("{entries} записей")))
                         .unwrap_or_default();
+                    let id = serde_json::Value::String(item.id.clone());
                     let _ = writeln!(
                         out,
-                        "trash\t{}\t{}\t{size}",
+                        "trash\t{}\t{}\t{size}\t{id}",
                         item.original.display(),
                         item.deleted_at
                     );
@@ -188,38 +192,23 @@ pub(super) fn handle(
             }
         },
         "trash-restore" => {
-            let targets: Vec<std::path::PathBuf> = rest
-                .split_whitespace()
-                .map(std::path::PathBuf::from)
-                .collect();
+            let targets = match trash_restore_targets(rest) {
+                Ok(targets) => targets,
+                Err(message) => {
+                    let _ = writeln!(out, "error: bad-trash-restore-arguments: {message}");
+                    let _ = out.flush();
+                    return Some(Control::Continue);
+                }
+            };
             if targets.is_empty() {
                 let _ = writeln!(out, "error: nothing-selected");
             } else {
-                match shell.trash_restore(&targets) {
-                    Ok(report) => {
-                        for path in &report.restored {
-                            let _ = writeln!(out, "restored\t{}", path.display());
-                        }
-                        for failed in &report.failed {
-                            let _ = writeln!(
-                                out,
-                                "failed\t{}\t{}\t{}",
-                                failed.path.display(),
-                                failed.problem.id(),
-                                failed.problem.text()
-                            );
-                        }
-                        for path in &report.left {
-                            let _ = writeln!(out, "left\t{}", path.display());
-                        }
-                        let _ = writeln!(out, "state: {}", tn_shell::props::state_word(report.state()));
-                    }
-                    Err(error) => {
-                        let _ = writeln!(out, "error: {}", error.wire());
-                    }
-                }
+                report(
+                    &mut out,
+                    shell.queue_trash_restore_selected(&targets, false),
+                );
             }
-        },
+        }
         // Снимок каталога (`FM-71`): снять, сравнить, посмотреть. Съёмка и сравнение —
         // задачи очереди (обход дерева не в потоке окна), список и удаление — сразу.
         "snapshot" => {
@@ -290,7 +279,10 @@ pub(super) fn handle(
                 &mut out,
                 shell.find_duplicates(tn_shell::dupes::Confirm::Hash),
             ),
-            "bytes" => report(&mut out, shell.find_duplicates(tn_shell::dupes::Confirm::Bytes)),
+            "bytes" => report(
+                &mut out,
+                shell.find_duplicates(tn_shell::dupes::Confirm::Bytes),
+            ),
             // Текст отчёта строками: его читают глазами, как `recovery` и `history-list`.
             "show" => match shell.duplicate_report() {
                 Some(report) => {
@@ -339,7 +331,10 @@ pub(super) fn handle(
                 if let (Some(id), Some(pid), Some(at), None) = (id, pid, at, args.next()) {
                     report(&mut out, shell.recovery_dismiss(id, pid, at));
                 } else {
-                    let _ = writeln!(out, "error: recovery-dismiss-usage: recovery dismiss <id> <pid> <at>");
+                    let _ = writeln!(
+                        out,
+                        "error: recovery-dismiss-usage: recovery dismiss <id> <pid> <at>"
+                    );
                 }
             }
             other => {
@@ -347,8 +342,33 @@ pub(super) fn handle(
             }
         },
         "wait" => {
-            // Ждём очередь задач: последняя завершённая работа и есть ответ.
-            report(&mut out, shell.wait_jobs(std::time::Duration::from_secs(30)));
+            if rest.trim().is_empty() {
+                // Совместимая дверь для общей очереди: последняя завершённая работа.
+                report(
+                    &mut out,
+                    shell.wait_jobs(std::time::Duration::from_secs(30)),
+                );
+            } else {
+                let mut words = rest.split_whitespace();
+                let id = words.next().and_then(|word| word.parse::<u64>().ok());
+                if let (Some(id), None) = (id, words.next()) {
+                    match shell.wait_report_job(id, std::time::Duration::from_secs(30)) {
+                        Ok(done) => {
+                            if let Some(context) = done.context {
+                                let _ = writeln!(out, "summary: {}", frame(&context));
+                            }
+                            for line in done.body.lines() {
+                                let _ = writeln!(out, "{}", frame(line));
+                            }
+                        }
+                        Err(error) => {
+                            let _ = writeln!(out, "error: {}", frame(&error));
+                        }
+                    }
+                } else {
+                    let _ = writeln!(out, "error: usage: wait [job-id]");
+                }
+            }
         }
         "job" => {
             let mut parts = rest.split_whitespace();
@@ -371,4 +391,35 @@ pub(super) fn handle(
         _ => return None,
     }
     Some(Control::Continue)
+}
+
+/// Разбор старой whitespace-формы и обратимой JSON-формы: `[...]` содержит строки путей
+/// или объекты `{"id":"…"}` для выбора конкретных записей.
+fn trash_restore_targets(rest: &str) -> Result<Vec<tn_fs::trashcan::RestoreTarget>, String> {
+    let rest = rest.trim();
+    if rest.starts_with('[') {
+        let value: serde_json::Value =
+            serde_json::from_str(rest).map_err(|error| error.to_string())?;
+        let values = value
+            .as_array()
+            .ok_or_else(|| "ожидался JSON-массив".to_string())?;
+        return values
+            .iter()
+            .map(|value| {
+                if let Some(path) = value.as_str() {
+                    return Ok(tn_fs::trashcan::RestoreTarget::Path(path.into()));
+                }
+                if let Some(id) = value.get("id").and_then(serde_json::Value::as_str) {
+                    if value.as_object().is_some_and(|object| object.len() == 1) {
+                        return Ok(tn_fs::trashcan::RestoreTarget::Id(id.to_string()));
+                    }
+                }
+                Err("элемент должен быть JSON-строкой пути или объектом {\"id\":…}".to_string())
+            })
+            .collect();
+    }
+    Ok(rest
+        .split_whitespace()
+        .map(|path| tn_fs::trashcan::RestoreTarget::Path(path.into()))
+        .collect())
 }

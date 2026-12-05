@@ -207,7 +207,7 @@ pub fn should_focus_root(root_focused: bool, root_was_focused: bool, modal_open:
 }
 
 /// Почему окно пока не должно завершать приложение по запросу модели.
-/// Выход не отменяет незавершённую работу и не выбрасывает текст без решения человека.
+/// Выход не отменяет незавершённую работу и не выбрасывает текст без проектные правила.
 pub fn quit_block_reason(dialog_open: bool, editor_dirty: bool, open_jobs: usize) -> Option<&'static str> {
     if dialog_open {
         Some("сначала ответьте на открытый вопрос")

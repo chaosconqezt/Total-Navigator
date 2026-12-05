@@ -32,6 +32,7 @@ pub enum DialogOwner {
     Main,
     Window(tn_core::winmenu::WindowKind),
 }
+mod history;
 mod layout;
 mod menus;
 mod nav;
@@ -39,7 +40,6 @@ mod press;
 /// Итог операции словом — общий для `state`, отчёта и протокола.
 pub mod props;
 mod queue;
-mod history;
 mod recovery;
 mod render;
 mod screens;
@@ -62,22 +62,23 @@ pub mod windowmenu;
 
 pub use editor::Editor;
 pub use search::{QueryEdit, SearchPanel};
-pub use viewer::{Viewer, ViewerRow};
 use viewer::ViewerData;
+pub use viewer::{Viewer, ViewerRow};
 
-use jobs::{Cancel, Jobs};
 pub use jobs::Current;
+use jobs::{Cancel, Jobs};
 use scans::ScanPool;
 
 use std::sync::Arc;
 
-use tn_core::clipboard::{unc_text, NullClipboard, SystemClipboard};
+use thumbs::{Stamp, ThumbCache};
+use tn_core::clipboard::{NullClipboard, SystemClipboard, unc_text};
 use tn_core::command::Command;
-use tn_core::entry::EntryKind;
 use tn_core::dialog::{
     CheckRow, CheckValue, Choice, ConfirmAction, Dialog, DialogKind, MaskAction, NameAction,
     RowGroup,
 };
+use tn_core::entry::EntryKind;
 use tn_core::key_settings::{KeyRow, KeySettings};
 use tn_core::keys::{Chord, KeyMap};
 use tn_core::menu;
@@ -86,12 +87,10 @@ use tn_core::sort::{SortKey, SortSpec};
 use tn_fs::ops;
 use tn_fs::search::{SearchQuery, SearchReport};
 use tn_fs::thumb::Thumb;
-use thumbs::{Stamp, ThumbCache};
 use tn_fs::{CancelToken, DirStamp, FsError, OpReport, WatchProbe};
 
 // Рендеры не зависят от `tn-fs` напрямую: политики и режимы приходят через оболочку.
 pub use tn_fs::ops::{ConflictPolicy, DeleteMode};
-
 
 /// Подсказки пути для поля ввода: непосредственные каталоги, имя которых начинается
 /// с набранного (`FM-59`). Чтение каталога — через `tn-fs`, а не `std::fs` вьюхи
@@ -373,7 +372,8 @@ impl TabbedPane {
             // Частичная блокировка: отказ не должен менять ни вкладку, ни историю закрытий.
             return false;
         }
-        self.closed.push(self.tabs[self.active].location().to_path_buf());
+        self.closed
+            .push(self.tabs[self.active].location().to_path_buf());
         while self.closed.len() > REOPEN_DEPTH {
             self.closed.remove(0);
         }
@@ -635,7 +635,19 @@ const FILTER_IMAGES: &str = "*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp;*.svg;*.ico";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EditorIntent {
     Close,
+    /// Прямой legacy-вызов, который ждёт завершения чтения.
     Open(std::path::PathBuf),
+    /// Открытие из F4/UI: чтение выполняется в `Jobs`.
+    OpenBackground(std::path::PathBuf),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingEditorOpen {
+    pub job_id: u64,
+    pub request_id: u64,
+    pub path: PathBuf,
+    pub previous_editor: Option<(PathBuf, u64)>,
+    pub editor_generation: u64,
 }
 
 /// Открытая палитра: запрос набирается сюда, а не в фильтр (`INVARIANTS.md` I20).
@@ -679,8 +691,6 @@ struct MassRenameInput {
     /// Имена соседей в нижнем регистре, включая сами выбранные элементы.
     existing: std::collections::HashSet<String>,
 }
-
-
 
 /// Короткий отчёт об операции для `state` и протокола.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -761,6 +771,8 @@ pub struct Shell {
     /// Чтение каталогов идёт вне потока интерфейса (I24), поколения — на панель (I3).
     scans: ScanPool,
     scan_epoch: [u64; 2],
+    /// Токены активных обходов: устаревший branch scan прекращается, а не только отбрасывается.
+    scan_cancel: [tn_fs::CancelToken; 2],
     /// Запросы, ответ на которые ещё не пришёл: чей, куда и под каким поколением.
     pending_scans: Vec<PendingScan>,
     /// Партии чтения, ещё не показанные панели: копятся до конца кадра.
@@ -965,6 +977,10 @@ pub struct Shell {
     /// Файл, который ждёт ответа на вопрос «сохранить изменения?»: `F4` по
     /// грязному буферу спрашивает, а не заменяет правку молча (находка A).
     editor_intent: Option<EditorIntent>,
+    /// F4-запрос, чей worker-ответ ещё может быть применён.
+    pending_editor_open: Option<PendingEditorOpen>,
+    next_editor_request_id: u64,
+    editor_generation: u64,
     /// Окно замены в правке спрашивает **выражение** (`FM-67`). Помнится между вызовами:
     /// режим переключают редко, и каждый раз искать его заново — работа на пустом месте.
     replace_regex_mode: bool,
@@ -1115,13 +1131,12 @@ fn frame_dialog(dialog: &Dialog, inner: usize) -> Vec<String> {
     }
     if dialog.is_form() {
         let fields = dialog.fields();
-        for (index, (label, value)) in dialog
-            .field_labels()
-            .iter()
-            .zip(fields.iter())
-            .enumerate()
-        {
-            let cursor = if index == dialog.active_field() { "_" } else { "" };
+        for (index, (label, value)) in dialog.field_labels().iter().zip(fields.iter()).enumerate() {
+            let cursor = if index == dialog.active_field() {
+                "_"
+            } else {
+                ""
+            };
             lines.push(fit(&format!("{label}: {value}{cursor}"), inner));
         }
     } else if dialog.has_input() {

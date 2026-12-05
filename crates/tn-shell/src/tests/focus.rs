@@ -53,7 +53,10 @@ fn a_key_named_for_a_window_goes_there() {
     // `Esc` в форме `@viewer` закрывает просмотр; правка с её буфером остаётся.
     assert_eq!(shell.press_in(WindowKind::Viewer, "escape"), Outcome::Done);
     assert!(shell.viewer().is_none(), "просмотр закрыт");
-    assert!(shell.editor().is_some(), "правку `Esc` просмотра не трогает");
+    assert!(
+        shell.editor().is_some(),
+        "правку `Esc` просмотра не трогает"
+    );
     let _ = std::fs::remove_dir_all(path.parent().expect("каталог"));
 }
 
@@ -66,7 +69,10 @@ fn viewer_and_editor_coexist_in_any_order_and_main_window_keeps_its_keys() {
 
     assert_eq!(shell.open_edit_path(&path), Outcome::Done);
     assert!(shell.editor().is_some(), "правка открылась");
-    assert!(shell.viewer().is_some(), "открытие правки больше не закрывает просмотр");
+    assert!(
+        shell.viewer().is_some(),
+        "открытие правки больше не закрывает просмотр"
+    );
 
     // Главное окно при открытом `F4` продолжает управлять панелями, а `F3` обновляет просмотр.
     shell.pane_mut(Side::Left).set_cursor(1);
@@ -161,8 +167,13 @@ fn the_view_ignores_an_external_change_like_the_editor() {
     assert_eq!(shell.open_view_path(&path), Outcome::Done);
 
     // Снаружи дописали строку — оба окна видят изменение.
-    std::fs::write(&path, (1..=41).map(|line| format!("строка {line}\n")).collect::<String>())
-        .expect("файл изменился");
+    std::fs::write(
+        &path,
+        (1..=41)
+            .map(|line| format!("строка {line}\n"))
+            .collect::<String>(),
+    )
+    .expect("файл изменился");
     assert!(shell.watch_viewer_now(), "просмотр видит правку снаружи");
     assert!(shell.viewer().expect("просмотр").external_change);
     assert!(shell.watch_editor_now(), "правка её тоже видит");
@@ -171,14 +182,22 @@ fn the_view_ignores_an_external_change_like_the_editor() {
     // «Игнорировать» у просмотра: баннер гаснет и второй раз не вспыхивает.
     assert_eq!(shell.viewer_ignore_external_change(), Outcome::Done);
     assert!(!shell.viewer().expect("просмотр").external_change);
-    assert!(!shell.watch_viewer_now(), "принятую метку не показываем снова");
+    assert!(
+        !shell.watch_viewer_now(),
+        "принятую метку не показываем снова"
+    );
 
     // Правка живёт своим ответом: её метку никто не принимал.
     assert!(shell.watch_editor_now());
 
     // Файл изменился ещё раз — окно снова говорит.
-    std::fs::write(&path, (1..=42).map(|line| format!("строка {line}\n")).collect::<String>())
-        .expect("файл изменился снова");
+    std::fs::write(
+        &path,
+        (1..=42)
+            .map(|line| format!("строка {line}\n"))
+            .collect::<String>(),
+    )
+    .expect("файл изменился снова");
     assert!(shell.watch_viewer_now(), "новая метка — новое сообщение");
 
     // У справки файла нет: «изменился» там означало бы «файла нет».

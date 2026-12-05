@@ -125,7 +125,10 @@ impl Shell {
 
     /// `Esc` в списке: панель снова каталог.
     pub(crate) fn search_panel_close(&mut self, side: Side) -> Outcome {
-        if self.search_panel_off(side, "список поиска закрыт").is_none() {
+        if self
+            .search_panel_off(side, "список поиска закрыт")
+            .is_none()
+        {
             return Outcome::Error("no-search-panel".to_string());
         }
         let path = self.pane(side).location().to_path_buf();
@@ -175,14 +178,11 @@ impl Shell {
     /// Итог перезапуска: строки заменяются, отметки снимаются, диалог не открывается.
     /// Возвращает `true`, если итог был про список на панели.
     pub(crate) fn apply_panel_search(&mut self, id: u64, report: &SearchReport) -> bool {
-        let Some(side) = [Side::Left, Side::Right]
-            .into_iter()
-            .find(|side| {
-                self.search_panel[side.index()]
-                    .as_ref()
-                    .is_some_and(|panel| panel.job == Some(id))
-            })
-        else {
+        let Some(side) = [Side::Left, Side::Right].into_iter().find(|side| {
+            self.search_panel[side.index()]
+                .as_ref()
+                .is_some_and(|panel| panel.job == Some(id))
+        }) else {
             return false;
         };
         let root = self.search_panel[side.index()]
@@ -269,7 +269,11 @@ impl Shell {
         if self.search_panel[self.active.index()].is_some() {
             saved.root = Root::Path(query.root.clone());
         }
-        if self.saved_queries.iter().any(|item| item.name == saved.name) {
+        if self
+            .saved_queries
+            .iter()
+            .any(|item| item.name == saved.name)
+        {
             self.pending_query_save = Some(saved);
             let items = vec![name.to_string()];
             return self.dialog_open(Dialog::confirm(ConfirmAction::QueryReplace, &items));
@@ -280,7 +284,11 @@ impl Shell {
     /// Записать запрос: заменить по имени или добавить, затем файл — целиком.
     pub(crate) fn store_query(&mut self, saved: SavedQuery) -> Outcome {
         let previous = self.saved_queries.clone();
-        match self.saved_queries.iter().position(|item| item.name == saved.name) {
+        match self
+            .saved_queries
+            .iter()
+            .position(|item| item.name == saved.name)
+        {
             Some(index) => self.saved_queries[index] = saved.clone(),
             None => self.saved_queries.push(saved.clone()),
         }
@@ -315,11 +323,7 @@ impl Shell {
             "запросов: {} · Enter — запустить, Delete — удалить, Shift+F6 — переименовать",
             items.len()
         );
-        self.dialog_open(Dialog::pick(
-            "Сохранённые запросы",
-            items,
-            Some(summary),
-        ))
+        self.dialog_open(Dialog::pick("Сохранённые запросы", items, Some(summary)))
     }
 
     /// Обновить открытый список запросов: строки после удаления или переименования.
@@ -346,11 +350,7 @@ impl Shell {
             "запросов: {} · Enter — запустить, Delete — удалить, Shift+F6 — переименовать",
             items.len()
         );
-        self.dialog = Some(Dialog::pick(
-            "Сохранённые запросы",
-            items,
-            Some(summary),
-        ));
+        self.dialog = Some(Dialog::pick("Сохранённые запросы", items, Some(summary)));
     }
 
     /// Строка в списке → номер запроса. Сравнение по строке, а не по номеру строки: список
@@ -415,7 +415,11 @@ impl Shell {
 
     /// Удалить запрос из списка (так зовёт окно): запрос — не файл, подтверждения нет.
     pub fn saved_query_delete(&mut self) -> Outcome {
-        let Some(line) = self.dialog().and_then(|dialog| dialog.picked()).map(str::to_string) else {
+        let Some(line) = self
+            .dialog()
+            .and_then(|dialog| dialog.picked())
+            .map(str::to_string)
+        else {
             return Outcome::Error("no-saved-query-picked".to_string());
         };
         match self.name_of_line(&line) {
@@ -426,7 +430,11 @@ impl Shell {
 
     /// Удалить запрос по имени (дверь протокола).
     pub fn saved_query_delete_name(&mut self, name: &str) -> Outcome {
-        let Some(index) = self.saved_queries.iter().position(|query| query.name == name) else {
+        let Some(index) = self
+            .saved_queries
+            .iter()
+            .position(|query| query.name == name)
+        else {
             return Outcome::Error(format!("saved-query-unknown: {name}"));
         };
         let removed = self.saved_queries.remove(index);
@@ -442,7 +450,11 @@ impl Shell {
 
     /// Переименовать запрос из списка (так зовёт окно): спрашивается только имя.
     pub fn saved_query_rename(&mut self) -> Outcome {
-        let Some(line) = self.dialog().and_then(|dialog| dialog.picked()).map(str::to_string) else {
+        let Some(line) = self
+            .dialog()
+            .and_then(|dialog| dialog.picked())
+            .map(str::to_string)
+        else {
             return Outcome::Error("no-saved-query-picked".to_string());
         };
         let Some(index) = self.saved_index(&line) else {
@@ -455,7 +467,11 @@ impl Shell {
 
     /// Переименовать по имени (дверь протокола): без диалога, файлов не касается.
     pub fn saved_query_rename_name(&mut self, name: &str, new: &str) -> Outcome {
-        let Some(index) = self.saved_queries.iter().position(|query| query.name == name) else {
+        let Some(index) = self
+            .saved_queries
+            .iter()
+            .position(|query| query.name == name)
+        else {
             return Outcome::Error(format!("saved-query-unknown: {name}"));
         };
         self.apply_query_rename(index, new)
@@ -464,7 +480,10 @@ impl Shell {
     /// Дверь «сохранить запрос»: имя приходит строкой, окно не нужно.
     pub fn search_save_query_named(&mut self, name: &str) -> Outcome {
         if self.saved_queries.len() >= tn_fs::search::SAVED_LIMIT
-            && !self.saved_queries.iter().any(|query| query.name == name.trim())
+            && !self
+                .saved_queries
+                .iter()
+                .any(|query| query.name == name.trim())
         {
             return Outcome::Error(format!(
                 "saved-queries-limit: {} — больше не сохраняется",

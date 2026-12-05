@@ -204,9 +204,19 @@ impl Shell {
         }
         for (index, row) in rows.iter().enumerate().take(end).skip(start) {
             let cursor = if row.selected { '>' } else { ' ' };
-            let twisty = if !row.expandable { ' ' } else if row.expanded { 'v' } else { '>' };
+            let twisty = if !row.expandable {
+                ' '
+            } else if row.expanded {
+                'v'
+            } else {
+                '>'
+            };
             let current = if row.current { '*' } else { ' ' };
-            let name = row.path.file_name().unwrap_or(row.path.as_os_str()).to_string_lossy();
+            let name = row
+                .path
+                .file_name()
+                .unwrap_or(row.path.as_os_str())
+                .to_string_lossy();
             out.push_str(&format!(
                 "{cursor}{number:>4} {indent}{twisty}{current} {name}\n",
                 number = index + 1,
@@ -223,10 +233,17 @@ impl Shell {
         let pane = self.pane(self.active);
         let (position, total) = if pane.tree_mode() {
             let rows = pane.directory_tree().visible_rows();
-            let position = rows.iter().position(|row| row.selected).map_or(0, |index| index + 1);
+            let position = rows
+                .iter()
+                .position(|row| row.selected)
+                .map_or(0, |index| index + 1);
             (position, rows.len())
         } else {
-            let position = if pane.rows().is_empty() { 0 } else { pane.cursor() + 1 };
+            let position = if pane.rows().is_empty() {
+                0
+            } else {
+                pane.cursor() + 1
+            };
             (position, pane.rows().len())
         };
         let tabs = self.tabs(self.active);

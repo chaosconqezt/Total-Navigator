@@ -119,6 +119,81 @@ fn the_quick_filter_applies_while_you_type_and_esc_takes_it_away() {
 }
 
 #[test]
+fn changing_tabs_cancels_a_stale_scan_before_its_partial_list_can_apply() {
+    let root = work_dir("stale-branch-tab");
+    let first = root.join("first");
+    let second = root.join("second");
+    std::fs::create_dir_all(&first).expect("first directory");
+    std::fs::create_dir_all(&second).expect("second directory");
+    let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let started_worker = started.clone();
+    let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gate_worker = gate.clone();
+    let call_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_worker = call_count.clone();
+    let first_worker = first.clone();
+    let pool = ScanPool::new(Box::new(move |path, emit| {
+        let call = calls_worker.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if call >= 2 && path == first_worker {
+            started_worker.store(true, std::sync::atomic::Ordering::SeqCst);
+            while !gate_worker.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let name = if path == first_worker {
+            "stale.txt"
+        } else {
+            "current.txt"
+        };
+        let entry = tn_core::entry::FileEntry::new(
+            path.join(name),
+            tn_core::entry::EntryKind::File,
+            1,
+            None,
+            None,
+        );
+        emit(vec![entry], true);
+        Ok(())
+    }));
+    let mut shell = Shell::with_scans(&first, &first, pool).expect("shell");
+    shell.request_scan(Side::Left, &first, false, false);
+    let deadline = Instant::now();
+    while !started.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(
+            deadline.elapsed() < Duration::from_secs(5),
+            "first scan did not start"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    shell.left.open(second.clone());
+    shell.scan_active_tab_if_needed(Side::Left);
+    gate.store(true, std::sync::atomic::Ordering::SeqCst);
+    shell.settle_scans();
+
+    assert_eq!(shell.pane(Side::Left).location(), second);
+    assert!(
+        shell
+            .pane(Side::Left)
+            .rows()
+            .iter()
+            .any(|row| row.path().ends_with("current.txt"))
+    );
+    assert!(
+        !shell
+            .pane(Side::Left)
+            .rows()
+            .iter()
+            .any(|row| row.path().ends_with("stale.txt"))
+    );
+    assert_eq!(
+        shell.stats().errors,
+        0,
+        "отмена устаревшего скана не ошибка панели"
+    );
+}
+
+#[test]
 fn a_frame_drains_with_a_budget_and_says_when_more_is_waiting() {
     // Кадр окна не разбирает всё подряд: берёт ответы, пока не вышло время,
     // и говорит `more`, чтобы окно попросило следующий кадр.
@@ -353,15 +428,24 @@ fn properties_reject_a_replaced_object_before_applying() {
     let mut shell = Shell::new(&dir).unwrap();
     shell.settle_scans();
     assert_eq!(shell.mark_mask("*.txt"), Outcome::Done);
-    assert!(matches!(shell.dispatch(Command::Properties), Outcome::Question(_)));
+    assert!(matches!(
+        shell.dispatch(Command::Properties),
+        Outcome::Question(_)
+    ));
     cursor_to_row(&mut shell, "u-w");
     assert_eq!(shell.dialog_toggle_row(), Outcome::Done);
     std::fs::rename(&selected, &original).unwrap();
     std::fs::write(&selected, b"foreign object").unwrap();
     std::fs::set_permissions(&selected, std::fs::Permissions::from_mode(0o640)).unwrap();
     let result = shell.dialog_accept();
-    assert!(matches!(result, Outcome::Error(ref message) if message.contains("element-changed")), "{result:?}");
-    assert_eq!(std::fs::metadata(&selected).unwrap().permissions().mode() & 0o777, 0o640);
+    assert!(
+        matches!(result, Outcome::Error(ref message) if message.contains("element-changed")),
+        "{result:?}"
+    );
+    assert_eq!(
+        std::fs::metadata(&selected).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -397,7 +481,7 @@ fn reverse_sort_turns_the_direction_without_changing_the_key() {
 // ---- FM-50: бумага и режим чтения -------------------------------------------
 
 /// Режим чтения включается и выключается одной дверью, а перенос возвращается тем, каким был:
-/// в узкой колонке он включён принудительно, но выключать его человеку не просили.
+/// в узкой колонке он включён принудительно, и при выходе возвращается исходный режим.
 #[test]
 fn reading_mode_forces_the_wrap_and_returns_the_previous_one() {
     let dir = work_dir("reading-mode");
@@ -412,7 +496,10 @@ fn reading_mode_forces_the_wrap_and_returns_the_previous_one() {
     // Включили: режим и перенос — сразу, и это видно модели.
     assert_eq!(shell.dispatch(Command::ToggleReadingMode), Outcome::Done);
     assert!(shell.reading_mode());
-    assert!(shell.wrap_enabled(), "в колонке 760 px длинная строка уехала бы за край");
+    assert!(
+        shell.wrap_enabled(),
+        "в колонке 760 px длинная строка уехала бы за край"
+    );
 
     // Выключили: перенос вернулся к прежнему значению, а не остался включённым.
     assert_eq!(shell.dispatch(Command::ToggleReadingMode), Outcome::Done);
@@ -424,7 +511,10 @@ fn reading_mode_forces_the_wrap_and_returns_the_previous_one() {
     assert!(shell.wrap_enabled());
     assert_eq!(shell.set_reading_mode(true), Outcome::Done);
     assert_eq!(shell.set_reading_mode(false), Outcome::Done);
-    assert!(shell.wrap_enabled(), "перенос был включён до режима — он и остался");
+    assert!(
+        shell.wrap_enabled(),
+        "перенос был включён до режима — он и остался"
+    );
 
     // Без окна режима нет: пустая просьба не создаёт состояние, которого не к чему приложить.
     assert_eq!(shell.viewer_close(), Outcome::Done);
@@ -442,7 +532,11 @@ fn the_paper_cycles_through_three_states_and_back() {
     use tn_core::textwin::TextPaper;
     let dir = work_dir("paper");
     let mut shell = Shell::new(&dir).expect("оболочка");
-    assert_eq!(shell.text_paper(), TextPaper::System, "по умолчанию — тема ОС");
+    assert_eq!(
+        shell.text_paper(),
+        TextPaper::System,
+        "по умолчанию — тема ОС"
+    );
     assert_eq!(shell.cycle_text_paper(), Outcome::Done);
     assert_eq!(shell.text_paper(), TextPaper::Dark);
     assert_eq!(shell.cycle_text_paper(), Outcome::Done);

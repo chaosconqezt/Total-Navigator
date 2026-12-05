@@ -100,10 +100,10 @@ pub fn is_user_drive(device: &str, mountpoint: &str, kind: &str) -> bool {
     }
     match kind {
         // Служебные файловые системы: это не места для файлов.
-        "proc" | "sysfs" | "devtmpfs" | "devpts" | "tmpfs" | "ramfs" | "cgroup"
-        | "cgroup2" | "pstore" | "bpf" | "debugfs" | "tracefs" | "securityfs"
-        | "autofs" | "hugetlbfs" | "mqueue" | "fusectl" | "rpc_pipefs"
-        | "binfmt_misc" | "configfs" | "efivarfs" | "nsfs" | "squashfs" => return false,
+        "proc" | "sysfs" | "devtmpfs" | "devpts" | "tmpfs" | "ramfs" | "cgroup" | "cgroup2"
+        | "pstore" | "bpf" | "debugfs" | "tracefs" | "securityfs" | "autofs" | "hugetlbfs"
+        | "mqueue" | "fusectl" | "rpc_pipefs" | "binfmt_misc" | "configfs" | "efivarfs"
+        | "nsfs" | "squashfs" => return false,
         _ => {}
     }
     // Настоящий раздел или устройство: `/dev/sda1`, `/dev/root`, `/dev/sdd`.
@@ -194,7 +194,10 @@ mod tests {
         assert!(is_user_drive("/dev/sdb1", "/mnt/data", "ext4"));
         assert!(is_user_drive("//server/share", "/mnt/share", "cifs"));
         assert!(is_user_drive("C:\\", "/mnt/c", "drvfs"));
-        assert!(is_user_drive("none", "/media/usb", "vfat"), "съёмный носитель");
+        assert!(
+            is_user_drive("none", "/media/usb", "vfat"),
+            "съёмный носитель"
+        );
         // А это — нет: путь не абсолютный или это docker-слой.
         assert!(!is_user_drive("overlay", "none", "overlay"));
         assert!(!is_user_drive("overlay", "/var/lib/docker/x", "overlay"));
@@ -226,7 +229,11 @@ mod tests {
         assert_eq!(root_of(deep, &drives), Some(1), "внутри /mnt/data");
         let root = Path::new("/etc/hosts");
         assert_eq!(root_of(root, &drives), Some(0), "внутри /");
-        assert_eq!(root_of(Path::new("/nope"), &[]), None, "списка нет — нет корня");
+        assert_eq!(
+            root_of(Path::new("/nope"), &[]),
+            None,
+            "списка нет — нет корня"
+        );
     }
 
     #[test]
@@ -244,9 +251,21 @@ mod tests {
         // переходах указывал в никуда.
         assert_eq!(unescape_mount("/media/My\\040Disk"), "/media/My Disk");
         assert_eq!(unescape_mount("/mnt/a\\134b"), "/mnt/a\\b", "обратный слэш");
-        assert_eq!(unescape_mount("/media/plain"), "/media/plain", "нечего раскодировать");
+        assert_eq!(
+            unescape_mount("/media/plain"),
+            "/media/plain",
+            "нечего раскодировать"
+        );
         assert_eq!(unescape_mount("/media/\\040\\040"), "/media/  ");
-        assert_eq!(unescape_mount("/a\\041b"), "/a\\041b", "чужие коды не трогаем");
-        assert_eq!(unescape_mount("/хвост\\"), "/хвост\\", "обрывок кода не паникует");
+        assert_eq!(
+            unescape_mount("/a\\041b"),
+            "/a\\041b",
+            "чужие коды не трогаем"
+        );
+        assert_eq!(
+            unescape_mount("/хвост\\"),
+            "/хвост\\",
+            "обрывок кода не паникует"
+        );
     }
 }

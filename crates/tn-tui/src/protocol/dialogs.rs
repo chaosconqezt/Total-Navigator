@@ -116,13 +116,14 @@ pub(super) fn handle(
                 // Форма: правило целиком, а не только активное поле.
                 if dialog.is_form() {
                     let fields = dialog.fields();
-                    for (index, (label, value)) in dialog
-                        .field_labels()
-                        .iter()
-                        .zip(fields.iter())
-                        .enumerate()
+                    for (index, (label, value)) in
+                        dialog.field_labels().iter().zip(fields.iter()).enumerate()
                     {
-                        let mark = if index == dialog.active_field() { ">" } else { " " };
+                        let mark = if index == dialog.active_field() {
+                            ">"
+                        } else {
+                            " "
+                        };
                         let _ = writeln!(out, "{mark}{label}: {value}");
                     }
                 }
@@ -133,7 +134,11 @@ pub(super) fn handle(
                     tn_core::dialog::DialogKind::Pick | tn_core::dialog::DialogKind::Outline
                 ) {
                     for (index, item) in dialog.pick_items().iter().enumerate() {
-                        let mark = if index == dialog.pick_index() { ">" } else { " " };
+                        let mark = if index == dialog.pick_index() {
+                            ">"
+                        } else {
+                            " "
+                        };
                         // Номер виден для первых девяти: по нему выбирают цифрой.
                         if index < 9 {
                             let _ = writeln!(out, "{mark}{}. {item}", index + 1);
@@ -153,7 +158,11 @@ pub(super) fn handle(
                             group = Some(row.group);
                             let _ = writeln!(out, "[{}]", row.group.title());
                         }
-                        let mark = if index == dialog.row_cursor() { ">" } else { " " };
+                        let mark = if index == dialog.row_cursor() {
+                            ">"
+                        } else {
+                            " "
+                        };
                         match &row.value {
                             tn_core::dialog::RowValue::Check { value, .. } => {
                                 let _ = writeln!(
@@ -223,7 +232,16 @@ pub(super) fn handle(
             }
         }
         "answer" => match tn_core::dialog::Choice::from_id(rest) {
-            Some(choice) => report(&mut out, shell.dialog_choose(choice)),
+            Some(choice) => {
+                let outcome = shell.dialog_choose(choice);
+                match outcome {
+                    Outcome::Queued(id) if shell.is_pending_editor_open_job(id) => report(
+                        &mut out,
+                        shell.wait_editor_open_job(id, std::time::Duration::from_secs(30)),
+                    ),
+                    other => report(&mut out, other),
+                }
+            }
             None => {
                 let _ = writeln!(out, "error: unknown-choice: {rest}");
             }
@@ -247,9 +265,7 @@ pub(super) fn handle(
                     .get(index)
                     .map(|color| (color.hex.clone(), hex))
             }) {
-                Some((old_hex, hex)) => {
-                    report(&mut out, shell.editor_replace_color(&old_hex, hex))
-                }
+                Some((old_hex, hex)) => report(&mut out, shell.editor_replace_color(&old_hex, hex)),
                 None => {
                     let _ = writeln!(out, "error: usage: recolor <номер цвета> <#RRGGBB>");
                 }

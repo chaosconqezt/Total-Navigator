@@ -66,25 +66,41 @@ pub trait Control: Send + Sync {
 /// Прогресс байтов и отмена не задерживаются; событие завершённого файла не отправляется.
 struct MoveFileControl<'a>(&'a dyn Control);
 impl Control for MoveFileControl<'_> {
-    fn is_cancelled(&self) -> bool { self.0.is_cancelled() }
-    fn add_bytes(&self, bytes: u64) { self.0.add_bytes(bytes); }
-    fn start_file(&self, path: &Path, size: u64) { self.0.start_file(path, size); }
+    fn is_cancelled(&self) -> bool {
+        self.0.is_cancelled()
+    }
+    fn add_bytes(&self, bytes: u64) {
+        self.0.add_bytes(bytes);
+    }
+    fn start_file(&self, path: &Path, size: u64) {
+        self.0.start_file(path, size);
+    }
 }
 
 /// Идентичность элемента по `FS-SAFETY.md` §3: на Unix — устройство и inode,
 /// иначе — время рождения, а если его нет, то размер и время изменения.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FileId {
-    Inode { device: u64, inode: u64 },
+    Inode {
+        device: u64,
+        inode: u64,
+    },
     /// Windows: том и файловый индекс из дескриптора. Это тот же элемент после `rename`,
     /// поэтому резерв и опубликованное имя сверяются без опоры на путь.
     #[cfg(windows)]
-    Windows { volume: u64, index: u128 },
+    Windows {
+        volume: u64,
+        index: u128,
+    },
     /// Windows: канонический путь. Время создания и размер у двух каталогов,
     /// созданных подряд, совпадают, а путь — нет; он же нормализует регистр,
     /// поэтому смена `README` → `readme` остаётся той же записью.
     Path(PathBuf),
-    Fallback { created: Option<std::time::SystemTime>, size: u64, modified: Option<std::time::SystemTime> },
+    Fallback {
+        created: Option<std::time::SystemTime>,
+        size: u64,
+        modified: Option<std::time::SystemTime>,
+    },
 }
 
 impl FileId {
@@ -139,15 +155,27 @@ fn file_id(metadata: &std::fs::Metadata, path: &Path) -> FileId {
     // после `rename` меняется, а индекс остаётся тем же, поэтому резерв и
     // опубликованное имя можно сверять и после переноса.
     match file_id::get_file_id(path) {
-        Ok(file_id::FileId::HighRes { volume_serial_number, file_id }) => {
-            FileId::Windows { volume: volume_serial_number, index: file_id }
-        }
-        Ok(file_id::FileId::LowRes { volume_serial_number, file_index }) => {
-            FileId::Windows { volume: u64::from(volume_serial_number), index: u128::from(file_index) }
-        }
-        Ok(file_id::FileId::Inode { device_id, inode_number }) => {
-            FileId::Inode { device: device_id, inode: inode_number }
-        }
+        Ok(file_id::FileId::HighRes {
+            volume_serial_number,
+            file_id,
+        }) => FileId::Windows {
+            volume: volume_serial_number,
+            index: file_id,
+        },
+        Ok(file_id::FileId::LowRes {
+            volume_serial_number,
+            file_index,
+        }) => FileId::Windows {
+            volume: u64::from(volume_serial_number),
+            index: u128::from(file_index),
+        },
+        Ok(file_id::FileId::Inode {
+            device_id,
+            inode_number,
+        }) => FileId::Inode {
+            device: device_id,
+            inode: inode_number,
+        },
         Err(_) => fallback_id(metadata),
     }
 }
@@ -208,7 +236,9 @@ pub(crate) fn snapshot_closed(path: &Path, before: &Snapshot) -> Result<Snapshot
         || before.is_symlink != after.is_symlink
         || before.size != after.size
     {
-        return Err(FsError::ElementChanged { path: path.to_path_buf() });
+        return Err(FsError::ElementChanged {
+            path: path.to_path_buf(),
+        });
     }
     Ok(after)
 }
@@ -230,7 +260,10 @@ impl Snapshot {
         // Windows-индекс уже доказывает тождество, а NTFS может подправить время рождения
         // на `rename`; у inode время рождения остаётся второй линией (inode переиспользуют).
         let same_birth = self.id.survives_rename_without_birth_time()
-            || self.created.zip(now.created).is_none_or(|(was, is)| was == is);
+            || self
+                .created
+                .zip(now.created)
+                .is_none_or(|(was, is)| was == is);
         self.id == now.id
             && self.is_dir == now.is_dir
             && self.is_symlink == now.is_symlink
@@ -268,7 +301,11 @@ pub struct PendingConflict {
 
 /// Конфликт нельзя отдавать на подтверждение без снимка назначения: иначе ответ на него
 /// мог бы разрешить замену произвольной новой записи по тому же пути.
-fn pending_conflict(source: &Path, shot: &Snapshot, target: &Path) -> Result<PendingConflict, FsError> {
+fn pending_conflict(
+    source: &Path,
+    shot: &Snapshot,
+    target: &Path,
+) -> Result<PendingConflict, FsError> {
     let seen = snapshot(target)?;
     Ok(PendingConflict {
         source: source.to_path_buf(),
@@ -419,7 +456,7 @@ pub struct OpReport {
     pub pending: Option<PendingConflict>,
     pub canceled: bool,
     /// Недописанные временные имена, которые мы намеренно не убрали: их видно
-    /// пользователю, и решение об удалении — его (`FS-SAFETY.md` §1.5).
+    /// пользователю, и удаление требует явного подтверждения (`FS-SAFETY.md` §1.5).
     pub parts_left: Vec<PathBuf>,
     /// Что появилось в месте назначения целиком и раньше не существовало: это наше,
     /// и отчёт обязан назвать это по имени.
@@ -464,9 +501,14 @@ impl OpReport {
 
     // Имена могут появиться до счётчиков: например, корень создан, а чтение источника уже не удалось.
     fn has_effects(&self) -> bool {
-        self.items() > 0 || !self.parts_left.is_empty() || !self.created.is_empty()
-            || !self.moved.is_empty() || !self.removed.is_empty() || !self.possibly_changed.is_empty()
-            || !self.overwritten.is_empty() || !self.merged.is_empty()
+        self.items() > 0
+            || !self.parts_left.is_empty()
+            || !self.created.is_empty()
+            || !self.moved.is_empty()
+            || !self.removed.is_empty()
+            || !self.possibly_changed.is_empty()
+            || !self.overwritten.is_empty()
+            || !self.merged.is_empty()
     }
 
     /// Итог операции: панель, окно отчёта, протокол и строка статуса берут его **здесь**, а не считают
@@ -486,7 +528,11 @@ impl OpReport {
             return OpState::Partial;
         }
         if self.canceled {
-            return if self.has_effects() { OpState::Partial } else { OpState::Canceled };
+            return if self.has_effects() {
+                OpState::Partial
+            } else {
+                OpState::Canceled
+            };
         }
         OpState::Done
     }
@@ -512,9 +558,16 @@ impl OpReport {
             .unwrap_or_default();
         // Оговорки могут относиться к уже выполненному шагу: последующая ошибка или вопрос
         // не должны прятать путь оставшегося резерва.
-        let uncertain_tail = self.possibly_changed.iter().map(|path|
-            format!("; результат изменения неизвестен, проверьте {}", path.display())
-        ).collect::<String>();
+        let uncertain_tail = self
+            .possibly_changed
+            .iter()
+            .map(|path| {
+                format!(
+                    "; результат изменения неизвестен, проверьте {}",
+                    path.display()
+                )
+            })
+            .collect::<String>();
         let notes_tail = if self.notes.is_empty() {
             String::new()
         } else {
@@ -522,17 +575,33 @@ impl OpReport {
         };
         if let Some(error) = &self.error {
             let created = if self.items() == 0 {
-                self.created.first().map(|path| format!(", создано: {}", path.display())).unwrap_or_default()
-            } else { String::new() };
-            return Some(format!("{}{done_tail}{created}{left}{uncertain_tail}{notes_tail}", error.wire()));
+                self.created
+                    .first()
+                    .map(|path| format!(", создано: {}", path.display()))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            return Some(format!(
+                "{}{done_tail}{created}{left}{uncertain_tail}{notes_tail}",
+                error.wire()
+            ));
         }
         if let Some(pending) = &self.pending {
-            return Some(format!("needs-decision: {}{notes_tail}", pending.destination.display()));
+            return Some(format!(
+                "needs-decision: {}{notes_tail}",
+                pending.destination.display()
+            ));
         }
         if self.canceled {
             let created = if self.items() == 0 {
-                self.created.first().map(|path| format!(", создано: {}", path.display())).unwrap_or_default()
-            } else { String::new() };
+                self.created
+                    .first()
+                    .map(|path| format!(", создано: {}", path.display()))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             return Some(format!("canceled{done_tail}{created}{left}{notes_tail}"));
         }
         if !self.parts_left.is_empty() {
@@ -561,7 +630,9 @@ impl OpReport {
     }
 
     fn merge(&mut self, other: OpReport) {
-        if other.error.is_some() { self.error = other.error; }
+        if other.error.is_some() {
+            self.error = other.error;
+        }
         self.files += other.files;
         self.dirs += other.dirs;
         self.bytes += other.bytes;
@@ -611,22 +682,34 @@ pub(crate) fn open_regular_for_copy(path: &Path) -> Result<std::fs::File, FsErro
 }
 
 #[cfg(target_os = "linux")]
-fn open_regular_for_copy_with(path: &Path, before_open: impl FnOnce()) -> Result<std::fs::File, FsError> {
+fn open_regular_for_copy_with(
+    path: &Path,
+    before_open: impl FnOnce(),
+) -> Result<std::fs::File, FsError> {
     // Поддерживаем источники-ссылки, используемые просмотрщиком: фиксируем разрешённый путь.
     let resolved = std::fs::canonicalize(path).map_err(|error| FsError::from_io(&error, path))?;
-    let metadata = std::fs::symlink_metadata(&resolved).map_err(|error| FsError::from_io(&error, path))?;
+    let metadata =
+        std::fs::symlink_metadata(&resolved).map_err(|error| FsError::from_io(&error, path))?;
     if metadata.is_dir() {
-        return Err(FsError::IsADirectory { path: path.to_path_buf() });
+        return Err(FsError::IsADirectory {
+            path: path.to_path_buf(),
+        });
     }
     if !metadata.file_type().is_file() {
-        return Err(FsError::SpecialFile { path: path.to_path_buf() });
+        return Err(FsError::SpecialFile {
+            path: path.to_path_buf(),
+        });
     }
     let expected = snapshot_from_metadata(&resolved, &metadata);
     open_regular_snapshot_with(&expected, path, before_open)
 }
 
 #[cfg(target_os = "linux")]
-fn open_regular_snapshot_with(expected: &Snapshot, display: &Path, before_open: impl FnOnce()) -> Result<std::fs::File, FsError> {
+fn open_regular_snapshot_with(
+    expected: &Snapshot,
+    display: &Path,
+    before_open: impl FnOnce(),
+) -> Result<std::fs::File, FsError> {
     open_regular_snapshot_access(expected, display, before_open, rustix::fs::OFlags::RDONLY)
 }
 
@@ -641,29 +724,64 @@ pub(crate) fn open_regular_snapshot_write(expected: &Snapshot) -> Result<std::fs
 }
 
 #[cfg(target_os = "linux")]
-fn open_regular_snapshot_access(expected: &Snapshot, display: &Path, before_open: impl FnOnce(), access: rustix::fs::OFlags) -> Result<std::fs::File, FsError> {
-    use std::os::fd::AsRawFd;
+fn open_regular_snapshot_access(
+    expected: &Snapshot,
+    display: &Path,
+    before_open: impl FnOnce(),
+    access: rustix::fs::OFlags,
+) -> Result<std::fs::File, FsError> {
     use rustix::fs::{self, Mode, OFlags};
+    use std::os::fd::AsRawFd;
     let path = display;
     let resolved = &expected.path;
     before_open();
-    let err = |error: rustix::io::Errno| FsError::from_io(&std::io::Error::from_raw_os_error(error.raw_os_error()), path);
-    let handle = std::fs::File::from(fs::open(resolved, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()).map_err(err)?);
+    let err = |error: rustix::io::Errno| {
+        FsError::from_io(
+            &std::io::Error::from_raw_os_error(error.raw_os_error()),
+            path,
+        )
+    };
+    let handle = std::fs::File::from(
+        fs::open(
+            resolved,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(err)?,
+    );
     let check = |file: &std::fs::File| -> Result<(), FsError> {
-        let meta = file.metadata().map_err(|error| FsError::from_io(&error, path))?;
-        if !meta.file_type().is_file() || !expected.same_element(&snapshot_from_metadata(resolved, &meta)) {
-            return Err(FsError::ElementChanged { path: path.to_path_buf() });
+        let meta = file
+            .metadata()
+            .map_err(|error| FsError::from_io(&error, path))?;
+        if !meta.file_type().is_file()
+            || !expected.same_element(&snapshot_from_metadata(resolved, &meta))
+        {
+            return Err(FsError::ElementChanged {
+                path: path.to_path_buf(),
+            });
         }
         Ok(())
     };
     check(&handle)?;
-    let dir = fs::open("/proc/self/fd", OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).map_err(err)?;
+    let dir = fs::open(
+        "/proc/self/fd",
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(err)?;
     const PROC_SUPER_MAGIC: u64 = 0x9fa0;
     if fs::fstatfs(&dir).map_err(err)?.f_type as u64 != PROC_SUPER_MAGIC {
-        return Err(FsError::Unsupported { what: "нет проверенного procfs для безопасного чтения источника" });
+        return Err(FsError::Unsupported {
+            what: "нет проверенного procfs для безопасного чтения источника",
+        });
     }
-    let fd = fs::openat(&dir, handle.as_raw_fd().to_string().as_str(),
-        access | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC, Mode::empty()).map_err(err)?;
+    let fd = fs::openat(
+        &dir,
+        handle.as_raw_fd().to_string().as_str(),
+        access | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(err)?;
     let file = std::fs::File::from(fd);
     check(&file)?;
     Ok(file)
@@ -682,6 +800,65 @@ pub fn open_regular_nofollow_read(path: &Path) -> std::io::Result<std::fs::File>
     open_regular_snapshot_read(&expected).map_err(|error| std::io::Error::other(error.to_string()))
 }
 
+/// Прочитать ограниченный текстовый вход. На Linux открытие закреплено за обычным файлом без
+/// следования заключительной ссылке; на остальных платформах тип проверяется до открытия.
+/// Чтение получает не более `limit + 1` байт и после него сверяет размер/снимок: превышение или
+/// изменение — полный отказ, частичный документ наружу не возвращается.
+pub fn read_regular_text_bounded(path: &Path, limit: u64) -> Result<String, FsError> {
+    use std::io::Read;
+
+    let path_metadata =
+        std::fs::symlink_metadata(path).map_err(|error| FsError::from_io(&error, path))?;
+    if !path_metadata.file_type().is_file() {
+        return Err(FsError::SpecialFile {
+            path: path.to_path_buf(),
+        });
+    }
+    #[cfg(target_os = "linux")]
+    let file = open_regular_nofollow_read(path).map_err(|error| FsError::from_io(&error, path))?;
+    #[cfg(not(target_os = "linux"))]
+    let file = std::fs::File::open(path).map_err(|error| FsError::from_io(&error, path))?;
+
+    let before = file
+        .metadata()
+        .map_err(|error| FsError::from_io(&error, path))?;
+    let too_large = || FsError::Io {
+        path: Some(path.to_path_buf()),
+        message: format!("вход превышает предел чтения {limit} байт"),
+    };
+    if before.len() > limit {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    (&file)
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| FsError::from_io(&error, path))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > limit {
+        return Err(too_large());
+    }
+    let after = file
+        .metadata()
+        .map_err(|error| FsError::from_io(&error, path))?;
+    let before_snapshot = snapshot_from_metadata(path, &before);
+    let after_snapshot = snapshot_from_metadata(path, &after);
+    if before.len() != after.len()
+        || before.modified().ok() != after.modified().ok()
+        || !before_snapshot.same_element(&after_snapshot)
+        || !before_snapshot.still_same()
+    {
+        return Err(FsError::ElementChanged {
+            path: path.to_path_buf(),
+        });
+    }
+    String::from_utf8(bytes).map_err(|error| {
+        FsError::from_io(
+            &std::io::Error::new(std::io::ErrorKind::InvalidData, error),
+            path,
+        )
+    })
+}
+
 /// Добавление к обычному файлу без перехода по заключительной ссылке на Linux.
 /// Если `create`, новое имя создаётся исключительно (`0600` с учётом umask); существующее сначала
 /// открывается как `O_PATH` и сверяется; файл с несколькими жёсткими ссылками отвергается.
@@ -692,10 +869,18 @@ pub fn open_regular_nofollow_append(path: &Path, create: bool) -> std::io::Resul
     use rustix::fs::{self, Mode, OFlags};
     use std::os::unix::fs::MetadataExt;
 
-    let flags = OFlags::RDWR | OFlags::APPEND | OFlags::CLOEXEC | OFlags::NOFOLLOW
-        | OFlags::NONBLOCK | OFlags::NOCTTY;
+    let flags = OFlags::RDWR
+        | OFlags::APPEND
+        | OFlags::CLOEXEC
+        | OFlags::NOFOLLOW
+        | OFlags::NONBLOCK
+        | OFlags::NOCTTY;
     let created = if create {
-        match fs::open(path, flags | OFlags::CREATE | OFlags::EXCL, Mode::RUSR | Mode::WUSR) {
+        match fs::open(
+            path,
+            flags | OFlags::CREATE | OFlags::EXCL,
+            Mode::RUSR | Mode::WUSR,
+        ) {
             Ok(fd) => Some(std::fs::File::from(fd)),
             Err(rustix::io::Errno::EXIST) => None,
             Err(error) => return Err(error.into()),
@@ -708,7 +893,9 @@ pub fn open_regular_nofollow_append(path: &Path, create: bool) -> std::io::Resul
         None => {
             let metadata = std::fs::symlink_metadata(path)?;
             if !metadata.file_type().is_file() || metadata.nlink() != 1 {
-                return Err(std::io::Error::other("ожидался обычный файл без дополнительных ссылок"));
+                return Err(std::io::Error::other(
+                    "ожидался обычный файл без дополнительных ссылок",
+                ));
             }
             let expected = snapshot_from_metadata(path, &metadata);
             open_regular_snapshot_access(&expected, path, || {}, OFlags::RDWR | OFlags::APPEND)
@@ -716,10 +903,13 @@ pub fn open_regular_nofollow_append(path: &Path, create: bool) -> std::io::Resul
         }
     };
     let metadata = file.metadata()?;
-    if !metadata.file_type().is_file() || metadata.nlink() != 1
+    if !metadata.file_type().is_file()
+        || metadata.nlink() != 1
         || !snapshot_from_metadata(path, &metadata).still_same()
     {
-        return Err(std::io::Error::other("имя или тип файла изменились при открытии"));
+        return Err(std::io::Error::other(
+            "имя или тип файла изменились при открытии",
+        ));
     }
     Ok(file)
 }
@@ -851,15 +1041,7 @@ pub fn move_confirmed_with(
     control: &dyn Control,
     verify: VerifyMode,
 ) -> Result<OpReport, FsError> {
-    run_copy_confirmed(
-        confirmed,
-        destination,
-        policy,
-        control,
-        true,
-        None,
-        verify,
-    )
+    run_copy_confirmed(confirmed, destination, policy, control, true, None, verify)
 }
 
 /// Перенос с подтверждением и источника, и назначения после вопроса о конфликте.
@@ -914,12 +1096,17 @@ fn run_copy_confirmed(
     seen: Option<&Snapshot>,
     verify: VerifyMode,
 ) -> Result<OpReport, FsError> {
-    let meta = std::fs::metadata(destination).map_err(|error| FsError::from_io(&error, destination))?;
+    let meta =
+        std::fs::metadata(destination).map_err(|error| FsError::from_io(&error, destination))?;
     if !meta.is_dir() {
         return Err(FsError::NotADirectory {
             path: destination.to_path_buf(),
         });
     }
+    // Подтверждение выбора не отменяет платформенную проверку занятости: файл могли
+    // открыть после вопроса, а Windows-ветка обязана отказаться до первого эффекта.
+    let sources: Vec<PathBuf> = confirmed.iter().map(|given| given.path.clone()).collect();
+    refuse_busy(&sources)?;
     let mut report = OpReport::default();
     for given in confirmed {
         if control.is_cancelled() {
@@ -997,7 +1184,8 @@ fn run_copy(
     // Назначение остаётся тем, что назвал человек: отчёт и диалог конфликта
     // показывают его путь. Канонический путь (на Windows с `\\?\`) нужен только
     // для проверки «внутрь себя» и не должен утекать в `state`.
-    let meta = std::fs::metadata(destination).map_err(|error| FsError::from_io(&error, destination))?;
+    let meta =
+        std::fs::metadata(destination).map_err(|error| FsError::from_io(&error, destination))?;
     if !meta.is_dir() {
         return Err(FsError::NotADirectory {
             path: destination.to_path_buf(),
@@ -1159,8 +1347,9 @@ fn one_entry_hooked(
         {
             return Err(FsError::Io {
                 path: Some(candidate),
-                message: "файл и каталог с одним именем: замена не выполняется, сначала уберите одно"
-                    .to_string(),
+                message:
+                    "файл и каталог с одним именем: замена не выполняется, сначала уберите одно"
+                        .to_string(),
             });
         }
         match policy {
@@ -1175,7 +1364,7 @@ fn one_entry_hooked(
             ConflictPolicy::KeepBoth => {
                 selected_free = true;
                 unique_path(destination_dir, &name)?
-            },
+            }
             // «Объединить» и «заменить» целятся в то же имя; разница в том, что
             // «объединить» для пары папка/файл не имеет смысла и отвергается ниже.
             ConflictPolicy::Merge | ConflictPolicy::Overwrite => {
@@ -1221,9 +1410,9 @@ fn one_entry_hooked(
     // 3–5. Перенос внутри тома — это rename, копия только на EXDEV.
     if moving && !target.exists() {
         let tree = confirmed.and_then(|given| given.tree.as_deref());
-        match checked_move_with(source, &target, &shot, tree,
-            || rename_without_overwrite(source, &target, shot.is_dir))?
-        {
+        match checked_move_with(source, &target, &shot, tree, || {
+            rename_without_overwrite(source, &target, shot.is_dir)
+        })? {
             CheckedMove::Uncertain(reason) => {
                 OpReport::name_once(&mut out.possibly_changed, source);
                 OpReport::name_once(&mut out.possibly_changed, &target);
@@ -1357,7 +1546,9 @@ fn one_entry_hooked(
                         return Ok(out);
                     }
                     // «Оставить оба» не разрешает слияние с внезапно занятым новым именем.
-                    ConflictPolicy::KeepBoth => return Err(FsError::AlreadyExists { path: target }),
+                    ConflictPolicy::KeepBoth => {
+                        return Err(FsError::AlreadyExists { path: target });
+                    }
                     // «Заменить» и «объединить» разрешают запись в существующий каталог.
                     ConflictPolicy::Overwrite | ConflictPolicy::Merge => {}
                 }
@@ -1414,10 +1605,13 @@ fn one_entry_hooked(
             }
         };
         if !shot.still_same() {
-            stop(&mut out, FsError::Io {
-                path: Some(source.to_path_buf()),
-                message: "источник изменился во время переноса; не удалён".to_string(),
-            });
+            stop(
+                &mut out,
+                FsError::Io {
+                    path: Some(source.to_path_buf()),
+                    message: "источник изменился во время переноса; не удалён".to_string(),
+                },
+            );
             return Ok(out);
         }
         // Содержимое источника: свежие правки детей корневой снимок не видит.
@@ -1430,16 +1624,22 @@ fn one_entry_hooked(
                 }
             };
             if &now != before {
-                stop(&mut out, FsError::Io {
-                    path: Some(source.to_path_buf()),
-                    message: "содержимое источника изменилось во время переноса; не удалён".to_string(),
-                });
+                stop(
+                    &mut out,
+                    FsError::Io {
+                        path: Some(source.to_path_buf()),
+                        message: "содержимое источника изменилось во время переноса; не удалён"
+                            .to_string(),
+                    },
+                );
                 return Ok(out);
             }
         }
         // Сравниваем все записи копии, а не только существование корня каталога:
         // иначе пропавший или изменённый ребёнок означал бы потерю единственной версии файла.
-        if let Err(error) = verify_move_copy(source, &target, &shot, source_tree.as_deref(), control) {
+        if let Err(error) =
+            verify_move_copy(source, &target, &shot, source_tree.as_deref(), control)
+        {
             let canceled = matches!(&error, FsError::Canceled);
             stop(&mut out, error);
             if canceled {
@@ -1454,7 +1654,12 @@ fn one_entry_hooked(
             match tree_snapshot(source) {
                 Ok(now) if &now == before => {}
                 Ok(_) => {
-                    stop(&mut out, FsError::ElementChanged { path: source.to_path_buf() });
+                    stop(
+                        &mut out,
+                        FsError::ElementChanged {
+                            path: source.to_path_buf(),
+                        },
+                    );
                     return Ok(out);
                 }
                 Err(error) => {
@@ -1463,16 +1668,27 @@ fn one_entry_hooked(
                 }
             }
         } else if !shot.still_same() {
-            stop(&mut out, FsError::ElementChanged { path: source.to_path_buf() });
+            stop(
+                &mut out,
+                FsError::ElementChanged {
+                    path: source.to_path_buf(),
+                },
+            );
             return Ok(out);
         }
         // Проверка и unlink/rmdir не могут быть атомарными: за это время источник или копию
         // могут заменить. Нельзя завершать перенос за счёт удаления единственной версии.
         // Копия уже опубликована; честный частичный итог оставляет оба имени для человека.
-        stop(&mut out, FsError::Io {
-            path: Some(source.to_path_buf()),
-            message: format!("копия создана: {}; источник не удалён намеренно: безопасное удаление после копирования не гарантируется; проверьте копию и при необходимости удалите источник вручную", target.display()),
-        });
+        stop(
+            &mut out,
+            FsError::Io {
+                path: Some(source.to_path_buf()),
+                message: format!(
+                    "копия создана: {}; источник не удалён намеренно: безопасное удаление после копирования не гарантируется; проверьте копию и при необходимости удалите источник вручную",
+                    target.display()
+                ),
+            },
+        );
         return Ok(out);
     }
     if overwriting {
@@ -1520,7 +1736,10 @@ fn create_private_directory(path: &Path) -> std::io::Result<()> {
 }
 
 fn note_created_directory(report: &mut OpReport, path: &Path) {
-    report.notes.push(format!("проверьте права нового каталога {}: права источника автоматически не перенесены", path.display()));
+    report.notes.push(format!(
+        "проверьте права нового каталога {}: права источника автоматически не перенесены",
+        path.display()
+    ));
 }
 
 fn claim_root(target: &Path) -> Result<RootClaim, FsError> {
@@ -1533,7 +1752,7 @@ fn claim_root(target: &Path) -> Result<RootClaim, FsError> {
 
 /// «Объединить» — только для **непересекающихся** деревьев (`FS-SAFETY.md` §4): совпавшее имя
 /// внутри — отказ `already-exists` с путём, а не диалог. Обещание «встаёт на паузу и спрашивает»
-/// относится к конфликту верхнего уровня; здесь решение человека 03.12 — закрепить отказ, а не вести
+/// относится к конфликту верхнего уровня; здесь зафиксированный контракт от 03.12 — отказ, а не вести
 /// диалог из глубины дерева (`FM-53`, №6).
 fn ensure_disjoint_merge(source: &Path, target: &Path) -> Result<(), FsError> {
     let entries = std::fs::read_dir(source).map_err(|e| FsError::from_io(&e, source))?;
@@ -1543,11 +1762,15 @@ fn ensure_disjoint_merge(source: &Path, target: &Path) -> Result<(), FsError> {
         let to = target.join(entry.file_name());
         match std::fs::symlink_metadata(&to) {
             Ok(dest) => {
-                let src = std::fs::symlink_metadata(&from).map_err(|e| FsError::from_io(&e, &from))?;
-                if src.is_dir() && dest.is_dir() { ensure_disjoint_merge(&from, &to)?; }
-                else { return Err(FsError::AlreadyExists { path: to }); }
+                let src =
+                    std::fs::symlink_metadata(&from).map_err(|e| FsError::from_io(&e, &from))?;
+                if src.is_dir() && dest.is_dir() {
+                    ensure_disjoint_merge(&from, &to)?;
+                } else {
+                    return Err(FsError::AlreadyExists { path: to });
+                }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(FsError::from_io(&e, &to)),
         }
     }
@@ -1589,19 +1812,24 @@ fn verify_move_copy(
             return Err(FsError::Canceled);
         }
         if !original.still_same() {
-            return Err(FsError::ElementChanged { path: original.path.clone() });
+            return Err(FsError::ElementChanged {
+                path: original.path.clone(),
+            });
         }
-        let relative = original.path.strip_prefix(source).map_err(|_| FsError::Io {
-            path: Some(original.path.clone()),
-            message: "элемент снимка вне исходного дерева; источник не удалён".to_string(),
-        })?;
+        let relative = original
+            .path
+            .strip_prefix(source)
+            .map_err(|_| FsError::Io {
+                path: Some(original.path.clone()),
+                message: "элемент снимка вне исходного дерева; источник не удалён".to_string(),
+            })?;
         let copy = if relative.as_os_str().is_empty() {
             target.to_path_buf()
         } else {
             target.join(relative)
         };
-        let metadata = std::fs::symlink_metadata(&copy)
-            .map_err(|error| FsError::from_io(&error, &copy))?;
+        let metadata =
+            std::fs::symlink_metadata(&copy).map_err(|error| FsError::from_io(&error, &copy))?;
         let copy_type = metadata.file_type();
         let mismatch = || FsError::Io {
             path: Some(copy.clone()),
@@ -1609,7 +1837,8 @@ fn verify_move_copy(
         };
         if original.is_symlink {
             if !copy_type.is_symlink()
-                || std::fs::read_link(&original.path).map_err(|error| FsError::from_io(&error, &original.path))?
+                || std::fs::read_link(&original.path)
+                    .map_err(|error| FsError::from_io(&error, &original.path))?
                     != std::fs::read_link(&copy).map_err(|error| FsError::from_io(&error, &copy))?
             {
                 return Err(mismatch());
@@ -1627,7 +1856,9 @@ fn verify_move_copy(
             let source_meta = std::fs::symlink_metadata(&original.path)
                 .map_err(|error| FsError::from_io(&error, &original.path))?;
             if !source_meta.file_type().is_file() {
-                return Err(FsError::ElementChanged { path: original.path.clone() });
+                return Err(FsError::ElementChanged {
+                    path: original.path.clone(),
+                });
             }
             let copy_shot = snapshot_from_metadata(&copy, &metadata);
             #[cfg(target_os = "linux")]
@@ -1643,34 +1874,55 @@ fn verify_move_copy(
             }
         }
         if !original.still_same() {
-            return Err(FsError::ElementChanged { path: original.path.clone() });
+            return Err(FsError::ElementChanged {
+                path: original.path.clone(),
+            });
         }
     }
     Ok(())
 }
 
-pub(crate) fn equal_file_bytes(source: &Path, target: &Path, control: &dyn Control) -> Result<bool, FsError> {
+pub(crate) fn equal_file_bytes(
+    source: &Path,
+    target: &Path,
+    control: &dyn Control,
+) -> Result<bool, FsError> {
     #[cfg(target_os = "linux")]
     let open = |path: &Path| -> Result<std::fs::File, FsError> {
-        let meta = std::fs::symlink_metadata(path).map_err(|error| FsError::from_io(&error, path))?;
-        if !meta.file_type().is_file() { return Err(FsError::ElementChanged { path: path.to_path_buf() }); }
+        let meta =
+            std::fs::symlink_metadata(path).map_err(|error| FsError::from_io(&error, path))?;
+        if !meta.file_type().is_file() {
+            return Err(FsError::ElementChanged {
+                path: path.to_path_buf(),
+            });
+        }
         open_regular_snapshot_with(&snapshot_from_metadata(path, &meta), path, || {})
     };
     #[cfg(not(target_os = "linux"))]
-    let open = |path: &Path| std::fs::File::open(path).map_err(|error| FsError::from_io(&error, path));
+    let open =
+        |path: &Path| std::fs::File::open(path).map_err(|error| FsError::from_io(&error, path));
     equal_open_files(open(source)?, open(target)?, source, target, control)
 }
 
-fn equal_open_files(mut input: std::fs::File, mut copy: std::fs::File, source: &Path, target: &Path, control: &dyn Control) -> Result<bool, FsError> {
+fn equal_open_files(
+    mut input: std::fs::File,
+    mut copy: std::fs::File,
+    source: &Path,
+    target: &Path,
+    control: &dyn Control,
+) -> Result<bool, FsError> {
     let mut left = vec![0u8; 256 * 1024];
     let mut right = vec![0u8; left.len()];
     loop {
         if control.is_cancelled() {
             return Err(FsError::Canceled);
         }
-        let size = input.read(&mut left).map_err(|error| FsError::from_io(&error, source))?;
+        let size = input
+            .read(&mut left)
+            .map_err(|error| FsError::from_io(&error, source))?;
         if size == 0 {
-            return copy.read(&mut right[..1])
+            return copy
+                .read(&mut right[..1])
                 .map(|read| read == 0)
                 .map_err(|error| FsError::from_io(&error, target));
         }
@@ -1712,7 +1964,10 @@ enum RenameAttempt {
 /// Атомарное занятие свободного имени, если платформа и ФС поддерживают его.
 /// `None` означает отсутствие операции, а не разрешение на обычный `rename`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn atomic_rename_no_replace(source: &Path, target: &Path) -> Option<std::io::Result<()>> {
+pub(crate) fn atomic_rename_no_replace(
+    source: &Path,
+    target: &Path,
+) -> Option<std::io::Result<()>> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
     use rustix::io::Errno;
     match renameat_with(CWD, source, CWD, target, RenameFlags::NOREPLACE) {
@@ -1732,7 +1987,10 @@ pub(crate) fn atomic_rename_no_replace(source: &Path, target: &Path) -> Option<s
 /// как и на Unix), поведения на FAT/exFAT (жёстких ссылок и части флагов там нет) и на сетевых ФС,
 /// и работы с точками повторной обработки. Проверено это только на настоящей Windows.
 #[cfg(windows)]
-pub(crate) fn atomic_rename_no_replace(source: &Path, target: &Path) -> Option<std::io::Result<()>> {
+pub(crate) fn atomic_rename_no_replace(
+    source: &Path,
+    target: &Path,
+) -> Option<std::io::Result<()>> {
     Some(move_atomic_without_replace(source, target))
 }
 
@@ -1753,7 +2011,10 @@ fn move_atomic_without_replace(source: &Path, target: &Path) -> std::io::Result<
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-pub(crate) fn atomic_rename_no_replace(_source: &Path, _target: &Path) -> Option<std::io::Result<()>> {
+pub(crate) fn atomic_rename_no_replace(
+    _source: &Path,
+    _target: &Path,
+) -> Option<std::io::Result<()>> {
     None
 }
 
@@ -1764,7 +2025,12 @@ fn rename_without_overwrite(
     target: &Path,
     is_dir: bool,
 ) -> Result<RenameAttempt, FsError> {
-    rename_without_overwrite_with(source, target, is_dir, atomic_rename_no_replace(source, target))
+    rename_without_overwrite_with(
+        source,
+        target,
+        is_dir,
+        atomic_rename_no_replace(source, target),
+    )
 }
 
 fn rename_without_overwrite_with(
@@ -1776,8 +2042,12 @@ fn rename_without_overwrite_with(
     if let Some(result) = atomic {
         return match result {
             Ok(()) => Ok(RenameAttempt::Renamed),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(RenameAttempt::Occupied),
-            Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => Ok(RenameAttempt::NeedsCopy),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                Ok(RenameAttempt::Occupied)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
+                Ok(RenameAttempt::NeedsCopy)
+            }
             Err(error) => Err(FsError::from_io(&error, source)),
         };
     }
@@ -1787,21 +2057,33 @@ fn rename_without_overwrite_with(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum CheckedMove { Renamed, Occupied, NeedsCopy, Uncertain(Option<FsError>) }
+enum CheckedMove {
+    Renamed,
+    Occupied,
+    NeedsCopy,
+    Uncertain(Option<FsError>),
+}
 
 /// Проверить до и после переноса; промежуток остаётся гонкой, поэтому не возвращаем
 /// успешный перенос при неизвестном результате и не откатываем его по именам.
 fn checked_move_with(
-    source: &Path, target: &Path, shot: &Snapshot, tree: Option<&[Snapshot]>,
+    source: &Path,
+    target: &Path,
+    shot: &Snapshot,
+    tree: Option<&[Snapshot]>,
     rename: impl FnOnce() -> Result<RenameAttempt, FsError>,
 ) -> Result<CheckedMove, FsError> {
     if !shot.still_same() {
-        return Err(FsError::ElementChanged { path: source.to_path_buf() });
+        return Err(FsError::ElementChanged {
+            path: source.to_path_buf(),
+        });
     }
     if let Some(expected) = tree
         && tree_snapshot(source)?.as_slice() != expected
     {
-        return Err(FsError::ElementChanged { path: source.to_path_buf() });
+        return Err(FsError::ElementChanged {
+            path: source.to_path_buf(),
+        });
     }
     match rename() {
         Ok(RenameAttempt::Renamed) => {
@@ -1821,22 +2103,40 @@ fn checked_move_with(
 /// Проверка после уже выполненного переноса. Расхождение не разрешает автоматический
 /// откат по имени: исходный путь или назначение могли занять другие записи.
 fn moved_matches(shot: &Snapshot, target: &Path, tree: Option<&[Snapshot]>) -> bool {
-    let Ok(after) = snapshot(target) else { return false; };
-    if !shot.same_element(&after) { return false; }
-    let Some(tree) = tree else { return true; };
-    let Ok(moved_tree) = tree_snapshot(target) else { return false; };
-    if tree.len() != moved_tree.len() { return false; }
+    let Ok(after) = snapshot(target) else {
+        return false;
+    };
+    if !shot.same_element(&after) {
+        return false;
+    }
+    let Some(tree) = tree else {
+        return true;
+    };
+    let Ok(moved_tree) = tree_snapshot(target) else {
+        return false;
+    };
+    if tree.len() != moved_tree.len() {
+        return false;
+    }
     tree.iter().zip(&moved_tree).all(|(old, new)| {
-        old.path.strip_prefix(&shot.path).ok()
+        old.path
+            .strip_prefix(&shot.path)
+            .ok()
             .is_some_and(|relative| target.join(relative) == new.path && old.same_element(new))
     })
 }
 
 fn uncertain_rename_error(source: &Path, target: &Path, reason: Option<&FsError>) -> FsError {
-    let detail = reason.map(|error| format!("; ошибка: {}", error.wire())).unwrap_or_default();
+    let detail = reason
+        .map(|error| format!("; ошибка: {}", error.wire()))
+        .unwrap_or_default();
     FsError::Io {
         path: Some(target.to_path_buf()),
-        message: format!("результат переименования неизвестен: операция могла выполниться или элемент мог измениться{detail}; проверьте источник {} и назначение {}; автоматического возврата нет", source.display(), target.display()),
+        message: format!(
+            "результат переименования неизвестен: операция могла выполниться или элемент мог измениться{detail}; проверьте источник {} и назначение {}; автоматического возврата нет",
+            source.display(),
+            target.display()
+        ),
     }
 }
 
@@ -1867,7 +2167,9 @@ fn copy_tree(
         // ссылку «в никуда» и публиковал её (`FM-54`, №2).
         let link = std::fs::read_link(source).map_err(|error| FsError::from_io(&error, source))?;
         if !shot.still_same() {
-            return Err(FsError::ElementChanged { path: source.to_path_buf() });
+            return Err(FsError::ElementChanged {
+                path: source.to_path_buf(),
+            });
         }
         let parent = target.parent().unwrap_or(Path::new("."));
         std::fs::create_dir_all(parent).map_err(|error| FsError::from_io(&error, parent))?;
@@ -1879,24 +2181,32 @@ fn copy_tree(
         symlink(&link, &part)?;
         let published = (|| {
             let written = snapshot(&part)?;
-            if !written.is_symlink || std::fs::read_link(&part).ok().as_ref() != Some(&link)
-                || !written.still_same() || !shot.still_same()
+            if !written.is_symlink
+                || std::fs::read_link(&part).ok().as_ref() != Some(&link)
+                || !written.still_same()
+                || !shot.still_same()
             {
                 return Err(FsError::ElementChanged { path: part.clone() });
             }
-            let seen = root.and_then(|facts| facts.seen).filter(|seen| seen.path == target);
+            let seen = root
+                .and_then(|facts| facts.seen)
+                .filter(|seen| seen.path == target);
             let replacing = allow_overwrite && std::fs::symlink_metadata(target).is_ok();
             let result = if replacing {
                 publish_guarded(&part, target, seen, Some(&written))
             } else if seen.is_some() {
-                Err(FsError::ElementChanged { path: target.to_path_buf() })
+                Err(FsError::ElementChanged {
+                    path: target.to_path_buf(),
+                })
             } else {
                 publish_without_overwrite(&part, target).map(Publication::notes)
             };
             let notes = match result {
                 Ok(notes) => notes,
                 Err(error) => {
-                    if replacing || (seen.is_none() && !matches!(&error, FsError::AlreadyExists { .. })) {
+                    if replacing
+                        || (seen.is_none() && !matches!(&error, FsError::AlreadyExists { .. }))
+                    {
                         OpReport::name_once(&mut report.possibly_changed, target);
                     }
                     return Err(error);
@@ -1940,7 +2250,9 @@ fn copy_tree(
         // Повторная проверка в конце лишь обнаруживает часть подмен, не защищая проход атомарно.
         let target_dir = snapshot(target)?;
         if !target_dir.is_dir || target_dir.is_symlink {
-            return Err(FsError::ElementChanged { path: target.to_path_buf() });
+            return Err(FsError::ElementChanged {
+                path: target.to_path_buf(),
+            });
         }
         report.dirs += 1;
         let reader = std::fs::read_dir(source).map_err(|error| FsError::from_io(&error, source))?;
@@ -1961,17 +2273,25 @@ fn copy_tree(
         // Не менять права по имени: после создания его могли заменить чужой записью.
         // Потеря исходного каталога после копирования не должна выглядеть успехом.
         if !shot.still_same() {
-            return Err(FsError::ElementChanged { path: source.to_path_buf() });
+            return Err(FsError::ElementChanged {
+                path: source.to_path_buf(),
+            });
         }
-        let current = snapshot(target).map_err(|_| FsError::ElementChanged { path: target.to_path_buf() })?;
+        let current = snapshot(target).map_err(|_| FsError::ElementChanged {
+            path: target.to_path_buf(),
+        })?;
         let same_id = match (&target_dir.id, &current.id) {
             (FileId::Fallback { .. }, FileId::Fallback { .. }) => true,
             (before, after) => before == after,
         };
-        if !current.is_dir || current.is_symlink || !same_id
+        if !current.is_dir
+            || current.is_symlink
+            || !same_id
             || matches!((target_dir.created, current.created), (Some(a), Some(b)) if a != b)
         {
-            return Err(FsError::ElementChanged { path: target.to_path_buf() });
+            return Err(FsError::ElementChanged {
+                path: target.to_path_buf(),
+            });
         }
         return Ok(true);
     }
@@ -2011,7 +2331,16 @@ fn copy_file(
     seen: Option<&Snapshot>,
     verify: VerifyMode,
 ) -> Result<bool, FsError> {
-    copy_file_with_publisher(source, target, control, report, allow_overwrite, seen, verify, publish_without_overwrite)
+    copy_file_with_publisher(
+        source,
+        target,
+        control,
+        report,
+        allow_overwrite,
+        seen,
+        verify,
+        publish_without_overwrite,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2040,7 +2369,8 @@ fn copy_file_with_publisher(
     } else {
         None
     };
-    let (part, complete, written_shot) = write_part_checked(source, part_path(parent), control, report, verify)?;
+    let (part, complete, written_shot) =
+        write_part_checked(source, part_path(parent), control, report, verify)?;
     if let Some(before) = before
         && !snapshot(source).is_ok_and(|after| after.same_element(&before))
     {
@@ -2050,7 +2380,7 @@ fn copy_file_with_publisher(
         ));
     }
     if !complete {
-        // Недописанное имя оставляем на месте: решение об удалении — за пользователем.
+        // Недописанное имя оставляем на месте: удаление требует явного подтверждения.
         report.parts_left.push(part);
         return Ok(false);
     }
@@ -2077,7 +2407,12 @@ fn copy_file_with_publisher(
     }
     // 5. Публикация.
     let published = if allow_overwrite {
-        publish_guarded(&part, target, seen.filter(|shot| shot.path == target), written_shot.as_ref())
+        publish_guarded(
+            &part,
+            target,
+            seen.filter(|shot| shot.path == target),
+            written_shot.as_ref(),
+        )
     } else {
         publish_new(&part, target).map(Publication::notes)
     };
@@ -2123,21 +2458,41 @@ pub fn copy_file_as(source: &Path, target: &Path) -> Result<Vec<String>, FsError
     copy_file_as_with(source, target, &CancelToken::new())
 }
 
-fn copy_file_as_with(source: &Path, target: &Path, control: &dyn Control) -> Result<Vec<String>, FsError> {
+fn copy_file_as_with(
+    source: &Path,
+    target: &Path,
+    control: &dyn Control,
+) -> Result<Vec<String>, FsError> {
     copy_file_as_using(source, target, control, publish_without_overwrite)
 }
 
-fn copy_file_as_using(source: &Path, target: &Path, control: &dyn Control, publish: impl FnOnce(&Path, &Path) -> Result<Publication, FsError>) -> Result<Vec<String>, FsError> {
+fn copy_file_as_using(
+    source: &Path,
+    target: &Path,
+    control: &dyn Control,
+    publish: impl FnOnce(&Path, &Path) -> Result<Publication, FsError>,
+) -> Result<Vec<String>, FsError> {
     let mut report = OpReport::default();
-    let result = copy_file_with_publisher(source, target, control, &mut report, false, None, VerifyMode::Off, publish);
+    let result = copy_file_with_publisher(
+        source,
+        target,
+        control,
+        &mut report,
+        false,
+        None,
+        VerifyMode::Off,
+        publish,
+    );
     match result {
         Err(error) if !report.parts_left.is_empty() => Err(FsError::WithTemporary {
-            cause: Box::new(error), temporary: report.parts_left[0].clone(),
+            cause: Box::new(error),
+            temporary: report.parts_left[0].clone(),
         }),
         Err(error) => Err(error),
         Ok(true) => Ok(report.notes),
         Ok(false) if !report.parts_left.is_empty() => Err(FsError::WithTemporary {
-            cause: Box::new(FsError::Canceled), temporary: report.parts_left[0].clone(),
+            cause: Box::new(FsError::Canceled),
+            temporary: report.parts_left[0].clone(),
         }),
         Ok(false) => Err(FsError::Canceled),
     }
@@ -2160,7 +2515,10 @@ pub(crate) enum Publication {
 }
 
 pub(crate) fn retained_temporary_note(path: &Path) -> String {
-    format!("файл опубликован; проверьте временное имя {} (оно могло быть подменено и содержать данные)", path.display())
+    format!(
+        "файл опубликован; проверьте временное имя {} (оно могло быть подменено и содержать данные)",
+        path.display()
+    )
 }
 
 impl Publication {
@@ -2174,27 +2532,53 @@ impl Publication {
 
 /// Проверка после успешного системного вызова обнаруживает часть подмен временного имени.
 /// Она не атомарна с публикацией и не доказывает отсутствие ABA или последующих изменений.
-pub(crate) fn verify_published(written: &Snapshot, target: &Path, notes: &[String]) -> Result<(), FsError> {
+pub(crate) fn verify_published(
+    written: &Snapshot,
+    target: &Path,
+    notes: &[String],
+) -> Result<(), FsError> {
     if let Ok(actual) = snapshot(target) {
         // Windows использует путь как FileId: после публикации он заведомо другой.
         // Сравниваем доступные метаданные, но они не доказывают идентичность объекта.
-        let same = if matches!(&written.id, FileId::Path(_)) && matches!(&actual.id, FileId::Path(_)) {
-            written.is_dir == actual.is_dir && written.is_symlink == actual.is_symlink
-                && written.size == actual.size && written.modified == actual.modified
-                && written.created.zip(actual.created).is_none_or(|(a, b)| a == b)
-        } else { written.same_element(&actual) };
-        if same { return Ok(()); }
+        let same =
+            if matches!(&written.id, FileId::Path(_)) && matches!(&actual.id, FileId::Path(_)) {
+                written.is_dir == actual.is_dir
+                    && written.is_symlink == actual.is_symlink
+                    && written.size == actual.size
+                    && written.modified == actual.modified
+                    && written
+                        .created
+                        .zip(actual.created)
+                        .is_none_or(|(a, b)| a == b)
+            } else {
+                written.same_element(&actual)
+            };
+        if same {
+            return Ok(());
+        }
     }
-    let details = if notes.is_empty() { String::new() } else { format!("; {}", notes.join("; ")) };
-    Err(FsError::Io { path: Some(target.to_path_buf()), message: format!(
-        "публикация выполнена, но назначение не совпало с записанной частью или не проверено; проверьте назначение {} и временное имя {}{}; автоматического отката нет",
-        target.display(), written.path.display(), details
-    ) })
+    let details = if notes.is_empty() {
+        String::new()
+    } else {
+        format!("; {}", notes.join("; "))
+    };
+    Err(FsError::Io {
+        path: Some(target.to_path_buf()),
+        message: format!(
+            "публикация выполнена, но назначение не совпало с записанной частью или не проверено; проверьте назначение {} и временное имя {}{}; автоматического отката нет",
+            target.display(),
+            written.path.display(),
+            details
+        ),
+    })
 }
 
 /// Публикация без перезаписи: сначала атомарное переименование, где оно поддержано,
 /// затем hard link. Ни один путь не заменяет чужое имя и не показывает неполную часть.
-pub(crate) fn publish_without_overwrite(part: &Path, target: &Path) -> Result<Publication, FsError> {
+pub(crate) fn publish_without_overwrite(
+    part: &Path,
+    target: &Path,
+) -> Result<Publication, FsError> {
     if let Some(result) = atomic_rename_no_replace(part, target) {
         return result.map(|()| Publication::Renamed).map_err(|error| {
             if error.kind() == std::io::ErrorKind::AlreadyExists {
@@ -2207,10 +2591,16 @@ pub(crate) fn publish_without_overwrite(part: &Path, target: &Path) -> Result<Pu
             }
         });
     }
-    publish_without_overwrite_with(part, target, |part, target| std::fs::hard_link(part, target))
+    publish_without_overwrite_with(part, target, |part, target| {
+        std::fs::hard_link(part, target)
+    })
 }
 
-fn publish_without_overwrite_with<F>(part: &Path, target: &Path, link: F) -> Result<Publication, FsError>
+fn publish_without_overwrite_with<F>(
+    part: &Path,
+    target: &Path,
+    link: F,
+) -> Result<Publication, FsError>
 where
     F: FnOnce(&Path, &Path) -> std::io::Result<()>,
 {
@@ -2227,7 +2617,8 @@ where
             path: Some(target.to_path_buf()),
             message: format!(
                 "ошибка публикации без перезаписи: {error}; результат может быть неизвестен, проверьте назначение {} и временную часть {}",
-                target.display(), part.display()
+                target.display(),
+                part.display()
             ),
         }),
     }
@@ -2419,27 +2810,61 @@ fn publish(part: &Path, target: &Path) -> Result<Vec<String>, FsError> {
 }
 
 /// Сверить подтверждённое назначение и записанную часть также после резервирования.
-pub(crate) fn publish_guarded(part: &Path, target: &Path, expected: Option<&Snapshot>, written: Option<&Snapshot>) -> Result<Vec<String>, FsError> {
-    publish_with_rename_guarded(part, target, |_| {}, |_| {}, atomic_rename_no_replace, expected, written)
+pub(crate) fn publish_guarded(
+    part: &Path,
+    target: &Path,
+    expected: Option<&Snapshot>,
+    written: Option<&Snapshot>,
+) -> Result<Vec<String>, FsError> {
+    publish_with_rename_guarded(
+        part,
+        target,
+        |_| {},
+        |_| {},
+        atomic_rename_no_replace,
+        expected,
+        written,
+    )
 }
 
 /// Окно после резервирования — для тестов конкурирующего изменения назначения.
 #[cfg(test)]
-fn publish_with<F: FnOnce(&Path)>(part: &Path, target: &Path, between: F) -> Result<Vec<String>, FsError> {
+fn publish_with<F: FnOnce(&Path)>(
+    part: &Path,
+    target: &Path,
+    between: F,
+) -> Result<Vec<String>, FsError> {
     publish_with_hooks(part, target, |_| {}, between)
 }
 
 #[cfg(test)]
-fn publish_with_hooks<B, F>(part: &Path, target: &Path, before_backup: B, between: F) -> Result<Vec<String>, FsError>
+fn publish_with_hooks<B, F>(
+    part: &Path,
+    target: &Path,
+    before_backup: B,
+    between: F,
+) -> Result<Vec<String>, FsError>
 where
     B: FnOnce(&Path),
     F: FnOnce(&Path),
 {
-    publish_with_rename(part, target, before_backup, between, atomic_rename_no_replace)
+    publish_with_rename(
+        part,
+        target,
+        before_backup,
+        between,
+        atomic_rename_no_replace,
+    )
 }
 
 #[cfg(test)]
-fn publish_with_rename<B, F, R>(part: &Path, target: &Path, before_backup: B, between: F, rename: R) -> Result<Vec<String>, FsError>
+fn publish_with_rename<B, F, R>(
+    part: &Path,
+    target: &Path,
+    before_backup: B,
+    between: F,
+    rename: R,
+) -> Result<Vec<String>, FsError>
 where
     B: FnOnce(&Path),
     F: FnOnce(&Path),
@@ -2448,17 +2873,31 @@ where
     publish_with_rename_guarded(part, target, before_backup, between, rename, None, None)
 }
 
-fn publish_with_rename_guarded<B, F, R>(part: &Path, target: &Path, before_backup: B, between: F, mut rename: R, expected: Option<&Snapshot>, written: Option<&Snapshot>) -> Result<Vec<String>, FsError>
+fn publish_with_rename_guarded<B, F, R>(
+    part: &Path,
+    target: &Path,
+    before_backup: B,
+    between: F,
+    mut rename: R,
+    expected: Option<&Snapshot>,
+    written: Option<&Snapshot>,
+) -> Result<Vec<String>, FsError>
 where
     B: FnOnce(&Path),
     F: FnOnce(&Path),
     R: FnMut(&Path, &Path) -> Option<std::io::Result<()>>,
 {
     let target_shot = match std::fs::symlink_metadata(target) {
-        Ok(meta) if meta.is_dir() => return Err(FsError::IsADirectory { path: target.to_path_buf() }),
+        Ok(meta) if meta.is_dir() => {
+            return Err(FsError::IsADirectory {
+                path: target.to_path_buf(),
+            });
+        }
         Ok(meta) => snapshot_from_metadata(target, &meta),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && expected.is_some() => {
-            return Err(FsError::ElementChanged { path: target.to_path_buf() });
+            return Err(FsError::ElementChanged {
+                path: target.to_path_buf(),
+            });
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return publish_without_overwrite(part, target).map(Publication::notes);
@@ -2466,21 +2905,33 @@ where
         Err(error) => return Err(FsError::from_io(&error, target)),
     };
     if expected.is_some_and(|seen| !seen.same_element(&target_shot)) {
-        return Err(FsError::ElementChanged { path: target.to_path_buf() });
+        return Err(FsError::ElementChanged {
+            path: target.to_path_buf(),
+        });
     }
     let parent = target.parent().unwrap_or(Path::new("."));
     let backup = backup_path(parent);
     before_backup(&backup);
     match rename(target, &backup) {
         Some(Ok(())) => {}
-        Some(Err(error)) => return Err(FsError::Io {
-            path: Some(target.to_path_buf()),
-            message: format!("ошибка переноса в резерв ({error}); результат может быть неизвестен, проверьте назначение {} и резервное имя {}", target.display(), backup.display()),
-        }),
-        None => return Err(FsError::Io {
-            path: Some(target.to_path_buf()),
-            message: "замена недоступна без атомарного переноса в резерв; назначение не снималось".to_string(),
-        }),
+        Some(Err(error)) => {
+            return Err(FsError::Io {
+                path: Some(target.to_path_buf()),
+                message: format!(
+                    "ошибка переноса в резерв ({error}); результат может быть неизвестен, проверьте назначение {} и резервное имя {}",
+                    target.display(),
+                    backup.display()
+                ),
+            });
+        }
+        None => {
+            return Err(FsError::Io {
+                path: Some(target.to_path_buf()),
+                message:
+                    "замена недоступна без атомарного переноса в резерв; назначение не снималось"
+                        .to_string(),
+            });
+        }
     }
     between(target);
     // Резерв мог быть подменён после переноса. Не удаляем и не восстанавливаем его по имени:
@@ -2491,13 +2942,22 @@ where
     })?;
     let failed = |reason: String| FsError::Io {
         path: Some(backup.clone()),
-        message: format!("замена не удалась ({reason}); проверьте резервное имя {} и назначение {} (имена могли быть подменены)", backup.display(), target.display()),
+        message: format!(
+            "замена не удалась ({reason}); проверьте резервное имя {} и назначение {} (имена могли быть подменены)",
+            backup.display(),
+            target.display()
+        ),
     };
     if !target_shot.same_element(&snapshot_from_metadata(&backup, &backup_meta)) {
-        return Err(failed("резерв не совпадает с выбранным назначением".to_string()));
+        return Err(failed(
+            "резерв не совпадает с выбранным назначением".to_string(),
+        ));
     }
     if written.is_some_and(|shot| !shot.still_same()) {
-        return Err(failed(format!("временная часть изменилась: {}", part.display())));
+        return Err(failed(format!(
+            "временная часть изменилась: {}",
+            part.display()
+        )));
     }
     match rename(part, target) {
         Some(Ok(())) => Ok(forget_backup(&backup, &target_shot).into_iter().collect()),
@@ -2527,7 +2987,6 @@ fn part_path(parent: &Path) -> PathBuf {
     temporary_path(parent, "part")
 }
 
-
 /// Убрать резерв прежней версии после **успешной** публикации.
 ///
 /// Прежняя версия — не мусор до тех пор, пока новая не опубликована и не проверена; после этого
@@ -2543,19 +3002,24 @@ pub(crate) fn forget_backup(backup: &Path, expected: &Snapshot) -> Option<String
         Ok(meta) => meta,
         // Резерва нет — убирать нечего: это не ошибка и не повод для предупреждения.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(error) => return Some(format!(
-            "резерв {} остался: его не прочитать ({error}); проверьте вручную", backup.display()
-        )),
+        Err(error) => {
+            return Some(format!(
+                "резерв {} остался: его не прочитать ({error}); проверьте вручную",
+                backup.display()
+            ));
+        }
     };
     if !expected.same_element(&snapshot_from_metadata(backup, &meta)) {
         return Some(format!(
-            "резерв {} остался: имя изменилось, чужие данные не удаляем; проверьте вручную", backup.display()
+            "резерв {} остался: имя изменилось, чужие данные не удаляем; проверьте вручную",
+            backup.display()
         ));
     }
     match std::fs::remove_file(backup) {
         Ok(()) => None,
         Err(error) => Some(format!(
-            "резерв {} остался: убрать не удалось ({error}); проверьте вручную", backup.display()
+            "резерв {} остался: убрать не удалось ({error}); проверьте вручную",
+            backup.display()
         )),
     }
 }
@@ -2687,7 +3151,9 @@ pub enum DeleteMode {
 /// Временный общий отказ для UI и всех файловых дверей без опасного fallback.
 /// Отказ корзины: только там, где её нет (не-Unix) или куда спецификация не пускает.
 pub fn trash_removal_unavailable() -> FsError {
-    FsError::Unsupported { what: "удаление в корзину временно отключено: нет проверенного безопасного переноса" }
+    FsError::Unsupported {
+        what: "удаление в корзину временно отключено: нет проверенного безопасного переноса",
+    }
 }
 
 /// Экспериментальная первая фаза необратимого удаления каталога на Linux.
@@ -2699,40 +3165,79 @@ pub fn trash_removal_unavailable() -> FsError {
 // без тестов, где её никто не зовёт, и `allow` прятал бы это от компилятора. `cfg` говорит
 // правду прямо: сборка без тестов её не содержит — там она мёртвая по определению.
 // Тот же приём, что у помощников удаления в заходе 106 (`cfg(any(not(linux), test))`).
-#[cfg(all(
-    target_os = "linux",
-    feature = "experimental-linux-delete",
-    test
-))]
+#[cfg(all(target_os = "linux", feature = "experimental-linux-delete", test))]
 fn stage_directory_for_deletion(
-    given: &Confirmed, control: &dyn Control, before_rename: impl FnOnce(),
+    given: &Confirmed,
+    control: &dyn Control,
+    before_rename: impl FnOnce(),
 ) -> Result<OpReport, FsError> {
     use rustix::fs::{self, Mode, OFlags, RenameFlags};
     let source = &given.path;
-    if source != &given.shot.path || !given.shot.is_dir || given.shot.is_symlink || given.tree.is_none() {
-        return Err(FsError::Unsupported { what: "экспериментальная подготовка удаления требует подтверждённый каталог" });
+    if source != &given.shot.path
+        || !given.shot.is_dir
+        || given.shot.is_symlink
+        || given.tree.is_none()
+    {
+        return Err(FsError::Unsupported {
+            what: "экспериментальная подготовка удаления требует подтверждённый каталог",
+        });
     }
-    if control.is_cancelled() { return Err(FsError::Canceled); }
-    if !given.shot.still_same() || tree_snapshot(source)? != *given.tree.as_ref().ok_or(FsError::ElementChanged { path: source.clone() })? {
-        return Err(FsError::ElementChanged { path: source.clone() });
+    if control.is_cancelled() {
+        return Err(FsError::Canceled);
     }
-    let parent = source.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let name = source.file_name().ok_or_else(|| FsError::Io { path: Some(source.clone()), message: "у каталога нет имени".into() })?;
-    let io_error = |error: rustix::io::Errno| std::io::Error::from_raw_os_error(error.raw_os_error());
-    let parent_fd = std::fs::File::from(fs::open(parent, OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
-        .map_err(|error| FsError::from_io(&io_error(error), parent))?);
-    let parent_metadata = parent_fd.metadata().map_err(|error| FsError::from_io(&error, parent))?;
+    if !given.shot.still_same()
+        || tree_snapshot(source)?
+            != *given.tree.as_ref().ok_or(FsError::ElementChanged {
+                path: source.clone(),
+            })?
+    {
+        return Err(FsError::ElementChanged {
+            path: source.clone(),
+        });
+    }
+    let parent = source
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = source.file_name().ok_or_else(|| FsError::Io {
+        path: Some(source.clone()),
+        message: "у каталога нет имени".into(),
+    })?;
+    let io_error =
+        |error: rustix::io::Errno| std::io::Error::from_raw_os_error(error.raw_os_error());
+    let parent_fd = std::fs::File::from(
+        fs::open(
+            parent,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|error| FsError::from_io(&io_error(error), parent))?,
+    );
+    let parent_metadata = parent_fd
+        .metadata()
+        .map_err(|error| FsError::from_io(&error, parent))?;
     let parent_id = snapshot_from_metadata(parent, &parent_metadata).id;
-    let parent_matches = || std::fs::metadata(parent).ok().is_some_and(|metadata| {
-        metadata.is_dir() && snapshot_from_metadata(parent, &metadata).id == parent_id
-    });
-    if !parent_matches() { return Err(FsError::ElementChanged { path: parent.to_path_buf() }); }
+    let parent_matches = || {
+        std::fs::metadata(parent).ok().is_some_and(|metadata| {
+            metadata.is_dir() && snapshot_from_metadata(parent, &metadata).id == parent_id
+        })
+    };
+    if !parent_matches() {
+        return Err(FsError::ElementChanged {
+            path: parent.to_path_buf(),
+        });
+    }
     let mut created = None;
     for _ in 0..64 {
         let stage = temporary_path(parent, "delete");
-        let Some(stage_name) = stage.file_name() else { continue; };
+        let Some(stage_name) = stage.file_name() else {
+            continue;
+        };
         match fs::mkdirat(&parent_fd, stage_name, Mode::from_raw_mode(0o700)) {
-            Ok(()) => { created = Some(stage); break; }
+            Ok(()) => {
+                created = Some(stage);
+                break;
+            }
             Err(error) if io_error(error).kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
                 // На удалённой ФС отказ не доказывает, что mkdir не был выполнен.
@@ -2743,44 +3248,94 @@ fn stage_directory_for_deletion(
             }
         }
     }
-    let stage = created.ok_or_else(|| FsError::Io { path: Some(parent.to_path_buf()), message: "не удалось создать место подготовки удаления".into() })?;
+    let stage = created.ok_or_else(|| FsError::Io {
+        path: Some(parent.to_path_buf()),
+        message: "не удалось создать место подготовки удаления".into(),
+    })?;
     let mut report = OpReport::default();
     report.created.push(stage.clone());
     let destination = stage.join("item");
-    report.notes.push(format!("служебный каталог подготовки: {}; ничего автоматически не удаляется", stage.display()));
-    let stage_name = match stage.file_name() { Some(name) => name, None => {
-        report.error = Some(FsError::Io { path: Some(stage.clone()), message: "нет имени служебного каталога".into() });
-        return Ok(report);
-    }};
+    report.notes.push(format!(
+        "служебный каталог подготовки: {}; ничего автоматически не удаляется",
+        stage.display()
+    ));
+    let stage_name = match stage.file_name() {
+        Some(name) => name,
+        None => {
+            report.error = Some(FsError::Io {
+                path: Some(stage.clone()),
+                message: "нет имени служебного каталога".into(),
+            });
+            return Ok(report);
+        }
+    };
     let operation = (|| -> Result<(), FsError> {
-        let stage_fd = std::fs::File::from(fs::openat(&parent_fd, stage_name,
-            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
-            .map_err(|error| FsError::from_io(&io_error(error), &stage))?);
-        let stage_metadata = stage_fd.metadata().map_err(|error| FsError::from_io(&error, &stage))?;
+        let stage_fd = std::fs::File::from(
+            fs::openat(
+                &parent_fd,
+                stage_name,
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|error| FsError::from_io(&io_error(error), &stage))?,
+        );
+        let stage_metadata = stage_fd
+            .metadata()
+            .map_err(|error| FsError::from_io(&error, &stage))?;
         let stage_id = snapshot_from_metadata(&stage, &stage_metadata).id;
-        let stage_matches = || snapshot(&stage).is_ok_and(|shot| shot.is_dir && !shot.is_symlink && shot.id == stage_id);
-        if !parent_matches() || !stage_matches() || !given.shot.still_same()
-            || tree_snapshot(source)? != *given.tree.as_ref().ok_or(FsError::ElementChanged { path: source.clone() })?
-        { return Err(FsError::ElementChanged { path: source.clone() }); }
-        if control.is_cancelled() { return Err(FsError::Canceled); }
+        let stage_matches = || {
+            snapshot(&stage)
+                .is_ok_and(|shot| shot.is_dir && !shot.is_symlink && shot.id == stage_id)
+        };
+        if !parent_matches()
+            || !stage_matches()
+            || !given.shot.still_same()
+            || tree_snapshot(source)?
+                != *given.tree.as_ref().ok_or(FsError::ElementChanged {
+                    path: source.clone(),
+                })?
+        {
+            return Err(FsError::ElementChanged {
+                path: source.clone(),
+            });
+        }
+        if control.is_cancelled() {
+            return Err(FsError::Canceled);
+        }
         before_rename();
         // Ошибка носителя после системного вызова может иметь неопределённый результат.
-        if let Err(error) = fs::renameat_with(&parent_fd, name, &stage_fd, "item", RenameFlags::NOREPLACE) {
+        if let Err(error) =
+            fs::renameat_with(&parent_fd, name, &stage_fd, "item", RenameFlags::NOREPLACE)
+        {
             OpReport::name_once(&mut report.possibly_changed, source);
             OpReport::name_once(&mut report.possibly_changed, &destination);
-            return Err(FsError::Io { path: Some(source.clone()), message: format!(
-                "перенос в подготовку удаления завершился ошибкой ({}); проверьте источник {} и служебное место {}", io_error(error), source.display(), destination.display()) });
+            return Err(FsError::Io {
+                path: Some(source.clone()),
+                message: format!(
+                    "перенос в подготовку удаления завершился ошибкой ({}); проверьте источник {} и служебное место {}",
+                    io_error(error),
+                    source.display(),
+                    destination.display()
+                ),
+            });
         }
-        if !parent_matches() || !stage_matches() || !moved_matches(&given.shot, &destination, given.tree.as_deref()) {
+        if !parent_matches()
+            || !stage_matches()
+            || !moved_matches(&given.shot, &destination, given.tree.as_deref())
+        {
             OpReport::name_once(&mut report.possibly_changed, source);
             OpReport::name_once(&mut report.possibly_changed, &destination);
             return Err(uncertain_rename_error(source, &destination, None));
         }
         report.moved.push((source.clone(), destination.clone()));
         // На этом прототип останавливается: удаление и очистка staging не реализованы.
-        Err(FsError::Unsupported { what: "каталог только перенесён в подготовку; окончательное удаление ещё не реализовано" })
+        Err(FsError::Unsupported {
+            what: "каталог только перенесён в подготовку; окончательное удаление ещё не реализовано",
+        })
     })();
-    if let Err(error) = operation { report.error = Some(error); }
+    if let Err(error) = operation {
+        report.error = Some(error);
+    }
     Ok(report)
 }
 
@@ -2801,7 +3356,11 @@ struct RemovedItem {
 
 impl RemovedItem {
     fn only(shot: Snapshot) -> Self {
-        Self { shot, nested: Nested::default(), notes: Vec::new() }
+        Self {
+            shot,
+            nested: Nested::default(),
+            notes: Vec::new(),
+        }
     }
 }
 
@@ -2822,11 +3381,15 @@ pub fn remove(
     if mode == DeleteMode::Trash {
         return crate::trashbin::put(paths, control);
     }
-    remove_with(paths, mode, control, |path, mode| remove_one(path, mode, control))
+    remove_with(paths, mode, control, |path, mode| {
+        remove_one(path, mode, control)
+    })
 }
 
 fn remove_with(
-    paths: &[PathBuf], mode: DeleteMode, control: &dyn Control,
+    paths: &[PathBuf],
+    mode: DeleteMode,
+    control: &dyn Control,
     mut remove: impl FnMut(&Path, DeleteMode) -> Result<RemovedItem, RemoveFailure>,
 ) -> Result<OpReport, FsError> {
     let mut report = OpReport::default();
@@ -2864,11 +3427,15 @@ pub fn remove_exact(
     if mode == DeleteMode::Trash {
         return crate::trashbin::put_exact(targets, control);
     }
-    remove_exact_with(targets, mode, control, |path, given, mode| remove_one_checked(path, Some(given), mode, control))
+    remove_exact_with(targets, mode, control, |path, given, mode| {
+        remove_one_checked(path, Some(given), mode, control)
+    })
 }
 
 fn remove_exact_with(
-    targets: &[Confirmed], mode: DeleteMode, control: &dyn Control,
+    targets: &[Confirmed],
+    mode: DeleteMode,
+    control: &dyn Control,
     mut remove: impl FnMut(&Path, &Confirmed, DeleteMode) -> Result<RemovedItem, RemoveFailure>,
 ) -> Result<OpReport, FsError> {
     let mut report = OpReport::default();
@@ -2893,12 +3460,28 @@ fn remove_exact_with(
 /// Ошибка до вызова удаления не означает изменений; после вызова итог может быть неизвестен.
 /// Ошибка в коробке: `FsError` сам по себе велик, и без этого `Result` раздувается на каждом
 /// возврате (`clippy::result_large_err`).
-struct RemoveFailure { error: Box<FsError>, possible_change: bool, notes: Vec<String> }
+struct RemoveFailure {
+    error: Box<FsError>,
+    possible_change: bool,
+    notes: Vec<String>,
+}
 impl From<FsError> for RemoveFailure {
-    fn from(error: FsError) -> Self { Self { error: Box::new(error), possible_change: false, notes: Vec::new() } }
+    fn from(error: FsError) -> Self {
+        Self {
+            error: Box::new(error),
+            possible_change: false,
+            notes: Vec::new(),
+        }
+    }
 }
 impl RemoveFailure {
-    fn uncertain(error: FsError) -> Self { Self { error: Box::new(error), possible_change: true, notes: Vec::new() } }
+    fn uncertain(error: FsError) -> Self {
+        Self {
+            error: Box::new(error),
+            possible_change: true,
+            notes: Vec::new(),
+        }
+    }
 }
 
 /// Счёт удалённого: выбранный элемент плюс то, что снялось внутри него.
@@ -2917,13 +3500,21 @@ fn count_removed(report: &mut OpReport, item: &RemovedItem) {
     }
 }
 
-fn finish_remove_error(mut report: OpReport, path: &Path, failure: RemoveFailure) -> Result<OpReport, FsError> {
-    if failure.possible_change { report.possibly_changed.push(path.to_path_buf()); }
+fn finish_remove_error(
+    mut report: OpReport,
+    path: &Path,
+    failure: RemoveFailure,
+) -> Result<OpReport, FsError> {
+    if failure.possible_change {
+        report.possibly_changed.push(path.to_path_buf());
+    }
     for note in failure.notes {
         OpReport::name_once_note(&mut report.notes, &note);
     }
     // Отмена посреди дерева: часть уже снята, и отчёт обязан это сказать.
-    if matches!(*failure.error, FsError::Canceled) { report.canceled = true; }
+    if matches!(*failure.error, FsError::Canceled) {
+        report.canceled = true;
+    }
     if report.has_effects() {
         report.error = Some(*failure.error);
         Ok(report)
@@ -2933,7 +3524,11 @@ fn finish_remove_error(mut report: OpReport, path: &Path, failure: RemoveFailure
 }
 
 /// Один путь: снимок (тот ли элемент) и удаление. Снимок возвращается для счёта в отчёте.
-fn remove_one(path: &Path, mode: DeleteMode, control: &dyn Control) -> Result<RemovedItem, RemoveFailure> {
+fn remove_one(
+    path: &Path,
+    mode: DeleteMode,
+    control: &dyn Control,
+) -> Result<RemovedItem, RemoveFailure> {
     remove_one_checked(path, None, mode, control)
 }
 
@@ -2946,7 +3541,9 @@ fn remove_one_checked(
     control: &dyn Control,
 ) -> Result<RemovedItem, RemoveFailure> {
     #[cfg(target_os = "linux")]
-    { remove_one_checked_linux_with(path, expected, mode, control, || {}, || {}) }
+    {
+        remove_one_checked_linux_with(path, expected, mode, control, || {}, || {})
+    }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = control;
@@ -2959,44 +3556,97 @@ fn remove_one_checked(
 /// unlinkat условным по inode: заключительное имя всё ещё можно заменить до вызова.
 #[cfg(target_os = "linux")]
 fn remove_one_checked_linux_with(
-    path: &Path, expected: Option<&Confirmed>, mode: DeleteMode, control: &dyn Control,
-    before_check: impl FnOnce(), before_unlink: impl FnOnce(),
+    path: &Path,
+    expected: Option<&Confirmed>,
+    mode: DeleteMode,
+    control: &dyn Control,
+    before_check: impl FnOnce(),
+    before_unlink: impl FnOnce(),
 ) -> Result<RemovedItem, RemoveFailure> {
     use rustix::fs::{self, AtFlags, Mode, OFlags};
     use std::os::unix::fs::MetadataExt;
-    if mode == DeleteMode::Trash { return Err(trash_removal_unavailable().into()); }
+    if mode == DeleteMode::Trash {
+        return Err(trash_removal_unavailable().into());
+    }
     let name = path.file_name().ok_or_else(|| FsError::Io {
-        path: Some(path.to_path_buf()), message: "удаление корня или пути без имени запрещено".to_string(),
+        path: Some(path.to_path_buf()),
+        message: "удаление корня или пути без имени запрещено".to_string(),
     })?;
-    let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let io_error = |error: rustix::io::Errno| std::io::Error::from_raw_os_error(error.raw_os_error());
-    let parent_fd = std::fs::File::from(fs::open(parent, OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
-        .map_err(|error| FsError::from_io(&io_error(error), parent))?);
-    let parent_meta = parent_fd.metadata().map_err(|error| FsError::from_io(&error, parent))?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let io_error =
+        |error: rustix::io::Errno| std::io::Error::from_raw_os_error(error.raw_os_error());
+    let parent_fd = std::fs::File::from(
+        fs::open(
+            parent,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|error| FsError::from_io(&io_error(error), parent))?,
+    );
+    let parent_meta = parent_fd
+        .metadata()
+        .map_err(|error| FsError::from_io(&error, parent))?;
     let parent_id = snapshot_from_metadata(parent, &parent_meta).id;
-    let parent_matches = || std::fs::metadata(parent).ok().is_some_and(|current| {
-        current.is_dir() && snapshot_from_metadata(parent, &current).id == parent_id
-    });
-    if !parent_matches() { return Err(FsError::ElementChanged { path: parent.to_path_buf() }.into()); }
+    let parent_matches = || {
+        std::fs::metadata(parent).ok().is_some_and(|current| {
+            current.is_dir() && snapshot_from_metadata(parent, &current).id == parent_id
+        })
+    };
+    if !parent_matches() {
+        return Err(FsError::ElementChanged {
+            path: parent.to_path_buf(),
+        }
+        .into());
+    }
     let shot = snapshot(path)?;
     if let Some(expected) = expected {
         if expected.path.as_path() != path || !expected.shot.same_element(&shot) {
-            return Err(FsError::ElementChanged { path: path.to_path_buf() }.into());
+            return Err(FsError::ElementChanged {
+                path: path.to_path_buf(),
+            }
+            .into());
         }
-        if let Some(before) = &expected.tree && &tree_snapshot(path)? != before {
-            return Err(FsError::ElementChanged { path: path.to_path_buf() }.into());
+        if let Some(before) = &expected.tree
+            && &tree_snapshot(path)? != before
+        {
+            return Err(FsError::ElementChanged {
+                path: path.to_path_buf(),
+            }
+            .into());
         }
     }
     before_check();
-    let handle = std::fs::File::from(fs::openat(&parent_fd, name, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
-        .map_err(|error| FsError::from_io(&io_error(error), path))?);
-    let opened = handle.metadata().map_err(|error| FsError::from_io(&error, path))?;
-    if !parent_matches() || !shot.same_element(&snapshot_from_metadata(path, &opened)) || !shot.still_same() {
-        return Err(FsError::ElementChanged { path: path.to_path_buf() }.into());
+    let handle = std::fs::File::from(
+        fs::openat(
+            &parent_fd,
+            name,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|error| FsError::from_io(&io_error(error), path))?,
+    );
+    let opened = handle
+        .metadata()
+        .map_err(|error| FsError::from_io(&error, path))?;
+    if !parent_matches()
+        || !shot.same_element(&snapshot_from_metadata(path, &opened))
+        || !shot.still_same()
+    {
+        return Err(FsError::ElementChanged {
+            path: path.to_path_buf(),
+        }
+        .into());
     }
     before_unlink();
     let is_dir = shot.is_dir && !shot.is_symlink;
-    let flags = if is_dir { AtFlags::REMOVEDIR } else { AtFlags::empty() };
+    let flags = if is_dir {
+        AtFlags::REMOVEDIR
+    } else {
+        AtFlags::empty()
+    };
     if let Err(error) = fs::unlinkat(&parent_fd, name, flags) {
         let error = io_error(error);
         if is_dir && error.kind() == std::io::ErrorKind::DirectoryNotEmpty {
@@ -3017,8 +3667,11 @@ fn remove_one_checked_linux_with(
     let after = handle.metadata().map_err(|error| RemoveFailure::uncertain(FsError::Io {
         path: Some(path.to_path_buf()), message: format!("удаление выполнено, но выбранный объект не удалось перепроверить ({error}); проверьте путь вручную"),
     }))?;
-    let links_match = if is_dir { after.nlink() == 0 }
-        else { after.nlink().checked_add(1) == Some(opened.nlink()) };
+    let links_match = if is_dir {
+        after.nlink() == 0
+    } else {
+        after.nlink().checked_add(1) == Some(opened.nlink())
+    };
     if !links_match {
         return Err(RemoveFailure::uncertain(FsError::Io { path: Some(path.to_path_buf()),
             message: "удаление выполнено, но число ссылок выбранного объекта изменилось неожиданно; возможно, удалена другая запись, проверьте путь вручную".to_string() }));
@@ -3032,16 +3685,28 @@ fn remove_one_checked_linux_with(
 /// если после обхода по пути всё ещё что-то есть, это `possibly_changed`, а не «удалено».
 #[cfg(target_os = "linux")]
 fn remove_tree_checked(
-    parent_fd: &std::fs::File, name: &std::ffi::OsStr, path: &Path, shot: &Snapshot,
+    parent_fd: &std::fs::File,
+    name: &std::ffi::OsStr,
+    path: &Path,
+    shot: &Snapshot,
     control: &dyn Control,
 ) -> Result<RemovedItem, RemoveFailure> {
     use crate::delete::{self, Failure as TreeFailure};
-    let counts = |removed: delete::Removed| format!(
-        "снято вложенных записей: файлов {}, каталогов {}, байт {}",
-        removed.files, removed.dirs, removed.bytes);
+    let counts = |removed: delete::Removed| {
+        format!(
+            "снято вложенных записей: файлов {}, каталогов {}, байт {}",
+            removed.files, removed.dirs, removed.bytes
+        )
+    };
     let leftovers_note = |leftovers: &[PathBuf]| {
-        let mut shown: Vec<String> = leftovers.iter().take(8).map(|one| one.display().to_string()).collect();
-        if leftovers.len() > shown.len() { shown.push(format!("…и ещё {}", leftovers.len() - shown.len())); }
+        let mut shown: Vec<String> = leftovers
+            .iter()
+            .take(8)
+            .map(|one| one.display().to_string())
+            .collect();
+        if leftovers.len() > shown.len() {
+            shown.push(format!("…и ещё {}", leftovers.len() - shown.len()));
+        }
         format!("осталось на месте: {}", shown.join(", "))
     };
     match delete::remove_tree(parent_fd, name, path, control) {
@@ -3051,16 +3716,38 @@ fn remove_tree_checked(
                     message: "содержимое снято, но имя каталога всё ещё существует; проверьте путь вручную".to_string() }),
                     possible_change: true, notes: vec![counts(removed)] });
             }
-            Ok(RemovedItem { shot: shot.clone(),
-                nested: Nested { files: removed.files, dirs: removed.dirs, bytes: removed.bytes },
-                notes: vec![counts(removed)] })
+            Ok(RemovedItem {
+                shot: shot.clone(),
+                nested: Nested {
+                    files: removed.files,
+                    dirs: removed.dirs,
+                    bytes: removed.bytes,
+                },
+                notes: vec![counts(removed)],
+            })
         }
-        Err(TreeFailure::Partial { error, removed, leftovers }) => Err(RemoveFailure { error,
+        Err(TreeFailure::Partial {
+            error,
+            removed,
+            leftovers,
+        }) => Err(RemoveFailure {
+            error,
             possible_change: true,
-            notes: vec![format!("{}. {}", counts(removed), leftovers_note(&leftovers))] }),
-        Err(TreeFailure::Canceled { removed, leftovers }) => Err(RemoveFailure { error: Box::new(FsError::Canceled),
+            notes: vec![format!(
+                "{}. {}",
+                counts(removed),
+                leftovers_note(&leftovers)
+            )],
+        }),
+        Err(TreeFailure::Canceled { removed, leftovers }) => Err(RemoveFailure {
+            error: Box::new(FsError::Canceled),
             possible_change: true,
-            notes: vec![format!("{}. {}", counts(removed), leftovers_note(&leftovers))] }),
+            notes: vec![format!(
+                "{}. {}",
+                counts(removed),
+                leftovers_note(&leftovers)
+            )],
+        }),
     }
 }
 
@@ -3078,7 +3765,8 @@ fn remove_one_checked_with(
         if !expected.shot.same_element(&shot) {
             return Err(FsError::ElementChanged {
                 path: path.to_path_buf(),
-            }.into());
+            }
+            .into());
         }
         // Повторная сверка ранее снятого дерева: она не атомарна с удалением. Само удаление
         // не рекурсивно и отказывает для непустого каталога.
@@ -3087,7 +3775,8 @@ fn remove_one_checked_with(
             if &now != before {
                 return Err(FsError::ElementChanged {
                     path: path.to_path_buf(),
-                }.into());
+                }
+                .into());
             }
         }
     }
@@ -3100,7 +3789,8 @@ fn remove_one_checked_with(
             if shot.is_dir && !shot.is_symlink {
                 remove_dir(path)?;
             } else {
-                std::fs::remove_file(path).map_err(|error| RemoveFailure::uncertain(FsError::from_io(&error, path)))?;
+                std::fs::remove_file(path)
+                    .map_err(|error| RemoveFailure::uncertain(FsError::from_io(&error, path)))?;
             }
         }
     }
@@ -3203,11 +3893,18 @@ pub fn rename_in_place_os(path: &Path, new_name: &std::ffi::OsStr) -> Result<Pat
 
 /// Переименование записи, виденной при показе формы. Снимок проверяется до вызова,
 /// но не является атомарной проверкой личности при самом `rename`.
-pub fn rename_in_place_os_checked(expected: &Snapshot, new_name: &std::ffi::OsStr) -> Result<PathBuf, FsError> {
+pub fn rename_in_place_os_checked(
+    expected: &Snapshot,
+    new_name: &std::ffi::OsStr,
+) -> Result<PathBuf, FsError> {
     rename_in_place_os_with_snapshot(&expected.path, new_name, Some(expected))
 }
 
-fn rename_in_place_os_with_snapshot(path: &Path, new_name: &std::ffi::OsStr, expected: Option<&Snapshot>) -> Result<PathBuf, FsError> {
+fn rename_in_place_os_with_snapshot(
+    path: &Path,
+    new_name: &std::ffi::OsStr,
+    expected: Option<&Snapshot>,
+) -> Result<PathBuf, FsError> {
     let checked = match new_name.to_str() {
         Some(text) => names::check_name(text),
         None => names::check_name_bytes(&name_bytes(new_name)),
@@ -3223,7 +3920,9 @@ fn rename_in_place_os_with_snapshot(path: &Path, new_name: &std::ffi::OsStr, exp
     let target = dir.join(new_name);
     let shot = snapshot(path)?;
     if expected.is_some_and(|expected| !expected.same_element(&shot)) {
-        return Err(FsError::ElementChanged { path: path.to_path_buf() });
+        return Err(FsError::ElementChanged {
+            path: path.to_path_buf(),
+        });
     }
     if path == target {
         return Ok(target);
@@ -3242,7 +3941,9 @@ fn rename_in_place_os_with_snapshot(path: &Path, new_name: &std::ffi::OsStr, exp
     // `rename` на Unix молча заменяет существующий файл: проверка «имя свободно» выше — не защита
     // от того, что имя заняли между проверкой и вызовом. Поэтому не заменяем вовсе (`FM-53`, №3).
     if !shot.still_same() {
-        return Err(FsError::ElementChanged { path: path.to_path_buf() });
+        return Err(FsError::ElementChanged {
+            path: path.to_path_buf(),
+        });
     }
     relocate_without_overwrite(path, &target, shot.is_dir)?;
     if !moved_matches(&shot, &target, None) {
@@ -3257,7 +3958,12 @@ fn relocate_without_overwrite(path: &Path, target: &Path, is_dir: bool) -> Resul
     relocate_without_overwrite_with(path, target, is_dir, atomic_rename_no_replace(path, target))
 }
 
-fn relocate_without_overwrite_with(path: &Path, target: &Path, is_dir: bool, atomic: Option<std::io::Result<()>>) -> Result<(), FsError> {
+fn relocate_without_overwrite_with(
+    path: &Path,
+    target: &Path,
+    is_dir: bool,
+    atomic: Option<std::io::Result<()>>,
+) -> Result<(), FsError> {
     match rename_without_overwrite_with(path, target, is_dir, atomic) {
         Ok(RenameAttempt::Renamed) => return Ok(()),
         Ok(RenameAttempt::Occupied) => {
@@ -3389,6 +4095,49 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
 
+    #[test]
+    fn bounded_text_reader_accepts_limit_and_refuses_one_more_byte() {
+        let dir = temp_dir("bounded-text");
+        let path = dir.join("input.txt");
+        std::fs::write(&path, b"abcd").expect("точный предел");
+        assert_eq!(read_regular_text_bounded(&path, 4).unwrap(), "abcd");
+
+        std::fs::write(&path, b"abcde").expect("предел плюс один");
+        let error = read_regular_text_bounded(&path, 4).unwrap_err();
+        assert!(
+            error.to_string().contains("предел чтения 4 байт"),
+            "{error}"
+        );
+        assert_eq!(error.code(), "io");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_text_reader_refuses_links_and_fifos_before_reading() {
+        let dir = temp_dir("bounded-special");
+        let regular = dir.join("regular");
+        let link = dir.join("link");
+        let fifo = dir.join("fifo");
+        std::fs::write(&regular, b"ok").expect("файл");
+        std::os::unix::fs::symlink(&regular, &link).expect("ссылка");
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .expect("fifo");
+        assert!(matches!(
+            read_regular_text_bounded(&link, 8),
+            Err(FsError::SpecialFile { .. })
+        ));
+        assert!(matches!(
+            read_regular_text_bounded(&fifo, 8),
+            Err(FsError::SpecialFile { .. })
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Каталог на тест: уникален и не пересекается с интеграционными тестами.
     /// `FM-74`, №1: чей корень копии — решает `create_dir`, а не прежняя сверка «имени не было».
     #[test]
@@ -3414,18 +4163,67 @@ mod tests {
     fn temp_dir(name: &str) -> PathBuf {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "tn-ops-unit-{}-{name}-{id}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("tn-ops-unit-{}-{name}-{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("каталог теста");
         dir
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn confirmed_copy_and_move_refuse_a_busy_file_before_any_effect() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let dir = temp_dir("confirmed-busy");
+        let source = dir.join("source.txt");
+        let destination = dir.join("destination");
+        std::fs::write(&source, b"source remains").expect("источник");
+        std::fs::create_dir_all(&destination).expect("назначение");
+        let confirmed = confirm(&source).expect("подтверждённый элемент");
+        // Нулевой share mode удерживает файл открытым так, как чужой процесс на Windows.
+        let _held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&source)
+            .expect("заблокировать источник");
+
+        let copied = copy_confirmed(
+            std::slice::from_ref(&confirmed),
+            &destination,
+            ConflictPolicy::Overwrite,
+            &CancelToken::new(),
+            None,
+        );
+        assert!(
+            matches!(&copied, Err(FsError::Io { message, .. }) if message.contains(crate::busy::BUSY_NOTE)),
+            "подтверждённая копия обязана отказать на занятом файле: {copied:?}"
+        );
+        assert!(!destination.join("source.txt").exists());
+
+        let moved = move_confirmed(
+            std::slice::from_ref(&confirmed),
+            &destination,
+            ConflictPolicy::Overwrite,
+            &CancelToken::new(),
+        );
+        assert!(
+            matches!(&moved, Err(FsError::Io { message, .. }) if message.contains(crate::busy::BUSY_NOTE)),
+            "подтверждённый перенос обязан отказать на занятом файле: {moved:?}"
+        );
+        assert!(source.exists(), "источник сохранён");
+        assert!(!destination.join("source.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_created_root_is_not_lost_if_the_source_disappears_before_counting() {
-        struct RemoveSourceAfterRoot { source: PathBuf, target: PathBuf, done: AtomicBool }
+        struct RemoveSourceAfterRoot {
+            source: PathBuf,
+            target: PathBuf,
+            done: AtomicBool,
+        }
         impl Control for RemoveSourceAfterRoot {
             fn is_cancelled(&self) -> bool {
                 if self.target.exists() && !self.done.swap(true, Ordering::SeqCst) {
@@ -3441,19 +4239,29 @@ mod tests {
             std::fs::create_dir(&source).unwrap();
             std::fs::create_dir(&dest).unwrap();
             let target = dest.join("source");
-            let control = RemoveSourceAfterRoot { source: source.clone(), target: target.clone(), done: AtomicBool::new(false) };
+            let control = RemoveSourceAfterRoot {
+                source: source.clone(),
+                target: target.clone(),
+                done: AtomicBool::new(false),
+            };
             let report = if confirmed {
                 let chosen = confirm(&source).unwrap();
                 copy_confirmed(&[chosen], &dest, ConflictPolicy::Ask, &control, None)
             } else {
                 copy(&[source], &dest, ConflictPolicy::Ask, &control)
-            }.expect("созданный каталог и ошибка должны вернуться отчётом");
+            }
+            .expect("созданный каталог и ошибка должны вернуться отчётом");
             assert_eq!(report.items(), 0);
             assert_eq!(report.state(), OpState::Partial);
             assert!(report.error.is_some());
             assert_eq!(report.created, vec![target.clone()]);
             assert!(target.is_dir());
-            assert!(report.summary().unwrap().contains(&target.display().to_string()));
+            assert!(
+                report
+                    .summary()
+                    .unwrap()
+                    .contains(&target.display().to_string())
+            );
             let _ = std::fs::remove_dir_all(dir);
         }
     }
@@ -3473,11 +4281,19 @@ mod tests {
                 match replacement {
                     "symlink" => symlink(&foreign, &source).unwrap(),
                     "symlink-original" => symlink(dir.join("original"), &source).unwrap(),
-                    "fifo" => rustix::fs::mkfifoat(rustix::fs::CWD, &source, rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR).unwrap(),
+                    "fifo" => rustix::fs::mkfifoat(
+                        rustix::fs::CWD,
+                        &source,
+                        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+                    )
+                    .unwrap(),
                     _ => std::fs::write(&source, b"evil").unwrap(),
                 }
             });
-            assert!(matches!(result, Err(FsError::ElementChanged { .. })), "{replacement}: {result:?}");
+            assert!(
+                matches!(result, Err(FsError::ElementChanged { .. })),
+                "{replacement}: {result:?}"
+            );
             assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign");
             assert_eq!(std::fs::read(dir.join("original")).unwrap(), b"ours");
             let _ = std::fs::remove_dir_all(dir);
@@ -3492,17 +4308,27 @@ mod tests {
         let path = dir.join("journal");
         assert!(open_regular_nofollow_append(&path, false).is_err());
         assert!(!path.exists());
-        rustix::fs::mkfifoat(rustix::fs::CWD, &path, rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR).unwrap();
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &path,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .unwrap();
         assert!(open_regular_nofollow_append(&path, true).is_err());
-        assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_fifo());
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_fifo()
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn append_snapshot_rejects_symlink_or_fifo_substitution_before_open() {
-        use std::os::unix::fs::symlink;
         use rustix::fs::OFlags;
+        use std::os::unix::fs::symlink;
         for replacement in ["symlink", "fifo", "file"] {
             let dir = temp_dir("append-open-swap");
             let path = dir.join("journal");
@@ -3510,15 +4336,28 @@ mod tests {
             std::fs::write(&path, b"original").unwrap();
             std::fs::write(&foreign, b"foreign").unwrap();
             let shot = snapshot(&path).unwrap();
-            let opened = open_regular_snapshot_access(&shot, &path, || {
-                std::fs::rename(&path, dir.join("saved")).unwrap();
-                match replacement {
-                    "symlink" => symlink(&foreign, &path).unwrap(),
-                    "fifo" => rustix::fs::mkfifoat(rustix::fs::CWD, &path, rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR).unwrap(),
-                    _ => std::fs::write(&path, b"replacement").unwrap(),
-                }
-            }, OFlags::RDWR | OFlags::APPEND);
-            assert!(matches!(opened, Err(FsError::ElementChanged { .. })), "{replacement}: {opened:?}");
+            let opened = open_regular_snapshot_access(
+                &shot,
+                &path,
+                || {
+                    std::fs::rename(&path, dir.join("saved")).unwrap();
+                    match replacement {
+                        "symlink" => symlink(&foreign, &path).unwrap(),
+                        "fifo" => rustix::fs::mkfifoat(
+                            rustix::fs::CWD,
+                            &path,
+                            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+                        )
+                        .unwrap(),
+                        _ => std::fs::write(&path, b"replacement").unwrap(),
+                    }
+                },
+                OFlags::RDWR | OFlags::APPEND,
+            );
+            assert!(
+                matches!(opened, Err(FsError::ElementChanged { .. })),
+                "{replacement}: {opened:?}"
+            );
             assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign");
             assert_eq!(std::fs::read(dir.join("saved")).unwrap(), b"original");
             let _ = std::fs::remove_dir_all(dir);
@@ -3546,10 +4385,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn directory_copy_never_chmods_a_substituted_root_or_child() {
-        use std::os::unix::fs::{symlink, PermissionsExt};
-        struct Swap { path: PathBuf, moved: PathBuf, foreign: PathBuf, done: AtomicBool }
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        struct Swap {
+            path: PathBuf,
+            moved: PathBuf,
+            foreign: PathBuf,
+            done: AtomicBool,
+        }
         impl Control for Swap {
-            fn is_cancelled(&self) -> bool { false }
+            fn is_cancelled(&self) -> bool {
+                false
+            }
             fn add_file(&self) {
                 if !self.done.swap(true, Ordering::SeqCst) {
                     std::fs::rename(&self.path, &self.moved).unwrap();
@@ -3567,17 +4413,40 @@ mod tests {
             std::fs::create_dir(&foreign).unwrap();
             std::fs::write(source.join("inner/file"), b"ours").unwrap();
             std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o755)).unwrap();
-            std::fs::set_permissions(source.join("inner"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(source.join("inner"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
             std::fs::set_permissions(&foreign, std::fs::Permissions::from_mode(0o700)).unwrap();
             let target = dest.join("source");
-            let swapped = if nested { target.join("inner") } else { target.clone() };
-            let control = Swap { path: swapped.clone(), moved: dir.join("saved-dir"), foreign: foreign.clone(), done: AtomicBool::new(false) };
+            let swapped = if nested {
+                target.join("inner")
+            } else {
+                target.clone()
+            };
+            let control = Swap {
+                path: swapped.clone(),
+                moved: dir.join("saved-dir"),
+                foreign: foreign.clone(),
+                done: AtomicBool::new(false),
+            };
             let result = copy(&[source.clone()], &dest, ConflictPolicy::Ask, &control).unwrap();
             assert!(result.error.is_some(), "подмену нужно назвать: {result:?}");
-            assert_eq!(std::fs::metadata(&foreign).unwrap().permissions().mode() & 0o777, 0o700);
-            assert!(std::fs::symlink_metadata(&swapped).unwrap().file_type().is_symlink());
+            assert_eq!(
+                std::fs::metadata(&foreign).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert!(
+                std::fs::symlink_metadata(&swapped)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
             assert_eq!(std::fs::read(source.join("inner/file")).unwrap(), b"ours");
-            assert!(result.notes.iter().any(|note| note.contains("права нового каталога")));
+            assert!(
+                result
+                    .notes
+                    .iter()
+                    .any(|note| note.contains("права нового каталога"))
+            );
             let _ = std::fs::remove_dir_all(dir);
         }
     }
@@ -3586,7 +4455,10 @@ mod tests {
     #[test]
     fn move_verification_rejects_an_identical_copy_replaced_while_being_read() {
         use std::sync::atomic::AtomicUsize;
-        struct Replace { path: PathBuf, calls: AtomicUsize }
+        struct Replace {
+            path: PathBuf,
+            calls: AtomicUsize,
+        }
         impl Control for Replace {
             fn is_cancelled(&self) -> bool {
                 if self.calls.fetch_add(1, Ordering::SeqCst) == 1 {
@@ -3602,11 +4474,20 @@ mod tests {
         std::fs::write(&source, b"same bytes").unwrap();
         std::fs::write(&target, b"same bytes").unwrap();
         let shot = snapshot(&source).unwrap();
-        let control = Replace { path: target.clone(), calls: AtomicUsize::new(0) };
+        let control = Replace {
+            path: target.clone(),
+            calls: AtomicUsize::new(0),
+        };
         let result = verify_move_copy(&source, &target, &shot, None, &control);
-        assert!(result.is_err(), "совпадающие байты другой записи — не та же копия");
+        assert!(
+            result.is_err(),
+            "совпадающие байты другой записи — не та же копия"
+        );
         assert_eq!(std::fs::read(&source).unwrap(), b"same bytes");
-        assert_eq!(std::fs::read(target.with_extension("old-copy")).unwrap(), b"same bytes");
+        assert_eq!(
+            std::fs::read(target.with_extension("old-copy")).unwrap(),
+            b"same bytes"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -3623,7 +4504,15 @@ mod tests {
         std::fs::write(source.join("child"), b"ours").unwrap();
         symlink(&foreign, &target).unwrap();
         let mut report = OpReport::default();
-        let result = copy_tree(&source, &target, &CancelToken::new(), &mut report, true, None, VerifyMode::Off);
+        let result = copy_tree(
+            &source,
+            &target,
+            &CancelToken::new(),
+            &mut report,
+            true,
+            None,
+            VerifyMode::Off,
+        );
         assert!(matches!(result, Err(FsError::ElementChanged { .. })));
         assert!(!foreign.join("child").exists());
         assert_eq!(std::fs::read(source.join("child")).unwrap(), b"ours");
@@ -3633,10 +4522,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn copied_file_permissions_come_from_the_open_input_not_a_substituted_path() {
-        use std::os::unix::fs::{symlink, PermissionsExt};
-        struct Swap { source: PathBuf, foreign: PathBuf, done: AtomicBool }
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        struct Swap {
+            source: PathBuf,
+            foreign: PathBuf,
+            done: AtomicBool,
+        }
         impl Control for Swap {
-            fn is_cancelled(&self) -> bool { false }
+            fn is_cancelled(&self) -> bool {
+                false
+            }
             fn add_bytes(&self, _: u64) {
                 if !self.done.swap(true, Ordering::SeqCst) {
                     std::fs::rename(&self.source, self.source.with_extension("original")).unwrap();
@@ -3651,13 +4546,30 @@ mod tests {
         std::fs::write(&foreign, b"foreign").unwrap();
         std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::set_permissions(&foreign, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let control = Swap { source: source.clone(), foreign: foreign.clone(), done: AtomicBool::new(false) };
+        let control = Swap {
+            source: source.clone(),
+            foreign: foreign.clone(),
+            done: AtomicBool::new(false),
+        };
         let mut report = OpReport::default();
-        let (part, complete) = write_part(&source, dir.join("part"), &control, &mut report, VerifyMode::Off).unwrap();
+        let (part, complete) = write_part(
+            &source,
+            dir.join("part"),
+            &control,
+            &mut report,
+            VerifyMode::Off,
+        )
+        .unwrap();
         assert!(complete);
         assert_eq!(std::fs::read(&part).unwrap(), b"private");
-        assert_eq!(std::fs::metadata(&part).unwrap().permissions().mode() & 0o777, 0o600);
-        assert_eq!(std::fs::metadata(&foreign).unwrap().permissions().mode() & 0o777, 0o644);
+        assert_eq!(
+            std::fs::metadata(&part).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&foreign).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -3674,8 +4586,16 @@ mod tests {
         let result = copy(&[source], &dest, ConflictPolicy::Ask, &CancelToken::new()).unwrap();
         assert!(result.error.is_none(), "{result:?}");
         for path in [dest.join("source"), dest.join("source/inner")] {
-            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
-            assert!(result.notes.iter().any(|note| note.contains(&path.display().to_string())));
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o077,
+                0
+            );
+            assert!(
+                result
+                    .notes
+                    .iter()
+                    .any(|note| note.contains(&path.display().to_string()))
+            );
         }
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -3726,13 +4646,27 @@ mod tests {
     #[test]
     fn substituted_copy_part_is_not_published_even_without_verification() {
         use std::os::unix::fs::symlink;
-        struct SwapPart { dir: PathBuf, foreign: PathBuf, saved: PathBuf, done: AtomicBool }
+        struct SwapPart {
+            dir: PathBuf,
+            foreign: PathBuf,
+            saved: PathBuf,
+            done: AtomicBool,
+        }
         impl Control for SwapPart {
-            fn is_cancelled(&self) -> bool { false }
+            fn is_cancelled(&self) -> bool {
+                false
+            }
             fn add_bytes(&self, _: u64) {
                 if !self.done.swap(true, Ordering::SeqCst) {
-                    let part = std::fs::read_dir(&self.dir).unwrap().map(|entry| entry.unwrap().path())
-                        .find(|path| path.file_name().unwrap().to_string_lossy().starts_with(".tn-part-"))
+                    let part = std::fs::read_dir(&self.dir)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path())
+                        .find(|path| {
+                            path.file_name()
+                                .unwrap()
+                                .to_string_lossy()
+                                .starts_with(".tn-part-")
+                        })
                         .unwrap();
                     std::fs::rename(&part, &self.saved).unwrap();
                     symlink(&self.foreign, &part).unwrap();
@@ -3748,12 +4682,29 @@ mod tests {
             std::fs::create_dir(&destination).unwrap();
             std::fs::write(&source, b"ours").unwrap();
             std::fs::write(&foreign, b"foreign").unwrap();
-            let control = SwapPart { dir: destination.clone(), foreign: foreign.clone(), saved: saved.clone(), done: AtomicBool::new(false) };
-            let report = copy_with(&[source.clone()], &destination, ConflictPolicy::Ask, &control, mode).unwrap();
+            let control = SwapPart {
+                dir: destination.clone(),
+                foreign: foreign.clone(),
+                saved: saved.clone(),
+                done: AtomicBool::new(false),
+            };
+            let report = copy_with(
+                &[source.clone()],
+                &destination,
+                ConflictPolicy::Ask,
+                &control,
+                mode,
+            )
+            .unwrap();
             assert!(matches!(report.error, Some(FsError::ElementChanged { .. })));
             assert_eq!(report.parts_left.len(), 1);
             assert!(!destination.join("source").exists());
-            assert!(std::fs::symlink_metadata(&report.parts_left[0]).unwrap().file_type().is_symlink());
+            assert!(
+                std::fs::symlink_metadata(&report.parts_left[0])
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
             assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign");
             assert_eq!(std::fs::read(&saved).unwrap(), b"ours");
             let _ = std::fs::remove_dir_all(dir);
@@ -3770,11 +4721,17 @@ mod tests {
         std::fs::write(&target, b"same bytes").unwrap();
         std::fs::write(&part, b"new").unwrap();
         let mut reserved = None;
-        let error = publish_with_hooks(&part, &target, |backup| {
-            std::fs::rename(&target, &original).unwrap();
-            std::fs::write(&target, b"same bytes").unwrap();
-            reserved = Some(backup.to_path_buf());
-        }, |_| {}).unwrap_err();
+        let error = publish_with_hooks(
+            &part,
+            &target,
+            |backup| {
+                std::fs::rename(&target, &original).unwrap();
+                std::fs::write(&target, b"same bytes").unwrap();
+                reserved = Some(backup.to_path_buf());
+            },
+            |_| {},
+        )
+        .unwrap_err();
         let backup = reserved.unwrap();
         assert!(error.wire().contains(&backup.display().to_string()));
         assert!(!target.exists());
@@ -3818,8 +4775,14 @@ mod tests {
 
         assert!(report.canceled, "отмена названа");
         assert_eq!(report.parts_left.len(), 1, "остаток назван: {report:?}");
-        assert_eq!(std::fs::read(&report.parts_left[0]).expect("часть"), b"original");
-        assert!(!destination.join("source.txt").exists(), "копия не опубликована");
+        assert_eq!(
+            std::fs::read(&report.parts_left[0]).expect("часть"),
+            b"original"
+        );
+        assert!(
+            !destination.join("source.txt").exists(),
+            "копия не опубликована"
+        );
         assert_eq!(std::fs::read(&source).expect("источник"), b"original");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3832,7 +4795,9 @@ mod tests {
             done: std::sync::atomic::AtomicBool,
         }
         impl Control for RemoveSource {
-            fn is_cancelled(&self) -> bool { false }
+            fn is_cancelled(&self) -> bool {
+                false
+            }
             fn add_bytes(&self, _: u64) {
                 if !self.done.swap(true, Ordering::SeqCst) {
                     std::fs::remove_file(&self.path).expect("источник исчезает во время чтения");
@@ -3844,12 +4809,29 @@ mod tests {
         let destination = dir.join("destination");
         std::fs::create_dir(&destination).expect("каталог назначения");
         std::fs::write(&source, b"original").expect("источник");
-        let control = RemoveSource { path: source.clone(), done: std::sync::atomic::AtomicBool::new(false) };
+        let control = RemoveSource {
+            path: source.clone(),
+            done: std::sync::atomic::AtomicBool::new(false),
+        };
         let report = copy_with(
-            std::slice::from_ref(&source), &destination, ConflictPolicy::Ask, &control, VerifyMode::SizeSha256,
-        ).expect("отчёт копии");
-        assert!(report.notes.iter().any(|note| note.contains("изменяемого файла")), "{report:?}");
-        assert_eq!(std::fs::read(destination.join("source.txt")).expect("копия"), b"original");
+            std::slice::from_ref(&source),
+            &destination,
+            ConflictPolicy::Ask,
+            &control,
+            VerifyMode::SizeSha256,
+        )
+        .expect("отчёт копии");
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|note| note.contains("изменяемого файла")),
+            "{report:?}"
+        );
+        assert_eq!(
+            std::fs::read(destination.join("source.txt")).expect("копия"),
+            b"original"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3862,8 +4844,14 @@ mod tests {
 
         // Разрешаем два блока, отменяем перед третьим — детерминированно.
         let probe = Probe::stopping_after(2);
-        let (part, finished) =
-            write_part(&source, part, &probe, &mut OpReport::default(), VerifyMode::Off).expect("запись без ошибок");
+        let (part, finished) = write_part(
+            &source,
+            part,
+            &probe,
+            &mut OpReport::default(),
+            VerifyMode::Off,
+        )
+        .expect("запись без ошибок");
 
         assert!(!finished, "отмена видна по результату");
         assert!(part.exists(), "недописанное имя остаётся на месте");
@@ -3887,8 +4875,14 @@ mod tests {
         let part = dir.join(".tn-part-2-1");
 
         let probe = Probe::default();
-        let (part, finished) =
-            write_part(&source, part, &probe, &mut OpReport::default(), VerifyMode::Off).expect("запись без ошибок");
+        let (part, finished) = write_part(
+            &source,
+            part,
+            &probe,
+            &mut OpReport::default(),
+            VerifyMode::Off,
+        )
+        .expect("запись без ошибок");
         assert!(finished);
         assert_eq!(probe.bytes(), 300 * 1024, "счётчик дошёл до конца файла");
         assert_eq!(
@@ -3907,8 +4901,14 @@ mod tests {
         // Отмена перед третьим блоком: 512 KiB на диске и столько же в счётчике —
         // иначе прогресс в интерфейсе врал бы про уже сделанное.
         let probe = Probe::stopping_after(2);
-        let (part, finished) =
-            write_part(&source, part, &probe, &mut OpReport::default(), VerifyMode::Off).expect("запись без ошибок");
+        let (part, finished) = write_part(
+            &source,
+            part,
+            &probe,
+            &mut OpReport::default(),
+            VerifyMode::Off,
+        )
+        .expect("запись без ошибок");
         assert!(!finished);
         let on_disk = std::fs::metadata(&part).expect("метаданные").len();
         assert_eq!(on_disk, 2 * 256 * 1024);
@@ -3918,9 +4918,15 @@ mod tests {
         let whole = dir.join(".tn-part-9-2");
         let probe = Probe::default();
         assert!(
-            write_part(&source, whole, &probe, &mut OpReport::default(), VerifyMode::Off)
-                .expect("запись без ошибок")
-                .1
+            write_part(
+                &source,
+                whole,
+                &probe,
+                &mut OpReport::default(),
+                VerifyMode::Off
+            )
+            .expect("запись без ошибок")
+            .1
         );
         assert_eq!(probe.bytes(), 1024 * 1024);
     }
@@ -3961,7 +4967,10 @@ mod tests {
         let stopped = measure_with(std::slice::from_ref(&dir), &token);
         assert_eq!(stopped.files, 0);
         assert!(!stopped.complete, "отменённый счёт не выдаётся за итог");
-        assert!(stopped.cancelled, "причина названа: это отмена, а не отказ чтения");
+        assert!(
+            stopped.cancelled,
+            "причина названа: это отмена, а не отказ чтения"
+        );
     }
 
     #[test]
@@ -3973,10 +4982,19 @@ mod tests {
         std::fs::create_dir_all(&destination).expect("назначение");
 
         let probe = Probe::default();
-        let report = copy(std::slice::from_ref(&source), &destination, ConflictPolicy::Ask, &probe)
-            .expect("копия без ошибок");
+        let report = copy(
+            std::slice::from_ref(&source),
+            &destination,
+            ConflictPolicy::Ask,
+            &probe,
+        )
+        .expect("копия без ошибок");
         assert_eq!(report.files, 1);
-        assert_eq!(probe.files.load(Ordering::SeqCst), 1, "файл посчитан и в пульте");
+        assert_eq!(
+            probe.files.load(Ordering::SeqCst),
+            1,
+            "файл посчитан и в пульте"
+        );
         assert_eq!(probe.bytes(), 4096);
     }
 
@@ -4028,9 +5046,15 @@ mod tests {
         std::fs::write(&part, b"payload").expect("временное имя");
         let result = publish_without_overwrite_with(&part, &target, |_, target| {
             std::fs::write(target, b"foreign").expect("чужой файл");
-            Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "no hard links"))
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "no hard links",
+            ))
         });
-        assert!(matches!(&result, Err(FsError::Io { message, .. }) if message.contains(&part.display().to_string())), "{result:?}");
+        assert!(
+            matches!(&result, Err(FsError::Io { message, .. }) if message.contains(&part.display().to_string())),
+            "{result:?}"
+        );
         assert_eq!(std::fs::read(&target).expect("чужой файл"), b"foreign");
         assert_eq!(std::fs::read(&part).expect("готовая часть"), b"payload");
         let _ = std::fs::remove_dir_all(dir);
@@ -4043,16 +5067,35 @@ mod tests {
         let target = dir.join("target");
         std::fs::write(&source, b"payload").unwrap();
         let mut report = OpReport::default();
-        assert!(copy_file_with_publisher(&source, &target, &CancelToken::new(), &mut report, false, None, VerifyMode::Off,
-            |part, target| publish_without_overwrite_with(part, target, |a, b| std::fs::hard_link(a, b))).unwrap());
+        assert!(
+            copy_file_with_publisher(
+                &source,
+                &target,
+                &CancelToken::new(),
+                &mut report,
+                false,
+                None,
+                VerifyMode::Off,
+                |part, target| publish_without_overwrite_with(part, target, |a, b| {
+                    std::fs::hard_link(a, b)
+                })
+            )
+            .unwrap()
+        );
         assert_eq!(report.state(), OpState::Done, "файл опубликован, это успех");
-        assert!(report.parts_left.is_empty(), "сохранённое имя — не недописанная часть");
+        assert!(
+            report.parts_left.is_empty(),
+            "сохранённое имя — не недописанная часть"
+        );
         assert_eq!(report.notes.len(), 1);
         assert!(report.summary().unwrap().contains(".tn-part-"));
         assert_eq!(std::fs::read(&target).unwrap(), b"payload");
         let target2 = dir.join("viewer-copy");
-        let warnings = copy_file_as_using(&source, &target2, &CancelToken::new(),
-            |part, target| publish_without_overwrite_with(part, target, |a, b| std::fs::hard_link(a, b))).unwrap();
+        let warnings =
+            copy_file_as_using(&source, &target2, &CancelToken::new(), |part, target| {
+                publish_without_overwrite_with(part, target, |a, b| std::fs::hard_link(a, b))
+            })
+            .unwrap();
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains(".tn-part-"));
         assert_eq!(std::fs::read(&target2).unwrap(), b"payload");
@@ -4068,11 +5111,21 @@ mod tests {
         let saved = dir.join("saved");
         std::fs::write(&source, b"our data").unwrap();
         let mut report = OpReport::default();
-        let error = copy_file_with_publisher(&source, &target, &CancelToken::new(), &mut report, false, None, VerifyMode::Off, |part, target| {
-            std::fs::rename(part, &saved).unwrap();
-            std::fs::write(part, b"foreign data").unwrap();
-            publish_without_overwrite(part, target)
-        }).unwrap_err();
+        let error = copy_file_with_publisher(
+            &source,
+            &target,
+            &CancelToken::new(),
+            &mut report,
+            false,
+            None,
+            VerifyMode::Off,
+            |part, target| {
+                std::fs::rename(part, &saved).unwrap();
+                std::fs::write(part, b"foreign data").unwrap();
+                publish_without_overwrite(part, target)
+            },
+        )
+        .unwrap_err();
         assert!(error.wire().contains("публикация выполнена"));
         assert!(error.wire().contains(&target.display().to_string()));
         assert!(report.possibly_changed.contains(&target));
@@ -4089,10 +5142,23 @@ mod tests {
         let target = dir.join("target");
         std::fs::write(&source, b"source data").unwrap();
         let mut report = OpReport::default();
-        let error = copy_file_with_publisher(&source, &target, &CancelToken::new(), &mut report, false, None, VerifyMode::Off, |part, target| {
-            std::fs::hard_link(part, target).unwrap();
-            Err(FsError::Io { path: Some(target.to_path_buf()), message: "simulated remote error".into() })
-        }).unwrap_err();
+        let error = copy_file_with_publisher(
+            &source,
+            &target,
+            &CancelToken::new(),
+            &mut report,
+            false,
+            None,
+            VerifyMode::Off,
+            |part, target| {
+                std::fs::hard_link(part, target).unwrap();
+                Err(FsError::Io {
+                    path: Some(target.to_path_buf()),
+                    message: "simulated remote error".into(),
+                })
+            },
+        )
+        .unwrap_err();
         assert!(error.wire().contains("simulated remote error"));
         assert!(report.possibly_changed.contains(&target));
         assert!(!report.parts_left.is_empty());
@@ -4102,9 +5168,14 @@ mod tests {
 
     #[test]
     fn save_as_reports_the_candidate_temporary_path_on_conflict() {
-        struct Occupy { target: PathBuf, done: AtomicBool }
+        struct Occupy {
+            target: PathBuf,
+            done: AtomicBool,
+        }
         impl Control for Occupy {
-            fn is_cancelled(&self) -> bool { false }
+            fn is_cancelled(&self) -> bool {
+                false
+            }
             fn add_bytes(&self, _: u64) {
                 if !self.done.swap(true, Ordering::SeqCst) {
                     std::fs::write(&self.target, b"foreign").unwrap();
@@ -4115,7 +5186,10 @@ mod tests {
         let source = dir.join("source");
         let target = dir.join("target");
         std::fs::write(&source, b"ours").unwrap();
-        let control = Occupy { target: target.clone(), done: AtomicBool::new(false) };
+        let control = Occupy {
+            target: target.clone(),
+            done: AtomicBool::new(false),
+        };
         let error = copy_file_as_with(&source, &target, &control).unwrap_err();
         assert_eq!(error.code(), "already-exists");
         assert_eq!(error.path(), Some(target.as_path()));
@@ -4130,14 +5204,19 @@ mod tests {
     fn save_as_cancellation_names_the_incomplete_part() {
         struct CancelAfterBytes(AtomicBool);
         impl Control for CancelAfterBytes {
-            fn is_cancelled(&self) -> bool { self.0.load(Ordering::SeqCst) }
-            fn add_bytes(&self, _: u64) { self.0.store(true, Ordering::SeqCst); }
+            fn is_cancelled(&self) -> bool {
+                self.0.load(Ordering::SeqCst)
+            }
+            fn add_bytes(&self, _: u64) {
+                self.0.store(true, Ordering::SeqCst);
+            }
         }
         let dir = temp_dir("save-as-canceled");
         let source = dir.join("source");
         let target = dir.join("target");
         std::fs::write(&source, b"ours").unwrap();
-        let error = copy_file_as_with(&source, &target, &CancelAfterBytes(AtomicBool::new(false))).unwrap_err();
+        let error = copy_file_as_with(&source, &target, &CancelAfterBytes(AtomicBool::new(false)))
+            .unwrap_err();
         assert_eq!(error.code(), "canceled");
         let part = error.temporary_path().expect("путь кандидата в ошибке");
         assert!(error.wire().contains(&part.display().to_string()));
@@ -4171,13 +5250,28 @@ mod tests {
     #[test]
     fn replaced_part_link_is_not_unlinked_or_chmodded_when_destination_changes() {
         use std::os::unix::fs::{PermissionsExt, symlink};
-        struct ReplacePart { right: PathBuf, foreign: PathBuf, target: PathBuf, done: AtomicBool }
+        struct ReplacePart {
+            right: PathBuf,
+            foreign: PathBuf,
+            target: PathBuf,
+            done: AtomicBool,
+        }
         impl Control for ReplacePart {
-            fn is_cancelled(&self) -> bool { false }
+            fn is_cancelled(&self) -> bool {
+                false
+            }
             fn add_bytes(&self, _: u64) {
                 if !self.done.swap(true, Ordering::SeqCst) {
-                    let part = std::fs::read_dir(&self.right).unwrap().flatten().map(|entry| entry.path())
-                        .find(|path| path.file_name().unwrap().to_string_lossy().starts_with(".tn-part-"))
+                    let part = std::fs::read_dir(&self.right)
+                        .unwrap()
+                        .flatten()
+                        .map(|entry| entry.path())
+                        .find(|path| {
+                            path.file_name()
+                                .unwrap()
+                                .to_string_lossy()
+                                .starts_with(".tn-part-")
+                        })
                         .expect("созданная часть");
                     std::fs::rename(&part, self.right.join("saved-copy")).unwrap();
                     symlink(&self.foreign, &part).unwrap();
@@ -4199,12 +5293,30 @@ mod tests {
         std::fs::set_permissions(&foreign, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::write(&target, b"old").unwrap();
         let seen = snapshot(&target).unwrap();
-        let control = ReplacePart { right: right.clone(), foreign: foreign.clone(), target: target.clone(), done: AtomicBool::new(false) };
-        let result = copy_seen(&[source.clone()], &right, ConflictPolicy::Overwrite, &control, Some(&seen)).unwrap();
-        assert!(matches!(result.error, Some(FsError::ElementChanged { .. })), "{result:?}");
+        let control = ReplacePart {
+            right: right.clone(),
+            foreign: foreign.clone(),
+            target: target.clone(),
+            done: AtomicBool::new(false),
+        };
+        let result = copy_seen(
+            &[source.clone()],
+            &right,
+            ConflictPolicy::Overwrite,
+            &control,
+            Some(&seen),
+        )
+        .unwrap();
+        assert!(
+            matches!(result.error, Some(FsError::ElementChanged { .. })),
+            "{result:?}"
+        );
         assert_eq!(result.parts_left.len(), 1);
         assert_eq!(std::fs::read_link(&result.parts_left[0]).unwrap(), foreign);
-        assert_eq!(std::fs::metadata(&foreign).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&foreign).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         assert_eq!(std::fs::read(&foreign).unwrap(), b"private");
         assert_eq!(std::fs::read(right.join("saved-copy")).unwrap(), b"payload");
         assert_eq!(std::fs::read(target).unwrap(), b"destination has changed");
@@ -4221,10 +5333,24 @@ mod tests {
         symlink("link-content", &source).unwrap();
         std::fs::write(&target, b"foreign").unwrap();
         let mut report = OpReport::default();
-        let result = copy_tree(&source, &target, &CancelToken::new(), &mut report, false, None, VerifyMode::Off);
-        assert!(matches!(result, Err(FsError::AlreadyExists { .. })), "{result:?}");
+        let result = copy_tree(
+            &source,
+            &target,
+            &CancelToken::new(),
+            &mut report,
+            false,
+            None,
+            VerifyMode::Off,
+        );
+        assert!(
+            matches!(result, Err(FsError::AlreadyExists { .. })),
+            "{result:?}"
+        );
         assert_eq!(report.parts_left.len(), 1);
-        assert_eq!(std::fs::read_link(&report.parts_left[0]).unwrap(), PathBuf::from("link-content"));
+        assert_eq!(
+            std::fs::read_link(&report.parts_left[0]).unwrap(),
+            PathBuf::from("link-content")
+        );
         assert_eq!(std::fs::read(&target).unwrap(), b"foreign");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -4237,11 +5363,17 @@ mod tests {
         let target = dir.join("copy.bin");
         std::fs::write(&part, b"payload").expect("временное имя");
 
-        let published = publish_without_overwrite_with(&part, &target, |part, target| std::fs::hard_link(part, target))
-            .expect("опубликовано");
+        let published = publish_without_overwrite_with(&part, &target, |part, target| {
+            std::fs::hard_link(part, target)
+        })
+        .expect("опубликовано");
 
         assert_eq!(std::fs::read(&target).expect("байты"), b"payload");
-        assert_eq!(std::fs::read(&part).unwrap(), b"payload", "путь оставлен на проверку");
+        assert_eq!(
+            std::fs::read(&part).unwrap(),
+            b"payload",
+            "путь оставлен на проверку"
+        );
         assert_eq!(published, Publication::Linked(part.clone()));
         assert!(published.notes()[0].contains(&part.display().to_string()));
     }
@@ -4262,7 +5394,8 @@ mod tests {
             std::fs::rename(part, &saved)?;
             symlink(&foreign, part)?;
             Ok(())
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(published, Publication::Linked(part.clone()));
         assert!(published.notes()[0].contains(&part.display().to_string()));
         assert_eq!(std::fs::read_link(&part).unwrap(), foreign);
@@ -4280,7 +5413,10 @@ mod tests {
         let target = dir.join("copy.bin");
         std::fs::write(&part, b"payload").unwrap();
         std::fs::write(&target, b"foreign").unwrap();
-        assert!(matches!(publish_without_overwrite(&part, &target), Err(FsError::AlreadyExists { .. })));
+        assert!(matches!(
+            publish_without_overwrite(&part, &target),
+            Err(FsError::AlreadyExists { .. })
+        ));
         assert_eq!(std::fs::read(&target).unwrap(), b"foreign");
         assert_eq!(std::fs::read(&part).unwrap(), b"payload");
         std::fs::remove_file(&target).unwrap();
@@ -4296,8 +5432,12 @@ mod tests {
         use std::os::unix::fs::MetadataExt;
         let dir = temp_dir("move-dir-exdev");
         let shm = Path::new("/dev/shm");
-        let (Ok(local), Ok(remote)) = (std::fs::metadata(&dir), std::fs::metadata(shm)) else { return; };
-        if local.dev() == remote.dev() { return; }
+        let (Ok(local), Ok(remote)) = (std::fs::metadata(&dir), std::fs::metadata(shm)) else {
+            return;
+        };
+        if local.dev() == remote.dev() {
+            return;
+        }
         let target_root = shm.join(format!("tn-move-test-{}", std::process::id()));
         if let Err(error) = std::fs::create_dir(&target_root) {
             eprintln!("SKIP: второй том недоступен: {error}");
@@ -4307,12 +5447,21 @@ mod tests {
         let source = dir.join("tree");
         std::fs::create_dir(&source).unwrap();
         std::fs::write(source.join("data"), b"payload").unwrap();
-        let report = move_entries(std::slice::from_ref(&source), &target_root, ConflictPolicy::Ask, &CancelToken::new()).expect("перенос");
+        let report = move_entries(
+            std::slice::from_ref(&source),
+            &target_root,
+            ConflictPolicy::Ask,
+            &CancelToken::new(),
+        )
+        .expect("перенос");
         assert_eq!(report.state(), OpState::Partial, "{report:?}");
         assert!(report.summary().unwrap().contains("источник не удалён"));
         assert!(report.created.contains(&target_root.join("tree")));
         assert!(report.moved.is_empty());
-        assert_eq!(std::fs::read(target_root.join("tree/data")).unwrap(), b"payload");
+        assert_eq!(
+            std::fs::read(target_root.join("tree/data")).unwrap(),
+            b"payload"
+        );
         assert_eq!(std::fs::read(source.join("data")).unwrap(), b"payload");
         let _ = std::fs::remove_dir_all(target_root);
         let _ = std::fs::remove_dir_all(dir);
@@ -4330,7 +5479,13 @@ mod tests {
         let target = right.join("file");
         std::fs::write(&source, b"new").unwrap();
         std::fs::write(&target, b"old").unwrap();
-        let report = move_entries(&[source.clone()], &right, ConflictPolicy::Overwrite, &CancelToken::new()).unwrap();
+        let report = move_entries(
+            &[source.clone()],
+            &right,
+            ConflictPolicy::Overwrite,
+            &CancelToken::new(),
+        )
+        .unwrap();
         assert_eq!(report.state(), OpState::Partial, "{report:?}");
         assert!(report.summary().unwrap().contains("источник не удалён"));
         assert!(report.overwritten.contains(&target));
@@ -4338,7 +5493,9 @@ mod tests {
         assert_eq!(std::fs::read(&source).unwrap(), b"new");
         assert_eq!(std::fs::read(&target).unwrap(), b"new");
         // Резерв прежней версии убран после успешной замены: рядом с файлом человека пусто.
-        let leftovers: Vec<_> = std::fs::read_dir(&right).unwrap().flatten()
+        let leftovers: Vec<_> = std::fs::read_dir(&right)
+            .unwrap()
+            .flatten()
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .filter(|name| name.starts_with(".tn-backup-"))
             .collect();
@@ -4351,9 +5508,14 @@ mod tests {
     #[test]
     fn cross_device_move_keeps_source_if_child_changes_during_copy() {
         use std::os::unix::fs::MetadataExt;
-        struct ChangeChild { path: PathBuf, changed: AtomicBool }
+        struct ChangeChild {
+            path: PathBuf,
+            changed: AtomicBool,
+        }
         impl Control for ChangeChild {
-            fn is_cancelled(&self) -> bool { false }
+            fn is_cancelled(&self) -> bool {
+                false
+            }
             fn add_bytes(&self, _: u64) {
                 if !self.changed.swap(true, Ordering::SeqCst) {
                     std::fs::write(&self.path, b"modified contents").unwrap();
@@ -4362,8 +5524,12 @@ mod tests {
         }
         let dir = temp_dir("move-dir-exdev-change");
         let shm = Path::new("/dev/shm");
-        let (Ok(local), Ok(remote)) = (std::fs::metadata(&dir), std::fs::metadata(shm)) else { return; };
-        if local.dev() == remote.dev() { return; }
+        let (Ok(local), Ok(remote)) = (std::fs::metadata(&dir), std::fs::metadata(shm)) else {
+            return;
+        };
+        if local.dev() == remote.dev() {
+            return;
+        }
         let target = shm.join(format!("tn-move-change-test-{}", std::process::id()));
         if let Err(error) = std::fs::create_dir(&target) {
             eprintln!("SKIP: второй том недоступен: {error}");
@@ -4374,9 +5540,21 @@ mod tests {
         std::fs::create_dir(&source).unwrap();
         let child = source.join("data");
         std::fs::write(&child, b"original").unwrap();
-        let control = ChangeChild { path: child.clone(), changed: AtomicBool::new(false) };
-        let report = move_entries(std::slice::from_ref(&source), &target, ConflictPolicy::Ask, &control).expect("отчёт");
-        assert!(report.error.is_some(), "подмена источника названа: {report:?}");
+        let control = ChangeChild {
+            path: child.clone(),
+            changed: AtomicBool::new(false),
+        };
+        let report = move_entries(
+            std::slice::from_ref(&source),
+            &target,
+            ConflictPolicy::Ask,
+            &control,
+        )
+        .expect("отчёт");
+        assert!(
+            report.error.is_some(),
+            "подмена источника названа: {report:?}"
+        );
         assert_eq!(std::fs::read(child).unwrap(), b"modified contents");
         assert!(report.created.contains(&target.join("tree")));
         let _ = std::fs::remove_dir_all(target);
@@ -4387,15 +5565,26 @@ mod tests {
     #[test]
     fn cancellation_before_move_verification_keeps_source_and_names_copy() {
         use std::os::unix::fs::MetadataExt;
-        struct CancelAfterPublication { target: PathBuf, completed: std::sync::atomic::AtomicUsize }
+        struct CancelAfterPublication {
+            target: PathBuf,
+            completed: std::sync::atomic::AtomicUsize,
+        }
         impl Control for CancelAfterPublication {
-            fn is_cancelled(&self) -> bool { self.target.exists() }
-            fn add_file(&self) { self.completed.fetch_add(1, Ordering::SeqCst); }
+            fn is_cancelled(&self) -> bool {
+                self.target.exists()
+            }
+            fn add_file(&self) {
+                self.completed.fetch_add(1, Ordering::SeqCst);
+            }
         }
         let dir = temp_dir("move-dir-exdev-cancel-check");
         let shm = Path::new("/dev/shm");
-        let (Ok(local), Ok(remote)) = (std::fs::metadata(&dir), std::fs::metadata(shm)) else { return; };
-        if local.dev() == remote.dev() { return; }
+        let (Ok(local), Ok(remote)) = (std::fs::metadata(&dir), std::fs::metadata(shm)) else {
+            return;
+        };
+        if local.dev() == remote.dev() {
+            return;
+        }
         let target_root = shm.join(format!("tn-move-cancel-test-{}", std::process::id()));
         if let Err(error) = std::fs::create_dir(&target_root) {
             eprintln!("SKIP: второй том недоступен: {error}");
@@ -4405,8 +5594,17 @@ mod tests {
         let source = dir.join("file");
         std::fs::write(&source, b"payload").unwrap();
         let target = target_root.join("file");
-        let control = CancelAfterPublication { target: target.clone(), completed: std::sync::atomic::AtomicUsize::new(0) };
-        let report = move_entries(std::slice::from_ref(&source), &target_root, ConflictPolicy::Ask, &control).expect("отчёт");
+        let control = CancelAfterPublication {
+            target: target.clone(),
+            completed: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let report = move_entries(
+            std::slice::from_ref(&source),
+            &target_root,
+            ConflictPolicy::Ask,
+            &control,
+        )
+        .expect("отчёт");
         assert!(report.canceled, "отмена названа: {report:?}");
         assert!(report.error.is_none(), "отмена не ошибка: {report:?}");
         assert_eq!(report.state(), OpState::Partial);
@@ -4469,22 +5667,37 @@ mod tests {
         let target = dir.join("target");
         std::fs::create_dir(&source).unwrap();
         let shot = snapshot(&source).unwrap();
-        assert!(matches!(pending_conflict(&source, &shot, &target), Err(FsError::NotFound { .. })));
+        assert!(matches!(
+            pending_conflict(&source, &shot, &target),
+            Err(FsError::NotFound { .. })
+        ));
         std::fs::write(&target, b"foreign file").unwrap();
         let pending = pending_conflict(&source, &shot, &target).unwrap();
-        assert!(!pending.both_dirs, "файл не каталог даже если источник — каталог");
+        assert!(
+            !pending.both_dirs,
+            "файл не каталог даже если источник — каталог"
+        );
         assert!(pending.seen.is_some());
         std::fs::remove_file(&target).unwrap();
         std::fs::create_dir(&target).unwrap();
         let pending = pending_conflict(&source, &shot, &target).unwrap();
         assert!(pending.both_dirs);
-        assert!(pending.seen.unwrap().same_element(&snapshot(&target).unwrap()));
+        assert!(
+            pending
+                .seen
+                .unwrap()
+                .same_element(&snapshot(&target).unwrap())
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn directory_appearing_after_selection_is_not_merged_without_an_answer() {
-        for policy in [ConflictPolicy::Ask, ConflictPolicy::Skip, ConflictPolicy::KeepBoth] {
+        for policy in [
+            ConflictPolicy::Ask,
+            ConflictPolicy::Skip,
+            ConflictPolicy::KeepBoth,
+        ] {
             for (early, moving) in [(true, false), (true, true), (false, false)] {
                 let dir = temp_dir("foreign-root-both-windows");
                 let source = dir.join("left/tree");
@@ -4498,17 +5711,40 @@ mod tests {
                     std::fs::write(target.join("foreign"), b"foreign").unwrap();
                 };
                 let mut outer = OpReport::default();
-                let result = one_entry_hooked(&source, &destination, policy, &CancelToken::new(), moving,
-                    None, &mut outer, None, &|| { if early { create(); } },
-                    &|| { if !early { create(); } }, VerifyMode::Off);
+                let result = one_entry_hooked(
+                    &source,
+                    &destination,
+                    policy,
+                    &CancelToken::new(),
+                    moving,
+                    None,
+                    &mut outer,
+                    None,
+                    &|| {
+                        if early {
+                            create();
+                        }
+                    },
+                    &|| {
+                        if !early {
+                            create();
+                        }
+                    },
+                    VerifyMode::Off,
+                );
                 match policy {
                     ConflictPolicy::Ask => assert!(result.unwrap().pending.is_some()),
                     ConflictPolicy::Skip => assert!(result.unwrap().skipped.contains(&source)),
-                    ConflictPolicy::KeepBoth => assert!(matches!(result, Err(FsError::AlreadyExists { .. }))),
+                    ConflictPolicy::KeepBoth => {
+                        assert!(matches!(result, Err(FsError::AlreadyExists { .. })))
+                    }
                     _ => unreachable!(),
                 }
                 assert_eq!(std::fs::read(target.join("foreign")).unwrap(), b"foreign");
-                assert!(!target.join("ours").exists(), "чужой каталог не объединён при {policy:?}, early={early}, moving={moving}");
+                assert!(
+                    !target.join("ours").exists(),
+                    "чужой каталог не объединён при {policy:?}, early={early}, moving={moving}"
+                );
                 assert_eq!(std::fs::read(source.join("ours")).unwrap(), b"ours");
                 let _ = std::fs::remove_dir_all(dir);
             }
@@ -4524,17 +5760,29 @@ mod tests {
         std::fs::write(tree.join("second"), b"b").unwrap();
         let later = dir.join("later");
         std::fs::write(&later, b"keep").unwrap();
-        let report = remove_with(&[tree.clone(), later.clone()], DeleteMode::Permanent, &CancelToken::new(),
-            |path, mode| remove_one_checked_with(path, None, mode, |path| remove_directory_with(path, |path| {
-                std::fs::remove_file(path.join("first"))?;
-                Err(std::io::Error::other("simulated partial recursive failure"))
-            }))).unwrap();
+        let report = remove_with(
+            &[tree.clone(), later.clone()],
+            DeleteMode::Permanent,
+            &CancelToken::new(),
+            |path, mode| {
+                remove_one_checked_with(path, None, mode, |path| {
+                    remove_directory_with(path, |path| {
+                        std::fs::remove_file(path.join("first"))?;
+                        Err(std::io::Error::other("simulated partial recursive failure"))
+                    })
+                })
+            },
+        )
+        .unwrap();
         assert_eq!(report.state(), OpState::Partial);
         assert_eq!(report.items(), 0);
         assert!(report.removed.is_empty());
         assert_eq!(report.possibly_changed, vec![tree.clone()]);
         let summary = report.summary().unwrap();
-        assert!(summary.contains("результат изменения неизвестен") && summary.contains(&tree.display().to_string()));
+        assert!(
+            summary.contains("результат изменения неизвестен")
+                && summary.contains(&tree.display().to_string())
+        );
         assert!(!tree.join("first").exists());
         assert_eq!(std::fs::read(tree.join("second")).unwrap(), b"b");
         assert_eq!(std::fs::read(later).unwrap(), b"keep");
@@ -4552,13 +5800,24 @@ mod tests {
         std::fs::write(tree.join("a"), b"a").unwrap();
         std::fs::write(tree.join("b"), b"b").unwrap();
         std::fs::write(&later, b"keep").unwrap();
-        let confirmed: Vec<_> = [&first, &tree, &later].into_iter().map(|path| confirm(path).unwrap()).collect();
-        let report = remove_exact_with(&confirmed, DeleteMode::Permanent, &CancelToken::new(), |path, given, mode| {
-            remove_one_checked_with(path, Some(given), mode, |path| remove_directory_with(path, |path| {
-                std::fs::remove_file(path.join("a"))?;
-                Err(std::io::Error::other("partial deletion"))
-            }))
-        }).unwrap();
+        let confirmed: Vec<_> = [&first, &tree, &later]
+            .into_iter()
+            .map(|path| confirm(path).unwrap())
+            .collect();
+        let report = remove_exact_with(
+            &confirmed,
+            DeleteMode::Permanent,
+            &CancelToken::new(),
+            |path, given, mode| {
+                remove_one_checked_with(path, Some(given), mode, |path| {
+                    remove_directory_with(path, |path| {
+                        std::fs::remove_file(path.join("a"))?;
+                        Err(std::io::Error::other("partial deletion"))
+                    })
+                })
+            },
+        )
+        .unwrap();
         assert_eq!(report.state(), OpState::Partial);
         assert_eq!(report.removed, vec![first.clone()]);
         assert_eq!(report.possibly_changed, vec![tree.clone()]);
@@ -4584,7 +5843,13 @@ mod tests {
         assert_eq!(report.dirs, 2, "выбранный каталог и вложенный");
         assert_eq!(report.files, 2);
         assert_eq!(report.bytes, 8 + 4);
-        assert!(report.notes.iter().any(|note| note.contains("снято вложенных записей")), "{report:?}");
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|note| note.contains("снято вложенных записей")),
+            "{report:?}"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -4601,7 +5866,12 @@ mod tests {
         let original = dir.join("original");
         std::fs::write(&chosen, b"original").unwrap();
         let mut opened = std::fs::File::open(&chosen).unwrap();
-        let parent = fs::open(&dir, OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).unwrap();
+        let parent = fs::open(
+            &dir,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
         std::fs::rename(&chosen, &original).unwrap();
         std::fs::write(&chosen, b"foreign").unwrap();
         fs::unlinkat(&parent, "chosen", AtFlags::empty()).unwrap();
@@ -4609,7 +5879,10 @@ mod tests {
         opened.read_to_end(&mut bytes).unwrap();
         assert_eq!(bytes, b"original", "открытый файл остался прежним");
         assert_eq!(std::fs::read(&original).unwrap(), b"original");
-        assert!(!chosen.exists(), "unlinkat снял новую запись, не открытый файл");
+        assert!(
+            !chosen.exists(),
+            "unlinkat снял новую запись, не открытый файл"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -4623,11 +5896,20 @@ mod tests {
         let selected = parent.join("file");
         std::fs::write(&selected, b"selected").unwrap();
         let chosen = confirm(&selected).unwrap();
-        let failure = remove_one_checked_linux_with(&selected, Some(&chosen), DeleteMode::Permanent, &CancelToken::new(), || {
-            std::fs::rename(&parent, &saved).unwrap();
-            std::fs::create_dir(&parent).unwrap();
-            std::fs::write(&selected, b"foreign").unwrap();
-        }, || {}).err().expect("подменённый родитель");
+        let failure = remove_one_checked_linux_with(
+            &selected,
+            Some(&chosen),
+            DeleteMode::Permanent,
+            &CancelToken::new(),
+            || {
+                std::fs::rename(&parent, &saved).unwrap();
+                std::fs::create_dir(&parent).unwrap();
+                std::fs::write(&selected, b"foreign").unwrap();
+            },
+            || {},
+        )
+        .err()
+        .expect("подменённый родитель");
         assert!(!failure.possible_change);
         assert!(matches!(*failure.error, FsError::ElementChanged { .. }));
         assert_eq!(std::fs::read(&selected).unwrap(), b"foreign");
@@ -4645,13 +5927,26 @@ mod tests {
         let selected = parent.join("file");
         std::fs::write(&selected, b"selected").unwrap();
         let chosen = confirm(&selected).unwrap();
-        let report = remove_exact_with(&[chosen], DeleteMode::Permanent, &CancelToken::new(), |path, expected, mode| {
-            remove_one_checked_linux_with(path, Some(expected), mode, &CancelToken::new(), || {}, || {
-                std::fs::rename(&parent, &saved).unwrap();
-                std::fs::create_dir(&parent).unwrap();
-                std::fs::write(&selected, b"foreign").unwrap();
-            })
-        }).unwrap();
+        let report = remove_exact_with(
+            &[chosen],
+            DeleteMode::Permanent,
+            &CancelToken::new(),
+            |path, expected, mode| {
+                remove_one_checked_linux_with(
+                    path,
+                    Some(expected),
+                    mode,
+                    &CancelToken::new(),
+                    || {},
+                    || {
+                        std::fs::rename(&parent, &saved).unwrap();
+                        std::fs::create_dir(&parent).unwrap();
+                        std::fs::write(&selected, b"foreign").unwrap();
+                    },
+                )
+            },
+        )
+        .unwrap();
         assert_eq!(report.state(), OpState::Partial);
         assert_eq!(report.possibly_changed, vec![selected.clone()]);
         assert!(report.removed.is_empty());
@@ -4667,12 +5962,17 @@ mod tests {
         let source = root.join("source");
         std::fs::create_dir(&source).unwrap();
         std::fs::write(source.join("child"), b"valuable").unwrap();
-        let report = stage_directory_for_deletion(&confirm(&source).unwrap(), &CancelToken::new(), || {}).unwrap();
+        let report =
+            stage_directory_for_deletion(&confirm(&source).unwrap(), &CancelToken::new(), || {})
+                .unwrap();
         assert_eq!(report.state(), OpState::Partial);
         assert!(matches!(report.error, Some(FsError::Unsupported { .. })));
         assert_eq!(report.moved.len(), 1);
         assert_eq!(report.moved[0].0, source);
-        assert_eq!(std::fs::read(report.moved[0].1.join("child")).unwrap(), b"valuable");
+        assert_eq!(
+            std::fs::read(report.moved[0].1.join("child")).unwrap(),
+            b"valuable"
+        );
         assert_eq!(report.created.len(), 1);
         assert!(!source.exists());
         let _ = std::fs::remove_dir_all(root);
@@ -4686,11 +5986,13 @@ mod tests {
         let saved = root.join("saved");
         std::fs::create_dir(&source).unwrap();
         std::fs::write(source.join("child"), b"chosen").unwrap();
-        let report = stage_directory_for_deletion(&confirm(&source).unwrap(), &CancelToken::new(), || {
-            std::fs::rename(&source, &saved).unwrap();
-            std::fs::create_dir(&source).unwrap();
-            std::fs::write(source.join("child"), b"foreign").unwrap();
-        }).unwrap();
+        let report =
+            stage_directory_for_deletion(&confirm(&source).unwrap(), &CancelToken::new(), || {
+                std::fs::rename(&source, &saved).unwrap();
+                std::fs::create_dir(&source).unwrap();
+                std::fs::write(source.join("child"), b"foreign").unwrap();
+            })
+            .unwrap();
         let staged = report.created[0].join("item");
         assert_eq!(report.state(), OpState::Partial);
         assert!(report.moved.is_empty());
@@ -4707,13 +6009,20 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         struct CancelAfterStage(AtomicUsize);
         impl Control for CancelAfterStage {
-            fn is_cancelled(&self) -> bool { self.0.fetch_add(1, Ordering::SeqCst) > 0 }
+            fn is_cancelled(&self) -> bool {
+                self.0.fetch_add(1, Ordering::SeqCst) > 0
+            }
         }
         let root = temp_dir("delete-stage-cancel");
         let source = root.join("source");
         std::fs::create_dir(&source).unwrap();
         std::fs::write(source.join("child"), b"chosen").unwrap();
-        let report = stage_directory_for_deletion(&confirm(&source).unwrap(), &CancelAfterStage(AtomicUsize::new(0)), || panic!("отмена до переноса")).unwrap();
+        let report = stage_directory_for_deletion(
+            &confirm(&source).unwrap(),
+            &CancelAfterStage(AtomicUsize::new(0)),
+            || panic!("отмена до переноса"),
+        )
+        .unwrap();
         assert_eq!(report.state(), OpState::Partial);
         assert!(matches!(report.error, Some(FsError::Canceled)));
         assert!(report.moved.is_empty());
@@ -4730,16 +6039,35 @@ mod tests {
         let saved = root.join("saved");
         std::fs::write(&selected, b"selected").unwrap();
         let chosen = confirm(&selected).unwrap();
-        let report = remove_exact_with(&[chosen], DeleteMode::Permanent, &CancelToken::new(), |path, expected, mode| {
-            remove_one_checked_linux_with(path, Some(expected), mode, &CancelToken::new(), || {}, || {
-                std::fs::rename(&selected, &saved).unwrap();
-                std::fs::write(&selected, b"foreign").unwrap();
-            })
-        }).unwrap();
+        let report = remove_exact_with(
+            &[chosen],
+            DeleteMode::Permanent,
+            &CancelToken::new(),
+            |path, expected, mode| {
+                remove_one_checked_linux_with(
+                    path,
+                    Some(expected),
+                    mode,
+                    &CancelToken::new(),
+                    || {},
+                    || {
+                        std::fs::rename(&selected, &saved).unwrap();
+                        std::fs::write(&selected, b"foreign").unwrap();
+                    },
+                )
+            },
+        )
+        .unwrap();
         assert_eq!(report.state(), OpState::Partial);
         assert_eq!(report.possibly_changed, vec![selected.clone()]);
         assert!(report.removed.is_empty());
-        assert!(report.error.unwrap().wire().contains("возможно, удалена другая запись"));
+        assert!(
+            report
+                .error
+                .unwrap()
+                .wire()
+                .contains("возможно, удалена другая запись")
+        );
         assert_eq!(std::fs::read(&saved).unwrap(), b"selected");
         assert!(!selected.exists());
         let _ = std::fs::remove_dir_all(root);
@@ -4753,12 +6081,25 @@ mod tests {
         let saved = root.join("saved");
         std::fs::create_dir(&selected).unwrap();
         let chosen = confirm(&selected).unwrap();
-        let report = remove_exact_with(&[chosen], DeleteMode::Permanent, &CancelToken::new(), |path, expected, mode| {
-            remove_one_checked_linux_with(path, Some(expected), mode, &CancelToken::new(), || {}, || {
-                std::fs::rename(&selected, &saved).unwrap();
-                std::fs::create_dir(&selected).unwrap();
-            })
-        }).unwrap();
+        let report = remove_exact_with(
+            &[chosen],
+            DeleteMode::Permanent,
+            &CancelToken::new(),
+            |path, expected, mode| {
+                remove_one_checked_linux_with(
+                    path,
+                    Some(expected),
+                    mode,
+                    &CancelToken::new(),
+                    || {},
+                    || {
+                        std::fs::rename(&selected, &saved).unwrap();
+                        std::fs::create_dir(&selected).unwrap();
+                    },
+                )
+            },
+        )
+        .unwrap();
         assert_eq!(report.state(), OpState::Partial);
         assert_eq!(report.possibly_changed, vec![selected.clone()]);
         assert!(report.removed.is_empty());
@@ -4775,7 +6116,12 @@ mod tests {
         let other = root.join("other");
         std::fs::write(&selected, b"keep through other name").unwrap();
         std::fs::hard_link(&selected, &other).unwrap();
-        let report = remove_exact(&[confirm(&selected).unwrap()], DeleteMode::Permanent, &CancelToken::new()).unwrap();
+        let report = remove_exact(
+            &[confirm(&selected).unwrap()],
+            DeleteMode::Permanent,
+            &CancelToken::new(),
+        )
+        .unwrap();
         assert_eq!(report.state(), OpState::Done);
         assert_eq!(report.removed, vec![selected.clone()]);
         assert_eq!(std::fs::read(other).unwrap(), b"keep through other name");
@@ -4791,10 +6137,19 @@ mod tests {
         let saved = root.join("saved");
         std::fs::write(&selected, b"selected").unwrap();
         let chosen = confirm(&selected).unwrap();
-        let failure = remove_one_checked_linux_with(&selected, Some(&chosen), DeleteMode::Permanent, &CancelToken::new(), || {
-            std::fs::rename(&selected, &saved).unwrap();
-            std::fs::write(&selected, b"foreign").unwrap();
-        }, || {}).err().expect("подменённая запись");
+        let failure = remove_one_checked_linux_with(
+            &selected,
+            Some(&chosen),
+            DeleteMode::Permanent,
+            &CancelToken::new(),
+            || {
+                std::fs::rename(&selected, &saved).unwrap();
+                std::fs::write(&selected, b"foreign").unwrap();
+            },
+            || {},
+        )
+        .err()
+        .expect("подменённая запись");
         assert!(!failure.possible_change);
         assert!(matches!(*failure.error, FsError::ElementChanged { .. }));
         assert_eq!(std::fs::read(&selected).unwrap(), b"foreign");
@@ -4809,12 +6164,20 @@ mod tests {
         std::fs::create_dir(&tree).unwrap();
         let chosen = confirm(&tree).unwrap();
         let child = tree.join("new");
-        let failure = remove_one_checked_with(&tree, Some(&chosen), DeleteMode::Permanent, |path| {
-            std::fs::write(&child, b"foreign").unwrap();
-            remove_directory(path)
-        }).err().expect("новый файл препятствует удалению");
+        let failure =
+            remove_one_checked_with(&tree, Some(&chosen), DeleteMode::Permanent, |path| {
+                std::fs::write(&child, b"foreign").unwrap();
+                remove_directory(path)
+            })
+            .err()
+            .expect("новый файл препятствует удалению");
         assert!(!failure.possible_change);
-        assert!(failure.error.wire().contains("рекурсивное удаление временно отключено"));
+        assert!(
+            failure
+                .error
+                .wire()
+                .contains("рекурсивное удаление временно отключено")
+        );
         assert_eq!(std::fs::read(child).unwrap(), b"foreign");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -4824,7 +6187,12 @@ mod tests {
         let dir = temp_dir("delete-empty-dir");
         let tree = dir.join("tree");
         std::fs::create_dir(&tree).unwrap();
-        let report = remove_exact(&[confirm(&tree).unwrap()], DeleteMode::Permanent, &CancelToken::new()).unwrap();
+        let report = remove_exact(
+            &[confirm(&tree).unwrap()],
+            DeleteMode::Permanent,
+            &CancelToken::new(),
+        )
+        .unwrap();
         assert_eq!(report.dirs, 1);
         assert_eq!(report.state(), OpState::Done);
         assert!(!tree.exists());
@@ -4841,19 +6209,35 @@ mod tests {
         let report = remove(&[missing], DeleteMode::Trash, &token).unwrap();
         assert_eq!(report.state(), OpState::Canceled);
         assert!(report.moved.is_empty() && report.removed.is_empty());
-        assert_eq!(remove_exact(&[], DeleteMode::Trash, &CancelToken::new()).unwrap().items(), 0);
+        assert_eq!(
+            remove_exact(&[], DeleteMode::Trash, &CancelToken::new())
+                .unwrap()
+                .items(),
+            0
+        );
     }
 
     #[test]
     fn cancellation_after_a_named_effect_is_partial_even_without_a_count() {
         let path = PathBuf::from("/named-root");
-        let none = OpReport { canceled: true, ..OpReport::default() };
+        let none = OpReport {
+            canceled: true,
+            ..OpReport::default()
+        };
         assert_eq!(none.state(), OpState::Canceled);
-        let created = OpReport { canceled: true, created: vec![path], ..OpReport::default() };
+        let created = OpReport {
+            canceled: true,
+            created: vec![path],
+            ..OpReport::default()
+        };
         assert_eq!(created.items(), 0);
         assert_eq!(created.state(), OpState::Partial);
         assert!(created.summary().unwrap().contains("/named-root"));
-        let counted = OpReport { canceled: true, files: 1, ..OpReport::default() };
+        let counted = OpReport {
+            canceled: true,
+            files: 1,
+            ..OpReport::default()
+        };
         assert_eq!(counted.state(), OpState::Partial);
     }
 
@@ -4867,10 +6251,19 @@ mod tests {
         let error = remove_directory_with(&tree, |path| {
             std::fs::remove_file(path.join("first"))?;
             Err(std::io::Error::other("сбой после удаления первого файла"))
-        }).expect_err("неполное удаление");
-        assert!(error.error.wire().contains("результат может быть неизвестен"));
+        })
+        .expect_err("неполное удаление");
+        assert!(
+            error
+                .error
+                .wire()
+                .contains("результат может быть неизвестен")
+        );
         assert!(!tree.join("first").exists());
-        assert_eq!(std::fs::read(tree.join("second")).expect("второй файл цел"), b"b");
+        assert_eq!(
+            std::fs::read(tree.join("second")).expect("второй файл цел"),
+            b"b"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4881,12 +6274,15 @@ mod tests {
             remove: bool,
         }
         impl Control for DamageCopy {
-            fn is_cancelled(&self) -> bool { false }
+            fn is_cancelled(&self) -> bool {
+                false
+            }
             fn add_file(&self) {
                 if self.remove {
                     std::fs::remove_file(&self.target).expect("удалить копию");
                 } else {
-                    std::fs::write(&self.target, b"evil").expect("изменить копию без смены размера");
+                    std::fs::write(&self.target, b"evil")
+                        .expect("изменить копию без смены размера");
                 }
             }
         }
@@ -4898,12 +6294,30 @@ mod tests {
             std::fs::create_dir_all(&source).expect("источник");
             std::fs::create_dir_all(&target).expect("существующее назначение для слияния");
             std::fs::write(source.join("file"), b"good").expect("исходный файл");
-            let control = DamageCopy { target: target.join("file"), remove };
-            let report = move_with(&[source.clone()], &destination, ConflictPolicy::Overwrite, &control, VerifyMode::Off)
-                .expect("частичный отчёт");
-            assert!(report.error.is_some(), "повреждение копии названо: {report:?}");
-            assert!(report.merged.contains(&target), "копирование в чужой каталог названо: {report:?}");
-            assert_eq!(std::fs::read(source.join("file")).expect("исходник сохранён"), b"good");
+            let control = DamageCopy {
+                target: target.join("file"),
+                remove,
+            };
+            let report = move_with(
+                &[source.clone()],
+                &destination,
+                ConflictPolicy::Overwrite,
+                &control,
+                VerifyMode::Off,
+            )
+            .expect("частичный отчёт");
+            assert!(
+                report.error.is_some(),
+                "повреждение копии названо: {report:?}"
+            );
+            assert!(
+                report.merged.contains(&target),
+                "копирование в чужой каталог названо: {report:?}"
+            );
+            assert_eq!(
+                std::fs::read(source.join("file")).expect("исходник сохранён"),
+                b"good"
+            );
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
@@ -4914,7 +6328,9 @@ mod tests {
         use std::os::unix::fs::symlink as make_link;
         struct ReplaceCopy(PathBuf);
         impl Control for ReplaceCopy {
-            fn is_cancelled(&self) -> bool { false }
+            fn is_cancelled(&self) -> bool {
+                false
+            }
             fn add_file(&self) {
                 std::fs::remove_file(&self.0).expect("убрать копию ссылки");
                 make_link("another-target", &self.0).expect("другая ссылка");
@@ -4929,17 +6345,29 @@ mod tests {
         let target = right.join("link");
         make_link("original-target", &source).expect("исходная ссылка");
         std::fs::write(&target, b"old target").expect("занятое назначение");
-        let report = move_with(&[source.clone()], &right, ConflictPolicy::Overwrite, &ReplaceCopy(target), VerifyMode::Off)
-            .expect("частичный отчёт");
+        let report = move_with(
+            &[source.clone()],
+            &right,
+            ConflictPolicy::Overwrite,
+            &ReplaceCopy(target),
+            VerifyMode::Off,
+        )
+        .expect("частичный отчёт");
         assert!(report.error.is_some(), "подмена копии названа: {report:?}");
-        assert_eq!(std::fs::read_link(&source).expect("исходная ссылка сохранена"), PathBuf::from("original-target"));
+        assert_eq!(
+            std::fs::read_link(&source).expect("исходная ссылка сохранена"),
+            PathBuf::from("original-target")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn cleanup_warnings_are_not_hidden_by_a_later_error() {
         let report = OpReport {
-            error: Some(FsError::Io { path: None, message: "следующий шаг не удался".to_string() }),
+            error: Some(FsError::Io {
+                path: None,
+                message: "следующий шаг не удался".to_string(),
+            }),
             notes: vec!["не убран резерв .tn-backup-example".to_string()],
             ..OpReport::default()
         };
@@ -4958,8 +6386,14 @@ mod tests {
         make_link("nonexistent-destination", &part).expect("часть-ссылка");
         std::fs::write(&target, b"old").expect("старое назначение");
         let notes = publish(&part, &target).expect("публикация");
-        assert!(notes.is_empty(), "рядом с файлом ничего не осталось: {notes:?}");
-        assert_eq!(std::fs::read_link(&target).expect("ссылка"), PathBuf::from("nonexistent-destination"));
+        assert!(
+            notes.is_empty(),
+            "рядом с файлом ничего не осталось: {notes:?}"
+        );
+        assert_eq!(
+            std::fs::read_link(&target).expect("ссылка"),
+            PathBuf::from("nonexistent-destination")
+        );
         assert!(std::fs::symlink_metadata(&part).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4971,7 +6405,14 @@ mod tests {
         let target = dir.join("target");
         std::fs::write(&part, b"new").unwrap();
         std::fs::write(&target, b"old").unwrap();
-        let error = publish_with_rename(&part, &target, |_| {}, |_| panic!("назначение не снималось"), |_, _| None).unwrap_err();
+        let error = publish_with_rename(
+            &part,
+            &target,
+            |_| {},
+            |_| panic!("назначение не снималось"),
+            |_, _| None,
+        )
+        .unwrap_err();
         assert!(error.wire().contains("назначение не снималось"));
         assert_eq!(std::fs::read(&target).unwrap(), b"old");
         assert_eq!(std::fs::read(&part).unwrap(), b"new");
@@ -4990,19 +6431,41 @@ mod tests {
         std::fs::write(&target, b"old").unwrap();
         let mut planted = None;
         let mut calls = 0;
-        let error = publish_with_rename(&part, &target, |_| {}, |_| {
-            let backup = std::fs::read_dir(&dir).unwrap().flatten().map(|entry| entry.path())
-                .find(|path| path.file_name().unwrap().to_string_lossy().starts_with(".tn-backup-")).unwrap();
-            std::fs::rename(&backup, &saved).unwrap();
-            std::fs::write(&backup, b"foreign").unwrap();
-            planted = Some(backup);
-        }, |from, to| {
-            calls += 1;
-            if calls == 1 { atomic_rename_no_replace(from, to) }
-            else { Some(Err(std::io::Error::other("сбой публикации"))) }
-        }).unwrap_err();
+        let error = publish_with_rename(
+            &part,
+            &target,
+            |_| {},
+            |_| {
+                let backup = std::fs::read_dir(&dir)
+                    .unwrap()
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .find(|path| {
+                        path.file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .starts_with(".tn-backup-")
+                    })
+                    .unwrap();
+                std::fs::rename(&backup, &saved).unwrap();
+                std::fs::write(&backup, b"foreign").unwrap();
+                planted = Some(backup);
+            },
+            |from, to| {
+                calls += 1;
+                if calls == 1 {
+                    atomic_rename_no_replace(from, to)
+                } else {
+                    Some(Err(std::io::Error::other("сбой публикации")))
+                }
+            },
+        )
+        .unwrap_err();
         let backup = planted.unwrap();
-        assert_eq!(calls, 1, "подменённый резерв обнаружен до публикации; автовозврата нет");
+        assert_eq!(
+            calls, 1,
+            "подменённый резерв обнаружен до публикации; автовозврата нет"
+        );
         assert!(error.wire().contains(&backup.display().to_string()));
         assert!(!target.exists());
         assert_eq!(std::fs::read(&backup).unwrap(), b"foreign");
@@ -5021,13 +6484,32 @@ mod tests {
         std::fs::write(&part, b"new").unwrap();
         std::fs::write(&target, b"old").unwrap();
         let mut backup = None;
-        let error = publish_with_hooks(&part, &target, |_| {}, |_| {
-            let name = std::fs::read_dir(&dir).unwrap().flatten().map(|entry| entry.path())
-                .find(|path| path.file_name().unwrap().to_string_lossy().starts_with(".tn-backup-")).unwrap();
-            std::fs::rename(&name, &saved).unwrap();
-            backup = Some(name);
-        }).unwrap_err();
-        assert!(error.wire().contains(&backup.unwrap().display().to_string()));
+        let error = publish_with_hooks(
+            &part,
+            &target,
+            |_| {},
+            |_| {
+                let name = std::fs::read_dir(&dir)
+                    .unwrap()
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .find(|path| {
+                        path.file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .starts_with(".tn-backup-")
+                    })
+                    .unwrap();
+                std::fs::rename(&name, &saved).unwrap();
+                backup = Some(name);
+            },
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .wire()
+                .contains(&backup.unwrap().display().to_string())
+        );
         assert!(error.wire().contains(&target.display().to_string()));
         assert!(!target.exists());
         assert_eq!(std::fs::read(saved).unwrap(), b"old");
@@ -5044,10 +6526,15 @@ mod tests {
         std::fs::write(&part, b"new").unwrap();
         std::fs::write(&target, b"old").unwrap();
         let mut planted = None;
-        let error = publish_with_hooks(&part, &target, |backup| {
-            std::fs::write(backup, b"foreign").unwrap();
-            planted = Some(backup.to_path_buf());
-        }, |_| panic!("резерв не должен быть занят"));
+        let error = publish_with_hooks(
+            &part,
+            &target,
+            |backup| {
+                std::fs::write(backup, b"foreign").unwrap();
+                planted = Some(backup.to_path_buf());
+            },
+            |_| panic!("резерв не должен быть занят"),
+        );
         assert!(error.is_err());
         assert_eq!(std::fs::read(planted.unwrap()).unwrap(), b"foreign");
         assert_eq!(std::fs::read(&target).unwrap(), b"old");
@@ -5065,13 +6552,28 @@ mod tests {
         std::fs::write(&part, b"new").unwrap();
         std::fs::write(&target, b"old").unwrap();
         let mut planted = None;
-        let error = publish_with_hooks(&part, &target, |_| {}, |_| {
-            let backup = std::fs::read_dir(&dir).unwrap().flatten().map(|entry| entry.path())
-                .find(|path| path.file_name().unwrap().to_string_lossy().starts_with(".tn-backup-")).unwrap();
-            std::fs::rename(&backup, &saved).unwrap();
-            std::fs::write(&backup, b"foreign").unwrap();
-            planted = Some(backup);
-        }).unwrap_err();
+        let error = publish_with_hooks(
+            &part,
+            &target,
+            |_| {},
+            |_| {
+                let backup = std::fs::read_dir(&dir)
+                    .unwrap()
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .find(|path| {
+                        path.file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .starts_with(".tn-backup-")
+                    })
+                    .unwrap();
+                std::fs::rename(&backup, &saved).unwrap();
+                std::fs::write(&backup, b"foreign").unwrap();
+                planted = Some(backup);
+            },
+        )
+        .unwrap_err();
         let backup = planted.unwrap();
         assert!(error.wire().contains(&backup.display().to_string()));
         assert_eq!(std::fs::read(&backup).unwrap(), b"foreign");
@@ -5093,12 +6595,20 @@ mod tests {
         let target = target_dir.join("file");
         std::fs::write(&source, b"new").unwrap();
         std::fs::write(&target, b"old").unwrap();
-        let report = copy(&[source], &target_dir, ConflictPolicy::Overwrite, &CancelToken::new()).unwrap();
+        let report = copy(
+            &[source],
+            &target_dir,
+            ConflictPolicy::Overwrite,
+            &CancelToken::new(),
+        )
+        .unwrap();
         assert!(report.error.is_none(), "замена: {report:?}");
         assert!(report.overwritten.contains(&target));
         // Успех не оставляет рядом ни резерва, ни временного имени: прежняя версия заменена,
         // и её больше нет — так же, как у любой записи «заменить».
-        let leftovers: Vec<String> = std::fs::read_dir(&target_dir).unwrap().flatten()
+        let leftovers: Vec<String> = std::fs::read_dir(&target_dir)
+            .unwrap()
+            .flatten()
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .filter(|name| name.starts_with(".tn-"))
             .collect();
@@ -5117,15 +6627,29 @@ mod tests {
         std::fs::write(&target, b"old target").expect("назначение");
         let error = publish_with(&part, &target, |path| {
             std::fs::write(path, b"someone else's file").expect("новая запись");
-        }).expect_err("чужую запись нельзя заменить");
-        let backups: Vec<_> = std::fs::read_dir(&dir).expect("каталог").flatten()
+        })
+        .expect_err("чужую запись нельзя заменить");
+        let backups: Vec<_> = std::fs::read_dir(&dir)
+            .expect("каталог")
+            .flatten()
             .map(|entry| entry.path())
-            .filter(|path| path.file_name().unwrap().to_string_lossy().starts_with(".tn-backup-"))
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".tn-backup-")
+            })
             .collect();
         assert_eq!(backups.len(), 1, "резерв назван: {error:?}");
         assert!(error.wire().contains(&backups[0].display().to_string()));
-        assert_eq!(std::fs::read(&backups[0]).expect("старая версия"), b"old target");
-        assert_eq!(std::fs::read(&target).expect("чужая запись"), b"someone else's file");
+        assert_eq!(
+            std::fs::read(&backups[0]).expect("старая версия"),
+            b"old target"
+        );
+        assert_eq!(
+            std::fs::read(&target).expect("чужая запись"),
+            b"someone else's file"
+        );
         assert_eq!(std::fs::read(&part).expect("новая копия"), b"new copy");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5138,7 +6662,9 @@ mod tests {
             saved: PathBuf,
         }
         impl Control for MoveSourceOnPublication {
-            fn is_cancelled(&self) -> bool { false }
+            fn is_cancelled(&self) -> bool {
+                false
+            }
             fn add_file(&self) {
                 std::fs::rename(&self.source, &self.saved).expect("источник переехал после копии");
             }
@@ -5150,12 +6676,25 @@ mod tests {
         std::fs::create_dir(&source).expect("источник");
         std::fs::create_dir(&destination).expect("назначение");
         std::fs::write(source.join("file"), b"data").expect("файл");
-        let control = MoveSourceOnPublication { source: source.clone(), saved: saved.clone() };
-        let report = copy(&[source], &destination, ConflictPolicy::Ask, &control).expect("частичный отчёт");
+        let control = MoveSourceOnPublication {
+            source: source.clone(),
+            saved: saved.clone(),
+        };
+        let report =
+            copy(&[source], &destination, ConflictPolicy::Ask, &control).expect("частичный отчёт");
         assert!(report.error.is_some(), "ошибка названа: {report:?}");
-        assert!(report.created.contains(&destination.join("source")), "копия названа: {report:?}");
-        assert_eq!(std::fs::read(destination.join("source/file")).expect("копия"), b"data");
-        assert_eq!(std::fs::read(saved.join("file")).expect("исходный файл"), b"data");
+        assert!(
+            report.created.contains(&destination.join("source")),
+            "копия названа: {report:?}"
+        );
+        assert_eq!(
+            std::fs::read(destination.join("source/file")).expect("копия"),
+            b"data"
+        );
+        assert_eq!(
+            std::fs::read(saved.join("file")).expect("исходный файл"),
+            b"data"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5165,9 +6704,12 @@ mod tests {
             source: PathBuf,
         }
         impl Control for ChangeSourceOnPublication {
-            fn is_cancelled(&self) -> bool { false }
+            fn is_cancelled(&self) -> bool {
+                false
+            }
             fn add_file(&self) {
-                std::fs::write(&self.source, b"new and different source contents").expect("подмена источника");
+                std::fs::write(&self.source, b"new and different source contents")
+                    .expect("подмена источника");
             }
         }
         let dir = temp_dir("move-partial-overwrite");
@@ -5179,13 +6721,30 @@ mod tests {
         let target = right.join("data");
         std::fs::write(&source, b"old source").expect("источник");
         std::fs::write(&target, b"old destination").expect("назначение");
-        let control = ChangeSourceOnPublication { source: source.clone() };
-        let report = move_with(&[source.clone()], &right, ConflictPolicy::Overwrite, &control, VerifyMode::Off)
-            .expect("частичный отчёт");
+        let control = ChangeSourceOnPublication {
+            source: source.clone(),
+        };
+        let report = move_with(
+            &[source.clone()],
+            &right,
+            ConflictPolicy::Overwrite,
+            &control,
+            VerifyMode::Off,
+        )
+        .expect("частичный отчёт");
         assert!(report.error.is_some(), "отказ назван: {report:?}");
-        assert!(report.overwritten.contains(&target), "замена названа: {report:?}");
-        assert!(!report.created.contains(&target), "не выдаём замену за создание: {report:?}");
-        assert_eq!(std::fs::read(&source).expect("источник сохранён"), b"new and different source contents");
+        assert!(
+            report.overwritten.contains(&target),
+            "замена названа: {report:?}"
+        );
+        assert!(
+            !report.created.contains(&target),
+            "не выдаём замену за создание: {report:?}"
+        );
+        assert_eq!(
+            std::fs::read(&source).expect("источник сохранён"),
+            b"new and different source contents"
+        );
         assert_eq!(std::fs::read(&target).expect("копия"), b"old source");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5197,12 +6756,15 @@ mod tests {
             done: std::sync::atomic::AtomicBool,
         }
         impl Control for ReplaceTargetWithDirectory {
-            fn is_cancelled(&self) -> bool { false }
+            fn is_cancelled(&self) -> bool {
+                false
+            }
             fn add_bytes(&self, _: u64) {
                 if !self.done.swap(true, Ordering::SeqCst) {
                     std::fs::remove_file(&self.target).expect("убрать старое назначение");
                     std::fs::create_dir(&self.target).expect("новый каталог");
-                    std::fs::write(self.target.join("foreign"), b"untouched").expect("чужое содержимое");
+                    std::fs::write(self.target.join("foreign"), b"untouched")
+                        .expect("чужое содержимое");
                 }
             }
         }
@@ -5216,20 +6778,43 @@ mod tests {
         std::fs::write(&source, b"copied bytes").expect("источник");
         std::fs::write(&target, b"old").expect("назначение");
         let control = ReplaceTargetWithDirectory {
-            target: target.clone(), done: std::sync::atomic::AtomicBool::new(false),
+            target: target.clone(),
+            done: std::sync::atomic::AtomicBool::new(false),
         };
-        let report = copy(&[source.clone()], &right, ConflictPolicy::Overwrite, &control)
-            .expect("частичный отчёт");
+        let report = copy(
+            &[source.clone()],
+            &right,
+            ConflictPolicy::Overwrite,
+            &control,
+        )
+        .expect("частичный отчёт");
         let error = report.error.as_ref().expect("не заменяем каталог файлом");
         assert_eq!(report.parts_left.len(), 1, "остаток назван: {report:?}");
-        assert_eq!(std::fs::read(&report.parts_left[0]).expect("часть"), b"copied bytes");
-        assert!(report.summary().unwrap_or_default().contains(&report.parts_left[0].display().to_string()));
+        assert_eq!(
+            std::fs::read(&report.parts_left[0]).expect("часть"),
+            b"copied bytes"
+        );
+        assert!(
+            report
+                .summary()
+                .unwrap_or_default()
+                .contains(&report.parts_left[0].display().to_string())
+        );
         // Каталог, подменивший назначение, не сдвигается с места: публикация отказывается
         // раньше, чем трогает его, и чужое содержимое остаётся под своим именем. Отчёт при этом
         // называет и отказ, и неприкосновенный каталог.
-        assert!(error.wire().contains(&target.display().to_string()), "{error:?}");
-        assert_eq!(std::fs::read(target.join("foreign")).expect("каталог цел"), b"untouched");
-        assert_eq!(std::fs::read(&source).expect("источник цел"), b"copied bytes");
+        assert!(
+            error.wire().contains(&target.display().to_string()),
+            "{error:?}"
+        );
+        assert_eq!(
+            std::fs::read(target.join("foreign")).expect("каталог цел"),
+            b"untouched"
+        );
+        assert_eq!(
+            std::fs::read(&source).expect("источник цел"),
+            b"copied bytes"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5253,12 +6838,18 @@ mod tests {
             panic!("ожидали отказ, получили {outcome:?}");
         };
         let text = error.wire();
-        assert!(text.contains(".tn-backup-"), "резерв назван по имени: {text}");
+        assert!(
+            text.contains(".tn-backup-"),
+            "резерв назван по имени: {text}"
+        );
         assert!(
             std::fs::read_dir(&dir)
                 .expect("каталог")
                 .flatten()
-                .any(|entry| entry.file_name().to_string_lossy().starts_with(".tn-backup-")),
+                .any(|entry| entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".tn-backup-")),
             "старая версия правда на диске"
         );
     }
@@ -5276,9 +6867,15 @@ mod tests {
         publish(&part, &target).expect("перезаписано");
 
         assert_eq!(std::fs::read(&target).expect("байты"), b"new");
-        assert!(leftover_parts(&dir).is_empty(), "резерв не считается недописанной частью");
+        assert!(
+            leftover_parts(&dir).is_empty(),
+            "резерв не считается недописанной частью"
+        );
         let backup = backup_path(&dir);
-        let named = backup.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+        let named = backup
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
         assert!(named.starts_with(".tn-backup-"), "{named}");
     }
 
@@ -5292,12 +6889,21 @@ mod tests {
         std::fs::write(source.join("a.txt"), b"a").expect("файл в источнике");
         let taken = dir.join("taken");
         std::fs::create_dir(&taken).expect("чужой каталог");
-        assert_eq!(rename_without_overwrite(&source, &taken, true).unwrap(), RenameAttempt::Occupied);
+        assert_eq!(
+            rename_without_overwrite(&source, &taken, true).unwrap(),
+            RenameAttempt::Occupied
+        );
         std::fs::write(taken.join("foreign"), b"foreign").unwrap();
-        assert_eq!(rename_without_overwrite(&source, &taken, true).unwrap(), RenameAttempt::Occupied);
+        assert_eq!(
+            rename_without_overwrite(&source, &taken, true).unwrap(),
+            RenameAttempt::Occupied
+        );
         assert_eq!(std::fs::read(taken.join("foreign")).unwrap(), b"foreign");
         let free = dir.join("to");
-        assert_eq!(rename_without_overwrite(&source, &free, true).unwrap(), RenameAttempt::Renamed);
+        assert_eq!(
+            rename_without_overwrite(&source, &free, true).unwrap(),
+            RenameAttempt::Renamed
+        );
         assert_eq!(std::fs::read(free.join("a.txt")).unwrap(), b"a");
         assert!(!source.exists());
         let _ = std::fs::remove_dir_all(dir);
@@ -5309,15 +6915,24 @@ mod tests {
         let source = dir.join("source");
         let target = dir.join("target");
         std::fs::write(&source, b"original").unwrap();
-        assert_eq!(rename_without_overwrite_with(&source, &target, false, None).unwrap(), RenameAttempt::NeedsCopy);
+        assert_eq!(
+            rename_without_overwrite_with(&source, &target, false, None).unwrap(),
+            RenameAttempt::NeedsCopy
+        );
         assert_eq!(std::fs::read(&source).unwrap(), b"original");
-        assert!(std::fs::symlink_metadata(&target).is_err(), "даже временная ссылка не создана");
+        assert!(
+            std::fs::symlink_metadata(&target).is_err(),
+            "даже временная ссылка не создана"
+        );
         let error = relocate_without_overwrite_with(&source, &target, false, None).unwrap_err();
         assert!(error.wire().contains("нельзя безопасно переименовать"));
         assert_eq!(std::fs::read(&source).unwrap(), b"original");
         assert!(!target.exists());
         std::fs::write(&target, b"foreign").unwrap();
-        assert_eq!(rename_without_overwrite_with(&source, &target, false, None).unwrap(), RenameAttempt::NeedsCopy);
+        assert_eq!(
+            rename_without_overwrite_with(&source, &target, false, None).unwrap(),
+            RenameAttempt::NeedsCopy
+        );
         assert_eq!(std::fs::read(&source).unwrap(), b"original");
         assert_eq!(std::fs::read(&target).unwrap(), b"foreign");
         let _ = std::fs::remove_dir_all(dir);
@@ -5333,7 +6948,10 @@ mod tests {
         let target = dir.join("target");
         std::fs::write(&data, b"foreign").unwrap();
         symlink(&data, &source).unwrap();
-        assert_eq!(rename_without_overwrite_with(&source, &target, false, None).unwrap(), RenameAttempt::NeedsCopy);
+        assert_eq!(
+            rename_without_overwrite_with(&source, &target, false, None).unwrap(),
+            RenameAttempt::NeedsCopy
+        );
         assert_eq!(std::fs::read_link(&source).unwrap(), data);
         assert_eq!(std::fs::read(&data).unwrap(), b"foreign");
         assert!(std::fs::symlink_metadata(&target).is_err());
@@ -5347,7 +6965,10 @@ mod tests {
         let target = dir.join("target");
         std::fs::create_dir(&source).unwrap();
         std::fs::write(source.join("data"), b"original").unwrap();
-        assert_eq!(rename_without_overwrite_with(&source, &target, true, None).unwrap(), RenameAttempt::NeedsCopy);
+        assert_eq!(
+            rename_without_overwrite_with(&source, &target, true, None).unwrap(),
+            RenameAttempt::NeedsCopy
+        );
         assert_eq!(std::fs::read(source.join("data")).unwrap(), b"original");
         assert!(!target.exists());
         let _ = std::fs::remove_dir_all(dir);
@@ -5361,11 +6982,28 @@ mod tests {
         std::fs::write(&source, b"source").unwrap();
         std::fs::write(&target, b"foreign").unwrap();
         for is_dir in [false, true] {
-            let occupied = || Some(Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "occupied")));
-            assert_eq!(rename_without_overwrite_with(&source, &target, is_dir, occupied()).unwrap(), RenameAttempt::Occupied);
-            assert!(matches!(relocate_without_overwrite_with(&source, &target, is_dir, occupied()), Err(FsError::AlreadyExists { .. })));
-            let different_volume = Some(Err(std::io::Error::new(std::io::ErrorKind::CrossesDevices, "cross-device")));
-            assert_eq!(rename_without_overwrite_with(&source, &target, is_dir, different_volume).unwrap(), RenameAttempt::NeedsCopy);
+            let occupied = || {
+                Some(Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "occupied",
+                )))
+            };
+            assert_eq!(
+                rename_without_overwrite_with(&source, &target, is_dir, occupied()).unwrap(),
+                RenameAttempt::Occupied
+            );
+            assert!(matches!(
+                relocate_without_overwrite_with(&source, &target, is_dir, occupied()),
+                Err(FsError::AlreadyExists { .. })
+            ));
+            let different_volume = Some(Err(std::io::Error::new(
+                std::io::ErrorKind::CrossesDevices,
+                "cross-device",
+            )));
+            assert_eq!(
+                rename_without_overwrite_with(&source, &target, is_dir, different_volume).unwrap(),
+                RenameAttempt::NeedsCopy
+            );
         }
         assert_eq!(std::fs::read(&source).unwrap(), b"source");
         assert_eq!(std::fs::read(&target).unwrap(), b"foreign");
@@ -5390,9 +7028,20 @@ mod tests {
             std::fs::write(&taken, b"foreign").unwrap();
 
             let occupied = relocate_without_overwrite(&source, &taken, false);
-            assert!(matches!(occupied, Err(FsError::AlreadyExists { .. })), "{occupied:?}");
-            assert_eq!(std::fs::read(&source).unwrap(), b"source", "источник не тронут");
-            assert_eq!(std::fs::read(&taken).unwrap(), b"foreign", "чужое имя не заменено");
+            assert!(
+                matches!(occupied, Err(FsError::AlreadyExists { .. })),
+                "{occupied:?}"
+            );
+            assert_eq!(
+                std::fs::read(&source).unwrap(),
+                b"source",
+                "источник не тронут"
+            );
+            assert_eq!(
+                std::fs::read(&taken).unwrap(),
+                b"foreign",
+                "чужое имя не заменено"
+            );
 
             relocate_without_overwrite(&source, &free, false).unwrap();
             assert!(!source.exists());
@@ -5412,9 +7061,18 @@ mod tests {
             std::fs::write(taken.join("child"), b"foreign child").unwrap();
 
             let occupied = relocate_without_overwrite(&source, &taken, true);
-            assert!(matches!(occupied, Err(FsError::AlreadyExists { .. })), "{occupied:?}");
-            assert_eq!(std::fs::read(source.join("child")).unwrap(), b"source child");
-            assert_eq!(std::fs::read(taken.join("child")).unwrap(), b"foreign child");
+            assert!(
+                matches!(occupied, Err(FsError::AlreadyExists { .. })),
+                "{occupied:?}"
+            );
+            assert_eq!(
+                std::fs::read(source.join("child")).unwrap(),
+                b"source child"
+            );
+            assert_eq!(
+                std::fs::read(taken.join("child")).unwrap(),
+                b"foreign child"
+            );
 
             relocate_without_overwrite(&source, &free, true).unwrap();
             assert_eq!(std::fs::read(free.join("child")).unwrap(), b"source child");
@@ -5435,14 +7093,16 @@ mod tests {
 
             let collision = checked_move_with(&source, &occupied, &shot, None, || {
                 rename_without_overwrite(&source, &occupied, false)
-            }).unwrap();
+            })
+            .unwrap();
             assert_eq!(collision, CheckedMove::Occupied);
             assert_eq!(std::fs::read(&source).unwrap(), b"chosen source");
             assert_eq!(std::fs::read(&occupied).unwrap(), b"foreign target");
 
             let moved = checked_move_with(&source, &target, &shot, None, || {
                 rename_without_overwrite(&source, &target, false)
-            }).unwrap();
+            })
+            .unwrap();
             assert_eq!(moved, CheckedMove::Renamed);
             assert!(!source.exists());
             assert_eq!(std::fs::read(&target).unwrap(), b"chosen source");
@@ -5465,12 +7125,22 @@ mod tests {
 
             std::fs::write(dir.join("taken.txt"), b"foreign").unwrap();
             let occupied = rename_in_place(&renamed, "taken.txt");
-            assert!(matches!(occupied, Err(FsError::AlreadyExists { .. })), "{occupied:?}");
+            assert!(
+                matches!(occupied, Err(FsError::AlreadyExists { .. })),
+                "{occupied:?}"
+            );
             assert_eq!(std::fs::read(dir.join("taken.txt")).unwrap(), b"foreign");
-            assert_eq!(std::fs::read(&renamed).unwrap(), b"original", "источник на месте");
+            assert_eq!(
+                std::fs::read(&renamed).unwrap(),
+                b"original",
+                "источник на месте"
+            );
 
             let moved_tree = rename_in_place(&tree, "renamed-tree").unwrap();
-            assert_eq!(std::fs::read(moved_tree.join("child")).unwrap(), b"original child");
+            assert_eq!(
+                std::fs::read(moved_tree.join("child")).unwrap(),
+                b"original child"
+            );
             let _ = std::fs::remove_dir_all(dir);
         }
 
@@ -5484,13 +7154,21 @@ mod tests {
             std::fs::write(&part, b"new").unwrap();
 
             let notes = publish_guarded(&part, &target, None, None).unwrap();
-            assert!(notes.is_empty(), "резерв убран, жаловаться не на что: {notes:?}");
+            assert!(
+                notes.is_empty(),
+                "резерв убран, жаловаться не на что: {notes:?}"
+            );
             assert_eq!(std::fs::read(&target).unwrap(), b"new");
             assert!(!part.exists(), "временная часть не осталась");
             let backups: Vec<_> = std::fs::read_dir(&dir)
                 .unwrap()
                 .flatten()
-                .filter(|entry| entry.file_name().to_string_lossy().starts_with(".tn-backup-"))
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".tn-backup-")
+                })
                 .collect();
             assert!(backups.is_empty(), "резервов не осталось: {backups:?}");
             let _ = std::fs::remove_dir_all(dir);
@@ -5504,14 +7182,20 @@ mod tests {
             let innocent = dir.join("innocent");
             std::fs::write(&source, b"source").unwrap();
             std::fs::write(&innocent, b"foreign").unwrap();
-            let malicious = dir.join(std::ffi::OsString::from_wide(&[105, 110, 110, 111, 99, 101, 110, 116, 0, 120]));
+            let malicious = dir.join(std::ffi::OsString::from_wide(&[
+                105, 110, 110, 111, 99, 101, 110, 116, 0, 120,
+            ]));
 
             assert_eq!(
-                move_atomic_without_replace(&source, &malicious).unwrap_err().kind(),
+                move_atomic_without_replace(&source, &malicious)
+                    .unwrap_err()
+                    .kind(),
                 std::io::ErrorKind::InvalidInput
             );
             assert_eq!(
-                move_atomic_without_replace(&malicious, &dir.join("other")).unwrap_err().kind(),
+                move_atomic_without_replace(&malicious, &dir.join("other"))
+                    .unwrap_err()
+                    .kind(),
                 std::io::ErrorKind::InvalidInput
             );
             assert_eq!(std::fs::read(&source).unwrap(), b"source");
@@ -5529,9 +7213,15 @@ mod tests {
         let shot = snapshot(&source).unwrap();
         let outcome = checked_move_with(&source, &target, &shot, None, || {
             std::fs::rename(&source, &target).unwrap();
-            Err(FsError::Io { path: Some(source.clone()), message: "simulated remote error".into() })
-        }).unwrap();
-        let CheckedMove::Uncertain(Some(reason)) = outcome else { panic!("эффект неизвестен"); };
+            Err(FsError::Io {
+                path: Some(source.clone()),
+                message: "simulated remote error".into(),
+            })
+        })
+        .unwrap();
+        let CheckedMove::Uncertain(Some(reason)) = outcome else {
+            panic!("эффект неизвестен");
+        };
         let message = uncertain_rename_error(&source, &target, Some(&reason)).wire();
         assert!(message.contains("simulated remote error"));
         assert!(message.contains(&source.display().to_string()));
@@ -5547,10 +7237,17 @@ mod tests {
         let part = dir.join("part");
         std::fs::write(&target, b"original").unwrap();
         std::fs::write(&part, b"copy").unwrap();
-        let error = publish_with_rename(&part, &target, |_| {}, |_| panic!("не продолжать"), |source, backup| {
-            std::fs::rename(source, backup).unwrap();
-            Some(Err(std::io::Error::other("simulated remote error")))
-        }).unwrap_err();
+        let error = publish_with_rename(
+            &part,
+            &target,
+            |_| {},
+            |_| panic!("не продолжать"),
+            |source, backup| {
+                std::fs::rename(source, backup).unwrap();
+                Some(Err(std::io::Error::other("simulated remote error")))
+            },
+        )
+        .unwrap_err();
         assert!(error.wire().contains("результат может быть неизвестен"));
         assert!(error.wire().contains(&target.display().to_string()));
         assert_eq!(std::fs::read(&part).unwrap(), b"copy");
@@ -5571,7 +7268,8 @@ mod tests {
             std::fs::rename(&source, &saved).unwrap();
             std::fs::write(&source, b"foreign").unwrap();
             rename_without_overwrite(&source, &target, false)
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(outcome, CheckedMove::Uncertain(None));
         assert!(!source.exists());
         assert_eq!(std::fs::read(&target).unwrap(), b"foreign");
@@ -5595,9 +7293,13 @@ mod tests {
         let outcome = checked_move_with(&source, &target, &shot, Some(&tree), || {
             std::fs::write(source.join("child"), b"changed during move").unwrap();
             rename_without_overwrite(&source, &target, true)
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(outcome, CheckedMove::Uncertain(None));
-        assert_eq!(std::fs::read(target.join("child")).unwrap(), b"changed during move");
+        assert_eq!(
+            std::fs::read(target.join("child")).unwrap(),
+            b"changed during move"
+        );
         assert!(!source.exists());
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -5610,9 +7312,18 @@ mod tests {
         std::fs::create_dir(&source).unwrap();
         std::fs::create_dir(&destination).unwrap();
         std::fs::write(source.join("file"), b"original").unwrap();
-        let result = move_entries(std::slice::from_ref(&source), &destination, ConflictPolicy::Ask, &CancelToken::new()).expect("отчёт");
+        let result = move_entries(
+            std::slice::from_ref(&source),
+            &destination,
+            ConflictPolicy::Ask,
+            &CancelToken::new(),
+        )
+        .expect("отчёт");
         assert!(result.error.is_none(), "{result:?}");
-        assert_eq!(std::fs::read(destination.join("source/file")).unwrap(), b"original");
+        assert_eq!(
+            std::fs::read(destination.join("source/file")).unwrap(),
+            b"original"
+        );
         assert!(!source.exists());
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -5630,10 +7341,26 @@ mod tests {
         std::fs::write(&target, b"old").unwrap();
         let seen = snapshot(&target).unwrap();
         std::fs::remove_file(&target).unwrap();
-        let report = copy_seen(&[source.clone()], &right, ConflictPolicy::Overwrite, &CancelToken::new(), Some(&seen)).expect("копия");
-        assert!(report.error.is_none() && report.pending.is_none(), "{report:?}");
-        assert!(report.created.contains(&target), "создание названо: {report:?}");
-        assert!(report.overwritten.is_empty(), "не выдаём создание за замену");
+        let report = copy_seen(
+            &[source.clone()],
+            &right,
+            ConflictPolicy::Overwrite,
+            &CancelToken::new(),
+            Some(&seen),
+        )
+        .expect("копия");
+        assert!(
+            report.error.is_none() && report.pending.is_none(),
+            "{report:?}"
+        );
+        assert!(
+            report.created.contains(&target),
+            "создание названо: {report:?}"
+        );
+        assert!(
+            report.overwritten.is_empty(),
+            "не выдаём создание за замену"
+        );
         assert_eq!(std::fs::read(&source).unwrap(), b"source");
         assert_eq!(std::fs::read(&target).unwrap(), b"source");
         let _ = std::fs::remove_dir_all(dir);
@@ -5652,8 +7379,18 @@ mod tests {
         std::fs::write(&target, b"old").unwrap();
         let seen = snapshot(&target).unwrap();
         std::fs::remove_file(&target).unwrap();
-        let report = move_seen(&[source.clone()], &right, ConflictPolicy::Overwrite, &CancelToken::new(), Some(&seen)).expect("перенос");
-        assert!(report.error.is_none() && report.pending.is_none(), "{report:?}");
+        let report = move_seen(
+            &[source.clone()],
+            &right,
+            ConflictPolicy::Overwrite,
+            &CancelToken::new(),
+            Some(&seen),
+        )
+        .expect("перенос");
+        assert!(
+            report.error.is_none() && report.pending.is_none(),
+            "{report:?}"
+        );
         assert!(report.moved.contains(&(source.clone(), target.clone())));
         assert!(report.overwritten.is_empty());
         assert!(!source.exists());
@@ -5663,9 +7400,14 @@ mod tests {
 
     #[test]
     fn a_new_target_after_the_confirmed_one_disappeared_is_not_replaced() {
-        struct PlantTarget { path: PathBuf, done: AtomicBool }
+        struct PlantTarget {
+            path: PathBuf,
+            done: AtomicBool,
+        }
         impl Control for PlantTarget {
-            fn is_cancelled(&self) -> bool { false }
+            fn is_cancelled(&self) -> bool {
+                false
+            }
             fn add_bytes(&self, _: u64) {
                 if !self.done.swap(true, Ordering::SeqCst) {
                     std::fs::write(&self.path, b"foreign").unwrap();
@@ -5683,13 +7425,28 @@ mod tests {
         std::fs::write(&target, b"old").unwrap();
         let seen = snapshot(&target).unwrap();
         std::fs::remove_file(&target).unwrap();
-        let control = PlantTarget { path: target.clone(), done: AtomicBool::new(false) };
-        let outcome = copy_seen(&[source.clone()], &right, ConflictPolicy::Overwrite, &control, Some(&seen));
+        let control = PlantTarget {
+            path: target.clone(),
+            done: AtomicBool::new(false),
+        };
+        let outcome = copy_seen(
+            &[source.clone()],
+            &right,
+            ConflictPolicy::Overwrite,
+            &control,
+            Some(&seen),
+        );
         match outcome {
-            Err(FsError::AlreadyExists { .. }) => {},
+            Err(FsError::AlreadyExists { .. }) => {}
             Ok(report) => {
-                assert!(matches!(report.error, Some(FsError::AlreadyExists { .. })), "{report:?}");
-                assert!(!report.parts_left.is_empty(), "часть не потеряна: {report:?}");
+                assert!(
+                    matches!(report.error, Some(FsError::AlreadyExists { .. })),
+                    "{report:?}"
+                );
+                assert!(
+                    !report.parts_left.is_empty(),
+                    "часть не потеряна: {report:?}"
+                );
             }
             other => panic!("ожидали конфликт: {other:?}"),
         }
@@ -5700,9 +7457,14 @@ mod tests {
 
     #[test]
     fn target_that_disappears_during_copy_still_stops_for_now() {
-        struct RemoveDuringCopy { path: PathBuf, done: AtomicBool }
+        struct RemoveDuringCopy {
+            path: PathBuf,
+            done: AtomicBool,
+        }
         impl Control for RemoveDuringCopy {
-            fn is_cancelled(&self) -> bool { false }
+            fn is_cancelled(&self) -> bool {
+                false
+            }
             fn add_bytes(&self, _: u64) {
                 if !self.done.swap(true, Ordering::SeqCst) {
                     std::fs::remove_file(&self.path).unwrap();
@@ -5719,10 +7481,22 @@ mod tests {
         std::fs::write(&source, b"source").unwrap();
         std::fs::write(&target, b"old").unwrap();
         let seen = snapshot(&target).unwrap();
-        let control = RemoveDuringCopy { path: target.clone(), done: AtomicBool::new(false) };
-        let outcome = copy_seen(&[source.clone()], &right, ConflictPolicy::Overwrite, &control, Some(&seen));
+        let control = RemoveDuringCopy {
+            path: target.clone(),
+            done: AtomicBool::new(false),
+        };
+        let outcome = copy_seen(
+            &[source.clone()],
+            &right,
+            ConflictPolicy::Overwrite,
+            &control,
+            Some(&seen),
+        );
         let report = outcome.expect("готовая часть остаётся и называется");
-        assert!(matches!(report.error, Some(FsError::ElementChanged { .. })), "{report:?}");
+        assert!(
+            matches!(report.error, Some(FsError::ElementChanged { .. })),
+            "{report:?}"
+        );
         assert_eq!(report.parts_left.len(), 1);
         assert_eq!(std::fs::read(&report.parts_left[0]).unwrap(), b"source");
         assert_eq!(std::fs::read(&source).unwrap(), b"source");
@@ -5745,8 +7519,18 @@ mod tests {
         std::fs::write(&first_target, b"old").unwrap();
         let seen = snapshot(&first_target).unwrap();
         std::fs::remove_file(&first_target).unwrap();
-        let report = copy_seen(&[first, second], &right, ConflictPolicy::Overwrite, &CancelToken::new(), Some(&seen)).expect("пакет");
-        assert!(report.error.is_none() && report.pending.is_none(), "{report:?}");
+        let report = copy_seen(
+            &[first, second],
+            &right,
+            ConflictPolicy::Overwrite,
+            &CancelToken::new(),
+            Some(&seen),
+        )
+        .expect("пакет");
+        assert!(
+            report.error.is_none() && report.pending.is_none(),
+            "{report:?}"
+        );
         assert_eq!(std::fs::read(&first_target).unwrap(), b"first");
         assert_eq!(std::fs::read(right.join("second")).unwrap(), b"second");
         assert_eq!(report.created.len(), 2);
@@ -5766,11 +7550,23 @@ mod tests {
         let seen = snapshot(&target).unwrap();
         std::fs::remove_dir(&target).unwrap();
         let mut outer = OpReport::default();
-        let report = one_entry_hooked(&source, &destination, ConflictPolicy::Overwrite,
-            &CancelToken::new(), false, Some(&seen), &mut outer, None, &|| {}, &|| {
+        let report = one_entry_hooked(
+            &source,
+            &destination,
+            ConflictPolicy::Overwrite,
+            &CancelToken::new(),
+            false,
+            Some(&seen),
+            &mut outer,
+            None,
+            &|| {},
+            &|| {
                 std::fs::create_dir(&target).unwrap();
                 std::fs::write(target.join("foreign"), b"foreign").unwrap();
-            }, VerifyMode::Off).expect("вопрос");
+            },
+            VerifyMode::Off,
+        )
+        .expect("вопрос");
         assert!(report.pending.is_some(), "нужен новый ответ: {report:?}");
         assert_eq!(std::fs::read(target.join("foreign")).unwrap(), b"foreign");
         assert!(!target.join("ours").exists());
@@ -5794,9 +7590,18 @@ mod tests {
         let seen = snapshot(&target).unwrap();
         std::fs::remove_file(&target).unwrap();
         symlink("missing-target", &target).unwrap();
-        let result = move_seen(&[source.clone()], &right, ConflictPolicy::Overwrite, &CancelToken::new(), Some(&seen));
+        let result = move_seen(
+            &[source.clone()],
+            &right,
+            ConflictPolicy::Overwrite,
+            &CancelToken::new(),
+            Some(&seen),
+        );
         assert!(result.is_err(), "подмена назначения запрещена: {result:?}");
-        assert_eq!(std::fs::read_link(&target).unwrap(), PathBuf::from("missing-target"));
+        assert_eq!(
+            std::fs::read_link(&target).unwrap(),
+            PathBuf::from("missing-target")
+        );
         assert_eq!(std::fs::read(&source).unwrap(), b"source");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -5809,7 +7614,10 @@ mod tests {
         let target = dir.join("target");
         std::fs::write(&source, b"original").unwrap();
         std::fs::hard_link(&source, &target).unwrap();
-        assert!(matches!(rename_in_place(&source, "target"), Err(FsError::AlreadyExists { .. })));
+        assert!(matches!(
+            rename_in_place(&source, "target"),
+            Err(FsError::AlreadyExists { .. })
+        ));
         assert_eq!(std::fs::read(&source).unwrap(), b"original");
         assert_eq!(std::fs::read(&target).unwrap(), b"original");
         let _ = std::fs::remove_dir_all(dir);
@@ -5827,7 +7635,10 @@ mod tests {
         let unique = unique_path(&dir, name).expect("свободное имя");
 
         let bytes = unique.file_name().expect("имя").as_bytes();
-        assert_eq!(bytes, b"caf\xe9 (2).txt", "байты имени сохранены: {bytes:?}");
+        assert_eq!(
+            bytes, b"caf\xe9 (2).txt",
+            "байты имени сохранены: {bytes:?}"
+        );
         assert!(!unique.exists(), "имя свободно");
     }
 
@@ -5853,8 +7664,16 @@ mod tests {
             .to_str()
             .expect("имя осталось UTF-8, а не половиной знака");
         let bytes = text.as_bytes();
-        let used = if cfg!(windows) { text.encode_utf16().count() } else { bytes.len() };
-        let unit = if cfg!(windows) { "единиц UTF-16" } else { "байт" };
+        let used = if cfg!(windows) {
+            text.encode_utf16().count()
+        } else {
+            bytes.len()
+        };
+        let unit = if cfg!(windows) {
+            "единиц UTF-16"
+        } else {
+            "байт"
+        };
         assert!(used <= 255, "имя влезает в предел ФС: {used} {unit}");
         assert!(
             bytes.ends_with(b" (2).txt") || bytes.ends_with(b" (3).txt"),
@@ -5872,9 +7691,18 @@ mod tests {
         std::fs::write(dir.join("f"), b"").expect("файл-цель");
         let shot = snapshot(&dir.join("d")).expect("снимок каталога");
 
-        assert!(same_size(&shot, &dir.join("d")), "каталог на месте — совпало");
-        assert!(!same_size(&shot, &dir.join("f")), "файл вместо каталога — не совпало");
-        assert!(!same_size(&shot, &dir.join("missing")), "нет цели — не совпало");
+        assert!(
+            same_size(&shot, &dir.join("d")),
+            "каталог на месте — совпало"
+        );
+        assert!(
+            !same_size(&shot, &dir.join("f")),
+            "файл вместо каталога — не совпало"
+        );
+        assert!(
+            !same_size(&shot, &dir.join("missing")),
+            "нет цели — не совпало"
+        );
     }
 
     /// `FM-53`, №3: `std::fs::rename` заменяет файл молча, поэтому «без замены» — отдельный путь.
@@ -5898,9 +7726,7 @@ mod tests {
         assert!(!source.exists(), "источник снят");
         let _ = std::fs::remove_dir_all(&dir);
     }
-
 }
-
 
 /// Снимок дерева: что именно лежит по пути — с идентичностью, размером и временем каждого элемента.
 /// Нужен сверке источника при копирующем переносе (`FM-53`, №1).
@@ -5916,10 +7742,13 @@ fn tree_snapshot(root: &Path) -> Result<Vec<Snapshot>, FsError> {
     if is_dir {
         let mut children: Vec<PathBuf> = std::fs::read_dir(root)
             .map_err(|e| FsError::from_io(&e, root))?
-            .map(|entry| entry.map(|e| e.path())).collect::<Result<_, _>>()
+            .map(|entry| entry.map(|e| e.path()))
+            .collect::<Result<_, _>>()
             .map_err(|e| FsError::from_io(&e, root))?;
         children.sort();
-        for child in children { result.extend(tree_snapshot(&child)?); }
+        for child in children {
+            result.extend(tree_snapshot(&child)?);
+        }
     }
     Ok(result)
 }
@@ -5960,7 +7789,10 @@ mod identity_tests {
     fn a_new_birth_time_is_a_different_element() {
         let old = shot(Some(SystemTime::UNIX_EPOCH));
         let new = shot(Some(SystemTime::UNIX_EPOCH + Duration::from_secs(5)));
-        assert!(!old.same_element(&new), "другое время рождения — другой элемент");
+        assert!(
+            !old.same_element(&new),
+            "другое время рождения — другой элемент"
+        );
     }
 
     /// Тот же файл, снятый дважды, — тот же элемент, и отсутствие времени рождения не мешает.
@@ -5980,7 +7812,11 @@ mod identity_tests {
     #[test]
     fn the_verify_modes_walk_a_full_circle() {
         let start = VerifyMode::Off;
-        let steps = [start.next(), start.next().next(), start.next().next().next()];
+        let steps = [
+            start.next(),
+            start.next().next(),
+            start.next().next().next(),
+        ];
         assert_eq!(steps[0], VerifyMode::Size);
         assert_eq!(steps[1], VerifyMode::SizeCrc32);
         assert_eq!(steps[2], VerifyMode::SizeSha256);

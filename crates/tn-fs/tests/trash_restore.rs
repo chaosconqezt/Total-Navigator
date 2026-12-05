@@ -32,6 +32,22 @@ impl Control for CancelAfter {
     fn add_bytes(&self, _bytes: u64) {}
 }
 
+#[cfg(unix)]
+fn privatize_test_trash() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = std::env::var_os("XDG_DATA_HOME").expect("изолированный XDG_DATA_HOME");
+    let trash = Path::new(&home).join("Trash");
+    let files = trash.join("files");
+    let info = trash.join("info");
+    for dir in [&trash, &files, &info] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .expect("приватный режим изолированной тестовой корзины");
+    }
+}
+
+#[cfg(not(unix))]
+fn privatize_test_trash() {}
+
 #[test]
 fn trash_restore_returns_the_file_and_never_overwrites() {
     if let Some(work) = std::env::var_os(SCENARIO) {
@@ -71,6 +87,7 @@ fn run_scenario(work: &Path) {
 
     // Записи создаёт только тестовая системная корзина в изолированном дочернем процессе.
     trash::delete(&file).expect("подготовить запись в тестовой корзине");
+    privatize_test_trash();
     assert!(!file.exists());
 
     let items = trashcan::list().expect("список корзины читается");
@@ -87,7 +104,10 @@ fn run_scenario(work: &Path) {
     assert_eq!(back.state(), OpState::Done);
     assert_eq!(fs::read_to_string(&file).unwrap(), "вернуть меня");
     assert!(
-        trashcan::list().unwrap().iter().all(|item| item.original != file),
+        trashcan::list()
+            .unwrap()
+            .iter()
+            .all(|item| item.original != file),
         "лишней строки в корзине не осталось"
     );
 
@@ -101,6 +121,7 @@ fn run_scenario(work: &Path) {
     let other = work.join("report.txt");
     fs::write(&other, "удалённая версия").expect("файл");
     trash::delete(&other).expect("тестовая корзина");
+    privatize_test_trash();
     fs::write(&other, "новая версия").expect("новый файл на том же месте");
     let busy = trashcan::restore(std::slice::from_ref(&other), &idle).expect("отчёт");
     assert!(busy.restored.is_empty(), "{busy:?}");
@@ -111,7 +132,10 @@ fn run_scenario(work: &Path) {
         "чужой файл не тронут — замены не было"
     );
     assert!(
-        trashcan::list().unwrap().iter().any(|item| item.original == other),
+        trashcan::list()
+            .unwrap()
+            .iter()
+            .any(|item| item.original == other),
         "запись осталась в корзине: отказ ничего не снял"
     );
 
@@ -120,11 +144,37 @@ fn run_scenario(work: &Path) {
     for version in ["первая", "вторая"] {
         fs::write(&twice, version).expect("файл");
         trash::delete(&twice).expect("тестовая корзина");
+        privatize_test_trash();
     }
     let twins = trashcan::restore(std::slice::from_ref(&twice), &idle).expect("отчёт");
-    assert!(twins.restored.is_empty(), "ни одну не вернули наугад: {twins:?}");
+    assert!(
+        twins.restored.is_empty(),
+        "ни одну не вернули наугад: {twins:?}"
+    );
     assert_eq!(twins.failed[0].problem, RestoreProblem::Twice);
     assert!(!twice.exists(), "на месте ничего не появилось");
+
+    // Тот же исходный путь становится однозначным, когда выбран ID конкретной строки.
+    let entries = trashcan::list().expect("список дублей");
+    let selected = entries
+        .iter()
+        .find(|item| item.original == twice)
+        .expect("одна из записей выбрана");
+    let restored =
+        trashcan::restore_selected(&[trashcan::RestoreTarget::Id(selected.id.clone())], &idle)
+            .expect("возврат по ID");
+    assert_eq!(restored.restored, vec![twice.clone()], "{restored:?}");
+    assert!(twice.exists(), "выбранная версия вернулась");
+    assert_eq!(
+        trashcan::list()
+            .expect("оставшаяся запись")
+            .iter()
+            .filter(|item| item.original == twice)
+            .count(),
+        1,
+        "вторая запись не затронута"
+    );
+    fs::remove_file(&twice).expect("подготовить каталог к уборке теста");
 
     // 5. Отмена посреди: первая вернулась, до второй не дошли — и это сказано.
     let mut pair = Vec::new();
@@ -132,6 +182,7 @@ fn run_scenario(work: &Path) {
         let path = work.join(name);
         fs::write(&path, name).expect("файл");
         trash::delete(&path).expect("тестовая корзина");
+        privatize_test_trash();
         pair.push(path);
     }
     let stop = CancelAfter {
@@ -141,7 +192,15 @@ fn run_scenario(work: &Path) {
     let stopped = trashcan::restore(&pair, &stop).expect("отчёт");
     assert!(stopped.canceled, "отмена названа: {stopped:?}");
     assert_eq!(stopped.restored, vec![pair[0].clone()], "{stopped:?}");
-    assert_eq!(stopped.left, vec![pair[1].clone()], "до второго не дошли и сказали это");
+    assert_eq!(
+        stopped.left,
+        vec![pair[1].clone()],
+        "до второго не дошли и сказали это"
+    );
     assert!(pair[0].exists() && !pair[1].exists(), "{stopped:?}");
-    assert_eq!(stopped.state(), OpState::Partial, "часть вернулась — это «частично»");
+    assert_eq!(
+        stopped.state(),
+        OpState::Partial,
+        "часть вернулась — это «частично»"
+    );
 }

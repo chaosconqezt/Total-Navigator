@@ -98,19 +98,25 @@ fn the_title_and_footer_come_from_one_snapshot() {
     // Число строк считается по своему источнику (у правки в буфере есть пустая строка
     // после последнего перевода), но поле у обоих одно — `lines`.
     assert!(matches!(shell.open_view_path(&path), Outcome::Done));
-    let viewer = shell.text_header(tn_core::winmenu::WindowKind::Viewer).expect("снимок");
-    let editor = shell.text_header(tn_core::winmenu::WindowKind::Editor).expect("снимок");
+    let viewer = shell
+        .text_header(tn_core::winmenu::WindowKind::Viewer)
+        .expect("снимок");
+    let editor = shell
+        .text_header(tn_core::winmenu::WindowKind::Editor)
+        .expect("снимок");
     assert!(viewer.lines > 0 && editor.lines > 0, "строки названы");
     assert_eq!(viewer.encoding, editor.encoding, "кодировка одна");
     assert_eq!(viewer.line_ending, editor.line_ending, "концы строк одни");
     assert_eq!(viewer.name, editor.name, "имя файла одно");
     // Хвост футера — единственное, чем окна отличаются.
-    assert!(shell
-        .render_viewer()
-        .lines()
-        .last()
-        .unwrap_or_default()
-        .ends_with("Esc закрыть"));
+    assert!(
+        shell
+            .render_viewer()
+            .lines()
+            .last()
+            .unwrap_or_default()
+            .ends_with("Esc закрыть")
+    );
 }
 
 /// Показ невидимых символов — одно состояние модели на оба окна: пробел `·`,
@@ -124,7 +130,10 @@ fn the_specials_flag_shows_invisible_characters_in_both_windows() {
     assert!(matches!(shell.open_edit_path(&path), Outcome::Done));
     assert!(matches!(shell.open_view_path(&path), Outcome::Done));
 
-    assert!(!shell.state_json().contains("\"specials\":true"), "по умолчанию выключено");
+    assert!(
+        !shell.state_json().contains("\"specials\":true"),
+        "по умолчанию выключено"
+    );
     assert!(matches!(shell.specials_set(true), Outcome::Done));
     assert!(shell.state_json().contains("\"specials\":true"));
     // Правка: пробел стал точкой, табуляция — стрелкой, конец строки — параграфом.

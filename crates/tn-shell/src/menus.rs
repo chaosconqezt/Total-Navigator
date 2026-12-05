@@ -457,8 +457,7 @@ impl Shell {
 
     /// Проверить эффективную привязку команды по нормализованному сочетанию.
     pub fn shortcut_matches(&self, command: Command, text: &str) -> bool {
-        tn_core::keys::Chord::parse(text)
-            .and_then(|chord| self.map.command_for(&chord))
+        tn_core::keys::Chord::parse(text).and_then(|chord| self.map.command_for(&chord))
             == Some(command)
     }
 
@@ -543,9 +542,9 @@ impl Shell {
         // Какие имена уже есть в каталоге — вопрос не к проекции, а к модели: скрытое и
         // отфильтрованное `rows` не показывает, а `plan` обещает видеть весь каталог. Иначе
         // `notes.txt → .hidden` выглядело бы свободным и легло бы поверх чужого имени.
-        // Имена соседей — как есть: приводятся к нужному регистру внутри `plan`, по правилам тома
-        // назначения (`FM-55`, №9). Прежде панель сама опускала их в нижний регистр, и на Linux
-        // `README.txt` с соседом `Readme.txt` считался занятым именем.
+        // Имена соседей передаются как есть. `plan` не выводит чувствительность из ОС: пока
+        // правило каталога неизвестно, preview предупреждает о возможной коллизии по регистру;
+        // применение защищено переименованием без замены (`FM-105`).
         let existing: std::collections::HashSet<String> = pane.all_names().into_iter().collect();
         let mut snapshots = Vec::with_capacity(sources.len());
         for source in &sources {
@@ -555,7 +554,11 @@ impl Shell {
             }
         }
         let count = sources.len();
-        self.mass_rename = Some(MassRenameInput { sources, snapshots, existing });
+        self.mass_rename = Some(MassRenameInput {
+            sources,
+            snapshots,
+            existing,
+        });
         let outcome = self.dialog_open(Dialog::mass_rename(count));
         self.refresh_mass_rename();
         outcome

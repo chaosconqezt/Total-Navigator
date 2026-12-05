@@ -359,9 +359,8 @@ fn the_menu_bar_answers_a_click(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn the_help_menu_stands_at_the_right_edge(cx: &mut TestAppContext) {
-    // Требование пользователя (round 56): «остальное всё по левому! только справка
-    // справа». Клик у правого края полосы меню обязан попасть в «Справку»; если её
-    // вернут в общий левый ряд, здесь откроется пустота и тест скажет «нет».
+    // Справка закреплена у правого края полосы меню; клик там должен открыть её,
+    // а не пустоту общего ряда.
     let dir = fixture("menu-right", 2);
     init(cx);
     let (root, mut cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));

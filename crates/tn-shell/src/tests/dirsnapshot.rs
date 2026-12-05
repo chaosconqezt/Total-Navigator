@@ -31,10 +31,7 @@ fn taking_a_snapshot_writes_it_and_the_state_names_it() {
     shell.settle_scans();
     let name = unique_name("take");
 
-    assert!(matches!(
-        shell.dirsnapshot_take(&name),
-        Outcome::Queued(_)
-    ));
+    assert!(matches!(shell.dirsnapshot_take(&name), Outcome::Queued(_)));
     let finished = shell.wait_jobs(std::time::Duration::from_secs(30));
     assert!(!matches!(finished, Outcome::Error(_)), "{finished:?}");
 
@@ -81,7 +78,9 @@ fn comparing_names_added_removed_and_modified() {
     assert_eq!(diff.modified.len(), 1, "{:?}", diff.modified);
     assert_eq!(diff.modified[0].0, PathBuf::from("keep.bin"));
     assert!(
-        diff.notes.iter().any(|note| note.contains("переименование")),
+        diff.notes
+            .iter()
+            .any(|note| note.contains("переименование")),
         "оговорка про переименование на месте: {:?}",
         diff.notes
     );
@@ -186,8 +185,14 @@ fn the_window_door_takes_a_snapshot_then_compares_with_it() {
     assert!(!matches!(finished, Outcome::Error(_)), "{finished:?}");
 
     let (compared, diff) = shell.dirsnapshot_report().expect("сравнение состоялось");
-    assert_eq!(compared, name, "сравнение с тем снимком, что снял вход из окна");
-    assert!(diff.added.is_empty(), "ничего не менялось — ничего не добавилось");
+    assert_eq!(
+        compared, name,
+        "сравнение с тем снимком, что снял вход из окна"
+    );
+    assert!(
+        diff.added.is_empty(),
+        "ничего не менялось — ничего не добавилось"
+    );
     assert!(diff.removed.is_empty());
     assert!(diff.modified.is_empty());
     // Сравнение открывает отчёт; закрываем его, как сделал бы человек, прежде чем повторить вход.

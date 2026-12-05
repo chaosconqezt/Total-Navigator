@@ -87,7 +87,11 @@ fn a_regex_replacement_counts_before_it_touches_the_buffer() {
     assert_eq!(shell.open_edit_path(&path), Outcome::Done);
 
     let pattern = r"\d{3}-\d{2}";
-    assert_eq!(shell.editor_regex_count(pattern), Some(3), "три номера до замены");
+    assert_eq!(
+        shell.editor_regex_count(pattern),
+        Some(3),
+        "три номера до замены"
+    );
     assert_eq!(
         shell.editor_replace_regex(pattern, "<$0>", false),
         Outcome::Done
@@ -96,7 +100,11 @@ fn a_regex_replacement_counts_before_it_touches_the_buffer() {
         .editor()
         .map(|editor| editor.buffer().text())
         .expect("правка открыта");
-    assert_eq!(text.matches('<').count(), 3, "заменено ровно столько, сколько показали");
+    assert_eq!(
+        text.matches('<').count(),
+        3,
+        "заменено ровно столько, сколько показали"
+    );
     assert!(text.contains("<123-45>") && text.contains("<678-90>") && text.contains("<111-22>"));
 
     // Одна отмена возвращает всю пачку: замена — одна правка, а не три. Отмена идёт
@@ -192,7 +200,11 @@ fn the_replace_window_remembers_which_kind_of_pattern_it_asks_for() {
     shell.settle_scans();
     assert_eq!(shell.open_edit_path(&path), Outcome::Done);
 
-    assert_eq!(shell.editor_replace_regex_text(), "off", "по умолчанию — подстрока");
+    assert_eq!(
+        shell.editor_replace_regex_text(),
+        "off",
+        "по умолчанию — подстрока"
+    );
     assert_eq!(shell.editor_replace_regex_mode("on"), Outcome::Done);
     assert_eq!(shell.editor_replace_regex_text(), "on");
     // Окно, открытое теперь, спрашивает выражение: подписи полей это называют.
@@ -203,7 +215,11 @@ fn the_replace_window_remembers_which_kind_of_pattern_it_asks_for() {
         "окно замены называет первое поле «Выражение»"
     );
     assert_eq!(shell.editor_replace_regex_mode("toggle"), Outcome::Done);
-    assert_eq!(shell.editor_replace_regex_text(), "off", "toggle возвращает подстроку");
+    assert_eq!(
+        shell.editor_replace_regex_text(),
+        "off",
+        "toggle возвращает подстроку"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -239,7 +255,10 @@ fn keyboard_layers_swallow_unhandled_keys_instead_of_reaching_file_commands() {
 
     assert_eq!(shell.palette_open(), Outcome::Done);
     assert_eq!(shell.press_main("f8"), Outcome::Done);
-    assert!(shell.palette().is_some(), "неизвестная клавиша поглощена палитрой");
+    assert!(
+        shell.palette().is_some(),
+        "неизвестная клавиша поглощена палитрой"
+    );
     assert!(dir.join("keep.txt").exists(), "F8 не удалил файл под слоем");
 
     assert_eq!(shell.press_main("escape"), Outcome::Done);
@@ -251,8 +270,14 @@ fn keyboard_layers_swallow_unhandled_keys_instead_of_reaching_file_commands() {
     assert_eq!(shell.menu_close(), Outcome::Done);
     assert_eq!(shell.keys_open(), Outcome::Done);
     assert_eq!(shell.press_main("f8"), Outcome::Done);
-    assert!(shell.keys_screen().is_some(), "неизвестная клавиша поглощена экраном клавиш");
-    assert!(dir.join("keep.txt").exists(), "F8 не удалил файл под экраном клавиш");
+    assert!(
+        shell.keys_screen().is_some(),
+        "неизвестная клавиша поглощена экраном клавиш"
+    );
+    assert!(
+        dir.join("keep.txt").exists(),
+        "F8 не удалил файл под экраном клавиш"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -266,19 +291,46 @@ fn modal_pick_blocks_file_commands_including_direct_dispatch() {
     shell.pane_mut(Side::Left).set_cursor_to_path(&file);
     shell.dialog_open(Dialog::pick("список", vec!["строка".to_string()], None));
     for key in ["delete", "f5", "f6", "f8", "shift-delete", "ctrl-v"] {
-        assert_eq!(shell.press(key), Outcome::Error("dialog-open".to_string()), "{key}");
-        assert!(shell.dialog().is_some_and(|dialog| dialog.kind == DialogKind::Pick));
+        assert_eq!(
+            shell.press(key),
+            Outcome::Error("dialog-open".to_string()),
+            "{key}"
+        );
+        assert!(
+            shell
+                .dialog()
+                .is_some_and(|dialog| dialog.kind == DialogKind::Pick)
+        );
         assert_eq!(std::fs::read(&file).unwrap(), b"keep");
     }
     for command in [Command::DeletePermanent, Command::Rename, Command::Paste] {
-        assert_eq!(shell.dispatch(command), Outcome::Error("dialog-open".to_string()));
-        assert!(shell.dialog().is_some_and(|dialog| dialog.kind == DialogKind::Pick));
+        assert_eq!(
+            shell.dispatch(command),
+            Outcome::Error("dialog-open".to_string())
+        );
+        assert!(
+            shell
+                .dialog()
+                .is_some_and(|dialog| dialog.kind == DialogKind::Pick)
+        );
         assert_eq!(std::fs::read(&file).unwrap(), b"keep");
     }
-    assert_eq!(shell.delete_selection(DeleteMode::Permanent), Outcome::Error("dialog-open".to_string()));
-    assert_eq!(shell.rename_cursor("new.txt"), Outcome::Error("dialog-open".to_string()));
-    assert_eq!(shell.copy_selection(ConflictPolicy::Ask), Outcome::Error("dialog-open".to_string()));
-    assert_eq!(shell.create_file_here("new.txt"), Outcome::Error("dialog-open".to_string()));
+    assert_eq!(
+        shell.delete_selection(DeleteMode::Permanent),
+        Outcome::Error("dialog-open".to_string())
+    );
+    assert_eq!(
+        shell.rename_cursor("new.txt"),
+        Outcome::Error("dialog-open".to_string())
+    );
+    assert_eq!(
+        shell.copy_selection(ConflictPolicy::Ask),
+        Outcome::Error("dialog-open".to_string())
+    );
+    assert_eq!(
+        shell.create_file_here("new.txt"),
+        Outcome::Error("dialog-open".to_string())
+    );
     assert_eq!(std::fs::read(&file).unwrap(), b"keep");
     assert_eq!(shell.dialog_cancel(), Outcome::Done);
     let _ = std::fs::remove_dir_all(dir);
@@ -290,7 +342,10 @@ fn dialog_does_not_insert_control_shortcuts_as_text() {
     let mut shell = Shell::new(&dir).unwrap();
     shell.dialog_open(Dialog::name(NameAction::CreateFile, "original"));
     let before = shell.dialog().unwrap().text.clone();
-    assert_eq!(shell.press("ctrl-v"), Outcome::Error("dialog-open".to_string()));
+    assert_eq!(
+        shell.press("ctrl-v"),
+        Outcome::Error("dialog-open".to_string())
+    );
     assert_eq!(shell.dialog().unwrap().text, before);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -306,7 +361,9 @@ fn split_dialog_refuses_a_replacement_before_enqueue() {
     assert!(matches!(shell.ask_split(), Outcome::Question(_)));
     std::fs::rename(&source, dir.join("saved")).unwrap();
     std::fs::write(&source, b"foreign replacement").unwrap();
-    assert!(matches!(shell.dialog_choose(Choice::Ok), Outcome::Error(ref text) if text.contains("element-changed")));
+    assert!(
+        matches!(shell.dialog_choose(Choice::Ok), Outcome::Error(ref text) if text.contains("element-changed"))
+    );
     assert!(!tn_fs::split::part_path(&source, 1).exists());
     assert_eq!(std::fs::read(&source).unwrap(), b"foreign replacement");
     let _ = std::fs::remove_dir_all(dir);
@@ -328,8 +385,13 @@ fn attributes_dialog_refuses_a_replacement() {
     std::fs::rename(&source, dir.join("saved")).unwrap();
     std::fs::write(&source, b"replacement").unwrap();
     std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600)).unwrap();
-    assert!(matches!(shell.dialog_choose(Choice::Ok), Outcome::Error(ref text) if text.contains("element-changed")));
-    assert_eq!(std::fs::metadata(&source).unwrap().permissions().mode() & 0o777, 0o600);
+    assert!(
+        matches!(shell.dialog_choose(Choice::Ok), Outcome::Error(ref text) if text.contains("element-changed"))
+    );
+    assert_eq!(
+        std::fs::metadata(&source).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -342,13 +404,19 @@ fn rename_dialog_does_not_rename_a_replacement() {
     let mut shell = Shell::new(&dir).unwrap();
     shell.settle_scans();
     shell.pane_mut(Side::Left).set_cursor_to_path(&original);
-    assert!(matches!(shell.dispatch(Command::Rename), Outcome::Question(_)));
+    assert!(matches!(
+        shell.dispatch(Command::Rename),
+        Outcome::Question(_)
+    ));
     shell.dialog_select_all();
     shell.dialog_type("new.txt");
     std::fs::rename(&original, &saved).unwrap();
     std::fs::write(&original, b"foreign replacement").unwrap();
     let outcome = shell.dialog_accept();
-    assert!(matches!(outcome, Outcome::Error(ref text) if text.contains("element-changed")), "{outcome:?}");
+    assert!(
+        matches!(outcome, Outcome::Error(ref text) if text.contains("element-changed")),
+        "{outcome:?}"
+    );
     assert_eq!(std::fs::read(&original).unwrap(), b"foreign replacement");
     assert_eq!(std::fs::read(&saved).unwrap(), b"chosen");
     assert!(!dir.join("new.txt").exists());
@@ -365,11 +433,20 @@ fn mass_rename_stops_when_a_previewed_entry_is_replaced() {
     shell.settle_scans();
     shell.mark_mask("*.txt");
     assert!(matches!(shell.open_mass_rename(), Outcome::Question(_)));
-    let fields = ["new-".to_string(), String::new(), String::new(), String::new(), String::new()];
+    let fields = [
+        "new-".to_string(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+    ];
     std::fs::rename(&original, &saved).unwrap();
     std::fs::write(&original, b"foreign replacement").unwrap();
     let outcome = shell.apply_mass_rename(&fields);
-    assert!(matches!(outcome, Outcome::Error(ref text) if text.contains("element-changed")), "{outcome:?}");
+    assert!(
+        matches!(outcome, Outcome::Error(ref text) if text.contains("element-changed")),
+        "{outcome:?}"
+    );
     assert_eq!(std::fs::read(&original).unwrap(), b"foreign replacement");
     assert_eq!(std::fs::read(&saved).unwrap(), b"chosen");
     assert!(!dir.join("new-item.txt").exists());
@@ -562,12 +639,19 @@ fn exit_from_files_menu_produces_a_consumable_quit_request() {
     assert_eq!(shell.menu_open_section("files"), Outcome::Done);
     let count = shell.menu_view().len();
     for _ in 0..count {
-        if shell.menu_selected_command().is_some_and(|item| item.command() == Command::Quit) {
+        if shell
+            .menu_selected_command()
+            .is_some_and(|item| item.command() == Command::Quit)
+        {
             break;
         }
         shell.menu_move(1);
     }
-    assert!(shell.menu_selected_command().is_some_and(|item| item.command() == Command::Quit));
+    assert!(
+        shell
+            .menu_selected_command()
+            .is_some_and(|item| item.command() == Command::Quit)
+    );
     assert_eq!(shell.menu_run(), Outcome::Quit);
     assert!(shell.has_quit());
     assert!(shell.take_quit());
@@ -704,7 +788,10 @@ fn split_and_join_run_from_the_dialog_and_restore_the_bytes() {
     let mut shell = Shell::new(&back).expect("оболочка");
     shell.settle_scans();
     cursor_to(&mut shell, "source.bin.001");
-    assert!(matches!(shell.dispatch(Command::JoinFiles), Outcome::Queued(_)));
+    assert!(matches!(
+        shell.dispatch(Command::JoinFiles),
+        Outcome::Queued(_)
+    ));
     shell.wait_jobs(std::time::Duration::from_secs(30));
     let joined = std::fs::read(back.join("source.bin")).expect("собранный файл");
     assert_eq!(joined, payload, "байты совпали");
@@ -721,7 +808,10 @@ fn a_split_in_the_queue_answers_with_the_same_report_as_a_copy() {
     let mut shell = Shell::new(&dir).expect("оболочка");
     shell.settle_scans();
     cursor_to(&mut shell, "payload.bin");
-    assert!(matches!(shell.dispatch(Command::SplitFile), Outcome::Question(_)));
+    assert!(matches!(
+        shell.dispatch(Command::SplitFile),
+        Outcome::Question(_)
+    ));
     shell.dialog_select_all();
     shell.dialog_type("300");
     assert!(matches!(shell.dialog_accept(), Outcome::Queued(_)));
@@ -744,13 +834,23 @@ fn a_split_in_the_queue_answers_with_the_same_report_as_a_copy() {
     std::fs::remove_file(dir.join("payload.bin.002")).expect("убрать середину");
     shell.settle_scans();
     cursor_to(&mut shell, "payload.bin.001");
-    assert!(matches!(shell.dispatch(Command::JoinFiles), Outcome::Queued(_)));
+    assert!(matches!(
+        shell.dispatch(Command::JoinFiles),
+        Outcome::Queued(_)
+    ));
     shell.wait_jobs(std::time::Duration::from_secs(30));
     let last = shell.last_op.as_ref().expect("итог склейки записан");
     let text = last.report.summary().expect("отказ назван");
     assert!(text.starts_with("missing-part"), "{text}");
-    assert_eq!(last.report.state(), tn_fs::OpState::Failed, "не сделано ничего");
-    assert!(!dir.join("payload.bin").exists(), "половины файла не появилось");
+    assert_eq!(
+        last.report.state(),
+        tn_fs::OpState::Failed,
+        "не сделано ничего"
+    );
+    assert!(
+        !dir.join("payload.bin").exists(),
+        "половины файла не появилось"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -816,8 +916,7 @@ fn batch_properties_show_shared_owner_and_mixed_symlink_targets() {
         Outcome::Question("Свойства: 2 объектов".to_string())
     );
 
-    let state: serde_json::Value =
-        serde_json::from_str(&shell.state_json()).expect("state — JSON");
+    let state: serde_json::Value = serde_json::from_str(&shell.state_json()).expect("state — JSON");
     let rows = state["dialog"]["rows"].as_array().expect("строки свойств");
     let find_val = |id: &str| -> Option<String> {
         rows.iter()
@@ -964,7 +1063,10 @@ fn a_canceled_delete_question_forgets_the_snapshots() {
         Outcome::Question(_)
     ));
     assert!(matches!(shell.dialog_accept(), Outcome::Queued(_)));
-    assert_eq!(shell.wait_jobs(std::time::Duration::from_secs(30)), Outcome::Done);
+    assert_eq!(
+        shell.wait_jobs(std::time::Duration::from_secs(30)),
+        Outcome::Done
+    );
     assert!(!chosen.exists(), "видимый файл удалён");
 }
 
@@ -980,13 +1082,28 @@ fn f8_sends_the_selection_to_the_trash_without_a_question() {
     shell.settle_scans();
     shell.pane_mut(Side::Left).set_cursor_to_path(&path);
 
-    assert!(matches!(shell.dispatch(Command::Delete), Outcome::Queued(_)));
-    assert!(shell.dialog().is_none(), "вопрос не открывается: действие обратимо");
-    assert_eq!(shell.wait_jobs(std::time::Duration::from_secs(30)), Outcome::Done);
+    assert!(matches!(
+        shell.dispatch(Command::Delete),
+        Outcome::Queued(_)
+    ));
+    assert!(
+        shell.dialog().is_none(),
+        "вопрос не открывается: действие обратимо"
+    );
+    assert_eq!(
+        shell.wait_jobs(std::time::Duration::from_secs(30)),
+        Outcome::Done
+    );
     assert!(!path.exists(), "файл уехал в корзину");
     let trash = shell.trash_root.clone().expect("в тестах корзина своя");
-    assert_eq!(std::fs::read(trash.join("files/keep.txt")).unwrap(), b"keep");
-    assert!(trash.join("info/keep.txt.trashinfo").exists(), "запись корзины на месте");
+    assert_eq!(
+        std::fs::read(trash.join("files/keep.txt")).unwrap(),
+        b"keep"
+    );
+    assert!(
+        trash.join("info/keep.txt.trashinfo").exists(),
+        "запись корзины на месте"
+    );
     let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::remove_dir_all(trash);
 }
@@ -1017,9 +1134,18 @@ fn f8_asks_before_permanent_delete_when_the_volume_has_no_trash() {
     assert_eq!(std::fs::read(&path).unwrap(), b"keep");
 
     // Согласие — окончательное удаление, и оно названо в итоге.
-    assert!(matches!(shell.dispatch(Command::Delete), Outcome::Question(_)));
-    assert!(matches!(shell.dialog_choose(Choice::Yes), Outcome::Queued(_)));
-    assert_eq!(shell.wait_jobs(std::time::Duration::from_secs(30)), Outcome::Done);
+    assert!(matches!(
+        shell.dispatch(Command::Delete),
+        Outcome::Question(_)
+    ));
+    assert!(matches!(
+        shell.dialog_choose(Choice::Yes),
+        Outcome::Queued(_)
+    ));
+    assert_eq!(
+        shell.wait_jobs(std::time::Duration::from_secs(30)),
+        Outcome::Done
+    );
     assert!(!path.exists(), "согласие удалило файл безвозвратно");
     std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o700)).unwrap();
     let _ = std::fs::remove_dir_all(dir);
@@ -1038,7 +1164,10 @@ fn delete_question_shows_the_names_of_the_selected_items() {
     shell
         .pane_mut(Side::Left)
         .set_cursor_to_path(&dir.join("file-1.txt"));
-    assert!(matches!(shell.dispatch(Command::DeletePermanent), Outcome::Question(_)));
+    assert!(matches!(
+        shell.dispatch(Command::DeletePermanent),
+        Outcome::Question(_)
+    ));
     let prompt = shell.dialog().expect("вопрос удаления").prompt.clone();
     assert!(prompt.contains("file-1.txt"), "{prompt}");
     assert!(!prompt.contains("1 шт."), "{prompt}");
@@ -1133,7 +1262,10 @@ fn a_refused_delete_question_leaves_no_confirmation_behind() {
     shell
         .pane_mut(Side::Left)
         .set_cursor_to_path(&dir.join("one.txt"));
-    assert!(matches!(shell.dispatch(Command::DeletePermanent), Outcome::Question(_)));
+    assert!(matches!(
+        shell.dispatch(Command::DeletePermanent),
+        Outcome::Question(_)
+    ));
     assert!(shell.pending_delete.is_some(), "подтверждение ждёт ответа");
     assert!(matches!(shell.dialog_choose(Choice::No), Outcome::Done));
     assert!(
@@ -1154,7 +1286,9 @@ fn transfer_dialog_opens_with_destination_and_confirms_or_cancels() {
 
     let mut shell = Shell::with_scans(&left, &right, ScanPool::default()).expect("оболочка");
     shell.settle_scans();
-    shell.pane_mut(Side::Left).set_cursor_to_path(&left.join("a.txt"));
+    shell
+        .pane_mut(Side::Left)
+        .set_cursor_to_path(&left.join("a.txt"));
 
     // F5 открывает диалог копирования, задачу сразу не ставит.
     assert!(matches!(shell.press("f5"), Outcome::Question(_)));
@@ -1202,10 +1336,16 @@ fn tab_in_a_dialog_with_a_field_moves_to_the_buttons_instead_of_vanshing() {
     let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
     shell.settle_scans();
     let _ = shell.set_cursor_row(2);
-    assert!(matches!(shell.dispatch(Command::Rename), Outcome::Question(_)));
+    assert!(matches!(
+        shell.dispatch(Command::Rename),
+        Outcome::Question(_)
+    ));
 
     // Поле открылось с выделенной основой: сначала набранное заменяет имя.
-    let buttons = shell.dialog().map(|dialog| dialog.choices.len()).unwrap_or(0);
+    let buttons = shell
+        .dialog()
+        .map(|dialog| dialog.choices.len())
+        .unwrap_or(0);
     assert!(buttons >= 2, "у вопроса есть хотя бы «Ок» и «Отмена»");
 
     // До правки `Tab` здесь молча глох: `press_in_dialog` возвращал `None`,
@@ -1221,7 +1361,10 @@ fn tab_in_a_dialog_with_a_field_moves_to_the_buttons_instead_of_vanshing() {
     // оставался на главной кнопке — тест не дал бы регрессии пройти.
     assert!(matches!(shell.press_main("tab"), Outcome::Done));
     assert_ne!(
-        shell.dialog().and_then(|dialog| dialog.selected_choice()).map(|choice| choice.id()),
+        shell
+            .dialog()
+            .and_then(|dialog| dialog.selected_choice())
+            .map(|choice| choice.id()),
         Some("ok"),
         "`Tab` увёл с главной кнопки, а не проглочен"
     );
@@ -1234,7 +1377,10 @@ fn tab_in_a_dialog_with_a_field_moves_to_the_buttons_instead_of_vanshing() {
         );
     }
     assert_eq!(
-        shell.dialog().and_then(|dialog| dialog.selected_choice()).map(|choice| choice.id()),
+        shell
+            .dialog()
+            .and_then(|dialog| dialog.selected_choice())
+            .map(|choice| choice.id()),
         Some("ok"),
         "`Tab` прошёл по кругу и вернулся на главную кнопку"
     );
@@ -1242,7 +1388,10 @@ fn tab_in_a_dialog_with_a_field_moves_to_the_buttons_instead_of_vanshing() {
     // `Shift+Tab` — обратный ход.
     assert!(matches!(shell.press_main("shift-tab"), Outcome::Done));
     assert_ne!(
-        shell.dialog().and_then(|dialog| dialog.selected_choice()).map(|choice| choice.id()),
+        shell
+            .dialog()
+            .and_then(|dialog| dialog.selected_choice())
+            .map(|choice| choice.id()),
         Some("ok"),
         "`Shift+Tab` уводит с главной кнопки назад"
     );

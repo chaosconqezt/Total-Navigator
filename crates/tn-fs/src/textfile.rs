@@ -260,7 +260,9 @@ fn read_text_impl_with(
     // Linux закрепляет обычный файл до чтения: подменённый FIFO не блокирует F3/F4.
     // Для ссылок helper сначала разрешает путь; на других ОС остаётся гонка открытия.
     let file = crate::ops::open_regular_for_copy(&path)?;
-    let metadata = file.metadata().map_err(|error| FsError::from_io(&error, &path))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| FsError::from_io(&error, &path))?;
     let before = crate::ops::snapshot_from_metadata(&path, &metadata);
     let mut bytes = Vec::new();
     // Читаем на байт больше предела: иначе «усечено» решается только по метаданным, снятым
@@ -272,8 +274,11 @@ fn read_text_impl_with(
         .read_to_end(&mut bytes)
         .map_err(|error| FsError::from_io(&error, &path))?;
     after_read();
-    let after = file.metadata().map_err(|error| FsError::from_io(&error, &path))?;
-    let current = std::fs::metadata(&path).map_err(|_| FsError::ChangedOnDisk { path: path.clone() })?;
+    let after = file
+        .metadata()
+        .map_err(|error| FsError::from_io(&error, &path))?;
+    let current =
+        std::fs::metadata(&path).map_err(|_| FsError::ChangedOnDisk { path: path.clone() })?;
     // Метка, размер и байты должны относиться к одному открытому объекту. Подмена имени
     // или обычная правка во время чтения — отказ, а не буфер для дальнейшего сохранения.
     if !before.same_element(&crate::ops::snapshot_from_metadata(&path, &after))
@@ -308,12 +313,23 @@ fn read_text_impl_with(
     }
 
     if !force && encoding.is_utf16() && !truncated {
-        let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|b| {
-            if encoding == TextEncoding::Utf16Le { u16::from_le_bytes([b[0], b[1]]) }
-            else { u16::from_be_bytes([b[0], b[1]]) }
-        }).collect();
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| {
+                if encoding == TextEncoding::Utf16Le {
+                    u16::from_le_bytes([b[0], b[1]])
+                } else {
+                    u16::from_be_bytes([b[0], b[1]])
+                }
+            })
+            .collect();
         if bytes.len() % 2 != 0 || String::from_utf16(&units).is_err() {
-            return Err(FsError::Io { path: Some(path), message: "invalid UTF-16; refusing lossy editing".to_string() });
+            return Err(FsError::Io {
+                path: Some(path),
+                message: "invalid UTF-16; refusing lossy editing".to_string(),
+            });
         }
     }
     let decoded = decode_bytes(&bytes, encoding);
@@ -379,7 +395,13 @@ pub fn write_text_file_new(
     encoding: TextEncoding,
     line_ending: LineEnding,
 ) -> Result<WrittenText, FsError> {
-    write_text_file_new_with(path, text, encoding, line_ending, crate::ops::publish_without_overwrite)
+    write_text_file_new_with(
+        path,
+        text,
+        encoding,
+        line_ending,
+        crate::ops::publish_without_overwrite,
+    )
 }
 
 fn write_text_file_new_with(
@@ -396,7 +418,8 @@ fn write_text_file_new_with(
     let eols = line_endings(&line_ending.apply(text));
     let path = path.as_ref().to_path_buf();
     let warnings = write_bytes_new_using(&path, &bytes, |_| {}, publish)?;
-    let stamp = file_stamp(&path).map_err(|error| after_publication_error(error, &path, &warnings))?;
+    let stamp =
+        file_stamp(&path).map_err(|error| after_publication_error(error, &path, &warnings))?;
     Ok(WrittenText {
         stamp,
         bytes,
@@ -438,7 +461,14 @@ pub fn write_text_file_new_keeping_eols(
     eols: &[LineEnding],
     fallback: LineEnding,
 ) -> Result<WrittenText, FsError> {
-    write_text_file_new_keeping_eols_with(path, text, encoding, eols, fallback, crate::ops::publish_without_overwrite)
+    write_text_file_new_keeping_eols_with(
+        path,
+        text,
+        encoding,
+        eols,
+        fallback,
+        crate::ops::publish_without_overwrite,
+    )
 }
 
 fn write_text_file_new_keeping_eols_with(
@@ -456,7 +486,9 @@ fn write_text_file_new_keeping_eols_with(
     })?;
     let path = path.as_ref().to_path_buf();
     let warnings = write_bytes_new_using(&path, &bytes, |_| {}, publish)?;
-    let metadata = std::fs::metadata(&path).map_err(|error| after_publication_error(FsError::from_io(&error, &path), &path, &warnings))?;
+    let metadata = std::fs::metadata(&path).map_err(|error| {
+        after_publication_error(FsError::from_io(&error, &path), &path, &warnings)
+    })?;
     Ok(WrittenText {
         stamp: stamp_of(&metadata),
         mixed: written_eols.windows(2).any(|pair| pair[0] != pair[1]),
@@ -495,7 +527,9 @@ fn publish_text(
 ) -> Result<WrittenText, FsError> {
     let path = path.as_ref().to_path_buf();
     let warnings = write_bytes_atomically_checked(&path, &bytes, expected)?.warnings();
-    let metadata = std::fs::metadata(&path).map_err(|error| after_publication_error(FsError::from_io(&error, &path), &path, &warnings))?;
+    let metadata = std::fs::metadata(&path).map_err(|error| {
+        after_publication_error(FsError::from_io(&error, &path), &path, &warnings)
+    })?;
     Ok(WrittenText {
         stamp: stamp_of(&metadata),
         bytes,
@@ -509,8 +543,15 @@ fn publish_text(
 fn after_publication_error(error: FsError, path: &Path, warnings: &[String]) -> FsError {
     FsError::Io {
         path: Some(path.to_path_buf()),
-        message: format!("публикация выполнена, но проверить результат не удалось ({error}); проверьте назначение {}{}",
-            path.display(), if warnings.is_empty() { String::new() } else { format!("; {}", warnings.join("; ")) }),
+        message: format!(
+            "публикация выполнена, но проверить результат не удалось ({error}); проверьте назначение {}{}",
+            path.display(),
+            if warnings.is_empty() {
+                String::new()
+            } else {
+                format!("; {}", warnings.join("; "))
+            }
+        ),
     }
 }
 
@@ -583,7 +624,10 @@ pub fn decode_file_bytes_strict(bytes: &[u8], encoding: TextEncoding) -> Result<
     if !clean {
         return Err(FsError::Io {
             path: None,
-            message: format!("байты не читаются как {}: текст остался бы испорченным", encoding.label()),
+            message: format!(
+                "байты не читаются как {}: текст остался бы испорченным",
+                encoding.label()
+            ),
         });
     }
     Ok(normalize_newlines(&decode_bytes(bytes, encoding)))
@@ -744,8 +788,14 @@ impl Published {
     fn warnings(self) -> Vec<String> {
         match self {
             Self::Linked(path) => vec![crate::ops::retained_temporary_note(&path)],
-            Self::Replaced(path) => vec![format!("файл записан; проверьте резервное имя {} (оно могло быть подменено и содержать прежние данные)", path.display())],
-            Self::InPlace(path) => vec![format!("файл записан; проверьте резервное имя {} (оно могло быть подменено и содержать прежние данные)", path.display())],
+            Self::Replaced(path) => vec![format!(
+                "файл записан; проверьте резервное имя {} (оно могло быть подменено и содержать прежние данные)",
+                path.display()
+            )],
+            Self::InPlace(path) => vec![format!(
+                "файл записан; проверьте резервное имя {} (оно могло быть подменено и содержать прежние данные)",
+                path.display()
+            )],
             Self::Renamed | Self::InPlaceClean => Vec::new(),
         }
     }
@@ -780,17 +830,28 @@ fn write_bytes_atomically_checked_with(
 }
 
 fn write_bytes_atomically_checked_hooks(
-    path: &Path, contents: &[u8], expected: Option<u64>,
+    path: &Path,
+    contents: &[u8],
+    expected: Option<u64>,
     after_fill: impl FnOnce(&Path),
     before_backup: impl FnOnce(&Path, &Path),
     after_backup: impl FnOnce(&Path, &Path),
 ) -> Result<Published, FsError> {
-    write_bytes_atomically_checked_using(path, contents, expected, after_fill, before_backup,
-        after_backup, crate::ops::atomic_rename_no_replace)
+    write_bytes_atomically_checked_using(
+        path,
+        contents,
+        expected,
+        after_fill,
+        before_backup,
+        after_backup,
+        crate::ops::atomic_rename_no_replace,
+    )
 }
 
 fn write_bytes_atomically_checked_using(
-    path: &Path, contents: &[u8], expected: Option<u64>,
+    path: &Path,
+    contents: &[u8],
+    expected: Option<u64>,
     after_fill: impl FnOnce(&Path),
     before_backup: impl FnOnce(&Path, &Path),
     after_backup: impl FnOnce(&Path, &Path),
@@ -846,19 +907,30 @@ fn write_bytes_atomically_checked_using(
             }
         }
         if !written.still_same() {
-            return Err(FsError::ElementChanged { path: temporary.clone() });
+            return Err(FsError::ElementChanged {
+                path: temporary.clone(),
+            });
         }
         Ok(written)
     })();
     let written = match result {
         Ok(written) => written,
-        Err(error) => return Err(FsError::WithTemporary { cause: Box::new(error), temporary }),
+        Err(error) => {
+            return Err(FsError::WithTemporary {
+                cause: Box::new(error),
+                temporary,
+            });
+        }
     };
     let backup = crate::ops::backup_path(parent);
     before_backup(path, &backup);
     let failed = |reason: String| FsError::Io {
         path: Some(path.to_path_buf()),
-        message: format!("сохранение не завершено ({reason}); проверьте назначение {} и резервное имя {} (имена могли быть подменены; автоматического восстановления нет)", path.display(), backup.display()),
+        message: format!(
+            "сохранение не завершено ({reason}); проверьте назначение {} и резервное имя {} (имена могли быть подменены; автоматического восстановления нет)",
+            path.display(),
+            backup.display()
+        ),
     };
     let reserve = rename(path, &backup);
     match reserve {
@@ -877,19 +949,28 @@ fn write_bytes_atomically_checked_using(
     // Сверка резерва не атомарна с публикацией и не доказывает, что имя не подменили позже.
     let checked = (|| -> Result<(), String> {
         let meta = std::fs::symlink_metadata(&backup).map_err(|e| e.to_string())?;
-        if !meta.file_type().is_file() { return Err("резерв не является обычным файлом".to_string()); }
+        if !meta.file_type().is_file() {
+            return Err("резерв не является обычным файлом".to_string());
+        }
         if !target_shot.same_element(&crate::ops::snapshot_from_metadata(&backup, &meta)) {
             return Err("резерв не совпадает с выбранным назначением".to_string());
         }
-        if !written.still_same() { return Err("временная часть изменилась".to_string()); }
+        if !written.still_same() {
+            return Err("временная часть изменилась".to_string());
+        }
         if let Some(expected) = expected {
             let current = file_content_hash(&backup).map_err(|e| e.to_string())?;
-            if current != expected { return Err("содержимое назначения изменилось до резервирования".to_string()); }
+            if current != expected {
+                return Err("содержимое назначения изменилось до резервирования".to_string());
+            }
         }
         Ok(())
     })();
     if let Err(reason) = checked {
-        return Err(FsError::WithTemporary { cause: Box::new(failed(reason)), temporary });
+        return Err(FsError::WithTemporary {
+            cause: Box::new(failed(reason)),
+            temporary,
+        });
     }
     match rename(&temporary, path) {
         Some(Ok(())) => {
@@ -901,9 +982,15 @@ fn write_bytes_atomically_checked_using(
                 None => Ok(Published::Renamed),
                 Some(_) => Ok(Published::Replaced(backup)),
             }
-        },
-        Some(Err(error)) => Err(FsError::WithTemporary { cause: Box::new(failed(error.to_string())), temporary }),
-        None => Err(FsError::WithTemporary { cause: Box::new(failed("атомарная публикация недоступна".to_string())), temporary }),
+        }
+        Some(Err(error)) => Err(FsError::WithTemporary {
+            cause: Box::new(failed(error.to_string())),
+            temporary,
+        }),
+        None => Err(FsError::WithTemporary {
+            cause: Box::new(failed("атомарная публикация недоступна".to_string())),
+            temporary,
+        }),
     }
 }
 
@@ -911,11 +998,25 @@ fn write_bytes_atomically_checked_using(
 /// время записи, даёт `already-exists`, а не тихую подмену. Нужен только Unix-тестам с подменой
 /// временной части (на Windows подмена делается иначе).
 #[cfg(all(test, unix))]
-fn write_bytes_new_with(path: &Path, contents: &[u8], after_fill: impl FnOnce(&Path)) -> Result<Vec<String>, FsError> {
-    write_bytes_new_using(path, contents, after_fill, crate::ops::publish_without_overwrite)
+fn write_bytes_new_with(
+    path: &Path,
+    contents: &[u8],
+    after_fill: impl FnOnce(&Path),
+) -> Result<Vec<String>, FsError> {
+    write_bytes_new_using(
+        path,
+        contents,
+        after_fill,
+        crate::ops::publish_without_overwrite,
+    )
 }
 
-fn write_bytes_new_using(path: &Path, contents: &[u8], after_fill: impl FnOnce(&Path), publish: impl FnOnce(&Path, &Path) -> Result<crate::ops::Publication, FsError>) -> Result<Vec<String>, FsError> {
+fn write_bytes_new_using(
+    path: &Path,
+    contents: &[u8],
+    after_fill: impl FnOnce(&Path),
+    publish: impl FnOnce(&Path, &Path) -> Result<crate::ops::Publication, FsError>,
+) -> Result<Vec<String>, FsError> {
     let parent = path.parent().ok_or_else(|| FsError::Io {
         path: Some(path.to_path_buf()),
         message: "у файла нет каталога".to_string(),
@@ -934,22 +1035,43 @@ fn write_bytes_new_using(path: &Path, contents: &[u8], after_fill: impl FnOnce(&
         crate::ops::verify_published(&written, path, &publication.clone().notes())?;
         Ok(publication)
     })();
-    result.map(|published| published.notes())
-        .map_err(|error| FsError::WithTemporary { cause: Box::new(error), temporary })
+    result
+        .map(|published| published.notes())
+        .map_err(|error| FsError::WithTemporary {
+            cause: Box::new(error),
+            temporary,
+        })
 }
 
-/// Файл удалили снаружи, человек сказал «Заменить на диске»: тот же путь — временно, затем `rename`.
+/// Файл удалён снаружи; после подтверждения «Заменить на диске»: тот же путь — временно, затем `rename`.
 /// Права взять неоткуда (файла нет), поэтому новый файл получает 0600 — закрытый, пока человек сам
 /// не откроет его: это лучше, чем оставить сохранённый текст доступным всем.
 fn recreate_missing(path: &Path, parent: &Path, contents: &[u8]) -> Result<Published, FsError> {
     recreate_missing_with(path, parent, contents, |_| {})
 }
 
-fn recreate_missing_with(path: &Path, parent: &Path, contents: &[u8], after_fill: impl FnOnce(&Path)) -> Result<Published, FsError> {
-    recreate_missing_using(path, parent, contents, after_fill, crate::ops::publish_without_overwrite)
+fn recreate_missing_with(
+    path: &Path,
+    parent: &Path,
+    contents: &[u8],
+    after_fill: impl FnOnce(&Path),
+) -> Result<Published, FsError> {
+    recreate_missing_using(
+        path,
+        parent,
+        contents,
+        after_fill,
+        crate::ops::publish_without_overwrite,
+    )
 }
 
-fn recreate_missing_using(path: &Path, parent: &Path, contents: &[u8], after_fill: impl FnOnce(&Path), publish: impl FnOnce(&Path, &Path) -> Result<crate::ops::Publication, FsError>) -> Result<Published, FsError> {
+fn recreate_missing_using(
+    path: &Path,
+    parent: &Path,
+    contents: &[u8],
+    after_fill: impl FnOnce(&Path),
+    publish: impl FnOnce(&Path, &Path) -> Result<crate::ops::Publication, FsError>,
+) -> Result<Published, FsError> {
     let path = path.to_path_buf();
     let (temporary, mut file) = create_temporary(parent, &path)?;
     let result = (|| {
@@ -967,24 +1089,38 @@ fn recreate_missing_using(path: &Path, parent: &Path, contents: &[u8], after_fil
     match result {
         Ok(crate::ops::Publication::Renamed) => Ok(Published::Renamed),
         Ok(crate::ops::Publication::Linked(name)) => Ok(Published::Linked(name)),
-        Err(error) => Err(FsError::WithTemporary { cause: Box::new(error), temporary }),
+        Err(error) => Err(FsError::WithTemporary {
+            cause: Box::new(error),
+            temporary,
+        }),
     }
 }
 
 /// Снимок созданного открытого файла, а не того, что могло появиться под его именем.
 fn temporary_snapshot(file: &std::fs::File, path: &Path) -> Result<crate::ops::Snapshot, FsError> {
-    let metadata = file.metadata().map_err(|error| FsError::from_io(&error, path))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| FsError::from_io(&error, path))?;
     Ok(crate::ops::snapshot_from_metadata(path, &metadata))
 }
 
-fn check_new_target_and_temporary(target: &Path, written: &crate::ops::Snapshot) -> Result<(), FsError> {
+fn check_new_target_and_temporary(
+    target: &Path,
+    written: &crate::ops::Snapshot,
+) -> Result<(), FsError> {
     match std::fs::symlink_metadata(target) {
-        Ok(_) => return Err(FsError::AlreadyExists { path: target.to_path_buf() }),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+        Ok(_) => {
+            return Err(FsError::AlreadyExists {
+                path: target.to_path_buf(),
+            });
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(FsError::from_io(&error, target)),
     }
     if !written.still_same() {
-        return Err(FsError::ElementChanged { path: written.path.clone() });
+        return Err(FsError::ElementChanged {
+            path: written.path.clone(),
+        });
     }
     Ok(())
 }
@@ -1004,7 +1140,11 @@ fn hard_linked(_metadata: &std::fs::Metadata) -> bool {
 
 /// Запись на месте сохраняет все жёсткие ссылки. Перед ней отдельно сохраняем старые байты:
 /// ошибка или падение в середине записи иначе испортят все имена одного inode.
-fn write_in_place(path: &Path, contents: &[u8], expected: Option<u64>) -> Result<Published, FsError> {
+fn write_in_place(
+    path: &Path,
+    contents: &[u8],
+    expected: Option<u64>,
+) -> Result<Published, FsError> {
     write_in_place_with(path, contents, expected, |file, contents| {
         use std::io::Write;
         file.write_all(contents)?;
@@ -1014,15 +1154,27 @@ fn write_in_place(path: &Path, contents: &[u8], expected: Option<u64>) -> Result
 }
 
 #[cfg(not(target_os = "linux"))]
-fn write_in_place_with<F>(_path: &Path, _contents: &[u8], _expected: Option<u64>, _write: F) -> Result<Published, FsError>
+fn write_in_place_with<F>(
+    _path: &Path,
+    _contents: &[u8],
+    _expected: Option<u64>,
+    _write: F,
+) -> Result<Published, FsError>
 where
     F: FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
 {
-    Err(FsError::Unsupported { what: "безопасная запись файла с жёсткими ссылками на этой ОС недоступна" })
+    Err(FsError::Unsupported {
+        what: "безопасная запись файла с жёсткими ссылками на этой ОС недоступна",
+    })
 }
 
 #[cfg(target_os = "linux")]
-fn write_in_place_with<F>(path: &Path, contents: &[u8], expected: Option<u64>, write: F) -> Result<Published, FsError>
+fn write_in_place_with<F>(
+    path: &Path,
+    contents: &[u8],
+    expected: Option<u64>,
+    write: F,
+) -> Result<Published, FsError>
 where
     F: FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
 {
@@ -1030,7 +1182,13 @@ where
 }
 
 #[cfg(target_os = "linux")]
-fn write_in_place_with_hooks<F>(path: &Path, contents: &[u8], expected: Option<u64>, before_write_open: impl FnOnce(), write: F) -> Result<Published, FsError>
+fn write_in_place_with_hooks<F>(
+    path: &Path,
+    contents: &[u8],
+    expected: Option<u64>,
+    before_write_open: impl FnOnce(),
+    write: F,
+) -> Result<Published, FsError>
 where
     F: FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
 {
@@ -1042,7 +1200,11 @@ where
     let mut input = crate::ops::open_regular_snapshot_read(&before)?;
     let mut spare = None;
     for _ in 0..64 {
-        let name = format!(".tn-backup-{}-edit-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let name = format!(
+            ".tn-backup-{}-edit-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
         let candidate = parent.join(name);
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
@@ -1052,13 +1214,19 @@ where
             options.mode(0o600);
         }
         match options.open(&candidate) {
-            Ok(file) => { spare = Some((candidate, file)); break; }
+            Ok(file) => {
+                spare = Some((candidate, file));
+                break;
+            }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(FsError::from_io(&error, &candidate)),
         }
     }
     let Some((backup, mut saved)) = spare else {
-        return Err(FsError::Io { path: Some(path.to_path_buf()), message: "не удалось создать резерв перед записью".to_string() });
+        return Err(FsError::Io {
+            path: Some(path.to_path_buf()),
+            message: "не удалось создать резерв перед записью".to_string(),
+        });
     };
     let saved_result = std::io::copy(&mut input, &mut saved)
         .and_then(|_| saved.flush())
@@ -1066,51 +1234,91 @@ where
     drop(input);
     if let Err(error) = saved_result {
         // Даже неполный резерв не удаляем вслепую; он назван и исходник ещё не меняли.
-        return Err(FsError::Io { path: Some(backup.clone()), message: format!(
-            "резерв не записан полностью ({error}); исходник не изменён, проверьте {}", backup.display()
-        ) });
+        return Err(FsError::Io {
+            path: Some(backup.clone()),
+            message: format!(
+                "резерв не записан полностью ({error}); исходник не изменён, проверьте {}",
+                backup.display()
+            ),
+        });
     }
     // Снимок именно созданного дескриптора, а не любого файла, оказавшегося по имени резерва.
-    let backup_meta = saved.metadata().map_err(|error| FsError::Io { path: Some(backup.clone()), message: format!(
-        "не удалось проверить резерв ({error}); исходник не изменён, проверьте {}", backup.display()
-    ) })?;
+    let backup_meta = saved.metadata().map_err(|error| FsError::Io {
+        path: Some(backup.clone()),
+        message: format!(
+            "не удалось проверить резерв ({error}); исходник не изменён, проверьте {}",
+            backup.display()
+        ),
+    })?;
     let backup_shot = crate::ops::snapshot_from_metadata(&backup, &backup_meta);
     drop(saved);
     #[cfg(unix)]
     if let Err(error) = std::fs::File::open(parent).and_then(|dir| dir.sync_all()) {
-        return Err(FsError::Io { path: Some(backup.clone()), message: format!(
-            "не удалось сбросить каталог резерва ({error}); исходник не изменён, проверьте {}", backup.display()
-        ) });
+        return Err(FsError::Io {
+            path: Some(backup.clone()),
+            message: format!(
+                "не удалось сбросить каталог резерва ({error}); исходник не изменён, проверьте {}",
+                backup.display()
+            ),
+        });
     }
     // Проверка после создания резерва: при изменении не затираем новую версию, а резерв называем.
     let same_bytes = crate::ops::equal_file_bytes(path, &backup, &crate::ops::CancelToken::new());
-    let expected_matches = expected.is_none_or(|hash| file_content_hash(path).is_ok_and(|current| current == hash));
-    if !before.still_same() || !backup_shot.still_same() || !matches!(same_bytes, Ok(true)) || !expected_matches {
-        return Err(FsError::Io { path: Some(backup.clone()), message: format!(
-            "источник изменился или не читается; запись отменена, проверьте резерв {}", backup.display()
-        ) });
+    let expected_matches =
+        expected.is_none_or(|hash| file_content_hash(path).is_ok_and(|current| current == hash));
+    if !before.still_same()
+        || !backup_shot.still_same()
+        || !matches!(same_bytes, Ok(true))
+        || !expected_matches
+    {
+        return Err(FsError::Io {
+            path: Some(backup.clone()),
+            message: format!(
+                "источник изменился или не читается; запись отменена, проверьте резерв {}",
+                backup.display()
+            ),
+        });
     }
     before_write_open();
     if !backup_shot.still_same() {
-        return Err(FsError::Io { path: Some(backup.clone()), message: format!(
-            "резервное имя изменилось; запись отменена, проверьте {}", backup.display()
-        ) });
+        return Err(FsError::Io {
+            path: Some(backup.clone()),
+            message: format!(
+                "резервное имя изменилось; запись отменена, проверьте {}",
+                backup.display()
+            ),
+        });
     }
-    let mut output = crate::ops::open_regular_snapshot_write(&before).map_err(|error| FsError::Io {
-        path: Some(backup.clone()),
-        message: format!("запись отменена: исходник изменился или недоступен ({error}); проверьте резерв {}", backup.display()),
-    })?;
+    let mut output =
+        crate::ops::open_regular_snapshot_write(&before).map_err(|error| FsError::Io {
+            path: Some(backup.clone()),
+            message: format!(
+                "запись отменена: исходник изменился или недоступен ({error}); проверьте резерв {}",
+                backup.display()
+            ),
+        })?;
     if let Err(error) = write(&mut output, contents) {
-        return Err(FsError::Io { path: Some(backup.clone()), message: format!(
-            "запись на месте не удалась ({error}); файл и все его жёсткие ссылки могли измениться, старая копия: {}", backup.display()
-        ) });
+        return Err(FsError::Io {
+            path: Some(backup.clone()),
+            message: format!(
+                "запись на месте не удалась ({error}); файл и все его жёсткие ссылки могли измениться, старая копия: {}",
+                backup.display()
+            ),
+        });
     }
     // Содержимое и время изменились из-за нашей записи, но само имя обязано по-прежнему
     // указывать на тот же inode. Проверка не атомарна с записью и не защищает от ABA.
-    if !crate::ops::snapshot(path).is_ok_and(|after| !after.is_symlink && !after.is_dir && after.id == before.id) {
-        return Err(FsError::Io { path: Some(backup.clone()), message: format!(
-            "запись выполнена по открытому дескриптору, но путь {} изменился; проверьте файл и резерв {}", path.display(), backup.display()
-        ) });
+    if !crate::ops::snapshot(path)
+        .is_ok_and(|after| !after.is_symlink && !after.is_dir && after.id == before.id)
+    {
+        return Err(FsError::Io {
+            path: Some(backup.clone()),
+            message: format!(
+                "запись выполнена по открытому дескриптору, но путь {} изменился; проверьте файл и резерв {}",
+                path.display(),
+                backup.display()
+            ),
+        });
     }
     // Резерв убираем только после успеха и только тот самый файл: имя сверяется со снимком
     // созданного дескриптора. Не сошлось — резерв остаётся и назван, чужие данные не трогаем.
@@ -1201,7 +1409,11 @@ pub fn mixed_newlines(text: &str) -> bool {
 /// Сколько концов строк каждого стиля. Одна функция на `detect`, `line_endings` и `mixed`:
 /// три разбора одних байтов разъезжались молча.
 fn count_endings(text: &str) -> [(LineEnding, usize); 3] {
-    let mut counts = [(LineEnding::Lf, 0), (LineEnding::Crlf, 0), (LineEnding::Cr, 0)];
+    let mut counts = [
+        (LineEnding::Lf, 0),
+        (LineEnding::Crlf, 0),
+        (LineEnding::Cr, 0),
+    ];
     for eol in line_endings(text) {
         match eol {
             LineEnding::Lf => counts[0].1 += 1,
@@ -1258,12 +1470,20 @@ mod tests {
         let path = dir.join("ambig.txt");
         std::fs::write(&path, [0xE9, 0xE8, b'\r', b'\n']).expect("файл");
         let auto = super::read_text_file(&path, 1 << 20).expect("авто");
-        let forced = super::read_text_file_as(&path, 1 << 20, Some(super::TextEncoding::Windows1251))
-            .expect("выбранная");
+        let forced =
+            super::read_text_file_as(&path, 1 << 20, Some(super::TextEncoding::Windows1251))
+                .expect("выбранная");
         assert_eq!(forced.encoding, super::TextEncoding::Windows1251);
         assert_eq!(forced.text, "йи\n", "декодировано выбранной кодировкой");
-        assert_eq!(forced.line_ending, super::LineEnding::Crlf, "концы строк — из файла");
-        assert_eq!(forced.bytes, auto.bytes, "байты те же, меняется только чтение");
+        assert_eq!(
+            forced.line_ending,
+            super::LineEnding::Crlf,
+            "концы строк — из файла"
+        );
+        assert_eq!(
+            forced.bytes, auto.bytes,
+            "байты те же, меняется только чтение"
+        );
         // BOM под выбранной `UTF-8` снимается, а не становится знаком в первой строке.
         let bom = dir.join("bom.txt");
         std::fs::write(&bom, [0xEF, 0xBB, 0xBF, b'a', b'b']).expect("файл с BOM");
@@ -1287,8 +1507,9 @@ mod tests {
         assert_eq!(forced.size, 12);
         // UTF-16 без BOM: авто видит двоичный, выбранная страница читает как текст.
         let utf16 = temp_file("u16.txt", b"P\x00r\x00i\x00v\x00e\x00t\x00");
-        let forced = super::read_text_file_forced(&utf16, 1 << 20, Some(super::TextEncoding::Utf16Le))
-            .expect("utf-16 le");
+        let forced =
+            super::read_text_file_forced(&utf16, 1 << 20, Some(super::TextEncoding::Utf16Le))
+                .expect("utf-16 le");
         assert_eq!(forced.text, "Privet");
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&utf16);
@@ -1354,7 +1575,10 @@ mod tests {
     fn mixed_line_endings_are_seen_in_the_text_and_in_the_file() {
         assert!(!mixed_newlines("one\ntwo\n"), "только LF — не смесь");
         assert!(!mixed_newlines("one\r\ntwo\r\n"), "только CRLF — не смесь");
-        assert!(!mixed_newlines("no line ends at all"), "без переводов строк — не смесь");
+        assert!(
+            !mixed_newlines("no line ends at all"),
+            "без переводов строк — не смесь"
+        );
         assert!(mixed_newlines("one\r\ntwo\n"), "CRLF и LF — смесь");
 
         let path = temp_file("mixed.txt", b"one\r\ntwo\nthree\r\n");
@@ -1364,7 +1588,11 @@ mod tests {
         assert_eq!(file.text, "one\ntwo\nthree\n");
         assert_eq!(
             file.eols,
-            vec![super::LineEnding::Crlf, super::LineEnding::Lf, super::LineEnding::Crlf],
+            vec![
+                super::LineEnding::Crlf,
+                super::LineEnding::Lf,
+                super::LineEnding::Crlf
+            ],
             "концы строк по номерам строк"
         );
         assert!(!file.truncated);
@@ -1429,7 +1657,10 @@ mod tests {
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .filter(|name| name.starts_with(".tn-part-"))
             .collect();
-        assert!(leftovers.is_empty(), "остались временные файлы: {leftovers:?}");
+        assert!(
+            leftovers.is_empty(),
+            "остались временные файлы: {leftovers:?}"
+        );
     }
 
     #[test]
@@ -1453,10 +1684,13 @@ mod tests {
         std::fs::hard_link(&first, &second).expect("жёсткая ссылка");
         let inode_before = std::fs::metadata(&first).expect("метаданные").ino();
 
-        let written = write_text_file(&first, "brave\n", TextEncoding::Utf8, LineEnding::Lf).expect("записано");
+        let written = write_text_file(&first, "brave\n", TextEncoding::Utf8, LineEnding::Lf)
+            .expect("записано");
         // Резерв прежней версии убран после успеха: рядом с файлом ничего не копится.
         assert!(written.warnings.is_empty(), "{:?}", written.warnings);
-        let leftovers: Vec<String> = std::fs::read_dir(dir).unwrap().flatten()
+        let leftovers: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .filter(|name| name.starts_with(".tn-"))
             .collect();
@@ -1468,8 +1702,16 @@ mod tests {
             b"brave\n",
             "второе имя осталось со старым содержимым — ссылка разъединена"
         );
-        assert_eq!(std::fs::metadata(&first).expect("метаданные").ino(), inode_before, "inode заменён");
-        assert_eq!(std::fs::metadata(&first).expect("метаданные").nlink(), 2, "ссылка потеряна");
+        assert_eq!(
+            std::fs::metadata(&first).expect("метаданные").ino(),
+            inode_before,
+            "inode заменён"
+        );
+        assert_eq!(
+            std::fs::metadata(&first).expect("метаданные").nlink(),
+            2,
+            "ссылка потеряна"
+        );
     }
 
     /// `FM-78`: путь «на месте» не заменяет inode. Резерв создаётся отдельно и после успеха
@@ -1485,7 +1727,11 @@ mod tests {
         let published =
             write_bytes_atomically_checked(&first, b"brave new world\n", None).expect("записано");
 
-        assert_eq!(published, Published::InPlaceClean, "резерв убран после успеха");
+        assert_eq!(
+            published,
+            Published::InPlaceClean,
+            "резерв убран после успеха"
+        );
         assert!(published.clone().warnings().is_empty());
         let leftovers: Vec<String> = std::fs::read_dir(&dir)
             .expect("каталог")
@@ -1498,7 +1744,11 @@ mod tests {
             "недописанных временных файлов после успеха нет: {leftovers:?}"
         );
         use std::os::unix::fs::MetadataExt;
-        assert_eq!(std::fs::metadata(&second).expect("метаданные").nlink(), 2, "оба имени на месте");
+        assert_eq!(
+            std::fs::metadata(&second).expect("метаданные").nlink(),
+            2,
+            "оба имени на месте"
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -1516,16 +1766,29 @@ mod tests {
         let published = write_in_place_with(&first, b"new", None, |file, bytes| {
             file.write_all(bytes)?;
             file.set_len(bytes.len() as u64)?;
-            let backup = std::fs::read_dir(&dir)?.map(|e| e.unwrap().path())
-                .find(|p| p.file_name().unwrap().to_string_lossy().starts_with(".tn-backup-")).unwrap();
+            let backup = std::fs::read_dir(&dir)?
+                .map(|e| e.unwrap().path())
+                .find(|p| {
+                    p.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with(".tn-backup-")
+                })
+                .unwrap();
             std::fs::rename(&backup, dir.join("old-backup"))?;
             symlink(&foreign, &backup)?;
             substituted = Some(backup);
             Ok(())
-        }).unwrap();
+        })
+        .unwrap();
         let backup = substituted.unwrap();
         assert_eq!(published, Published::InPlace(backup.clone()));
-        assert!(std::fs::symlink_metadata(&backup).unwrap().file_type().is_symlink());
+        assert!(
+            std::fs::symlink_metadata(&backup)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign");
         assert_eq!(std::fs::read(dir.join("old-backup")).unwrap(), b"old");
         assert_eq!(std::fs::read(&second).unwrap(), b"new");
@@ -1543,15 +1806,26 @@ mod tests {
             let foreign = dir.join("foreign");
             std::fs::hard_link(&first, &second).unwrap();
             std::fs::write(&foreign, b"foreign").unwrap();
-            let error = super::write_in_place_with_hooks(&first, b"new", None, || {
-                std::fs::rename(&first, dir.join("renamed-original")).unwrap();
-                match replacement {
-                    "symlink" => symlink(&foreign, &first).unwrap(),
-                    "fifo" => rustix::fs::mkfifoat(rustix::fs::CWD, &first,
-                        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR).unwrap(),
-                    _ => std::fs::write(&first, b"other").unwrap(),
-                }
-            }, |_, _| panic!("подменённый путь нельзя открывать для записи")).unwrap_err();
+            let error = super::write_in_place_with_hooks(
+                &first,
+                b"new",
+                None,
+                || {
+                    std::fs::rename(&first, dir.join("renamed-original")).unwrap();
+                    match replacement {
+                        "symlink" => symlink(&foreign, &first).unwrap(),
+                        "fifo" => rustix::fs::mkfifoat(
+                            rustix::fs::CWD,
+                            &first,
+                            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+                        )
+                        .unwrap(),
+                        _ => std::fs::write(&first, b"other").unwrap(),
+                    }
+                },
+                |_, _| panic!("подменённый путь нельзя открывать для записи"),
+            )
+            .unwrap_err();
             assert!(error.wire().contains("запись отменена"));
             assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign");
             assert_eq!(std::fs::read(&second).unwrap(), b"old");
@@ -1567,12 +1841,27 @@ mod tests {
         let dir = first.parent().unwrap();
         let second = dir.join("other-link");
         std::fs::hard_link(&first, &second).unwrap();
-        let error = super::write_in_place_with_hooks(&first, b"new", None, || {
-            let backup = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path())
-                .find(|p| p.file_name().unwrap().to_string_lossy().starts_with(".tn-backup-")).unwrap();
-            std::fs::rename(&backup, dir.join("original-backup")).unwrap();
-            std::fs::write(&backup, b"old").unwrap();
-        }, |_, _| panic!("с подменённым резервом писать нельзя")).unwrap_err();
+        let error = super::write_in_place_with_hooks(
+            &first,
+            b"new",
+            None,
+            || {
+                let backup = std::fs::read_dir(dir)
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .find(|p| {
+                        p.file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .starts_with(".tn-backup-")
+                    })
+                    .unwrap();
+                std::fs::rename(&backup, dir.join("original-backup")).unwrap();
+                std::fs::write(&backup, b"old").unwrap();
+            },
+            |_, _| panic!("с подменённым резервом писать нельзя"),
+        )
+        .unwrap_err();
         assert!(error.wire().contains("резервное имя изменилось"));
         assert_eq!(std::fs::read(&first).unwrap(), b"old");
         assert_eq!(std::fs::read(&second).unwrap(), b"old");
@@ -1592,13 +1881,20 @@ mod tests {
         let foreign = dir.join("foreign");
         std::fs::hard_link(&first, &second).unwrap();
         std::fs::write(&foreign, b"foreign").unwrap();
-        let error = super::write_in_place_with_hooks(&first, b"new", None, || {}, |file, bytes| {
-            std::fs::rename(&first, dir.join("renamed-original"))?;
-            symlink(&foreign, &first)?;
-            file.write_all(bytes)?;
-            file.set_len(bytes.len() as u64)?;
-            Ok(())
-        }).unwrap_err();
+        let error = super::write_in_place_with_hooks(
+            &first,
+            b"new",
+            None,
+            || {},
+            |file, bytes| {
+                std::fs::rename(&first, dir.join("renamed-original"))?;
+                symlink(&foreign, &first)?;
+                file.write_all(bytes)?;
+                file.set_len(bytes.len() as u64)?;
+                Ok(())
+            },
+        )
+        .unwrap_err();
         assert!(error.wire().contains("запись выполнена"));
         assert!(error.wire().contains(&first.display().to_string()));
         assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign");
@@ -1635,14 +1931,28 @@ mod tests {
         });
         let error = result.expect_err("запись не удалась");
         let backup = match &error {
-            FsError::Io { path: Some(path), .. } => path,
+            FsError::Io {
+                path: Some(path), ..
+            } => path,
             _ => panic!("резерв не назван: {error:?}"),
         };
-        assert!(backup.file_name().unwrap().to_string_lossy().starts_with(".tn-backup-"));
+        assert!(
+            backup
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".tn-backup-")
+        );
         assert!(error.wire().contains(&backup.display().to_string()));
         assert_eq!(std::fs::read(backup).expect("резерв"), b"old contents");
-        assert_eq!(std::fs::read(&first).expect("первое имя"), std::fs::read(&second).expect("второе имя"));
-        assert!(crate::ops::leftover_parts(&dir).is_empty(), "резерв не часть для уборки");
+        assert_eq!(
+            std::fs::read(&first).expect("первое имя"),
+            std::fs::read(&second).expect("второе имя")
+        );
+        assert!(
+            crate::ops::leftover_parts(&dir).is_empty(),
+            "резерв не часть для уборки"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1656,7 +1966,13 @@ mod tests {
         let expected = file_content_hash(&first).expect("свёртка");
         std::fs::write(&first, b"someone else\n").expect("правка снаружи");
 
-        let result = write_text_file_checked(&first, "mine", TextEncoding::Utf8, LineEnding::Lf, Some(expected));
+        let result = write_text_file_checked(
+            &first,
+            "mine",
+            TextEncoding::Utf8,
+            LineEnding::Lf,
+            Some(expected),
+        );
 
         assert!(
             matches!(result, Err(FsError::ChangedOnDisk { .. })),
@@ -1668,7 +1984,9 @@ mod tests {
     #[test]
     fn failed_metadata_after_publication_reports_both_destination_and_warning() {
         let target = std::path::Path::new("/tmp/published-target");
-        let error = FsError::NotFound { path: target.to_path_buf() };
+        let error = FsError::NotFound {
+            path: target.to_path_buf(),
+        };
         let warnings = vec!["проверьте /tmp/.tn-part-1".to_string()];
         let error = super::after_publication_error(error, target, &warnings);
         assert!(error.wire().contains("публикация выполнена"));
@@ -1681,31 +1999,66 @@ mod tests {
         let context = temp_file("link-context.txt", b"context");
         let dir = context.parent().unwrap();
         let target = dir.join("copy.txt");
-        let published = super::write_text_file_new_with(&target, "edited", TextEncoding::Utf8, LineEnding::Lf,
-            |part, target| std::fs::hard_link(part, target)
-                .map(|()| crate::ops::Publication::Linked(part.to_path_buf()))
-                .map_err(|error| FsError::from_io(&error, target))).unwrap();
+        let published = super::write_text_file_new_with(
+            &target,
+            "edited",
+            TextEncoding::Utf8,
+            LineEnding::Lf,
+            |part, target| {
+                std::fs::hard_link(part, target)
+                    .map(|()| crate::ops::Publication::Linked(part.to_path_buf()))
+                    .map_err(|error| FsError::from_io(&error, target))
+            },
+        )
+        .unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"edited");
         assert_eq!(published.warnings.len(), 1);
-        let retained = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path())
-            .find(|p| p.file_name().unwrap().to_string_lossy().starts_with(".tn-part-")).unwrap();
+        let retained = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".tn-part-")
+            })
+            .unwrap();
         assert!(published.warnings[0].contains(&retained.display().to_string()));
         assert_eq!(std::fs::read(&retained).unwrap(), b"edited");
         let mixed = dir.join("mixed.txt");
-        let mixed_written = super::write_text_file_new_keeping_eols_with(&mixed, "one\ntwo\n", TextEncoding::Utf8,
-            &[LineEnding::Crlf, LineEnding::Lf], LineEnding::Lf,
-            |part, target| std::fs::hard_link(part, target)
-                .map(|()| crate::ops::Publication::Linked(part.to_path_buf()))
-                .map_err(|error| FsError::from_io(&error, target))).unwrap();
+        let mixed_written = super::write_text_file_new_keeping_eols_with(
+            &mixed,
+            "one\ntwo\n",
+            TextEncoding::Utf8,
+            &[LineEnding::Crlf, LineEnding::Lf],
+            LineEnding::Lf,
+            |part, target| {
+                std::fs::hard_link(part, target)
+                    .map(|()| crate::ops::Publication::Linked(part.to_path_buf()))
+                    .map_err(|error| FsError::from_io(&error, target))
+            },
+        )
+        .unwrap();
         assert_eq!(std::fs::read(&mixed).unwrap(), b"one\r\ntwo\n");
         assert_eq!(mixed_written.warnings.len(), 1);
         assert!(mixed_written.warnings[0].contains(".tn-part-"));
         let recreated = dir.join("recreated.txt");
-        let published = super::recreate_missing_using(&recreated, dir, b"recovered", |_| {},
-            |part, target| std::fs::hard_link(part, target)
-                .map(|()| crate::ops::Publication::Linked(part.to_path_buf()))
-                .map_err(|error| FsError::from_io(&error, target))).unwrap();
-        let super::Published::Linked(name) = published.clone() else { panic!("ожидалось оставленное имя") };
+        let published = super::recreate_missing_using(
+            &recreated,
+            dir,
+            b"recovered",
+            |_| {},
+            |part, target| {
+                std::fs::hard_link(part, target)
+                    .map(|()| crate::ops::Publication::Linked(part.to_path_buf()))
+                    .map_err(|error| FsError::from_io(&error, target))
+            },
+        )
+        .unwrap();
+        let super::Published::Linked(name) = published.clone() else {
+            panic!("ожидалось оставленное имя")
+        };
         assert!(published.warnings()[0].contains(&name.display().to_string()));
         assert_eq!(std::fs::read(&name).unwrap(), b"recovered");
         assert_eq!(std::fs::read(&recreated).unwrap(), b"recovered");
@@ -1718,11 +2071,17 @@ mod tests {
         let dir = context.parent().unwrap();
         let target = dir.join("publish-race-target");
         let saved = dir.join("publish-race-saved");
-        let error = super::write_bytes_new_using(&target, b"our text", |_| {}, |part, target| {
-            std::fs::rename(part, &saved).unwrap();
-            std::fs::write(part, b"foreign").unwrap();
-            crate::ops::publish_without_overwrite(part, target)
-        }).unwrap_err();
+        let error = super::write_bytes_new_using(
+            &target,
+            b"our text",
+            |_| {},
+            |part, target| {
+                std::fs::rename(part, &saved).unwrap();
+                std::fs::write(part, b"foreign").unwrap();
+                crate::ops::publish_without_overwrite(part, target)
+            },
+        )
+        .unwrap_err();
         assert!(error.wire().contains("публикация выполнена"));
         assert!(error.wire().contains(&target.display().to_string()));
         assert!(error.temporary_path().is_some());
@@ -1737,17 +2096,29 @@ mod tests {
         let saved = path.parent().unwrap().join("replace-publication-saved");
         let mut calls = 0;
         let mut backup = None;
-        let error = super::write_bytes_atomically_checked_using(&path, b"edited", None, |_| {}, |_, _| {},
-            |_, name| backup = Some(name.to_path_buf()), |source, target| {
+        let error = super::write_bytes_atomically_checked_using(
+            &path,
+            b"edited",
+            None,
+            |_| {},
+            |_, _| {},
+            |_, name| backup = Some(name.to_path_buf()),
+            |source, target| {
                 calls += 1;
                 if calls == 2 {
                     std::fs::rename(source, &saved).unwrap();
                     std::fs::write(source, b"foreign").unwrap();
                 }
                 crate::ops::atomic_rename_no_replace(source, target)
-            }).unwrap_err();
+            },
+        )
+        .unwrap_err();
         assert!(error.wire().contains("публикация выполнена"));
-        assert!(error.wire().contains(&backup.as_ref().unwrap().display().to_string()));
+        assert!(
+            error
+                .wire()
+                .contains(&backup.as_ref().unwrap().display().to_string())
+        );
         assert_eq!(std::fs::read(&path).unwrap(), b"foreign");
         assert_eq!(std::fs::read(&saved).unwrap(), b"edited");
         assert_eq!(std::fs::read(backup.unwrap()).unwrap(), b"original");
@@ -1766,10 +2137,16 @@ mod tests {
         let error = super::write_bytes_new_with(&target, b"ours", |part| {
             std::fs::rename(part, &saved).unwrap();
             symlink(&foreign, part).unwrap();
-        }).unwrap_err();
+        })
+        .unwrap_err();
         assert_eq!(error.code(), "element-changed");
         assert!(!target.exists());
-        assert!(std::fs::symlink_metadata(error.temporary_path().unwrap()).unwrap().file_type().is_symlink());
+        assert!(
+            std::fs::symlink_metadata(error.temporary_path().unwrap())
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign");
         assert_eq!(std::fs::read(&saved).unwrap(), b"ours");
     }
@@ -1780,17 +2157,27 @@ mod tests {
         let path = temp_file("editor-target-identity", b"same bytes");
         let saved = path.with_extension("saved");
         let mut reserved = None;
-        let error = super::write_bytes_atomically_checked_hooks(&path, b"edited", None, |_| {},
+        let error = super::write_bytes_atomically_checked_hooks(
+            &path,
+            b"edited",
+            None,
+            |_| {},
             |target, backup| {
                 std::fs::rename(target, &saved).unwrap();
                 std::fs::write(target, b"same bytes").unwrap();
                 reserved = Some(backup.to_path_buf());
-            }, |_, _| {}).unwrap_err();
+            },
+            |_, _| {},
+        )
+        .unwrap_err();
         let backup = reserved.unwrap();
         assert!(!path.exists());
         assert_eq!(std::fs::read(&saved).unwrap(), b"same bytes");
         assert_eq!(std::fs::read(&backup).unwrap(), b"same bytes");
-        assert_eq!(std::fs::read(error.temporary_path().unwrap()).unwrap(), b"edited");
+        assert_eq!(
+            std::fs::read(error.temporary_path().unwrap()).unwrap(),
+            b"edited"
+        );
         assert!(error.wire().contains(&backup.display().to_string()));
     }
 
@@ -1799,11 +2186,18 @@ mod tests {
     fn editor_replacement_publishes_and_leaves_no_backup() {
         let path = temp_file("safe-replace.txt", b"original");
         let expected = file_content_hash(&path).unwrap();
-        let published = super::write_bytes_atomically_checked(&path, b"edit", Some(expected)).unwrap();
-        assert_eq!(published, super::Published::Renamed, "новая версия опубликована, резерва нет");
+        let published =
+            super::write_bytes_atomically_checked(&path, b"edit", Some(expected)).unwrap();
+        assert_eq!(
+            published,
+            super::Published::Renamed,
+            "новая версия опубликована, резерва нет"
+        );
         assert_eq!(std::fs::read(&path).unwrap(), b"edit");
         assert!(published.warnings().is_empty());
-        let leftovers: Vec<String> = std::fs::read_dir(path.parent().unwrap()).unwrap().flatten()
+        let leftovers: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .filter(|name| name.starts_with(".tn-"))
             .collect();
@@ -1815,16 +2209,44 @@ mod tests {
     fn editor_race_before_reserving_keeps_changed_destination_in_named_backup() {
         let path = temp_file("race-before-backup.txt", b"original");
         let expected = file_content_hash(&path).unwrap();
-        let error = super::write_bytes_atomically_checked_hooks(&path, b"edit", Some(expected), |_| {},
-            |target, _| std::fs::write(target, b"foreign").unwrap(), |_, _| {}).unwrap_err();
-        assert_eq!(error.code(), "io", "не открываем обычный диалог перезаписи без сообщения о резерве");
+        let error = super::write_bytes_atomically_checked_hooks(
+            &path,
+            b"edit",
+            Some(expected),
+            |_| {},
+            |target, _| std::fs::write(target, b"foreign").unwrap(),
+            |_, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.code(),
+            "io",
+            "не открываем обычный диалог перезаписи без сообщения о резерве"
+        );
         let wire = error.wire();
-        let backup = path.parent().unwrap().read_dir().unwrap().map(|e| e.unwrap().path())
-            .find(|p| p.file_name().unwrap().to_string_lossy().starts_with(".tn-backup-")).unwrap();
+        let backup = path
+            .parent()
+            .unwrap()
+            .read_dir()
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".tn-backup-")
+            })
+            .unwrap();
         assert!(!path.exists());
         assert_eq!(std::fs::read(&backup).unwrap(), b"foreign");
-        assert_eq!(std::fs::read(error.temporary_path().unwrap()).unwrap(), b"edit");
-        assert!(wire.contains(&backup.display().to_string()) && wire.contains(&path.display().to_string()));
+        assert_eq!(
+            std::fs::read(error.temporary_path().unwrap()).unwrap(),
+            b"edit"
+        );
+        assert!(
+            wire.contains(&backup.display().to_string())
+                && wire.contains(&path.display().to_string())
+        );
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1833,12 +2255,25 @@ mod tests {
         let path = temp_file("race-after-backup.txt", b"original");
         let expected = file_content_hash(&path).unwrap();
         let mut reserved = None;
-        let error = super::write_bytes_atomically_checked_hooks(&path, b"edit", Some(expected), |_| {}, |_, _| {},
-            |target, backup| { reserved = Some(backup.to_path_buf()); std::fs::write(target, b"foreign").unwrap(); }).unwrap_err();
+        let error = super::write_bytes_atomically_checked_hooks(
+            &path,
+            b"edit",
+            Some(expected),
+            |_| {},
+            |_, _| {},
+            |target, backup| {
+                reserved = Some(backup.to_path_buf());
+                std::fs::write(target, b"foreign").unwrap();
+            },
+        )
+        .unwrap_err();
         let backup = reserved.unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"foreign");
         assert_eq!(std::fs::read(&backup).unwrap(), b"original");
-        assert_eq!(std::fs::read(error.temporary_path().unwrap()).unwrap(), b"edit");
+        assert_eq!(
+            std::fs::read(error.temporary_path().unwrap()).unwrap(),
+            b"edit"
+        );
         assert!(error.wire().contains(&backup.display().to_string()));
     }
 
@@ -1849,18 +2284,36 @@ mod tests {
         let expected = file_content_hash(&path).unwrap();
         let mut reserved = None;
         let mut saved = None;
-        let error = super::write_bytes_atomically_checked_hooks(&path, b"edit", Some(expected), |_| {}, |_, _| {},
+        let error = super::write_bytes_atomically_checked_hooks(
+            &path,
+            b"edit",
+            Some(expected),
+            |_| {},
+            |_, _| {},
             |_, backup| {
                 let old = backup.with_extension("saved");
                 std::fs::rename(backup, &old).unwrap();
                 std::fs::write(backup, b"foreign").unwrap();
-                reserved = Some(backup.to_path_buf()); saved = Some(old);
-            }).unwrap_err();
+                reserved = Some(backup.to_path_buf());
+                saved = Some(old);
+            },
+        )
+        .unwrap_err();
         assert!(!path.exists());
-        assert_eq!(std::fs::read(reserved.as_ref().unwrap()).unwrap(), b"foreign");
+        assert_eq!(
+            std::fs::read(reserved.as_ref().unwrap()).unwrap(),
+            b"foreign"
+        );
         assert_eq!(std::fs::read(saved.unwrap()).unwrap(), b"original");
-        assert!(error.wire().contains(&reserved.unwrap().display().to_string()));
-        assert_eq!(std::fs::read(error.temporary_path().unwrap()).unwrap(), b"edit");
+        assert!(
+            error
+                .wire()
+                .contains(&reserved.unwrap().display().to_string())
+        );
+        assert_eq!(
+            std::fs::read(error.temporary_path().unwrap()).unwrap(),
+            b"edit"
+        );
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1870,16 +2323,30 @@ mod tests {
         let expected = file_content_hash(&path).unwrap();
         let mut calls = 0;
         let mut reserved = None;
-        let error = super::write_bytes_atomically_checked_using(&path, b"edit", Some(expected),
-            |_| {}, |_, _| {}, |_, backup| reserved = Some(backup.to_path_buf()),
+        let error = super::write_bytes_atomically_checked_using(
+            &path,
+            b"edit",
+            Some(expected),
+            |_| {},
+            |_, _| {},
+            |_, backup| reserved = Some(backup.to_path_buf()),
             |source, target| {
                 calls += 1;
-                if calls == 1 { crate::ops::atomic_rename_no_replace(source, target) } else { None }
-            }).unwrap_err();
+                if calls == 1 {
+                    crate::ops::atomic_rename_no_replace(source, target)
+                } else {
+                    None
+                }
+            },
+        )
+        .unwrap_err();
         let backup = reserved.unwrap();
         assert!(!path.exists());
         assert_eq!(std::fs::read(&backup).unwrap(), b"original");
-        assert_eq!(std::fs::read(error.temporary_path().unwrap()).unwrap(), b"edit");
+        assert_eq!(
+            std::fs::read(error.temporary_path().unwrap()).unwrap(),
+            b"edit"
+        );
         assert!(error.wire().contains(&path.display().to_string()));
         assert!(error.wire().contains(&backup.display().to_string()));
     }
@@ -1893,24 +2360,56 @@ mod tests {
         let saved = path.parent().unwrap().join("saved");
         std::fs::write(&foreign, b"foreign").unwrap();
         let mut reserved = None;
-        let error = super::write_bytes_atomically_checked_hooks(&path, b"edit", None, |_| {}, |_, _| {},
-            |_, backup| { std::fs::rename(backup, &saved).unwrap(); symlink(&foreign, backup).unwrap(); reserved = Some(backup.to_path_buf()); }).unwrap_err();
+        let error = super::write_bytes_atomically_checked_hooks(
+            &path,
+            b"edit",
+            None,
+            |_| {},
+            |_, _| {},
+            |_, backup| {
+                std::fs::rename(backup, &saved).unwrap();
+                symlink(&foreign, backup).unwrap();
+                reserved = Some(backup.to_path_buf());
+            },
+        )
+        .unwrap_err();
         assert!(!path.exists());
         assert_eq!(std::fs::read(&saved).unwrap(), b"original");
         assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign");
-        assert_eq!(std::fs::read_link(reserved.as_ref().unwrap()).unwrap(), foreign);
-        assert!(error.wire().contains(&reserved.unwrap().display().to_string()));
-        assert_eq!(std::fs::read(error.temporary_path().unwrap()).unwrap(), b"edit");
+        assert_eq!(
+            std::fs::read_link(reserved.as_ref().unwrap()).unwrap(),
+            foreign
+        );
+        assert!(
+            error
+                .wire()
+                .contains(&reserved.unwrap().display().to_string())
+        );
+        assert_eq!(
+            std::fs::read(error.temporary_path().unwrap()).unwrap(),
+            b"edit"
+        );
     }
 
     #[test]
     fn unavailable_noreplace_refuses_editor_save_before_removing_destination() {
         let path = temp_file("simulate-no-noreplace.txt", b"original");
         let expected = file_content_hash(&path).unwrap();
-        let error = super::write_bytes_atomically_checked_using(&path, b"edit", Some(expected),
-            |_| {}, |_, _| {}, |_, _| panic!("цель не снималась"), |_, _| None).unwrap_err();
+        let error = super::write_bytes_atomically_checked_using(
+            &path,
+            b"edit",
+            Some(expected),
+            |_| {},
+            |_, _| {},
+            |_, _| panic!("цель не снималась"),
+            |_, _| None,
+        )
+        .unwrap_err();
         assert_eq!(std::fs::read(&path).unwrap(), b"original");
-        assert_eq!(std::fs::read(error.temporary_path().unwrap()).unwrap(), b"edit");
+        assert_eq!(
+            std::fs::read(error.temporary_path().unwrap()).unwrap(),
+            b"edit"
+        );
         assert!(error.wire().contains("не снималось"));
     }
 
@@ -1919,9 +2418,13 @@ mod tests {
     fn ordinary_editor_replacement_refuses_without_atomic_noreplace() {
         let path = temp_file("unsupported-save.txt", b"original");
         let expected = file_content_hash(&path).unwrap();
-        let error = super::write_bytes_atomically_checked(&path, b"edit", Some(expected)).unwrap_err();
+        let error =
+            super::write_bytes_atomically_checked(&path, b"edit", Some(expected)).unwrap_err();
         assert_eq!(std::fs::read(&path).unwrap(), b"original");
-        assert_eq!(std::fs::read(error.temporary_path().unwrap()).unwrap(), b"edit");
+        assert_eq!(
+            std::fs::read(error.temporary_path().unwrap()).unwrap(),
+            b"edit"
+        );
         assert!(error.wire().contains("не снималось"));
     }
 
@@ -1941,7 +2444,9 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert!(
-            entries.iter().all(|name| !name.to_string_lossy().starts_with(".tn-")),
+            entries
+                .iter()
+                .all(|name| !name.to_string_lossy().starts_with(".tn-")),
             "не осталось ни части, ни резерва: {entries:?}"
         );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
@@ -1957,11 +2462,12 @@ mod tests {
         let saved = dir.join("saved");
         std::fs::write(&foreign, b"foreign").unwrap();
         let expected = file_content_hash(&path).unwrap();
-        let result = super::write_bytes_atomically_checked_with(&path, b"my edit", Some(expected), |temp| {
-            std::fs::rename(temp, &saved).unwrap();
-            symlink(&foreign, temp).unwrap();
-            std::fs::write(&path, b"changed outside").unwrap();
-        });
+        let result =
+            super::write_bytes_atomically_checked_with(&path, b"my edit", Some(expected), |temp| {
+                std::fs::rename(temp, &saved).unwrap();
+                symlink(&foreign, temp).unwrap();
+                std::fs::write(&path, b"changed outside").unwrap();
+            });
         let error = result.unwrap_err();
         assert_eq!(error.code(), "changed-on-disk");
         assert_eq!(error.path(), Some(path.as_path()));
@@ -1977,9 +2483,11 @@ mod tests {
     fn editor_disappearing_destination_reports_not_found_and_temporary() {
         let path = temp_file("vanished-after-fill.txt", b"original");
         let expected = file_content_hash(&path).unwrap();
-        let error = super::write_bytes_atomically_checked_with(&path, b"edit", Some(expected), |_| {
-            std::fs::remove_file(&path).unwrap();
-        }).unwrap_err();
+        let error =
+            super::write_bytes_atomically_checked_with(&path, b"edit", Some(expected), |_| {
+                std::fs::remove_file(&path).unwrap();
+            })
+            .unwrap_err();
         assert_eq!(error.code(), "not-found");
         assert_eq!(error.path(), Some(path.as_path()));
         let temporary = error.temporary_path().expect("временное имя названо");
@@ -1995,8 +2503,16 @@ mod tests {
         let dir = existing.parent().unwrap();
         for recreate in [false, true] {
             let target = dir.join(if recreate { "recreate" } else { "new" });
-            let foreign = dir.join(if recreate { "foreign-recreate" } else { "foreign-new" });
-            let saved = dir.join(if recreate { "saved-recreate" } else { "saved-new" });
+            let foreign = dir.join(if recreate {
+                "foreign-recreate"
+            } else {
+                "foreign-new"
+            });
+            let saved = dir.join(if recreate {
+                "saved-recreate"
+            } else {
+                "saved-new"
+            });
             std::fs::write(&foreign, b"foreign").unwrap();
             let replace = |temp: &std::path::Path| {
                 std::fs::rename(temp, &saved).unwrap();
@@ -2028,11 +2544,21 @@ mod tests {
         let expected = file_content_hash(&path).expect("свёртка");
         std::fs::remove_file(&path).expect("удалено снаружи");
 
-        let refused = write_text_file_checked(&path, "two", TextEncoding::Utf8, LineEnding::Lf, Some(expected));
-        assert!(matches!(refused, Err(FsError::NotFound { .. })), "без подтверждения: {refused:?}");
+        let refused = write_text_file_checked(
+            &path,
+            "two",
+            TextEncoding::Utf8,
+            LineEnding::Lf,
+            Some(expected),
+        );
+        assert!(
+            matches!(refused, Err(FsError::NotFound { .. })),
+            "без подтверждения: {refused:?}"
+        );
         assert!(!path.exists(), "файл появился без разрешения");
 
-        let written = write_text_file_checked(&path, "two", TextEncoding::Utf8, LineEnding::Lf, None);
+        let written =
+            write_text_file_checked(&path, "two", TextEncoding::Utf8, LineEnding::Lf, None);
         assert!(written.is_ok(), "с подтверждением: {written:?}");
         assert_eq!(std::fs::read(&path).expect("байты"), b"two");
     }
@@ -2045,7 +2571,11 @@ mod tests {
     fn a_cr_only_file_survives_a_round_trip_byte_for_byte() {
         let path = temp_file("cr.txt", b"one\rtwo\rthree\r");
         let file = super::read_text_file(&path, 1 << 20).expect("чтение");
-        assert_eq!(file.line_ending, super::LineEnding::Cr, "стиль файла назван");
+        assert_eq!(
+            file.line_ending,
+            super::LineEnding::Cr,
+            "стиль файла назван"
+        );
         assert_eq!(file.text, "one\ntwo\nthree\n", "в буфере всегда `\\n`");
         assert_eq!(file.eols, vec![super::LineEnding::Cr; 3]);
         assert!(!file.mixed, "один стиль — не смесь");
@@ -2073,7 +2603,11 @@ mod tests {
             super::read_text_file(&path, 1 << 20),
             Err(FsError::NotText { .. })
         ));
-        assert_eq!(std::fs::read(&path).expect("байты"), bytes, "файл не тронут");
+        assert_eq!(
+            std::fs::read(&path).expect("байты"),
+            bytes,
+            "файл не тронут"
+        );
         // Показ «как байты» (`F3`, forced) потерь не несёт: там текст не пишется.
         assert!(super::read_text_file_forced(&path, 1 << 20, None).is_ok());
     }
@@ -2110,10 +2644,19 @@ mod tests {
         std::fs::remove_file(&target).expect("цель удалена");
         std::os::unix::fs::symlink("target.txt", &link).expect("ссылка");
 
-        let result = write_text_file_checked(&link, "two", TextEncoding::Utf8, LineEnding::Lf, None);
+        let result =
+            write_text_file_checked(&link, "two", TextEncoding::Utf8, LineEnding::Lf, None);
 
-        assert!(matches!(result, Err(FsError::NotFound { .. })), "{result:?}");
-        assert!(std::fs::symlink_metadata(&link).expect("ссылка жива").file_type().is_symlink());
+        assert!(
+            matches!(result, Err(FsError::NotFound { .. })),
+            "{result:?}"
+        );
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .expect("ссылка жива")
+                .file_type()
+                .is_symlink()
+        );
     }
 }
 

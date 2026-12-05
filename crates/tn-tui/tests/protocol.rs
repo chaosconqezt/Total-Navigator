@@ -90,7 +90,11 @@ fn run_with_config(
             current.push('\n');
         }
     }
-    assert_eq!(answers.len(), script.len(), "на каждую команду ровно один ответ: {text}");
+    assert_eq!(
+        answers.len(),
+        script.len(),
+        "на каждую команду ровно один ответ: {text}"
+    );
     answers
 }
 
@@ -131,7 +135,11 @@ fn run_with_xdg(script: &[String], dir: &std::path::Path) -> Vec<String> {
             current.push('\n');
         }
     }
-    assert_eq!(answers.len(), joined.len(), "на каждую команду ровно один ответ: {text}");
+    assert_eq!(
+        answers.len(),
+        joined.len(),
+        "на каждую команду ровно один ответ: {text}"
+    );
     answers
 }
 
@@ -148,7 +156,10 @@ fn invalid_protocol_arguments_still_produce_exactly_one_answer_terminator() {
         ],
         &dir,
     );
-    assert!(answers.iter().all(|answer| answer.starts_with("error:")), "{answers:?}");
+    assert!(
+        answers.iter().all(|answer| answer.starts_with("error:")),
+        "{answers:?}"
+    );
 }
 
 #[test]
@@ -183,7 +194,13 @@ fn keys_move_the_cursor_and_ctrl_h_changes_row_count() {
     let dir = fixture();
     let answers = run(
         &[
-            "key down", "key down", "state", "key ctrl-h", "state", "screen", "quit",
+            "key down",
+            "key down",
+            "state",
+            "key ctrl-h",
+            "state",
+            "screen",
+            "quit",
         ],
         &dir,
     );
@@ -211,7 +228,11 @@ fn unknown_commands_and_keys_answer_honestly_instead_of_silence() {
     let dir = fixture();
     // Кривой ввод не молчит: неизвестная клавиша и неизвестная команда названы.
     let answers = run(&["key zzz", "cmd no-such-command", "quit"], &dir);
-    assert!(answers[0].starts_with("error: unknown-key:"), "{}", answers[0]);
+    assert!(
+        answers[0].starts_with("error: unknown-key:"),
+        "{}",
+        answers[0]
+    );
     assert_eq!(answers[1], "error: unknown-command: no-such-command");
 }
 
@@ -263,7 +284,11 @@ fn f3_opens_the_file_under_the_cursor_and_escape_closes_it() {
         &dir,
     );
     assert_eq!(answers[0], "ok");
-    assert_eq!(answers[1], "ok", "F3 на файле открывает просмотр: {}", answers[1]);
+    assert_eq!(
+        answers[1], "ok",
+        "F3 на файле открывает просмотр: {}",
+        answers[1]
+    );
     assert!(
         answers[2].contains("\"viewer\":{\"path\":") && answers[2].contains("\"lines\":40"),
         "{}",
@@ -274,7 +299,11 @@ fn f3_opens_the_file_under_the_cursor_and_escape_closes_it() {
         "экран просмотра нумерует строки: {}",
         answers[3]
     );
-    assert_eq!(answers[4], "ok", "стрелка листает файл, а не панель: {}", answers[4]);
+    assert_eq!(
+        answers[4], "ok",
+        "стрелка листает файл, а не панель: {}",
+        answers[4]
+    );
     assert!(
         answers[5].contains("-- строка 2 из 40") && answers[5].contains("2  line 2"),
         "окно просмотра сдвинулось на строку вниз: {}",
@@ -362,10 +391,22 @@ fn view_encoding_chooses_the_page_and_auto_returns_to_the_detector() {
         answers[3]
     );
     assert!(answers[4].contains("йи"), "{}", answers[4]);
-    assert!(answers[5].contains("\"encoding_auto\":false"), "{}", answers[5]);
+    assert!(
+        answers[5].contains("\"encoding_auto\":false"),
+        "{}",
+        answers[5]
+    );
     assert_eq!(answers[6], "ok", "{}", answers[6]);
-    assert!(answers[7].contains("\"encoding_auto\":true"), "{}", answers[7]);
-    assert_eq!(answers[8], "error: unknown-encoding: nonsense", "{}", answers[8]);
+    assert!(
+        answers[7].contains("\"encoding_auto\":true"),
+        "{}",
+        answers[7]
+    );
+    assert_eq!(
+        answers[8], "error: unknown-encoding: nonsense",
+        "{}",
+        answers[8]
+    );
 }
 
 /// Режимы «Вид → 1…5», копия, «Переключить файл» и «Сохранить как…» — двери протокола: ответы
@@ -409,7 +450,11 @@ fn view_modes_copy_switch_and_save_as_answer_through_the_protocol() {
         "теги сняты: {}",
         answers[3]
     );
-    assert_eq!(answers[4], "error: unknown-mode: nonsense", "{}", answers[4]);
+    assert_eq!(
+        answers[4], "error: unknown-mode: nonsense",
+        "{}",
+        answers[4]
+    );
     assert_eq!(
         answers[5],
         format!("error: not-an-image: {}", html.display()),
@@ -465,13 +510,37 @@ fn the_viewer_menu_opens_walks_with_arrows_and_runs_from_the_protocol() {
     );
     assert_eq!(answers[0], "ok", "{}", answers[0]);
     assert_eq!(answers[1], "ok", "{}", answers[1]);
-    assert!(answers[2].contains("\"window_menu\":{\"editor\":{\"section\":0,\"shown\":false"), "{}", answers[2]);
-    assert!(answers[2].contains("\"viewer\":{\"section\":0,\"shown\":true,\"item\":null"), "{}", answers[2]);
+    assert!(
+        answers[2].contains("\"window_menu\":{\"editor\":{\"section\":0,\"shown\":false"),
+        "{}",
+        answers[2]
+    );
+    assert!(
+        answers[2].contains("\"viewer\":{\"section\":0,\"shown\":true,\"item\":null"),
+        "{}",
+        answers[2]
+    );
     // «Файл»: `✗ Открыть…` пропущен; три стрелки вниз — «Сохранить как…», «Следующий», «Предыдущий» (строка 3).
-    assert!(answers[6].contains("\"shown\":true,\"item\":3"), "{}", answers[6]);
-    assert!(answers[8].contains("\"shown\":false"), "`Esc` свернул: {}", answers[8]);
-    assert!(answers[10].contains("\"section\":2,\"shown\":true"), "{}", answers[10]);
-    assert!(answers[12].contains("\"section\":2,\"shown\":false"), "{}", answers[12]);
+    assert!(
+        answers[6].contains("\"shown\":true,\"item\":3"),
+        "{}",
+        answers[6]
+    );
+    assert!(
+        answers[8].contains("\"shown\":false"),
+        "`Esc` свернул: {}",
+        answers[8]
+    );
+    assert!(
+        answers[10].contains("\"section\":2,\"shown\":true"),
+        "{}",
+        answers[10]
+    );
+    assert!(
+        answers[12].contains("\"section\":2,\"shown\":false"),
+        "{}",
+        answers[12]
+    );
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -511,7 +580,11 @@ fn f4_opens_the_editor_and_f2_writes_the_file_back() {
     );
     assert_eq!(answers[4], "ok", "буква ушла в буфер: {}", answers[4]);
     // Запись без отчёта о резерве: `ok`, и рядом с файлом ничего не осталось.
-    assert_eq!(answers[5], "ok", "запись без предупреждения: {}", answers[5]);
+    assert_eq!(
+        answers[5], "ok",
+        "запись без предупреждения: {}",
+        answers[5]
+    );
     assert!(
         !answers[6].contains("изменён"),
         "после записи файл чист: {}",
@@ -568,7 +641,11 @@ fn editor_encoding_auto_and_search_counts_are_visible_in_state() {
         "{}",
         answers[5]
     );
-    assert_eq!(answers[6], "error: unknown-encoding: nonsense", "{}", answers[6]);
+    assert_eq!(
+        answers[6], "error: unknown-encoding: nonsense",
+        "{}",
+        answers[6]
+    );
 
     // Поиск: число живёт в состоянии, ответ — как был (`ok` / `error: no-match`).
     let text = dir.join("count.txt");
@@ -732,12 +809,14 @@ fn view_commands_change_state_or_answer_with_a_reason() {
         answers[3]
     );
     // Ошибка пути типизирована: код, а не строка ОС.
-    assert_eq!(answers[4], "error: not-found: не найдено: ".to_owned() + missing.to_str().unwrap());
+    assert_eq!(
+        answers[4],
+        "error: not-found: не найдено: ".to_owned() + missing.to_str().unwrap()
+    );
     // Ввод текста без открытого поля — адресный отказ, а не «нет такой команды».
     assert_eq!(answers[5], "error: no-input-field");
     assert_eq!(answers[6], "bye");
 }
-
 
 #[test]
 fn history_and_tabs_are_per_pane_and_per_tab() {
@@ -766,7 +845,8 @@ fn history_and_tabs_are_per_pane_and_per_tab() {
 
     // Переход записан в историю: длина 2, стоим на втором шаге.
     assert!(
-        answers[1].contains("\"path\":\"") && answers[1].contains("\"history\":{\"length\":2,\"index\":1}"),
+        answers[1].contains("\"path\":\"")
+            && answers[1].contains("\"history\":{\"length\":2,\"index\":1}"),
         "{}",
         answers[1]
     );
@@ -786,14 +866,16 @@ fn history_and_tabs_are_per_pane_and_per_tab() {
     );
     // Новая вкладка: у панели две вкладки, у новой — своя история с одним шагом.
     assert!(
-        answers[7].contains("\"tabs\":{\"count\":2,\"active\":1,\"locked\":false,\"partial\":false}")
+        answers[7]
+            .contains("\"tabs\":{\"count\":2,\"active\":1,\"locked\":false,\"partial\":false}")
             && answers[7].contains("\"history\":{\"length\":1,\"index\":0}"),
         "{}",
         answers[7]
     );
     // Закрыли — вернулись к первой вкладке с её историей.
     assert!(
-        answers[9].contains("\"tabs\":{\"count\":1,\"active\":0,\"locked\":false,\"partial\":false}")
+        answers[9]
+            .contains("\"tabs\":{\"count\":1,\"active\":0,\"locked\":false,\"partial\":false}")
             && answers[9].contains("\"history\":{\"length\":2,\"index\":1}"),
         "{}",
         answers[9]
@@ -806,7 +888,8 @@ fn history_and_tabs_are_per_pane_and_per_tab() {
         answers[11]
     );
     assert!(
-        answers[14].contains("\"tabs\":{\"count\":1,\"active\":0,\"locked\":false,\"partial\":false}"),
+        answers[14]
+            .contains("\"tabs\":{\"count\":1,\"active\":0,\"locked\":false,\"partial\":false}"),
         "{}",
         answers[14]
     );
@@ -835,12 +918,28 @@ fn sort_view_is_remembered_per_folder_and_reset_to_default_in_new_ones() {
     let answers = run(&script, &dir);
 
     // Выбор сделан в корне фикстуры.
-    assert!(answers[1].contains("\"sort\":\"size\",\"ascending\":false"), "{}", answers[1]);
+    assert!(
+        answers[1].contains("\"sort\":\"size\",\"ascending\":false"),
+        "{}",
+        answers[1]
+    );
     // Подпапки не наследуют вид: они открываются умолчанием.
-    assert!(answers[3].contains("\"sort\":\"name\",\"ascending\":true"), "{}", answers[3]);
-    assert!(answers[5].contains("\"sort\":\"name\",\"ascending\":true"), "{}", answers[5]);
+    assert!(
+        answers[3].contains("\"sort\":\"name\",\"ascending\":true"),
+        "{}",
+        answers[3]
+    );
+    assert!(
+        answers[5].contains("\"sort\":\"name\",\"ascending\":true"),
+        "{}",
+        answers[5]
+    );
     // Возврат по истории в папку, у которой вид запомнен, восстанавливает сортировку.
-    assert!(answers[9].contains("\"sort\":\"size\",\"ascending\":false"), "{}", answers[9]);
+    assert!(
+        answers[9].contains("\"sort\":\"size\",\"ascending\":false"),
+        "{}",
+        answers[9]
+    );
 }
 
 #[test]
@@ -870,12 +969,20 @@ fn marks_survive_sort_but_not_deletion_and_are_visible_on_screen() {
     assert!(screen.contains("marks 3 (3 Б)"), "{screen}");
 
     // Сортировка не сдвигает отметки: они принадлежат путям.
-    assert!(answers[3].contains("\"marks\":{\"count\":3"), "{}", answers[3]);
+    assert!(
+        answers[3].contains("\"marks\":{\"count\":3"),
+        "{}",
+        answers[3]
+    );
 
     // Файл удалён с диска и каталог перечитан: призрачная отметка исчезает.
     std::fs::remove_file(dir.join("a9.txt")).unwrap();
     let answers = run(&["mark *.txt", "refresh", "state", "quit"], &dir);
-    assert!(answers[2].contains("\"marks\":{\"count\":2"), "{}", answers[2]);
+    assert!(
+        answers[2].contains("\"marks\":{\"count\":2"),
+        "{}",
+        answers[2]
+    );
 }
 
 /// Две панели на разных каталогах: так проверяется «в другую панель», как в TC.
@@ -922,7 +1029,11 @@ fn run_split(script: &[String], left: &std::path::Path, right: &std::path::Path)
             current.push('\n');
         }
     }
-    assert_eq!(answers.len(), joined.len(), "на команду ровно один ответ: {text}");
+    assert_eq!(
+        answers.len(),
+        joined.len(),
+        "на команду ровно один ответ: {text}"
+    );
     answers
 }
 
@@ -933,8 +1044,8 @@ fn conflict_opens_a_dialog_and_the_answer_continues_the_copy() {
 
     let script = vec![
         "mark *.txt".to_string(),
-        "copy".to_string(),      // в очередь: работа идёт в своём потоке
-        "wait".to_string(),      // дождались: конфликт по a10.txt открыл диалог
+        "copy".to_string(), // в очередь: работа идёт в своём потоке
+        "wait".to_string(), // дождались: конфликт по a10.txt открыл диалог
         "dialog".to_string(),
         "state".to_string(),
         "answer skip".to_string(), // остаток уходит в очередь отдельной задачей
@@ -945,7 +1056,10 @@ fn conflict_opens_a_dialog_and_the_answer_continues_the_copy() {
     let answers = run_split(&script, &left, &right);
 
     assert_eq!(answers[0], "ok");
-    assert_eq!(answers[1], "queued: 1", "передача не выполняется в обработчике клавиши");
+    assert_eq!(
+        answers[1], "queued: 1",
+        "передача не выполняется в обработчике клавиши"
+    );
     assert_eq!(answers[2], "question: Имя уже занято", "конфликт не молчит");
     assert!(answers[3].contains("kind: conflict"), "{}", answers[3]);
     assert!(
@@ -959,14 +1073,24 @@ fn conflict_opens_a_dialog_and_the_answer_continues_the_copy() {
         answers[4]
     );
     // Пока перенос ждёт ответа, он считается незавершённой работой.
-    assert!(answers[4].contains("\"jobs\":{\"open\":1"), "{}", answers[4]);
-    assert_eq!(std::fs::read_to_string(right.join("a10.txt")).unwrap(), "old");
+    assert!(
+        answers[4].contains("\"jobs\":{\"open\":1"),
+        "{}",
+        answers[4]
+    );
+    assert_eq!(
+        std::fs::read_to_string(right.join("a10.txt")).unwrap(),
+        "old"
+    );
     // «Пропустить» отвечает на один элемент; остаток идёт дальше новой задачей.
     assert!(answers[5].starts_with("queued: "), "{}", answers[5]);
     assert_eq!(answers[6], "ok");
     assert!(answers[7].contains("\"dialog\":null"), "{}", answers[7]);
     assert!(right.join("a9.txt").exists(), "неконфликтные файлы прошли");
-    assert_eq!(std::fs::read_to_string(right.join("a10.txt")).unwrap(), "old");
+    assert_eq!(
+        std::fs::read_to_string(right.join("a10.txt")).unwrap(),
+        "old"
+    );
 }
 
 #[test]
@@ -1002,15 +1126,15 @@ fn the_queue_does_not_start_work_while_paused_and_cancel_needs_no_answer() {
     let (left, right) = split_fixture();
 
     let script = vec![
-        "pause".to_string(),          // новые задачи не начинаются
+        "pause".to_string(), // новые задачи не начинаются
         "mark *.txt".to_string(),
-        "copy".to_string(),           // в очередь, но не в работу
+        "copy".to_string(), // в очередь, но не в работу
         "state".to_string(),
-        "job cancel 1".to_string(),   // снимаем до старта: ответ известен сразу
+        "job cancel 1".to_string(), // снимаем до старта: ответ известен сразу
         "state".to_string(),
         "parts".to_string(),
         "resume".to_string(),
-        "wait".to_string(),           // ждать нечего
+        "wait".to_string(), // ждать нечего
         "quit".to_string(),
     ];
     let answers = run_split(&script, &left, &right);
@@ -1041,7 +1165,10 @@ fn the_queue_does_not_start_work_while_paused_and_cancel_needs_no_answer() {
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .filter(|name| name.ends_with(".txt"))
         .collect();
-    assert!(copied.is_empty(), "на паузе ничего не копировалось: {copied:?}");
+    assert!(
+        copied.is_empty(),
+        "на паузе ничего не копировалось: {copied:?}"
+    );
 }
 
 #[test]
@@ -1051,7 +1178,13 @@ fn a_rebound_key_survives_a_restart_because_it_goes_to_the_settings_file() {
 
     // Первый процесс: переназначаем «копировать» на Ctrl+Shift+C.
     let first = run_with_config(
-        &["keys open", "keys filter копировать", "keys capture", "keys bind ctrl-shift-c", "quit"],
+        &[
+            "keys open",
+            "keys filter копировать",
+            "keys capture",
+            "keys bind ctrl-shift-c",
+            "quit",
+        ],
         &dir,
         &dir,
         &config,
@@ -1084,7 +1217,13 @@ fn a_rebound_key_survives_a_restart_because_it_goes_to_the_settings_file() {
 
     // Возврат к умолчанию убирает строку из файла, а не пишет «обратно f5».
     let fourth = run_with_config(
-        &["keys open", "keys filter копировать", "keys reset", "keys", "quit"],
+        &[
+            "keys open",
+            "keys filter копировать",
+            "keys reset",
+            "keys",
+            "quit",
+        ],
         &dir,
         &dir,
         &config,
@@ -1172,8 +1311,15 @@ fn name_mask_and_confirm_dialogs_do_their_job() {
     // Shift+F6: поле предзаполнено текущим именем, Enter переименовывает.
     let fresh = fixture();
     let script = ["mouse 4", "key shift-f6", "dialog", "key enter", "quit"];
-    let answers = run(&["cursor 4", "key shift-f6", "dialog", "key enter", "quit"], &fresh);
-    assert!(answers[1].contains("question: Переименовать"), "{}", answers[1]);
+    let answers = run(
+        &["cursor 4", "key shift-f6", "dialog", "key enter", "quit"],
+        &fresh,
+    );
+    assert!(
+        answers[1].contains("question: Переименовать"),
+        "{}",
+        answers[1]
+    );
     assert!(
         answers[2].contains("text: a10.txt") || answers[2].contains("text: alpha"),
         "поле с текущим именем: {}",
@@ -1186,9 +1332,17 @@ fn name_mask_and_confirm_dialogs_do_their_job() {
     let script = ["key num+", "type *.txt", "key enter", "state", "quit"];
     let answers = run(&script, &dir);
     // Round 51: диалог говорит словами TC — «Выделить группу», а не «Отметить по маске».
-    assert!(answers[0].contains("question: Выделить группу"), "{}", answers[0]);
+    assert!(
+        answers[0].contains("question: Выделить группу"),
+        "{}",
+        answers[0]
+    );
     assert_eq!(answers[2], "ok");
-    assert!(answers[3].contains("\"marks\":{\"count\":3"), "{}", answers[3]);
+    assert!(
+        answers[3].contains("\"marks\":{\"count\":3"),
+        "{}",
+        answers[3]
+    );
 
     // На Unix можно полностью изолировать F8 подменённой тестовой корзиной. Windows использует
     // настоящий Recycle Bin пользователя, поэтому её не запускаем в protocol-suite и не засоряем
@@ -1199,7 +1353,8 @@ fn name_mask_and_confirm_dialogs_do_their_job() {
         assert_eq!(answers[1], "queued: 1", "удаление поставлено в очередь");
         assert_eq!(answers[2], "ok", "рабочий поток завершил удаление");
         assert!(
-            answers[3].contains("\"last_op\":{\"kind\":\"delete\",\"files\":3") && answers[3].contains("\"state\":\"done\""),
+            answers[3].contains("\"last_op\":{\"kind\":\"delete\",\"files\":3")
+                && answers[3].contains("\"state\":\"done\""),
             "итог назван: {}",
             answers[3]
         );
@@ -1209,7 +1364,10 @@ fn name_mask_and_confirm_dialogs_do_their_job() {
         assert!(trashed.exists(), "корзина: {}", trashed.display());
     }
     #[cfg(windows)]
-    assert!(dir.join("a10.txt").exists(), "Windows-корзину проверяет изолированный адаптер");
+    assert!(
+        dir.join("a10.txt").exists(),
+        "Windows-корзину проверяет изолированный адаптер"
+    );
 }
 
 #[test]
@@ -1233,7 +1391,10 @@ fn overwrite_policy_replaces_and_keep_both_creates_a_numbered_copy() {
     assert!(answers[3].contains("\"kind\":\"copy\""), "{}", answers[3]);
     assert_eq!(answers[4], "queued: 2");
     assert_eq!(answers[5], "ok");
-    assert!(right.join("a10 (2).txt").exists(), "«оставить оба» даёт номер");
+    assert!(
+        right.join("a10 (2).txt").exists(),
+        "«оставить оба» даёт номер"
+    );
 }
 
 #[test]
@@ -1252,7 +1413,11 @@ fn move_takes_the_source_away_and_marks_disappear_with_it() {
     assert!(!left.join("b.txt").exists(), "источник снят");
     assert_eq!(std::fs::read_to_string(right.join("b.txt")).unwrap(), "x");
     // После переноса перечитывание панели убирает отметку исчезнувшего файла.
-    assert!(answers[3].contains("\"marks\":{\"count\":0"), "{}", answers[3]);
+    assert!(
+        answers[3].contains("\"marks\":{\"count\":0"),
+        "{}",
+        answers[3]
+    );
 }
 
 #[test]
@@ -1320,8 +1485,16 @@ fn f2_opens_and_commits_in_place_rename_through_the_keyboard_protocol() {
         "quit".to_string(),
     ];
     let answers = run_split(&script, &left, &right);
-    assert!(answers[1].starts_with("question: Переименовать"), "{}", answers[1]);
-    assert!(answers[2].contains("\"kind\":\"rename\""), "F2 opens rename: {}", answers[2]);
+    assert!(
+        answers[1].starts_with("question: Переименовать"),
+        "{}",
+        answers[1]
+    );
+    assert!(
+        answers[2].contains("\"kind\":\"rename\""),
+        "F2 opens rename: {}",
+        answers[2]
+    );
     assert_eq!(answers[5], "ok", "Enter applies the entered name");
     assert!(target.exists(), "the key route reaches the filesystem");
     assert!(!source.exists(), "the old path is gone");
@@ -1347,15 +1520,26 @@ fn windows_properties_dialog_reports_the_current_safe_apply_blocker() {
         ],
         &dir,
     );
-    assert!(answers[1].starts_with("question: Свойства:"), "{}", answers[1]);
-    assert!(answers[3].contains("\"dirty\":true"), "toggle reaches the properties card: {}", answers[3]);
+    assert!(
+        answers[1].starts_with("question: Свойства:"),
+        "{}",
+        answers[1]
+    );
+    assert!(
+        answers[3].contains("\"dirty\":true"),
+        "toggle reaches the properties card: {}",
+        answers[3]
+    );
     assert!(
         answers[4].starts_with("error: unsupported:"),
         "Windows confirmed-path apply currently refuses rather than claiming success: {}",
         answers[4]
     );
     let after = std::fs::metadata(&file).expect("after").file_attributes();
-    assert_eq!(after, before, "the refused apply must not alter any attribute");
+    assert_eq!(
+        after, before,
+        "the refused apply must not alter any attribute"
+    );
 }
 
 #[test]
@@ -1375,10 +1559,17 @@ fn clipboard_copy_keeps_the_source_and_cut_moves_it_then_empties() {
     let answers = run_split(&script, &left, &right);
     assert_eq!(answers[1], "ok");
     // Буфер переживает смену панели — иначе Ctrl+C/Ctrl+V бесполезны.
-    assert!(answers[3].contains("\"clipboard\":{\"mode\":\"copy\",\"count\":1}"), "{}", answers[3]);
+    assert!(
+        answers[3].contains("\"clipboard\":{\"mode\":\"copy\",\"count\":1}"),
+        "{}",
+        answers[3]
+    );
     assert_eq!(answers[4], "queued: 1");
     assert_eq!(answers[5], "ok");
-    assert!(left.join("b.txt").exists(), "копирование не снимает источник");
+    assert!(
+        left.join("b.txt").exists(),
+        "копирование не снимает источник"
+    );
     assert!(right.join("b.txt").exists());
     assert!(
         answers[6].contains("\"clipboard\":{\"mode\":\"copy\",\"count\":1}"),
@@ -1397,7 +1588,10 @@ fn clipboard_copy_keeps_the_source_and_cut_moves_it_then_empties() {
         "quit".to_string(),
     ];
     let answers = run_split(&script, &left, &right);
-    assert_eq!(answers[3], "queued: 1", "новая сессия — новая нумерация задач");
+    assert_eq!(
+        answers[3], "queued: 1",
+        "новая сессия — новая нумерация задач"
+    );
     assert_eq!(answers[4], "ok");
     assert!(!left.join("a9.txt").exists());
     assert!(right.join("a9.txt").exists());
@@ -1422,14 +1616,21 @@ fn key_settings_rebind_names_the_taken_key_and_reset_gives_it_back() {
     ];
     let answers = run(&script, &dir);
 
-    assert_eq!(answers[0], "ok", "экран настроек открывается своей клавишей");
+    assert_eq!(
+        answers[0], "ok",
+        "экран настроек открывается своей клавишей"
+    );
     assert_eq!(answers[1], "ok");
     assert_eq!(answers[2], "ok", "Enter ждёт новую клавишу");
     assert_eq!(answers[3], "ok");
 
     // Клавиша была у «Удалить» — экран обязан это назвать, а не молча отобрать.
     assert!(answers[4].contains("\"label\":\"F8\""), "{}", answers[4]);
-    assert!(answers[4].contains("отобрана у «Удалить»"), "{}", answers[4]);
+    assert!(
+        answers[4].contains("отобрана у «Удалить»"),
+        "{}",
+        answers[4]
+    );
     assert!(
         answers[5].contains("> copy\tF8\tКопировать\tchanged"),
         "{}",
@@ -1463,7 +1664,10 @@ fn leftovers_of_an_interrupted_copy_are_shown_and_removed_only_on_request() {
     assert!(part.exists(), "без команды остаток остаётся на диске");
 
     // Второй прогон: команда сначала показывает вопрос и не меняет диск без ответа.
-    let answers = run(&["clean-parts", "dialog", "answer no", "parts", "quit"], &dir);
+    let answers = run(
+        &["clean-parts", "dialog", "answer no", "parts", "quit"],
+        &dir,
+    );
     assert!(answers[0].starts_with("question:"), "{}", answers[0]);
     assert!(answers[1].contains(".tn-part-4242-1"), "{}", answers[1]);
     assert_eq!(answers[2], "ok");
@@ -1471,12 +1675,19 @@ fn leftovers_of_an_interrupted_copy_are_shown_and_removed_only_on_request() {
     assert!(part.exists());
 
     // Подтверждённый кандидат сверяется со снимком; обе панели не дублируют удаление.
-    let answers = run(&["clean-parts", "answer yes", "parts", "state", "quit"], &dir);
+    let answers = run(
+        &["clean-parts", "answer yes", "parts", "state", "quit"],
+        &dir,
+    );
     assert!(answers[0].starts_with("question:"), "{}", answers[0]);
     assert_eq!(answers[1], "ok");
     assert_eq!(answers[2], "parts: none");
     assert!(!part.exists());
-    assert!(answers[3].contains("\"last_op\":{\"kind\":\"recovery-clean\",\"files\":1"), "{}", answers[3]);
+    assert!(
+        answers[3].contains("\"last_op\":{\"kind\":\"recovery-clean\",\"files\":1"),
+        "{}",
+        answers[3]
+    );
 }
 
 #[test]
@@ -1487,10 +1698,23 @@ fn the_wheel_scrolls_the_window_and_the_keys_pull_it_back() {
         std::fs::write(dir.join(format!("w{index:02}.txt")), b"x").unwrap();
     }
 
-    let script = ["state", "wheel down 5", "state", "screen", "key up", "state", "wheel up 100", "quit"];
+    let script = [
+        "state",
+        "wheel down 5",
+        "state",
+        "screen",
+        "key up",
+        "state",
+        "wheel up 100",
+        "quit",
+    ];
     let answers = run(&script, &dir);
 
-    assert!(answers[0].contains("\"cursor\":0,\"scroll\":0"), "{}", answers[0]);
+    assert!(
+        answers[0].contains("\"cursor\":0,\"scroll\":0"),
+        "{}",
+        answers[0]
+    );
     assert_eq!(answers[1], "ok");
     // Окно уехало на 5 строк; курсор подтянулся, потому что иначе уехал бы с экрана.
     assert!(
@@ -1512,13 +1736,24 @@ fn the_wheel_scrolls_the_window_and_the_keys_pull_it_back() {
 #[test]
 fn a_click_activates_the_pane_and_lands_on_the_row_under_the_pointer() {
     let dir = fixture();
-    let script = ["state", "click right 3", "state", "click left 1", "state", "quit"];
+    let script = [
+        "state",
+        "click right 3",
+        "state",
+        "click left 1",
+        "state",
+        "quit",
+    ];
     let answers = run(&script, &dir);
 
     assert!(answers[0].contains("\"active\":\"left\""), "{}", answers[0]);
     assert_eq!(answers[1], "ok");
     // Клик по правой панели делает её активной и ставит курсор на строку 3 (индекс 2).
-    assert!(answers[2].contains("\"active\":\"right\""), "{}", answers[2]);
+    assert!(
+        answers[2].contains("\"active\":\"right\""),
+        "{}",
+        answers[2]
+    );
     assert!(
         answers[2].contains("\"cursor\":2,\"scroll\":0,\"rows\":6"),
         "{}",
@@ -1592,8 +1827,9 @@ fn menu_opens_with_f9_navigates_and_runs_or_names_the_blocker() {
     // Состав — по скриншоту TC: «Файлы» начинается запуском файла и не содержит
     // файловых операций (`F5`–`F8` живут клавишами и в отстойнике `NOT_IN_MENU`).
     assert!(
-        answers[2].lines().nth(1).is_some_and(|line| line.contains("Запуск файла под курсором")
-            && line.contains("Enter")),
+        answers[2].lines().nth(1).is_some_and(
+            |line| line.contains("Запуск файла под курсором") && line.contains("Enter")
+        ),
         "{}",
         answers[2]
     );
@@ -1653,9 +1889,17 @@ fn palette_searches_the_same_registry_and_runs_the_first_match() {
     let answers = run(&script, &dir);
 
     let lines: Vec<&str> = answers[1].lines().collect();
-    assert!(lines.iter().any(|line| line.starts_with("copy\tF5\tКопировать")), "{}", answers[1]);
     assert!(
-        lines.iter().any(|line| line.starts_with("clipboard_copy\tCtrl+C")),
+        lines
+            .iter()
+            .any(|line| line.starts_with("copy\tF5\tКопировать")),
+        "{}",
+        answers[1]
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("clipboard_copy\tCtrl+C")),
         "{}",
         answers[1]
     );
@@ -1716,7 +1960,10 @@ fn the_outline_column_door_sets_the_flag_the_window_draws() {
 fn the_panel_scrollbar_door_takes_a_fraction_and_refuses_words() {
     // Та же дверь, что у ползунка в окне: доля хода, а не «прокрутить на N».
     let dir = fixture();
-    let answers = run(&["scroll 0.5", "scroll 1 right", "scroll abc", "quit"], &dir);
+    let answers = run(
+        &["scroll 0.5", "scroll 1 right", "scroll abc", "quit"],
+        &dir,
+    );
     assert_eq!(answers[0], "ok", "половина хода");
     assert_eq!(answers[1], "ok", "край полосы у правой панели");
     assert!(
@@ -1816,7 +2063,9 @@ fn the_frame_holds_its_width_and_keeps_the_buttons_on_the_last_body_line() {
                 "строка не той ширины ({width}): {line:?}\n{frame}"
             );
             assert!(
-                line.starts_with('┌') || line.starts_with('├') || line.starts_with('│')
+                line.starts_with('┌')
+                    || line.starts_with('├')
+                    || line.starts_with('│')
                     || line.starts_with('└'),
                 "строка без границы рамы: {line:?}"
             );
@@ -1868,10 +2117,7 @@ fn the_frame_cuts_a_long_dialog_to_the_window_and_keeps_the_buttons_last() {
     // оказывалась за нижней границей — «кнопки последние» держалось только на
     // коротких вопросах. Тело режется по высоте окна, выброшенное видно как `…`.
     let dir = fixture();
-    let answers = run(
-        &["cursor 6", "key alt-enter", "frame 80", "quit"],
-        &dir,
-    );
+    let answers = run(&["cursor 6", "key alt-enter", "frame 80", "quit"], &dir);
     let frame = &answers[2];
     let lines: Vec<&str> = frame.lines().collect();
     // 12 строк тела плюс рамка: `┌`, шапка, `├`, тело, `├`, статус, `└`.
@@ -1955,9 +2201,18 @@ fn the_property_card_toggles_a_bit_applies_it_and_stays_open() {
         &dir,
     );
     let card = &answers[2];
-    assert!(card.contains("система") && card.contains("менеджер"), "{card}");
-    assert!(card.contains("владелец пишет"), "галочки прав видны: {card}");
-    assert!(card.contains("dirty: false"), "открылось — применять нечего: {card}");
+    assert!(
+        card.contains("система") && card.contains("менеджер"),
+        "{card}"
+    );
+    assert!(
+        card.contains("владелец пишет"),
+        "галочки прав видны: {card}"
+    );
+    assert!(
+        card.contains("dirty: false"),
+        "открылось — применять нечего: {card}"
+    );
     assert!(
         card.contains("choices: [apply] cancel"),
         "«Применить» стоит первой: {card}"
@@ -2078,7 +2333,10 @@ fn ctrl_m_renames_by_rule_and_refuses_a_blocked_plan() {
     );
     assert!(answers[3].starts_with("ok"), "{}", answers[3]);
     assert_eq!(answers[4], "error: rename-blocked", "{}", answers[4]);
-    assert!(dir.join("two.txt").is_file(), "план с коллизией не выполнен");
+    assert!(
+        dir.join("two.txt").is_file(),
+        "план с коллизией не выполнен"
+    );
 }
 
 #[test]
@@ -2086,16 +2344,17 @@ fn the_menu_shows_plan_items_with_a_cross() {
     // Меню-карта: чего у нас нет — с `✗` впереди названия. Выбор такой пункт
     // пропускает; это сторожит тест в `tn-shell`, здесь — как это видно снаружи.
     let dir = fixture();
-    let answers = run(&["menu", "menu open", "menu next", "menu next", "state"], &dir);
+    let answers = run(
+        &["menu", "menu open", "menu next", "menu next", "state"],
+        &dir,
+    );
 
     let files = &answers[0];
     assert!(files.starts_with("== Файлы =="), "{files}");
-    let crossed: Vec<&str> = files
-        .lines()
-        .filter(|line| line.starts_with('✗'))
-        .collect();
+    let crossed: Vec<&str> = files.lines().filter(|line| line.starts_with('✗')).collect();
     assert!(!crossed.is_empty(), "подписи плана помечены: {files}");
-    for title in ["Упаковать…", "Печать", "Комментарий к файлу…"] {
+    for title in ["Упаковать…", "Печать", "Комментарий к файлу…"]
+    {
         assert!(
             crossed.iter().any(|line| line.contains(title)),
             "{title} — пункт плана: {crossed:?}"
@@ -2125,7 +2384,14 @@ fn the_view_mode_hides_the_size_columns_and_the_state_names_it() {
     // способами: `screen --sizes` колонок не рисует, а `state` называет режим.
     let dir = fixture();
     let answers = run(
-        &["screen --sizes", "key ctrl-f1", "state", "screen --sizes", "key ctrl-f2", "state"],
+        &[
+            "screen --sizes",
+            "key ctrl-f1",
+            "state",
+            "screen --sizes",
+            "key ctrl-f2",
+            "state",
+        ],
         &dir,
     );
     let detailed = &answers[0];
@@ -2218,7 +2484,8 @@ fn the_state_carries_the_branch_flag_and_the_pane_summary() {
         "вложенный файл виден строкой: {branch_screen}"
     );
     assert!(
-        !branch_screen.contains("nested\n") && !branch_screen.lines().any(|line| line.trim() == "nested"),
+        !branch_screen.contains("nested\n")
+            && !branch_screen.lines().any(|line| line.trim() == "nested"),
         "каталога в ветке нет: {branch_screen}"
     );
     let plain = &answers[4];
@@ -2334,8 +2601,16 @@ fn marking_by_name_is_reachable_by_command_id() {
         &base.join(".config"),
     );
     assert_eq!(answers[1], "ok", "{}", answers[1]);
-    assert!(answers[2].contains("\"marks\":{\"count\":2"), "{}", answers[2]);
-    assert!(answers[4].contains("\"marks\":{\"count\":0"), "{}", answers[4]);
+    assert!(
+        answers[2].contains("\"marks\":{\"count\":2"),
+        "{}",
+        answers[2]
+    );
+    assert!(
+        answers[4].contains("\"marks\":{\"count\":0"),
+        "{}",
+        answers[4]
+    );
 }
 
 #[test]
@@ -2389,7 +2664,17 @@ fn alt_mnemonics_and_the_menu_by_name_open_the_expected_section() {
     // Alt+мнемоники меню-бара: клавиша — из карты (`keys.rs`), раздел — по имени.
     // Проверяем оба входа: клавишу (как в окне) и `menu <id>` (как из скрипта).
     let dir = fixture();
-    let answers = run(&["key alt-f", "state", "menu close", "key alt-h", "state", "quit"], &dir);
+    let answers = run(
+        &[
+            "key alt-f",
+            "state",
+            "menu close",
+            "key alt-h",
+            "state",
+            "quit",
+        ],
+        &dir,
+    );
     assert!(
         answers[1].contains("\"section_id\":\"files\""),
         "Alt+F открывает «Файлы»: {}",
@@ -2410,7 +2695,11 @@ fn alt_mnemonics_and_the_menu_by_name_open_the_expected_section() {
 
     // Неизвестное имя — честная ошибка, а не «открыл первое».
     let answers = run(&["menu nosuch", "quit"], &dir);
-    assert!(answers[0].starts_with("error: no-section"), "{}", answers[0]);
+    assert!(
+        answers[0].starts_with("error: no-section"),
+        "{}",
+        answers[0]
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2493,7 +2782,11 @@ fn mixed_line_endings_are_saved_as_was_or_converted_and_save_as_works() {
     assert_eq!(answers[0], "ok", "{}", answers[0]);
     assert_eq!(answers[1], "ok", "{}", answers[1]);
     assert_eq!(answers[2], "question: Концы строк разные", "{}", answers[2]);
-    assert_eq!(answers[3], "ok", "запись без предупреждения: {}", answers[3]);
+    assert_eq!(
+        answers[3], "ok",
+        "запись без предупреждения: {}",
+        answers[3]
+    );
     assert!(
         answers[4].contains("\"mixed\":true") && answers[4].contains("\"dirty\":false"),
         "{}",
@@ -2522,7 +2815,11 @@ fn mixed_line_endings_are_saved_as_was_or_converted_and_save_as_works() {
         &dir,
     );
     assert_eq!(answers[2], "question: Концы строк разные", "{}", answers[2]);
-    assert_eq!(answers[3], "ok", "запись без предупреждения: {}", answers[3]);
+    assert_eq!(
+        answers[3], "ok",
+        "запись без предупреждения: {}",
+        answers[3]
+    );
     assert!(
         answers[4].contains("\"mixed\":false") && answers[4].contains("\"line_ending\":\"LF\""),
         "{}",
@@ -2560,14 +2857,26 @@ fn mixed_line_endings_are_saved_as_was_or_converted_and_save_as_works() {
     assert_eq!(answers[1], "ok", "{}", answers[1]);
     assert_eq!(answers[2], "ok", "{}", answers[2]);
     assert_eq!(std::fs::read(&fresh).unwrap(), b"Xone\ntwo\n");
-    assert_eq!(std::fs::read(&source).unwrap(), b"one\ntwo\n", "исходный цел");
+    assert_eq!(
+        std::fs::read(&source).unwrap(),
+        b"one\ntwo\n",
+        "исходный цел"
+    );
     assert!(
         answers[3].contains(&json_string(&fresh)),
         "state.editor.path — новый путь: {}",
         answers[3]
     );
-    assert!(answers[4].starts_with("error: already-exists"), "{}", answers[4]);
-    assert!(answers[5].starts_with("error: already-exists"), "{}", answers[5]);
+    assert!(
+        answers[4].starts_with("error: already-exists"),
+        "{}",
+        answers[4]
+    );
+    assert!(
+        answers[5].starts_with("error: already-exists"),
+        "{}",
+        answers[5]
+    );
     assert_eq!(std::fs::read(&busy).unwrap(), b"keep\n", "чужой файл цел");
 }
 
@@ -2659,24 +2968,44 @@ fn a_key_can_name_its_window_and_a_goto_is_one_door() {
     assert_eq!(answers[0], "ok", "{}", answers[0]);
     assert_eq!(answers[1], "ok", "{}", answers[1]);
     // Просмотр открылся вторым — фокус у него.
-    assert!(answers[2].contains("\"focus\":\"viewer\""), "{}", answers[2]);
+    assert!(
+        answers[2].contains("\"focus\":\"viewer\""),
+        "{}",
+        answers[2]
+    );
     // Стрелка с именем окна листает просмотр, а не правку под ним.
     assert_eq!(answers[3], "ok", "{}", answers[3]);
     assert_eq!(answers[4], "ok", "{}", answers[4]);
     // Фокус в `state` — после `@viewer` он у просмотра, после `@editor` — у правки.
-    assert!(answers[5].contains("\"focus\":\"viewer\""), "{}", answers[5]);
+    assert!(
+        answers[5].contains("\"focus\":\"viewer\""),
+        "{}",
+        answers[5]
+    );
     assert_eq!(answers[6], "ok", "{}", answers[6]);
-    assert!(answers[7].contains("\"focus\":\"editor\""), "{}", answers[7]);
+    assert!(
+        answers[7].contains("\"focus\":\"editor\""),
+        "{}",
+        answers[7]
+    );
 
     // Отказ перехода у правки и у просмотра — один код на двоих, каждый свой по смыслу:
     // `0x` — не строка, и правка честно говорит, что hex-вид не у неё.
-    assert_eq!(answers[8], "error: line-out-of-range: 99 (1..=40)", "{}", answers[8]);
+    assert_eq!(
+        answers[8], "error: line-out-of-range: 99 (1..=40)",
+        "{}",
+        answers[8]
+    );
     assert_eq!(answers[9], "error: not-hex-view", "{}", answers[9]);
     assert_eq!(answers[10], "error: not-a-hex-view", "{}", answers[10]);
     // Дверь «Игнорировать» у просмотра отвечает так же, как у правки.
     assert_eq!(answers[11], "ok", "{}", answers[11]);
     // Опечатка в имени окна — отказ, а не тихая клавиша в первое окно.
-    assert_eq!(answers[12], "error: unknown-window: nope", "{}", answers[12]);
+    assert_eq!(
+        answers[12], "error: unknown-window: nope",
+        "{}",
+        answers[12]
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2740,8 +3069,14 @@ fn both_text_windows_report_one_set_of_fields_and_show_specials() {
         "selection",
         "image",
     ] {
-        assert!(viewer.contains(&key.to_string()), "у просмотра нет {key}: {viewer:?}");
-        assert!(editor.contains(&key.to_string()), "у правки нет {key}: {editor:?}");
+        assert!(
+            viewer.contains(&key.to_string()),
+            "у просмотра нет {key}: {viewer:?}"
+        );
+        assert!(
+            editor.contains(&key.to_string()),
+            "у правки нет {key}: {editor:?}"
+        );
     }
 
     assert_eq!(answers[3], "ok", "{}", answers[3]);
@@ -2769,7 +3104,12 @@ fn both_text_windows_report_one_set_of_fields_and_show_specials() {
         answers[5]
     );
     assert!(answers[6].contains("\"specials\":true"), "{}", answers[6]);
-    assert_eq!(answers[6].matches("\"specials\":true").count(), 2, "{}", answers[6]);
+    assert_eq!(
+        answers[6].matches("\"specials\":true").count(),
+        2,
+        "{}",
+        answers[6]
+    );
 
     assert_eq!(answers[7], "ok", "{}", answers[7]);
     assert!(
@@ -2817,14 +3157,8 @@ fn wrap_and_shift_are_visible_in_the_view_and_in_the_state() {
         "целой строки в окне уже нет — перенос применён: {wrapped:?}"
     );
     let state = &answers[5];
-    assert!(
-        state.contains("\"cols\":4"),
-        "ширина окна в state: {state}"
-    );
-    assert!(
-        state.contains("\"wrap\":true"),
-        "перенос в state: {state}"
-    );
+    assert!(state.contains("\"cols\":4"), "ширина окна в state: {state}");
+    assert!(state.contains("\"wrap\":true"), "перенос в state: {state}");
 
     let shifted = &answers[8];
     assert!(
@@ -2836,10 +3170,7 @@ fn wrap_and_shift_are_visible_in_the_view_and_in_the_state() {
         "начала строки уже нет: {shifted:?}"
     );
     let state = &answers[9];
-    assert!(
-        state.contains("\"hscroll\":3"),
-        "сдвиг в state: {state}"
-    );
+    assert!(state.contains("\"hscroll\":3"), "сдвиг в state: {state}");
 
     // Перенос включили — сдвиг обнулился: строка уже сломана по краю.
     let state = &answers[11];
@@ -2944,11 +3275,32 @@ fn recovery_dismiss_is_explicit_and_does_not_modify_files() {
     let part = dir.join(".tn-part-91");
     std::fs::write(&source, b"source").unwrap();
     std::fs::write(&part, b"part").unwrap();
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-    let line = format!("{{\"kind\":\"intent\",\"id\":91,\"op\":\"move\",\"sources\":[{}],\"destination\":{},\"trash\":false,\"at\":{now},\"pid\":1}}\n", json_string(&source), json_string(&dir));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let line = format!(
+        "{{\"kind\":\"intent\",\"id\":91,\"op\":\"move\",\"sources\":[{}],\"destination\":{},\"trash\":false,\"at\":{now},\"pid\":1}}\n",
+        json_string(&source),
+        json_string(&dir)
+    );
     std::fs::write(config.join("operations.jsonl"), line).unwrap();
     let dismiss = format!("recovery dismiss 91 1 {now}");
-    let answers = run(&["recovery", &dismiss, "state", "answer no", "state", &dismiss, "answer yes", "state", "history-list", "quit"], &dir);
+    let answers = run(
+        &[
+            "recovery",
+            &dismiss,
+            "state",
+            "answer no",
+            "state",
+            &dismiss,
+            "answer yes",
+            "state",
+            "history-list",
+            "quit",
+        ],
+        &dir,
+    );
     assert!(answers[0].contains(&format!("id 91 pid 1 at {now}")));
     assert!(answers[2].contains("confirm-recovery-dismiss"));
     assert!(answers[4].contains("\"recovery\":{\"count\":1"));
@@ -2967,7 +3319,10 @@ fn the_verify_door_sets_the_option_and_names_bad_names() {
     // `FM-60`: проверка копии — опция, и она видна машине. Дверь без аргумента отвечает значением,
     // с аргументом — ставит; неизвестное имя — отказ, а не «включил, как понял».
     let dir = fixture();
-    let answers = run(&["verify", "verify crc32", "state", "verify md5", "quit"], &dir);
+    let answers = run(
+        &["verify", "verify crc32", "state", "verify md5", "quit"],
+        &dir,
+    );
     assert_eq!(answers[0], "verify: off", "по умолчанию проверки нет");
     assert_eq!(answers[1], "ok");
     assert!(
@@ -3005,13 +3360,19 @@ fn the_history_door_shows_what_was_done_and_changes_nothing() {
     assert_eq!(answers[2], "ok", "рабочий поток завершил удаление");
     let history = &answers[3];
     assert!(history.contains("журнал: "), "журнал назван: {history}");
-    assert!(history.contains("удаление окончательное"), "операция названа: {history}");
+    assert!(
+        history.contains("удаление окончательное"),
+        "операция названа: {history}"
+    );
     assert!(
         history.contains("ничего не меняет"),
         "обещание названо и здесь: {history}"
     );
     // История не вернула удалённый файл и ничего не создала.
-    assert!(!dir.join("gone.txt").exists(), "удалённое не вернулось само");
+    assert!(
+        !dir.join("gone.txt").exists(),
+        "удалённое не вернулось само"
+    );
     let after: Vec<String> = std::fs::read_dir(&dir)
         .expect("каталог")
         .flatten()
@@ -3035,6 +3396,7 @@ fn the_trash_doors_answer_with_a_reason_not_with_silence() {
         &[
             "trash-list",
             "trash-restore /nonexistent/tn-not-in-trash.txt",
+            "wait 1",
             "trash-restore",
         ],
         &dir,
@@ -3050,13 +3412,15 @@ fn the_trash_doors_answer_with_a_reason_not_with_silence() {
     if restore.starts_with("error: trash-unavailable") {
         // Корзины нет вовсе — и это сказано, а не выдано за «нечего возвращать».
     } else {
+        assert_eq!(restore, "queued: 1", "возврат принят конкретной очередью");
+        let result = &answers[2];
         assert!(
-            restore.contains("failed\t/nonexistent/tn-not-in-trash.txt\tmissing"),
-            "неизвестный путь — строка отчёта с причиной: {restore}"
+            result.contains("не возвращено: /nonexistent/tn-not-in-trash.txt —"),
+            "неизвестный путь — строка отчёта с причиной: {result}"
         );
-        assert!(restore.contains("state: failed"), "итог назван: {restore}");
+        assert!(result.contains("state: failed"), "итог назван: {result}");
     }
-    assert_eq!(answers[2], "error: nothing-selected", "без путей — отказ");
+    assert_eq!(answers[3], "error: nothing-selected", "без путей — отказ");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3067,7 +3431,10 @@ fn trash_restore_brings_a_trashed_file_back_through_the_door() {
     // **на то же место** и снимает запись. Корзина своя (`XDG_DATA_HOME` в фикстуре), поэтому
     // проверяется весь путь, а не догадка о нём.
     let dir = fixture();
-    let file = dir.join("a10.txt");
+    let panel = dir.join("folder with spaces\tand tab");
+    std::fs::create_dir_all(&panel).expect("каталог панели с пробелом и табом");
+    let file = panel.join("a10.txt");
+    std::fs::write(&file, b"x").expect("файл корзины");
     // Два запуска: сначала файл уезжает, потом приложение закрывается и открывается снова.
     // Возврат обязан работать для корзины, а не для памяти прошлого процесса.
     let trashed = run_with_xdg(
@@ -3078,7 +3445,7 @@ fn trash_restore_brings_a_trashed_file_back_through_the_door() {
             "trash-list".to_string(),
             "quit".to_string(),
         ],
-        &dir,
+        &panel,
     );
     assert_eq!(trashed[1], "queued: 1", "F8 ставит отправку в очередь");
     assert_eq!(trashed[2], "ok", "рабочий поток завершил отправку");
@@ -3089,26 +3456,72 @@ fn trash_restore_brings_a_trashed_file_back_through_the_door() {
     );
     assert!(!file.exists(), "файл уехал из каталога: {trashed:?}");
 
+    let trash_row = trashed[3]
+        .lines()
+        .find(|line| line.starts_with("trash\t"))
+        .expect("строка корзины включает запись");
+    let id_json = trash_row.rsplit('\t').next().expect("JSON ID");
+    let id: String = serde_json::from_str(id_json).expect("ID декодируется без потери табов");
+    let id_arg = serde_json::json!([{"id": id}]);
+    let missing_path = panel.join("missing file\tname.txt");
+    let path_arg = serde_json::json!([missing_path.to_str().expect("UTF-8 fixture path")]);
     let back = run_with_xdg(
         &[
-            format!("trash-restore {}", file.display()),
+            format!("trash-restore {path_arg}"),
+            format!("trash-restore {id_arg}"),
+            "wait 1".to_string(),
+            "wait 2".to_string(),
+            "wait 2".to_string(),
             "trash-list".to_string(),
             "quit".to_string(),
         ],
-        &dir,
+        &panel,
+    );
+    assert_eq!(
+        back[0], "queued: 1",
+        "протокольный возврат ставится в worker"
+    );
+    assert_eq!(
+        back[1], "queued: 2",
+        "следующая задача получает отдельный ID"
     );
     assert!(
-        back[0].contains(&format!("restored\t{}", file.display())),
-        "возврат назван строкой отчёта: {}",
-        back[0]
+        back[2].contains(&format!("не возвращено: {} —", missing_path.display())),
+        "первый результат возвращён именно для ID 1: {}",
+        back[2]
     );
-    assert_eq!(back[0].lines().last(), Some("state: done"), "итог назван: {}", back[0]);
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "x", "файл вернулся с содержимым");
+    assert_eq!(
+        back[2].lines().last(),
+        Some("state: failed"),
+        "ошибка названа: {}",
+        back[2]
+    );
     assert!(
-        !back[1].contains(&file.display().to_string()),
+        back[3].contains(&format!("возвращено: {}", file.display())),
+        "отчёт второго задания не смешан с первым: {}",
+        back[3]
+    );
+    assert_eq!(
+        back[3].lines().last(),
+        Some("state: done"),
+        "итог назван: {}",
+        back[3]
+    );
+    assert_eq!(
+        back[4], "error: no-such-job: 2",
+        "готовый отчёт выдан только один раз"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "x",
+        "файл вернулся с содержимым"
+    );
+    assert!(
+        !back[5].contains(&file.display().to_string()),
         "запись возвращённого файла снята; посторонние записи корзины этому тесту не принадлежат: {}",
-        back[1]
+        back[5]
     );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -3129,8 +3542,15 @@ fn the_dupes_doors_give_a_report_and_refuse_to_delete_by_guess() {
         ],
         &dir,
     );
-    assert_eq!(answers[0], "error: no-dupes-report", "без отчёта удалять нечего");
-    assert!(answers[1].starts_with("queued: "), "поиск идёт задачей: {}", answers[1]);
+    assert_eq!(
+        answers[0], "error: no-dupes-report",
+        "без отчёта удалять нечего"
+    );
+    assert!(
+        answers[1].starts_with("queued: "),
+        "поиск идёт задачей: {}",
+        answers[1]
+    );
     let report = &answers[3];
     // В фикстуре есть и другие одинаковые файлы по одному байту: проверяем не число групп, а то,
     // что наши близнецы — в одной группе.
@@ -3179,13 +3599,33 @@ fn alt_f7_opens_and_runs_a_file_search_from_the_keyboard_protocol() {
         ],
         &dir,
     );
-    assert!(answers[0].starts_with("question: Поиск файлов"), "{}", answers[0]);
-    assert!(answers[1].contains("Маска (*.rs;*.toml)"), "search form is visible: {}", answers[1]);
+    assert!(
+        answers[0].starts_with("question: Поиск файлов"),
+        "{}",
+        answers[0]
+    );
+    assert!(
+        answers[1].contains("Маска (*.rs;*.toml)"),
+        "search form is visible: {}",
+        answers[1]
+    );
     assert_eq!(answers[4], "ok", "Enter starts the search");
-    assert!(answers[5].starts_with("question: Результаты поиска"), "search completes into a result picker: {}", answers[5]);
+    assert!(
+        answers[5].starts_with("question: Результаты поиска"),
+        "search completes into a result picker: {}",
+        answers[5]
+    );
     assert!(answers[6].contains("Результаты поиска"), "{}", answers[6]);
-    assert!(answers[6].contains("needle.txt"), "result appears in the picker: {}", answers[6]);
-    assert!(answers[7].contains("\"hits\":1"), "state reports one hit: {}", answers[7]);
+    assert!(
+        answers[6].contains("needle.txt"),
+        "result appears in the picker: {}",
+        answers[6]
+    );
+    assert!(
+        answers[7].contains("\"hits\":1"),
+        "state reports one hit: {}",
+        answers[7]
+    );
 }
 
 #[test]
@@ -3246,7 +3686,10 @@ fn the_search_panel_and_saved_queries_work_through_the_protocol() {
     assert_eq!(answers[9], "ok", "переименование запроса");
     assert_eq!(answers[10], "ok", "удаление запроса");
     let state = &answers[11];
-    assert!(state.contains("\"saved\":{\"count\":0"), "запись ушла: {state}");
+    assert!(
+        state.contains("\"saved\":{\"count\":0"),
+        "запись ушла: {state}"
+    );
     assert_eq!(answers[12], "ok", "список снят с панели");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -3410,7 +3853,8 @@ fn the_paper_and_the_reading_mode_are_model_state_in_the_protocol() {
     let answers = run(&script, &dir);
     assert_eq!(answers[0], "ok", "просмотр открыт");
     assert!(
-        answers[1].contains("\"paper\":\"system\"") && answers[1].contains("\"reading_mode\":false"),
+        answers[1].contains("\"paper\":\"system\"")
+            && answers[1].contains("\"reading_mode\":false"),
         "по умолчанию — тема ОС и обычный вид: {}",
         answers[1]
     );
@@ -3451,7 +3895,11 @@ fn the_paper_and_the_reading_mode_are_model_state_in_the_protocol() {
 ///
 /// Всё остальное — `cursor`, `marks`, `last_op`, `current`, `queued` — сравнение
 /// оставляет как есть: разошлось, значит разошлось.
-fn normalised_state(state: &str, left: &std::path::Path, right: &std::path::Path) -> serde_json::Value {
+fn normalised_state(
+    state: &str,
+    left: &std::path::Path,
+    right: &std::path::Path,
+) -> serde_json::Value {
     let mut value: serde_json::Value = serde_json::from_str(state).expect("state — JSON");
     let paths = [
         (right.to_string_lossy().into_owned(), "<правая>".to_string()),
@@ -3529,7 +3977,11 @@ fn the_window_and_the_protocol_walk_the_same_scenario_to_the_same_model() {
 
     // Ответы по шагам совпадают: одна дверь — один ответ, чем бы её ни нажали.
     assert_eq!(a[0], "ok", "пауза очереди дверью: {:?}", a);
-    assert_eq!(b[0], "ok", "пауза очереди перед клавиатурным путём: {:?}", b);
+    assert_eq!(
+        b[0], "ok",
+        "пауза очереди перед клавиатурным путём: {:?}",
+        b
+    );
     assert_eq!(a[1], "ok", "навигация дверью `cursor`: {:?}", a);
     assert_eq!(b[1], "ok", "навигация клавишей `down`: {:?}", b);
     assert_eq!(a[2], "ok", "отметка дверью `mark all`: {:?}", a);
@@ -3537,9 +3989,21 @@ fn the_window_and_the_protocol_walk_the_same_scenario_to_the_same_model() {
     // `F5` спрашивает назначение, затем подтверждение ставит задачу в ту же очередь.
     assert_eq!(b[3], "question: Копировать", "F5 открывает диалог: {:?}", b);
     assert_eq!(a[3], "queued: 1", "дверь copy ставит задачу: {:?}", a);
-    assert_eq!(b[4], "queued: 1", "подтверждение окна ставит задачу: {:?}", b);
-    assert_eq!(a[3], b[4], "задача копии: дверь и окно: {:?} / {:?}", a[3], b[4]);
-    assert_eq!(a[4], b[5], "отмена задачи по номеру: {:?} / {:?}", a[4], b[5]);
+    assert_eq!(
+        b[4], "queued: 1",
+        "подтверждение окна ставит задачу: {:?}",
+        b
+    );
+    assert_eq!(
+        a[3], b[4],
+        "задача копии: дверь и окно: {:?} / {:?}",
+        a[3], b[4]
+    );
+    assert_eq!(
+        a[4], b[5],
+        "отмена задачи по номеру: {:?} / {:?}",
+        a[4], b[5]
+    );
     // Модель сравнивается после нормализации: каталоги у двух прогонов разные
     // (`fixture` даёт каждому своё имя), а значит и все пути внутри `state` разные.
     // Нормализация меняет **только** префикс каталога — остальное обязано совпасть
@@ -3593,16 +4057,16 @@ fn the_spoken_door_says_the_row_the_panel_and_the_dialog() {
     let dir = fixture();
     let answers = run(
         &[
-            "spoken row",       // 0: курсор на `..` — выход наверх
-            "cursor 2",         // 1: встали на alpha/
-            "spoken row",       // 2: каталог под курсором
-            "mark 2",           // 3: отметка строки 2 — по номеру, не по маске
-            "spoken row",       // 4: та же строка, но уже отмечена
-            "spoken panel",     // 5: панель целиком
-            "spoken dialog",    // 6: диалога нет — отказ, а не пустота
-            "key shift-f6",     // 7: переименование строки под курсором
-            "spoken dialog",    // 8: диалог: заголовок и главная кнопка
-            "spoken nonsense",  // 9: неизвестный вопрос
+            "spoken row",      // 0: курсор на `..` — выход наверх
+            "cursor 2",        // 1: встали на alpha/
+            "spoken row",      // 2: каталог под курсором
+            "mark 2",          // 3: отметка строки 2 — по номеру, не по маске
+            "spoken row",      // 4: та же строка, но уже отмечена
+            "spoken panel",    // 5: панель целиком
+            "spoken dialog",   // 6: диалога нет — отказ, а не пустота
+            "key shift-f6",    // 7: переименование строки под курсором
+            "spoken dialog",   // 8: диалог: заголовок и главная кнопка
+            "spoken nonsense", // 9: неизвестный вопрос
             "quit",
         ],
         &dir,
@@ -3642,7 +4106,11 @@ fn the_spoken_door_says_the_row_the_panel_and_the_dialog() {
     assert_eq!(answers[6], "error: nothing-to-say");
 
     // 7–8: открыли переименование — слышно название и кнопку, которую нажмёт `Enter`.
-    assert!(answers[7].starts_with("question: "), "диалог открыт: {}", answers[7]);
+    assert!(
+        answers[7].starts_with("question: "),
+        "диалог открыт: {}",
+        answers[7]
+    );
     assert!(
         answers[8].starts_with("Диалог «Переименовать»"),
         "диктор называет диалог: {}",

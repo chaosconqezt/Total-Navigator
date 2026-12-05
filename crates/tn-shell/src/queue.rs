@@ -4,6 +4,33 @@
 use super::*;
 
 impl Shell {
+    pub(crate) fn apply_selection_done(&mut self, selection: jobs::SelectionDone) -> Outcome {
+        let active_tab = match selection.side {
+            crate::Side::Left => self.left.active_index(),
+            crate::Side::Right => self.right.active_index(),
+        };
+        let current_epoch = self.scan_epoch[selection.side.index()];
+        let fresh = self.active == selection.side
+            && active_tab == selection.tab_index
+            && current_epoch == selection.epoch
+            && self.pane(selection.side).location() == selection.location;
+        if !fresh {
+            self.stats.stale += 1;
+            return Outcome::Done;
+        }
+        if selection.paths.is_empty() {
+            return Outcome::Error("selection-empty".to_string());
+        }
+        let count = self
+            .pane_mut(selection.side)
+            .restore_marks(&selection.paths);
+        if count == 0 {
+            Outcome::Error("nothing-restored".to_string())
+        } else {
+            Outcome::Done
+        }
+    }
+
     pub(crate) fn transfer(
         &mut self,
         kind: &'static str,
@@ -25,7 +52,15 @@ impl Shell {
                 return Outcome::Error(error.wire());
             }
         };
-        self.run_transfer_confirmed(kind, moving, confirmed, destination.to_path_buf(), policy, false, None)
+        self.run_transfer_confirmed(
+            kind,
+            moving,
+            confirmed,
+            destination.to_path_buf(),
+            policy,
+            false,
+            None,
+        )
     }
 
     /// Единая постановка подтверждённой передачи: журнал до запуска, оба снимка — в задачу.
@@ -43,7 +78,13 @@ impl Shell {
         let sources: Vec<PathBuf> = confirmed.iter().map(|given| given.path.clone()).collect();
         let entry = self.journal_intent(kind, &sources, Some(&destination), false);
         let id = self.jobs.enqueue_transfer_confirmed_seen(
-            kind, moving, confirmed, destination, policy, ignore_space, seen,
+            kind,
+            moving,
+            confirmed,
+            destination,
+            policy,
+            ignore_space,
+            seen,
         );
         self.link_journal(id, entry);
         Outcome::Queued(id)
@@ -63,7 +104,15 @@ impl Shell {
         moving: bool,
         ignore_space: bool,
     ) -> Outcome {
-        self.run_transfer_seen(kind, sources, destination, policy, moving, ignore_space, None)
+        self.run_transfer_seen(
+            kind,
+            sources,
+            destination,
+            policy,
+            moving,
+            ignore_space,
+            None,
+        )
     }
 
     /// То же, но с ожиданием: `seen` — снимок назначения из диалога конфликта (`FM-53`, №2).
@@ -312,6 +361,44 @@ impl Shell {
         self.close_journal_of_job(finished.id, state);
         // Прежде чем разбирать итог — решается судьба остатка, который ждал именно его.
         self.continue_after_first_step(&mut finished);
+        if let Some((request_id, path)) = finished.editor_request.clone() {
+            let pending = self.pending_editor_open.clone();
+            let Some(pending) = pending.filter(|pending| {
+                pending.job_id == finished.id
+                    && pending.request_id == request_id
+                    && pending.path == path
+            }) else {
+                return Some(Outcome::Done);
+            };
+            let current_editor = self
+                .editor
+                .as_ref()
+                .map(|editor| (editor.path().to_path_buf(), editor.buffer().revision()));
+            if current_editor != pending.previous_editor
+                || self.editor_generation != pending.editor_generation
+            {
+                self.pending_editor_open = None;
+                return Some(Outcome::Done);
+            }
+            self.pending_editor_open = None;
+            return Some(match finished.editor_open.take() {
+                Some(Ok(done)) if done.request_id == request_id && done.path == path => {
+                    self.apply_editor_read(done)
+                }
+                Some(Err(error)) => {
+                    self.stats.errors += 1;
+                    Outcome::Error(error.wire())
+                }
+                Some(Ok(_)) => Outcome::Error("editor-open-stale-result".to_string()),
+                None => match finished.result {
+                    Err(error) => {
+                        self.stats.errors += 1;
+                        Outcome::Error(error.wire())
+                    }
+                    Ok(_) => Outcome::Error("editor-open-result-missing".to_string()),
+                },
+            });
+        }
         if finished.kind == "branch-selected" {
             let side = [Side::Left, Side::Right]
                 .into_iter()
@@ -355,266 +442,286 @@ impl Shell {
                 Some(Outcome::Done)
             }
         } else {
-        // Один вопрос за раз: если этот итог хочет диалог, а диалог уже открыт, итог ждёт своей
-        // очереди. Иначе второй вопрос заменял первый вместе с его `pending_op` — человек терял
-        // вопрос, на который собирался ответить (аудит к `FM-89`, №2).
-        // Обычный поиск тоже открывает отчёт или список; только обновление уже открытой панели
-        // результатов применяется без диалога и не должно ждать ответа на другой вопрос.
-        let search_dialog = finished.search.is_some()
-            && !self.search_panel.iter().flatten().any(|panel| panel.job == Some(finished.id));
-        if self.dialog.is_some() && (search_dialog || result_wants_a_dialog(&finished)) {
-            self.held_results.push_back(finished);
-            return None;
-        }
-        {
-            // Быстрый просмотр: содержимое того файла, что заказали. Если курсор
-            // уже ушёл дальше — ответ устарел, и показывать его нельзя.
-            if let Some(view) = finished.quick.clone() {
-                if self.quick.on
-                    && self.quick.requested.as_deref()
-                        == finished.sources.first().map(PathBuf::as_path)
-                {
-                    match view {
-                        Ok(view) => {
-                            self.quick.view = Some(view);
-                            self.quick.error = None;
-                        }
-                        Err(error) => {
-                            self.quick.view = None;
-                            self.quick.error = Some(error.code().to_string());
+            // Один вопрос за раз: если этот итог хочет диалог, а диалог уже открыт, итог ждёт своей
+            // очереди. Иначе второй вопрос заменял первый вместе с его `pending_op` — человек терял
+            // вопрос, на который собирался ответить (аудит к `FM-89`, №2).
+            // Обычный поиск тоже открывает отчёт или список; только обновление уже открытой панели
+            // результатов применяется без диалога и не должно ждать ответа на другой вопрос.
+            let search_dialog = finished.search.is_some()
+                && !self
+                    .search_panel
+                    .iter()
+                    .flatten()
+                    .any(|panel| panel.job == Some(finished.id));
+            if self.dialog.is_some() && (search_dialog || result_wants_a_dialog(&finished)) {
+                self.held_results.push_back(finished);
+                return None;
+            }
+            {
+                // Быстрый просмотр: содержимое того файла, что заказали. Если курсор
+                // уже ушёл дальше — ответ устарел, и показывать его нельзя.
+                if let Some(view) = finished.quick.clone() {
+                    if self.quick.on
+                        && self.quick.requested.as_deref()
+                            == finished.sources.first().map(PathBuf::as_path)
+                    {
+                        match view {
+                            Ok(view) => {
+                                self.quick.view = Some(view);
+                                self.quick.error = None;
+                            }
+                            Err(error) => {
+                                self.quick.view = None;
+                                self.quick.error = Some(error.code().to_string());
+                            }
                         }
                     }
+                    return Some(Outcome::Done);
                 }
-                return Some(Outcome::Done);
-            }
-            // Эскизы: данные не менялись, отчёт не нужен — только кэш и `state`.
-            // Отказ по одному файлу не валит пачку: он ложится в `thumbs.failed`.
-            if !finished.thumbs.is_empty() {
-                for (path, size, modified, result) in finished.thumbs.clone() {
-                    self.thumbs_pending.remove(&path);
-                    match result {
-                        Ok(thumb) => {
-                            self.thumbs_failed.remove(&path);
-                            self.thumbs.insert(path, Stamp::new(size, modified), thumb);
-                        }
-                        Err(error) => {
-                            self.thumbs_failed.insert(path, error.code().to_string());
+                // Эскизы: данные не менялись, отчёт не нужен — только кэш и `state`.
+                // Отказ по одному файлу не валит пачку: он ложится в `thumbs.failed`.
+                if !finished.thumbs.is_empty() {
+                    for (path, size, modified, result) in finished.thumbs.clone() {
+                        self.thumbs_pending.remove(&path);
+                        match result {
+                            Ok(thumb) => {
+                                self.thumbs_failed.remove(&path);
+                                self.thumbs.insert(path, Stamp::new(size, modified), thumb);
+                            }
+                            Err(error) => {
+                                self.thumbs_failed.insert(path, error.code().to_string());
+                            }
                         }
                     }
+                    // Следующая пачка: окно могло прокрутиться, пока считали.
+                    self.sync_thumbs();
+                    return Some(Outcome::Done);
                 }
-                // Следующая пачка: окно могло прокрутиться, пока считали.
-                self.sync_thumbs();
-                return Some(Outcome::Done);
-            }
-            // Поиск: данные не менялись, поэтому ни журнала отмены, ни `last_op`.
-            // Итог — список попаданий; `cancelled` и `truncated` видны в `state`.
-            if let Some(report) = finished.search.clone() {
-                self.search.job = None;
-                // Пересчёт списка на панели (`FM-69`): строки заменяются, диалог не открывается —
-                // человек просил «обновить», а не новый список попаданий.
-                if self.apply_panel_search(finished.id, &report) {
+                // Поиск: данные не менялись, поэтому ни журнала отмены, ни `last_op`.
+                // Итог — список попаданий; `cancelled` и `truncated` видны в `state`.
+                if let Some(report) = finished.search.clone() {
+                    self.search.job = None;
+                    // Пересчёт списка на панели (`FM-69`): строки заменяются на свежие попадания,
+                    // отдельный экран отчёта не открывается.
+                    if self.apply_panel_search(finished.id, &report) {
+                        self.search.report = Some(report);
+                        return Some(Outcome::Done);
+                    }
+                    let items: Vec<String> =
+                        report.hits.iter().map(|hit| hit.line_text()).collect();
+                    let summary = report.summary();
                     self.search.report = Some(report);
+                    if items.is_empty() {
+                        let _ = self.dialog_open(Dialog::report("Поиск файлов", summary, None));
+                        return Some(Outcome::Done);
+                    }
+                    self.pending_pick = Some(PickAction::SearchHit);
+                    let dialog = Dialog::pick("Результаты поиска", items, Some(summary));
+                    return Some(self.dialog_open(dialog));
+                }
+                // Счёт размера: ничего не менялось, поэтому нет ни журнала отмены,
+                // ни `last_op` — только число, которое теперь видно в строке.
+                if let Some(size) = finished.measure.clone() {
+                    self.measured.insert(size.path.clone(), size.bytes);
+                    if self.measuring.as_deref() == Some(size.path.as_path()) {
+                        self.measuring = None;
+                    }
+                    // Счёт неполон (`FM-64D`): число в строке есть, но оно занижено, и
+                    // `state.panel` отдаёт это вместе с ним — «размер посчитан» не обещается
+                    // молча. Отдельного вопроса отмена не задаёт: человек сам её нажал.
+                    if !size.complete {
+                        self.measured_partial.insert(size.path.clone());
+                    } else {
+                        self.measured_partial.remove(&size.path);
+                    }
                     return Some(Outcome::Done);
                 }
-                let items: Vec<String> = report.hits.iter().map(|hit| hit.line_text()).collect();
-                let summary = report.summary();
-                self.search.report = Some(report);
-                if items.is_empty() {
-                    let _ = self.dialog_open(Dialog::report("Поиск файлов", summary, None));
+                // Отмена — тоже задача очереди, но её отчёт говорит не о данных, а о
+                // возврате: её журнал не касается, и в `last_op` ей не место.
+                if let Some(digest) = finished.digest.clone() {
+                    let lines = digest.lines();
+                    self.last_checksums = Some(digest);
+                    let title = format!("CRC-суммы: файлов {}", lines.len());
+                    let _ = self.dialog_open(Dialog::report(&title, lines.join("\n"), None));
                     return Some(Outcome::Done);
                 }
-                self.pending_pick = Some(PickAction::SearchHit);
-                let dialog = Dialog::pick("Результаты поиска", items, Some(summary));
-                return Some(self.dialog_open(dialog));
-            }
-            // Счёт размера: ничего не менялось, поэтому нет ни журнала отмены,
-            // ни `last_op` — только число, которое теперь видно в строке.
-            if let Some(size) = finished.measure.clone() {
-                self.measured.insert(size.path.clone(), size.bytes);
-                if self.measuring.as_deref() == Some(size.path.as_path()) {
-                    self.measuring = None;
-                }
-                // Счёт неполон (`FM-64D`): число в строке есть, но оно занижено, и
-                // `state.panel` отдаёт это вместе с ним — «размер посчитан» не обещается
-                // молча. Отдельного вопроса отмена не задаёт: человек сам её нажал.
-                if !size.complete {
-                    self.measured_partial.insert(size.path.clone());
-                } else {
-                    self.measured_partial.remove(&size.path);
-                }
-                return Some(Outcome::Done);
-            }
-            // Отмена — тоже задача очереди, но её отчёт говорит не о данных, а о
-            // возврате: её журнал не касается, и в `last_op` ей не место.
-            if let Some(digest) = finished.digest.clone() {
-                let lines = digest.lines();
-                self.last_checksums = Some(digest);
-                let title = format!("CRC-суммы: файлов {}", lines.len());
-                let _ = self.dialog_open(Dialog::report(&title, lines.join("\n"), None));
-                return Some(Outcome::Done);
-            }
-            // Одинаковые файлы (`FM-61`): отчёт ничего не меняет на диске, поэтому ни журнала
-            // операций, ни `last_op` — только группы, которые теперь видны в `state` и дверью.
-            // Снимок каталога (`FM-71`): отчёт сравнения окном, снятие — строкой.
-            // Действий с файлами отсюда нет и быть не должно: экран только рассказывает.
-            if let Some(done) = finished.dirsnapshot.clone() {
-                return Some(if let Some(diff) = done.diff.clone() {
-                    let body = diff.lines().join("\n");
-                    let summary = diff.summary();
-                    let title = format!("Снимок каталога: {}", done.name);
-                    self.dirsnapshot_diff = Some((done.name.clone(), diff));
-                    self.dialog_open(Dialog::report(&title, body, Some(summary)))
-                } else {
-                    self.dirsnapshot_last = Some(done.clone());
-                    match &done.error {
-                        Some(error) => {
-                            let _ = self.dialog_open(Dialog::report(
-                                "Снимок каталога",
-                                error.clone(),
-                                Some("не получилось".to_string()),
-                            ));
-                            Outcome::Error(error.clone())
-                        }
-                        None => Outcome::Done,
-                    }
-                });
-            }
-            if let Some(done) = finished.dupes.clone() {
-                self.dupes = Some(done.report.clone());
-                self.dupe_cache = done.cache;
-                let summary = done.report.summary();
-                let body = done.report.lines().join("\n");
-                let _ = self.dialog_open(Dialog::report("Одинаковые файлы", body, Some(summary)));
-                return Some(Outcome::Done);
-            }
-            // Отчёт из рабочего потока — сравнение файлов и каталогов, проверка `.sfv`,
-            // разбиение и склейка (аудит 011, A4): окно отчёта, как у сумм. Разбиение и
-            // склейка меняли диск — панели перечитываются, итог пишется в `last_op`.
-            if let Some(report) = finished.report.clone() {
-                return Some(match report {
-                    Ok(done) => {
-                        if done.refresh {
-                            self.refresh_both();
-                        }
-                        if done.dialog {
-                            let _ = self.dialog_open(Dialog::report(&done.title, done.body, done.context));
-                        }
-                        // Итог берётся у движка, а не собирается из счётчика: «прервано посреди»
-                        // и «осталось на диске» видны и в `last_op`, и в ответе (`FM-84`).
-                        match (done.last_op, done.report) {
-                            (Some((kind, _)), Some(report)) => {
-                                self.remember_op(kind, report.clone());
-                                report_outcome(kind, &report, report.items())
+                // Одинаковые файлы (`FM-61`): отчёт ничего не меняет на диске, поэтому ни журнала
+                // операций, ни `last_op` — только группы, которые теперь видны в `state` и дверью.
+                // Снимок каталога (`FM-71`): отчёт сравнения окном, снятие — строкой.
+                // Действий с файлами отсюда нет и быть не должно: экран только рассказывает.
+                if let Some(done) = finished.dirsnapshot.clone() {
+                    return Some(if let Some(diff) = done.diff.clone() {
+                        let body = diff.lines().join("\n");
+                        let summary = diff.summary();
+                        let title = format!("Снимок каталога: {}", done.name);
+                        self.dirsnapshot_diff = Some((done.name.clone(), diff));
+                        self.dialog_open(Dialog::report(&title, body, Some(summary)))
+                    } else {
+                        self.dirsnapshot_last = Some(done.clone());
+                        match &done.error {
+                            Some(error) => {
+                                let _ = self.dialog_open(Dialog::report(
+                                    "Снимок каталога",
+                                    error.clone(),
+                                    Some("не получилось".to_string()),
+                                ));
+                                Outcome::Error(error.clone())
                             }
-                            (Some((kind, files)), None) => {
-                                self.remember_op(
-                                    kind,
-                                    OpReport {
-                                        files,
-                                        ..OpReport::default()
-                                    },
-                                );
-                                Outcome::Done
-                            }
-                            (None, _) => Outcome::Done,
+                            None => Outcome::Done,
                         }
-                    }
-                    Err(error) => Outcome::Error(error.wire()),
-                });
-            }
-            if let Some(low) = finished.low_space {
-                self.pending_op = Some(PendingOp {
-                    kind: finished.kind,
-                    moving: finished.moving,
-                    remaining: finished.sources.clone(),
-                    confirmed: finished.confirmed.clone(),
-                    destination: finished.destination.clone(),
-                    policy: finished.policy,
-                    seen: None,
-                });
-                let root = tn_fs::drives::volume_root(&finished.destination);
-                let dialog = Dialog::low_space(
-                    &tn_fs::drives::drive_label(&root),
-                    &free_text(low.needed),
-                    &free_text(low.available),
-                );
-                return Some(self.dialog_open(dialog));
-            }
-            match finished.result {
-                Ok(report) => {
-                    self.remember_op(finished.kind, report.clone());
-                    self.refresh_both();
-                    // Убираем только подтверждённо перенесённые элементы. При конфликте один
-                    // результат может содержать успешный префикс и остаток; продолжение очереди
-                    // получит уже сокращённый буфер, а не повторно вставит эти файлы.
-                    if finished.kind == "cut-paste" && !report.moved.is_empty() {
-                        let moved: Vec<PathBuf> =
-                            report.moved.iter().map(|(source, _)| source.clone()).collect();
-                        let snapshots_match = match (
-                            self.clipboard_confirmed.as_ref(),
-                            finished.confirmed.as_ref(),
-                        ) {
-                            (Some(current), Some(finished)) => moved.iter().all(|path| {
-                                finished
-                                    .iter()
-                                    .find(|item| &item.path == path)
-                                    .is_some_and(|item| current.contains(item))
-                            }),
-                            (None, None) => true,
-                            _ => false,
-                        };
-                        if snapshots_match {
-                            self.clipboard = clipboard_after_paste(self.clipboard.take(), &moved);
-                            if let Some(clipboard) = &self.clipboard {
-                                if let Some(confirmed) = &mut self.clipboard_confirmed {
-                                    confirmed.retain(|item| clipboard.paths.contains(&item.path));
+                    });
+                }
+                if let Some(done) = finished.dupes.clone() {
+                    self.dupes = Some(done.report.clone());
+                    self.dupe_cache = done.cache;
+                    let summary = done.report.summary();
+                    let body = done.report.lines().join("\n");
+                    let _ =
+                        self.dialog_open(Dialog::report("Одинаковые файлы", body, Some(summary)));
+                    return Some(Outcome::Done);
+                }
+                // Отчёт из рабочего потока — сравнение файлов и каталогов, проверка `.sfv`,
+                // разбиение и склейка (аудит 011, A4): окно отчёта, как у сумм. Разбиение и
+                // склейка меняли диск — панели перечитываются, итог пишется в `last_op`.
+                if let Some(report) = finished.report.clone() {
+                    return Some(match report {
+                        Ok(done) => {
+                            if let Some(selection) = done.selection {
+                                return Some(self.apply_selection_done(selection));
+                            }
+                            if done.refresh {
+                                self.refresh_both();
+                            }
+                            if done.dialog {
+                                let _ = self.dialog_open(Dialog::report(
+                                    &done.title,
+                                    done.body,
+                                    done.context,
+                                ));
+                            }
+                            // Итог берётся у движка, а не собирается из счётчика: «прервано посреди»
+                            // и «осталось на диске» видны и в `last_op`, и в ответе (`FM-84`).
+                            match (done.last_op, done.report) {
+                                (Some((kind, _)), Some(report)) => {
+                                    self.remember_op(kind, report.clone());
+                                    report_outcome(kind, &report, report.items())
                                 }
-                            } else {
-                                self.clipboard_confirmed = None;
+                                (Some((kind, files)), None) => {
+                                    self.remember_op(
+                                        kind,
+                                        OpReport {
+                                            files,
+                                            ..OpReport::default()
+                                        },
+                                    );
+                                    Outcome::Done
+                                }
+                                (None, _) => Outcome::Done,
                             }
                         }
-                    }
-                    if let Some(pending) = report.pending.clone() {
-                        let index = finished
-                            .sources
-                            .iter()
-                            .position(|path| *path == pending.source)
-                            .unwrap_or(0);
-                        self.pending_op = Some(PendingOp {
-                            kind: finished.kind,
-                            moving: finished.moving,
-                            remaining: finished.sources[index..].to_vec(),
-                            // Снимки едут вместе с остатком: продолжение после конфликта должно
-                            // сверять выбранный элемент, а не имя (`FM-89`, аудит 03.12).
-                            confirmed: finished
-                                .confirmed
-                                .as_ref()
-                                .and_then(|all| all.get(index..).map(<[tn_fs::Confirmed]>::to_vec))
-                                .filter(|slice| !slice.is_empty()),
-                            destination: finished.destination.clone(),
-                            policy: ConflictPolicy::Ask,
-                            seen: pending.seen.clone(),
-                        });
-                        let dialog = Dialog::conflict(
-                            &pending.source.display().to_string(),
-                            &pending.destination.display().to_string(),
-                            pending.both_dirs,
-                        );
-                        return Some(self.dialog_open(dialog));
-                    }
-                    Some(report_outcome(
-                        finished.kind,
-                        &report,
-                        finished.sources.len(),
-                    ))
+                        Err(error) => Outcome::Error(error.wire()),
+                    });
                 }
-                Err(error) => {
-                    self.stats.errors += 1;
-                    self.refresh_both();
-                    Some(Outcome::Error(error.wire()))
+                if let Some(low) = finished.low_space {
+                    self.pending_op = Some(PendingOp {
+                        kind: finished.kind,
+                        moving: finished.moving,
+                        remaining: finished.sources.clone(),
+                        confirmed: finished.confirmed.clone(),
+                        destination: finished.destination.clone(),
+                        policy: finished.policy,
+                        seen: None,
+                    });
+                    let root = tn_fs::drives::volume_root(&finished.destination);
+                    let dialog = Dialog::low_space(
+                        &tn_fs::drives::drive_label(&root),
+                        &free_text(low.needed),
+                        &free_text(low.available),
+                    );
+                    return Some(self.dialog_open(dialog));
+                }
+                match finished.result {
+                    Ok(report) => {
+                        self.remember_op(finished.kind, report.clone());
+                        self.refresh_both();
+                        // Убираем только подтверждённо перенесённые элементы. При конфликте один
+                        // результат может содержать успешный префикс и остаток; продолжение очереди
+                        // получит уже сокращённый буфер, а не повторно вставит эти файлы.
+                        if finished.kind == "cut-paste" && !report.moved.is_empty() {
+                            let moved: Vec<PathBuf> = report
+                                .moved
+                                .iter()
+                                .map(|(source, _)| source.clone())
+                                .collect();
+                            let snapshots_match = match (
+                                self.clipboard_confirmed.as_ref(),
+                                finished.confirmed.as_ref(),
+                            ) {
+                                (Some(current), Some(finished)) => moved.iter().all(|path| {
+                                    finished
+                                        .iter()
+                                        .find(|item| &item.path == path)
+                                        .is_some_and(|item| current.contains(item))
+                                }),
+                                (None, None) => true,
+                                _ => false,
+                            };
+                            if snapshots_match {
+                                self.clipboard =
+                                    clipboard_after_paste(self.clipboard.take(), &moved);
+                                if let Some(clipboard) = &self.clipboard {
+                                    if let Some(confirmed) = &mut self.clipboard_confirmed {
+                                        confirmed
+                                            .retain(|item| clipboard.paths.contains(&item.path));
+                                    }
+                                } else {
+                                    self.clipboard_confirmed = None;
+                                }
+                            }
+                        }
+                        if let Some(pending) = report.pending.clone() {
+                            let index = finished
+                                .sources
+                                .iter()
+                                .position(|path| *path == pending.source)
+                                .unwrap_or(0);
+                            self.pending_op = Some(PendingOp {
+                                kind: finished.kind,
+                                moving: finished.moving,
+                                remaining: finished.sources[index..].to_vec(),
+                                // Снимки едут вместе с остатком: продолжение после конфликта должно
+                                // сверять выбранный элемент, а не имя (`FM-89`, аудит 03.12).
+                                confirmed: finished
+                                    .confirmed
+                                    .as_ref()
+                                    .and_then(|all| {
+                                        all.get(index..).map(<[tn_fs::Confirmed]>::to_vec)
+                                    })
+                                    .filter(|slice| !slice.is_empty()),
+                                destination: finished.destination.clone(),
+                                policy: ConflictPolicy::Ask,
+                                seen: pending.seen.clone(),
+                            });
+                            let dialog = Dialog::conflict(
+                                &pending.source.display().to_string(),
+                                &pending.destination.display().to_string(),
+                                pending.both_dirs,
+                            );
+                            return Some(self.dialog_open(dialog));
+                        }
+                        Some(report_outcome(
+                            finished.kind,
+                            &report,
+                            finished.sources.len(),
+                        ))
+                    }
+                    Err(error) => {
+                        self.stats.errors += 1;
+                        self.refresh_both();
+                        Some(Outcome::Error(error.wire()))
+                    }
                 }
             }
-        }
         }
     }
 
@@ -638,10 +745,9 @@ impl Shell {
             return;
         }
         self.pending_rest = None;
-        let went_well = finished
-            .result
-            .as_ref()
-            .is_ok_and(|report| report.error.is_none() && report.pending.is_none() && !report.canceled);
+        let went_well = finished.result.as_ref().is_ok_and(|report| {
+            report.error.is_none() && report.pending.is_none() && !report.canceled
+        });
         if went_well {
             match rest.confirmed {
                 Some(confirmed) => {
@@ -694,6 +800,55 @@ impl Shell {
         }
     }
 
+    /// Дождаться конкретной отчётной работы по ID. В отличие от `wait_jobs`, не присваивает
+    /// вызывающей стороне результат другой задачи из общей очереди. Результат забирается один раз.
+    pub fn wait_report_job(
+        &mut self,
+        id: u64,
+        timeout: Duration,
+    ) -> Result<jobs::ReportDone, String> {
+        let start = Instant::now();
+        loop {
+            if let Some(finished) = self.jobs.finished_by_id(id) {
+                if finished.report.is_none() {
+                    return Err(format!("job-no-report: {id}"));
+                }
+                if let Some(finished) = self.jobs.take_finished(id) {
+                    return match finished.report {
+                        Some(Ok(done)) => Ok(done),
+                        Some(Err(error)) => Err(error.wire()),
+                        None => Err(format!("job-no-report: {id}")),
+                    };
+                }
+            }
+            while let Some(finished) = self.jobs.poll_one() {
+                let target = finished.id == id;
+                let result = finished.report.clone();
+                let outcome = self.take_job_result(finished);
+                if let Some(outcome) = outcome {
+                    self.last_job = Some(outcome);
+                }
+                if target {
+                    let Some(result) = result else {
+                        return Err(format!("job-no-report: {id}"));
+                    };
+                    let _ = self.jobs.take_finished(id);
+                    return match result {
+                        Ok(done) => Ok(done),
+                        Err(error) => Err(error.wire()),
+                    };
+                }
+            }
+            if !self.jobs.open_ids().contains(&id) {
+                return Err(format!("no-such-job: {id}"));
+            }
+            if start.elapsed() >= timeout {
+                return Err("timeout".to_string());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// Итог последней законченной задачи — один раз: следующий `wait` не повторяет
     /// ответ, который уже прозвучал.
     pub(crate) fn take_last_job(&mut self) -> Outcome {
@@ -702,6 +857,10 @@ impl Shell {
 
     /// Отмена задачи по номеру: идущую останавливает движок, ждущую снимает очередь.
     pub fn cancel_job(&mut self, id: u64) -> Outcome {
+        if self.is_pending_editor_open_job(id) {
+            self.invalidate_pending_editor_open();
+            return Outcome::Done;
+        }
         match self.jobs.cancel(id) {
             Cancel::Unknown => Outcome::Error(format!("no-such-job: {id}")),
             Cancel::Stopping => Outcome::Done,
@@ -748,7 +907,10 @@ impl Shell {
         };
         // Первый шаг идёт по снимку выбора, если он есть: ответ относится к элементу, который
         // человек видел (`FM-89`, №1).
-        let head_confirmed = pending.confirmed.as_ref().and_then(|all| all.first().cloned());
+        let head_confirmed = pending
+            .confirmed
+            .as_ref()
+            .and_then(|all| all.first().cloned());
         let rest: Vec<PathBuf> = pending.remaining[1..].to_vec();
         let rest_confirmed = pending
             .confirmed
@@ -788,7 +950,11 @@ impl Shell {
                 sources: rest,
                 confirmed: rest_confirmed,
                 destination: pending.destination.clone(),
-                policy: if apply_all { policy } else { ConflictPolicy::Ask },
+                policy: if apply_all {
+                    policy
+                } else {
+                    ConflictPolicy::Ask
+                },
             });
         }
         first
@@ -898,7 +1064,11 @@ fn clipboard_after_paste(
     sources: &[std::path::PathBuf],
 ) -> Option<crate::Clipboard> {
     let mut clipboard = clipboard?;
-    if !clipboard.cut || sources.iter().any(|source| !clipboard.paths.contains(source)) {
+    if !clipboard.cut
+        || sources
+            .iter()
+            .any(|source| !clipboard.paths.contains(source))
+    {
         return Some(clipboard);
     }
     // `Path::exists` следует ссылке и превращает ошибки в false: битая ссылка или
@@ -961,8 +1131,14 @@ mod clipboard_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let link = dir.join("link");
         symlink(dir.join("missing"), &link).unwrap();
-        let selected = Clipboard { paths: vec![link.clone()], cut: true };
-        assert_eq!(clipboard_after_paste(Some(selected.clone()), &[link]), Some(selected));
+        let selected = Clipboard {
+            paths: vec![link.clone()],
+            cut: true,
+        };
+        assert_eq!(
+            clipboard_after_paste(Some(selected.clone()), &[link]),
+            Some(selected)
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

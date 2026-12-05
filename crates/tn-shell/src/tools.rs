@@ -136,7 +136,9 @@ impl Shell {
 
     /// «Разбить файл…»: спросить размер части.
     pub fn ask_split(&mut self) -> Outcome {
-        if self.dialog.is_some() { return Outcome::Error("dialog-open".to_string()); }
+        if self.dialog.is_some() {
+            return Outcome::Error("dialog-open".to_string());
+        }
         let Some(entry) = self.pane(self.active).cursor_entry().cloned() else {
             return Outcome::Error("empty-pane".to_string());
         };
@@ -157,7 +159,9 @@ impl Shell {
 
     /// Прямая команда: выбор фиксируется при постановке в очередь.
     pub fn apply_split(&mut self, size: &str) -> Outcome {
-        if self.dialog.is_some() { return Outcome::Error("dialog-open".to_string()); }
+        if self.dialog.is_some() {
+            return Outcome::Error("dialog-open".to_string());
+        }
         let Some(entry) = self.pane(self.active).cursor_entry().cloned() else {
             return Outcome::Error("empty-pane".to_string());
         };
@@ -177,18 +181,26 @@ impl Shell {
     }
 
     fn enqueue_split(&mut self, shot: tn_fs::ops::Snapshot, size: &str) -> Outcome {
-        let Some(part) = parse_size(size) else { return Outcome::Error("bad-size".to_string()); };
-        if !shot.still_same() { return Outcome::Error(tn_fs::FsError::ElementChanged { path: shot.path }.wire()); }
+        let Some(part) = parse_size(size) else {
+            return Outcome::Error("bad-size".to_string());
+        };
+        if !shot.still_same() {
+            return Outcome::Error(tn_fs::FsError::ElementChanged { path: shot.path }.wire());
+        }
         let path = shot.path.clone();
         let journal = self.journal_intent("split", std::slice::from_ref(&path), None, false);
-        let id = self.jobs.enqueue_report("split", vec![path], jobs::ReportWork::Split { shot, part });
+        let id =
+            self.jobs
+                .enqueue_report("split", vec![path], jobs::ReportWork::Split { shot, part });
         self.link_journal(id, journal);
         Outcome::Queued(id)
     }
 
     /// «Собрать файлы…»: часть под курсором и следующие за ней.
     pub fn join_parts_here(&mut self) -> Outcome {
-        if self.dialog.is_some() { return Outcome::Error("dialog-open".to_string()); }
+        if self.dialog.is_some() {
+            return Outcome::Error("dialog-open".to_string());
+        }
         let Some(entry) = self.pane(self.active).cursor_entry().cloned() else {
             return Outcome::Error("empty-pane".to_string());
         };
@@ -202,15 +214,24 @@ impl Shell {
         };
         let path = shot.path.clone();
         let output = tn_fs::split::base_of_part(&path);
-        let journal = self.journal_intent("join", std::slice::from_ref(&path), output.as_deref(), false);
-        let id = self.jobs.enqueue_report("join", vec![path], jobs::ReportWork::Join(shot));
+        let journal = self.journal_intent(
+            "join",
+            std::slice::from_ref(&path),
+            output.as_deref(),
+            false,
+        );
+        let id = self
+            .jobs
+            .enqueue_report("join", vec![path], jobs::ReportWork::Join(shot));
         self.link_journal(id, journal);
         Outcome::Queued(id)
     }
 
     /// «Изменить атрибуты…»: показать текущие права в поле.
     pub fn ask_attributes(&mut self) -> Outcome {
-        if self.dialog.is_some() { return Outcome::Error("dialog-open".to_string()); }
+        if self.dialog.is_some() {
+            return Outcome::Error("dialog-open".to_string());
+        }
         let Some(entry) = self.pane(self.active).cursor_entry().cloned() else {
             return Outcome::Error("empty-pane".to_string());
         };
@@ -226,7 +247,14 @@ impl Shell {
         }
         let shot = match ops::snapshot(entry.path()) {
             Ok(shot) if !shot.is_symlink => shot,
-            Ok(_) => return Outcome::Error(tn_fs::FsError::SymlinkAttributes { path: entry.path().to_path_buf() }.wire()),
+            Ok(_) => {
+                return Outcome::Error(
+                    tn_fs::FsError::SymlinkAttributes {
+                        path: entry.path().to_path_buf(),
+                    }
+                    .wire(),
+                );
+            }
             Err(error) => return Outcome::Error(error.wire()),
         };
         // Связать показанные права с выбранным снимком и не показывать подменённую запись.
@@ -235,7 +263,12 @@ impl Shell {
             Err(error) => return Outcome::Error(error.wire()),
         };
         if !shot.still_same() {
-            return Outcome::Error(tn_fs::FsError::ElementChanged { path: entry.path().to_path_buf() }.wire());
+            return Outcome::Error(
+                tn_fs::FsError::ElementChanged {
+                    path: entry.path().to_path_buf(),
+                }
+                .wire(),
+            );
         }
         self.attributes_target = Some(shot);
         self.dialog_open(Dialog::attributes(
@@ -247,7 +280,9 @@ impl Shell {
     /// Применить строку диалога к элементу под курсором: права (`rwxr-xr-x` / `755`)
     /// на Unix, атрибуты (`r-sa`) на Windows.
     pub fn apply_attributes(&mut self, text: &str) -> Outcome {
-        if self.dialog.is_some() { return Outcome::Error("dialog-open".to_string()); }
+        if self.dialog.is_some() {
+            return Outcome::Error("dialog-open".to_string());
+        }
         let Some(entry) = self.pane(self.active).cursor_entry().cloned() else {
             return Outcome::Error("empty-pane".to_string());
         };
@@ -274,7 +309,13 @@ impl Shell {
         match tn_fs::attributes::apply_text_confirmed(&shot, text) {
             Ok(()) => {
                 self.refresh_both();
-                self.last_op = Some(LastOp { kind: "attributes", report: OpReport { files: 1, ..OpReport::default() } });
+                self.last_op = Some(LastOp {
+                    kind: "attributes",
+                    report: OpReport {
+                        files: 1,
+                        ..OpReport::default()
+                    },
+                });
                 Outcome::Done
             }
             Err(error) => {
@@ -287,7 +328,9 @@ impl Shell {
     /// «Создать ярлык…»: ярлык на файл под курсором кладётся в другую панель
     /// (так это делает TC: ярлык виден рядом с целью, когда панели в одном месте).
     pub fn create_shortcut_here(&mut self) -> Outcome {
-        if self.dialog.is_some() { return Outcome::Error("dialog-open".to_string()); }
+        if self.dialog.is_some() {
+            return Outcome::Error("dialog-open".to_string());
+        }
         let Some(entry) = self.pane(self.active).cursor_entry().cloned() else {
             return Outcome::Error("empty-pane".to_string());
         };
@@ -346,7 +389,9 @@ impl Shell {
                 Err(error) => return Outcome::Error(error.wire()),
             }
             if !shot.still_same() {
-                return Outcome::Error(tn_fs::FsError::ElementChanged { path: path.clone() }.wire());
+                return Outcome::Error(
+                    tn_fs::FsError::ElementChanged { path: path.clone() }.wire(),
+                );
             }
             snapshots.push(shot);
         }
@@ -388,11 +433,18 @@ impl Shell {
         let targets = self.properties_targets.clone();
         let snapshots = self.properties_snapshots.clone();
         if targets.is_empty() || targets.len() != snapshots.len() {
-            return Outcome::Error("снимок свойств недоступен; откройте свойства заново".to_string());
+            return Outcome::Error(
+                "снимок свойств недоступен; откройте свойства заново".to_string(),
+            );
         }
         for shot in &snapshots {
             if !shot.still_same() {
-                return Outcome::Error(tn_fs::FsError::ElementChanged { path: shot.path.clone() }.wire());
+                return Outcome::Error(
+                    tn_fs::FsError::ElementChanged {
+                        path: shot.path.clone(),
+                    }
+                    .wire(),
+                );
             }
         }
         // Сперва собираем патчи для всех — и только потом пишем. Отказ на разборе
@@ -419,7 +471,9 @@ impl Shell {
         }
         match first_error {
             // Хоть один отказ — окно не врёт: код в ответ, галочки на месте.
-            Some(error) => Outcome::Error(format!("{error}; не полностью применено {failed} из {total}; часть изменений могла выполниться; откройте свойства заново")),
+            Some(error) => Outcome::Error(format!(
+                "{error}; не полностью применено {failed} из {total}; часть изменений могла выполниться; откройте свойства заново"
+            )),
             None => self.show_properties(),
         }
     }
@@ -634,7 +688,9 @@ impl Shell {
 
     /// `Ctrl+V`: вставка в текущий каталог активной панели.
     pub fn paste(&mut self, policy: ConflictPolicy) -> Outcome {
-        if self.dialog.is_some() { return Outcome::Error("dialog-open".to_string()); }
+        if self.dialog.is_some() {
+            return Outcome::Error("dialog-open".to_string());
+        }
         let side = self.active;
         let Some(clipboard) = self.clipboard.clone() else {
             return Outcome::Error("clipboard-empty".to_string());
@@ -642,13 +698,27 @@ impl Shell {
         let Some(confirmed) = self.clipboard_confirmed.clone() else {
             return Outcome::Error("clipboard-selection-unavailable".to_string());
         };
-        if confirmed.len() != clipboard.paths.len() || confirmed.iter().zip(&clipboard.paths).any(|(item, path)| item.path.as_path() != path.as_path()) {
+        if confirmed.len() != clipboard.paths.len()
+            || confirmed
+                .iter()
+                .zip(&clipboard.paths)
+                .any(|(item, path)| item.path.as_path() != path.as_path())
+        {
             return Outcome::Error("clipboard-selection-unavailable".to_string());
         }
         let destination = self.pane(side).location().to_path_buf();
         let outcome = self.run_transfer_confirmed(
-            if clipboard.cut { "cut-paste" } else { "copy-paste" },
-            clipboard.cut, confirmed, destination, policy, false, None,
+            if clipboard.cut {
+                "cut-paste"
+            } else {
+                "copy-paste"
+            },
+            clipboard.cut,
+            confirmed,
+            destination,
+            policy,
+            false,
+            None,
         );
         // Буфер сдвигается не здесь, а когда задача кончится (`drain_jobs`):
         // вставка теперь идёт в очереди, и «уже прошло» в этот момент ещё неправда.
@@ -680,7 +750,9 @@ impl Shell {
     }
 
     pub fn copy_selection(&mut self, policy: ConflictPolicy) -> Outcome {
-        if self.dialog.is_some() { return Outcome::Error("dialog-open".to_string()); }
+        if self.dialog.is_some() {
+            return Outcome::Error("dialog-open".to_string());
+        }
         let side = self.active;
         let sources = self.selection(side);
         let destination = self.destination_dir(side);
@@ -688,7 +760,9 @@ impl Shell {
     }
 
     pub fn move_selection(&mut self, policy: ConflictPolicy) -> Outcome {
-        if self.dialog.is_some() { return Outcome::Error("dialog-open".to_string()); }
+        if self.dialog.is_some() {
+            return Outcome::Error("dialog-open".to_string());
+        }
         let side = self.active;
         let sources = self.selection(side);
         let destination = self.destination_dir(side);
@@ -699,7 +773,9 @@ impl Shell {
     /// что пока открыт вопрос «удалить?» или задача ждёт очереди, по тому же пути может оказаться
     /// другой файл (`FS-SAFETY.md` §3, `FM-80`).
     pub fn delete_selection(&mut self, mode: DeleteMode) -> Outcome {
-        if self.dialog.is_some() { return Outcome::Error("dialog-open".to_string()); }
+        if self.dialog.is_some() {
+            return Outcome::Error("dialog-open".to_string());
+        }
         let sources = self.selection(self.active);
         if sources.is_empty() {
             return Outcome::Error("nothing-selected".to_string());
@@ -776,7 +852,9 @@ impl Shell {
         // Пути и снимки из старого отчёта не доказывают, что другая копия ещё существует и
         // содержит те же байты. Перепроверка больших файлов нужна в рабочем потоке, а не здесь.
         // До её появления отказываем, не изменяя ни файлы, ни отчёт.
-        Outcome::Error("dupes-removal-unavailable: требуется фоновая перепроверка копий".to_string())
+        Outcome::Error(
+            "dupes-removal-unavailable: требуется фоновая перепроверка копий".to_string(),
+        )
     }
 
     /// Что лежит в системной корзине (`FM-77`). Недоступная корзина — отказ с причиной, а не
@@ -785,16 +863,57 @@ impl Shell {
         tn_fs::trashcan::list()
     }
 
-    /// Вернуть записи корзины на их места (`FM-92`). Замена назначения не делается: занятое имя —
-    /// отказ `occupied`, а не «перезапишем и посмотрим» (`FS-SAFETY.md` §7). На каждой записи
-    /// сверяется `.trashinfo`: путь в ней должен называть именно это место.
+    /// Поставить возврат выбранных записей корзины в общую очередь (`FM-104`). Worker получает
+    /// штатный `Control`, поэтому пользователь может отменить остаток между записями.
+    pub fn queue_trash_restore_selected(
+        &mut self,
+        targets: &[tn_fs::trashcan::RestoreTarget],
+        dialog: bool,
+    ) -> Outcome {
+        if targets.is_empty() {
+            return Outcome::Error("nothing-selected".to_string());
+        }
+        let sources = targets
+            .iter()
+            .filter_map(|target| match target {
+                tn_fs::trashcan::RestoreTarget::Path(path) => Some(path.clone()),
+                tn_fs::trashcan::RestoreTarget::Id(_) => None,
+            })
+            .collect();
+        let id = self.jobs.enqueue_report(
+            "trash-restore",
+            sources,
+            jobs::ReportWork::TrashRestore {
+                targets: targets.to_vec(),
+                dialog,
+            },
+        );
+        Outcome::Queued(id)
+    }
+
+    /// Синхронная дверь совместимости для прямых callers (`FM-92`); GUI и headless используют
+    /// `queue_trash_restore_selected`. Замена назначения не делается: занятое имя — отказ `occupied`,
+    /// а не «перезапишем и посмотрим» (`FS-SAFETY.md` §7). `.trashinfo` сверяется с местом возврата.
     pub fn trash_restore(
         &mut self,
         targets: &[PathBuf],
     ) -> Result<tn_fs::trashcan::RestoreReport, tn_fs::FsError> {
+        let selectors = targets
+            .iter()
+            .cloned()
+            .map(tn_fs::trashcan::RestoreTarget::Path)
+            .collect::<Vec<_>>();
+        self.trash_restore_selected(&selectors)
+    }
+
+    /// Та же дверь возврата, но с выбором конкретной записи по ID (`A17/A18/A15`).
+    pub fn trash_restore_selected(
+        &mut self,
+        targets: &[tn_fs::trashcan::RestoreTarget],
+    ) -> Result<tn_fs::trashcan::RestoreReport, tn_fs::FsError> {
         // Дверь синхронная и короткая: отменять посреди некому, токен пустой. У долгих операций
         // отмена своя (очередь), и это видно по `left` в отчёте.
-        let report = tn_fs::trashcan::restore(targets, &tn_fs::ops::CancelToken::new())?;
+        let report = tn_fs::trashcan::restore_selected(targets, &tn_fs::ops::CancelToken::new())?;
         // Панели показывают то, что стало с диском: вернувшийся файл появляется сам.
         self.refresh_both();
         Ok(report)
@@ -811,7 +930,9 @@ impl Shell {
     }
 
     pub fn create_dir_here(&mut self, name: &str) -> Outcome {
-        if self.dialog.is_some() { return Outcome::Error("dialog-open".to_string()); }
+        if self.dialog.is_some() {
+            return Outcome::Error("dialog-open".to_string());
+        }
         let side = self.active;
         let dir = self.pane(side).location().to_path_buf();
         let result = ops::create_dir(&dir, name);
@@ -829,7 +950,9 @@ impl Shell {
     }
 
     pub fn create_file_here(&mut self, name: &str) -> Outcome {
-        if self.dialog.is_some() { return Outcome::Error("dialog-open".to_string()); }
+        if self.dialog.is_some() {
+            return Outcome::Error("dialog-open".to_string());
+        }
         let side = self.active;
         let dir = self.pane(side).location().to_path_buf();
         let result = ops::create_file(&dir, name);
@@ -853,23 +976,32 @@ impl Shell {
         };
         let is_dir = shot.is_dir;
         let result = ops::rename_in_place_os_checked(&shot, std::ffi::OsStr::new(new_name));
-        if result.is_err() { self.refresh_both(); }
+        if result.is_err() {
+            self.refresh_both();
+        }
         let from = shot.path;
-        let outcome = self.after_change("rename", result.map(|path| {
-            let report = OpReport {
-                files: usize::from(!is_dir),
-                dirs: usize::from(is_dir),
-                moved: vec![(from, path.clone())],
-                ..OpReport::default()
-            };
-            (path, report)
-        }));
-        if !matches!(outcome, Outcome::Error(_)) { self.rename_target = None; }
+        let outcome = self.after_change(
+            "rename",
+            result.map(|path| {
+                let report = OpReport {
+                    files: usize::from(!is_dir),
+                    dirs: usize::from(is_dir),
+                    moved: vec![(from, path.clone())],
+                    ..OpReport::default()
+                };
+                (path, report)
+            }),
+        );
+        if !matches!(outcome, Outcome::Error(_)) {
+            self.rename_target = None;
+        }
         outcome
     }
 
     pub fn rename_cursor(&mut self, new_name: &str) -> Outcome {
-        if self.dialog.is_some() { return Outcome::Error("dialog-open".to_string()); }
+        if self.dialog.is_some() {
+            return Outcome::Error("dialog-open".to_string());
+        }
         let side = self.active;
         if self
             .pane(side)
@@ -881,7 +1013,10 @@ impl Shell {
         let Some(path) = self.pane(side).cursor_path().map(Path::to_path_buf) else {
             return Outcome::Error("empty-pane".to_string());
         };
-        let is_dir = self.pane(side).cursor_entry().is_some_and(|entry| entry.is_dir());
+        let is_dir = self
+            .pane(side)
+            .cursor_entry()
+            .is_some_and(|entry| entry.is_dir());
         let result = ops::rename_in_place(&path, new_name);
         // Даже ошибка после системного переименования может означать частичный эффект.
         if result.is_err() {
@@ -906,7 +1041,9 @@ impl Shell {
 }
 
 /// Подтвердить к удалению весь набор: по одному элементу — снимок записи, по каталогу — ещё и дерево.
-pub(crate) fn confirm_all(paths: &[std::path::PathBuf]) -> Result<Vec<tn_fs::Confirmed>, tn_fs::FsError> {
+pub(crate) fn confirm_all(
+    paths: &[std::path::PathBuf],
+) -> Result<Vec<tn_fs::Confirmed>, tn_fs::FsError> {
     let mut targets = Vec::with_capacity(paths.len());
     for path in paths {
         targets.push(tn_fs::confirm(path)?);

@@ -8,6 +8,10 @@ use std::path::{Path, PathBuf};
 
 use crate::error::FsError;
 
+/// Key/config documents are normally kilobytes; 1 MiB leaves ample room for extensions while
+/// bounding an accidentally selected or hostile input.
+const CONFIG_READ_LIMIT: u64 = 1024 * 1024;
+
 /// Каталог настроек. Не создаётся: создаст `write`.
 pub fn dir() -> PathBuf {
     dir_from(|name| std::env::var_os(name))
@@ -52,20 +56,10 @@ pub fn keys_path() -> PathBuf {
 
 /// Прочитать файл, если он есть. Отсутствие файла — не ошибка: это умолчания.
 pub fn read(path: &Path) -> Result<Option<String>, FsError> {
-    #[cfg(target_os = "linux")]
-    let text = (|| -> std::io::Result<String> {
-        use std::io::Read;
-        let mut file = crate::ops::open_regular_nofollow_read(path)?;
-        let mut text = String::new();
-        file.read_to_string(&mut text)?;
-        Ok(text)
-    })();
-    #[cfg(not(target_os = "linux"))]
-    let text = std::fs::read_to_string(path);
-    match text {
+    match crate::ops::read_regular_text_bounded(path, CONFIG_READ_LIMIT) {
         Ok(text) => Ok(Some(text)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(FsError::from_io(&error, path)),
+        Err(FsError::NotFound { .. }) => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -76,7 +70,11 @@ pub fn write(path: &Path, text: &str) -> Result<Vec<String>, FsError> {
     write_with(path, text, |_| {})
 }
 
-fn write_with(path: &Path, text: &str, after_fill: impl FnOnce(&Path)) -> Result<Vec<String>, FsError> {
+fn write_with(
+    path: &Path,
+    text: &str,
+    after_fill: impl FnOnce(&Path),
+) -> Result<Vec<String>, FsError> {
     use std::io::Write;
     let parent = path.parent().ok_or_else(|| FsError::Io {
         path: Some(path.to_path_buf()),
@@ -84,25 +82,46 @@ fn write_with(path: &Path, text: &str, after_fill: impl FnOnce(&Path)) -> Result
     })?;
     std::fs::create_dir_all(parent).map_err(|error| FsError::from_io(&error, parent))?;
     let expected = match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_file() => Some(crate::ops::snapshot_from_metadata(path, &metadata)),
-        Ok(_) => return Err(FsError::Io { path: Some(path.to_path_buf()), message: "настройки: назначение не является обычным файлом".to_string() }),
+        Ok(metadata) if metadata.file_type().is_file() => {
+            Some(crate::ops::snapshot_from_metadata(path, &metadata))
+        }
+        Ok(_) => {
+            return Err(FsError::Io {
+                path: Some(path.to_path_buf()),
+                message: "настройки: назначение не является обычным файлом".to_string(),
+            });
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(FsError::from_io(&error, path)),
     };
-    let name = path.file_name().map(|name| name.to_string_lossy().into_owned())
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "config".to_string());
     let initial = parent.join(format!(".{name}.part.{}", std::process::id()));
     let (spare, mut file) = create_spare(&initial)?;
     let result = (|| -> Result<Vec<String>, FsError> {
-        file.write_all(text.as_bytes()).map_err(|error| FsError::from_io(&error, &spare))?;
-        file.sync_all().map_err(|error| FsError::from_io(&error, &spare))?;
-        let metadata = file.metadata().map_err(|error| FsError::from_io(&error, &spare))?;
+        file.write_all(text.as_bytes())
+            .map_err(|error| FsError::from_io(&error, &spare))?;
+        file.sync_all()
+            .map_err(|error| FsError::from_io(&error, &spare))?;
+        let metadata = file
+            .metadata()
+            .map_err(|error| FsError::from_io(&error, &spare))?;
         let written = crate::ops::snapshot_from_metadata(&spare, &metadata);
         drop(file);
         after_fill(&spare);
-        if !written.still_same() { return Err(FsError::ElementChanged { path: spare.clone() }); }
+        if !written.still_same() {
+            return Err(FsError::ElementChanged {
+                path: spare.clone(),
+            });
+        }
         let notes = if let Some(expected) = expected.as_ref() {
-            if !expected.still_same() { return Err(FsError::ElementChanged { path: path.to_path_buf() }); }
+            if !expected.still_same() {
+                return Err(FsError::ElementChanged {
+                    path: path.to_path_buf(),
+                });
+            }
             crate::ops::publish_guarded(&spare, path, Some(expected), Some(&written))?
         } else {
             crate::ops::publish_without_overwrite(&spare, path)?.notes()
@@ -110,7 +129,10 @@ fn write_with(path: &Path, text: &str, after_fill: impl FnOnce(&Path)) -> Result
         crate::ops::verify_published(&written, path, &notes)?;
         Ok(notes)
     })();
-    result.map_err(|cause| FsError::WithTemporary { cause: Box::new(cause), temporary: spare })
+    result.map_err(|cause| FsError::WithTemporary {
+        cause: Box::new(cause),
+        temporary: spare,
+    })
 }
 
 fn create_spare(initial: &Path) -> Result<(PathBuf, std::fs::File), FsError> {
@@ -135,7 +157,10 @@ fn create_spare(initial: &Path) -> Result<(PathBuf, std::fs::File), FsError> {
             Err(error) => return Err(FsError::from_io(&error, &candidate)),
         }
     }
-    Err(FsError::Io { path: Some(initial.to_path_buf()), message: "не удалось занять временное имя настроек".to_string() })
+    Err(FsError::Io {
+        path: Some(initial.to_path_buf()),
+        message: "не удалось занять временное имя настроек".to_string(),
+    })
 }
 
 #[cfg(test)]
@@ -155,6 +180,23 @@ mod tests {
     fn a_missing_file_is_the_defaults_not_an_error() {
         let path = scratch("missing").join("keys.conf");
         assert_eq!(read(&path).expect("чтение без ошибки"), None);
+    }
+
+    #[test]
+    fn configuration_read_accepts_exact_limit_and_refuses_limit_plus_one() {
+        let dir = scratch("read-limit");
+        std::fs::create_dir_all(&dir).expect("каталог");
+        let path = dir.join("keys.conf");
+        std::fs::write(&path, vec![b'x'; CONFIG_READ_LIMIT as usize]).expect("точный предел");
+        assert_eq!(
+            read(&path).expect("ровно лимит").unwrap().len() as u64,
+            CONFIG_READ_LIMIT
+        );
+        std::fs::write(&path, vec![b'x'; CONFIG_READ_LIMIT as usize + 1])
+            .expect("предел плюс один");
+        let error = read(&path).expect_err("сверх лимита — отказ");
+        assert!(error.to_string().contains("предел чтения"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -201,7 +243,12 @@ mod tests {
         write(&target, "our config").unwrap();
         assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign");
         assert_eq!(std::fs::read(&target).unwrap(), b"our config");
-        assert!(std::fs::symlink_metadata(&spare).unwrap().file_type().is_symlink());
+        assert!(
+            std::fs::symlink_metadata(&spare)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -218,10 +265,16 @@ mod tests {
         let error = write_with(&target, "our config", |spare| {
             std::fs::rename(spare, &saved).unwrap();
             symlink(&foreign, spare).unwrap();
-        }).unwrap_err();
+        })
+        .unwrap_err();
         assert_eq!(error.code(), "element-changed");
         assert!(!target.exists());
-        assert!(std::fs::symlink_metadata(error.temporary_path().unwrap()).unwrap().file_type().is_symlink());
+        assert!(
+            std::fs::symlink_metadata(error.temporary_path().unwrap())
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign");
         assert_eq!(std::fs::read(&saved).unwrap(), b"our config");
         let _ = std::fs::remove_dir_all(dir);
@@ -236,7 +289,9 @@ mod tests {
         let warnings = write(&target, "new").unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"new");
         // Каталог настроек не засоряется: успешная замена убирает резерв прежней версии.
-        let leftovers: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten()
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .filter(|name| name.starts_with(".tn-"))
             .collect();
@@ -260,7 +315,11 @@ mod tests {
             PathBuf::from("/home/tn/.config/total-navigator")
         );
         let override_all = |name: &str| (name == "TN_CONFIG_DIR").then(|| "/tmp/tn".into());
-        assert_eq!(dir_from(override_all), PathBuf::from("/tmp/tn"), "переменная главнее");
+        assert_eq!(
+            dir_from(override_all),
+            PathBuf::from("/tmp/tn"),
+            "переменная главнее"
+        );
     }
 
     #[test]

@@ -105,6 +105,7 @@ impl Shell {
             jobs: Jobs::production()?,
             scans,
             scan_epoch: [0, 0],
+            scan_cancel: std::array::from_fn(|_| tn_fs::CancelToken::new()),
             pending_scans: Vec::new(),
             staged_entries: [Vec::new(), Vec::new()],
             staged_cursor: [None, None],
@@ -125,8 +126,7 @@ impl Shell {
             text_cols: [None, None],
             text_zoom: TEXT_ZOOM_DEFAULT,
             text_wrap: false,
-            // Бумага — по теме ОС, режим чтения выключен: окно не отличается от программы,
-            // пока человек не попросил (`FM-50`).
+            // Бумага — по теме ОС, режим чтения выключен по умолчанию (`FM-50`).
             text_paper: tn_core::textwin::TextPaper::System,
             reading_mode: false,
             reading_wrap_was: None,
@@ -152,6 +152,9 @@ impl Shell {
             last_watch: Instant::now(),
             last_editor_watch: Instant::now(),
             editor_intent: None,
+            pending_editor_open: None,
+            next_editor_request_id: 0,
+            editor_generation: 0,
             replace_regex_mode: false,
             dirsnapshot_last: None,
             dirsnapshot_diff: None,
@@ -206,6 +209,11 @@ impl Shell {
     /// операции как раз этого не делает.
     /// Загрузить фоновую вкладку при первом выборе. Повторные переключения ничего не запускают.
     pub(crate) fn scan_active_tab_if_needed(&mut self, side: Side) {
+        let index = side.index();
+        self.scan_cancel[index].cancel();
+        // Invalidate any answer tied to the tab just left, even when the newly active tab
+        // already has entries and therefore needs no new disk scan.
+        self.scan_epoch[index] = self.scan_epoch[index].wrapping_add(1);
         if !self.pane(side).needs_initial_scan() {
             return;
         }
@@ -228,8 +236,12 @@ impl Shell {
         if self.search_panel[side.index()].is_some() {
             return self.scan_epoch[side.index()];
         }
-        let epoch = self.scan_epoch[side.index()] + 1;
-        self.scan_epoch[side.index()] = epoch;
+        let index = side.index();
+        self.scan_cancel[index].cancel();
+        self.scan_cancel[index] = tn_fs::CancelToken::new();
+        let cancel = self.scan_cancel[index].clone();
+        let epoch = self.scan_epoch[index].wrapping_add(1);
+        self.scan_epoch[index] = epoch;
         // Новое чтение начинается с чистого листа: «список неполон» относилось к прошлому обходу.
         self.scan_failed[side.index()] = None;
         self.pending_scans.push(PendingScan {
@@ -247,7 +259,7 @@ impl Shell {
             cursor_before_scan: self.pane(side).cursor_path().map(Path::to_path_buf),
         });
         self.scans
-            .request_mode(path.to_path_buf(), epoch, self.branch[side.index()]);
+            .request_mode_cancelable(path.to_path_buf(), epoch, self.branch[index], cancel);
         epoch
     }
 
@@ -257,9 +269,11 @@ impl Shell {
         let epoch = self.scan_epoch[side.index()];
         let paths = self.pane(side).directory_tree().pending_expansions();
         for path in paths {
-            if self.pending_scans.iter().any(|pending| {
-                pending.tree && pending.side == side && pending.path == path
-            }) {
+            if self
+                .pending_scans
+                .iter()
+                .any(|pending| pending.tree && pending.side == side && pending.path == path)
+            {
                 continue;
             }
             self.pending_scans.push(PendingScan {
@@ -309,15 +323,11 @@ impl Shell {
     /// тестом без диска и без гонок. `defer` — копить партии до конца кадра вместо пересборки на
     /// каждую; ответ, применённый сам по себе, виден панели сразу.
     pub(crate) fn apply_answer(&mut self, answer: scans::Answer, defer: bool) {
-        let Some(index) = self
-            .pending_scans
-            .iter()
-            .position(|pending| {
-                pending.epoch == answer.epoch
-                    && pending.path == answer.path
-                    && pending.tree == answer.tree
-            })
-        else {
+        let Some(index) = self.pending_scans.iter().position(|pending| {
+            pending.epoch == answer.epoch
+                && pending.path == answer.path
+                && pending.tree == answer.tree
+        }) else {
             // Запрос из прошлой жизни: ответ никому не нужен.
             return;
         };
@@ -364,6 +374,13 @@ impl Shell {
         }
 
         match answer.result {
+            Err(FsError::Canceled) if !fresh => {
+                if waiter && !applied {
+                    self.finished_scans.push((epoch, Err(FsError::Canceled)));
+                }
+                self.pending_scans.remove(index);
+                return;
+            }
             Ok(batch) => {
                 // Ожидающий получает ответ на первой же партии: ошибку «нет
                 // такого каталога» уже нельзя получить, а ждать конца каталога

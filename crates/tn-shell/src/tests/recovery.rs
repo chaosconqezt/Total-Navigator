@@ -36,8 +36,12 @@ fn an_unreadable_journal_is_not_reported_as_empty() {
     assert!(state["error"].as_str().is_some(), "{state}");
     assert!(state["count"].is_null(), "{state}");
     assert!(shell.history_text().contains("не удалось прочитать журнал"));
-    assert!(matches!(shell.recovery_clean(), Outcome::Error(message) if message.contains("не удалось прочитать")));
-    assert!(matches!(shell.recovery_restore(), Outcome::Error(message) if message.contains("не удалось прочитать")));
+    assert!(
+        matches!(shell.recovery_clean(), Outcome::Error(message) if message.contains("не удалось прочитать"))
+    );
+    assert!(
+        matches!(shell.recovery_restore(), Outcome::Error(message) if message.contains("не удалось прочитать"))
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -50,12 +54,22 @@ fn a_failed_intent_does_not_close_an_older_operation_with_the_same_id() {
     shell.journal = journal::Journal::at(path.clone());
     let id = shell.journal_intent("copy", &[dir.join("new")], None, false);
     assert!(id.is_none(), "отказ записи не создаёт связь с итогом");
-    assert!(shell.recovery_text().contains("не удалось прочитать журнал"));
+    assert!(
+        shell
+            .recovery_text()
+            .contains("не удалось прочитать журнал")
+    );
     std::fs::remove_dir(&path).expect("восстановить доступ");
     let journal = journal::Journal::at(path);
     assert!(journal.intent(&journal::Intent {
-        id: 1, op: "move".to_string(), sources: vec![dir.join("old")],
-        destination: None, trash: false, at: journal::now(), pid: 123, token: journal::Token::Legacy,
+        id: 1,
+        op: "move".to_string(),
+        sources: vec![dir.join("old")],
+        destination: None,
+        trash: false,
+        at: journal::now(),
+        pid: 123,
+        token: journal::Token::Legacy,
     }));
     shell.journal_result(id, "done");
     shell.link_journal(42, id);
@@ -63,9 +77,17 @@ fn a_failed_intent_does_not_close_an_older_operation_with_the_same_id() {
     let open = journal.interrupted().expect("журнал читается");
     assert_eq!(open.len(), 1, "старое намерение не закрыто чужим итогом");
     assert_eq!(open[0].intent.sources, vec![dir.join("old")]);
-    assert!(shell.recovery_text().contains("сведения об операциях могут быть неполными"));
+    assert!(
+        shell
+            .recovery_text()
+            .contains("сведения об операциях могут быть неполными")
+    );
     assert!(shell.recovery_json()["warning"].as_str().is_some());
-    assert!(shell.history_text().contains("сведения об операциях могут быть неполными"));
+    assert!(
+        shell
+            .history_text()
+            .contains("сведения об операциях могут быть неполными")
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -84,8 +106,16 @@ fn a_failed_result_write_leaves_a_warning_after_the_journal_becomes_readable_aga
     std::fs::remove_dir(&path).expect("убрать причину сбоя");
     std::fs::rename(&saved, &path).expect("вернуть журнал");
     let items = shell.recovery_items().expect("журнал читается");
-    assert_eq!(items.len(), 1, "намерение осталось без подтверждённого итога");
-    assert!(shell.recovery_text().contains("сведения об операциях могут быть неполными"));
+    assert_eq!(
+        items.len(),
+        1,
+        "намерение осталось без подтверждённого итога"
+    );
+    assert!(
+        shell
+            .recovery_text()
+            .contains("сведения об операциях могут быть неполными")
+    );
     assert!(shell.recovery_json()["warning"].as_str().is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -97,11 +127,21 @@ fn a_new_operation_after_a_torn_journal_tail_remains_visible() {
     let path = dir.join("operations.jsonl");
     let journal = journal::Journal::at(path.clone());
     assert!(journal.intent(&journal::Intent {
-        id: 77, op: "copy".to_string(), sources: vec![dir.join("old")],
-        destination: None, trash: false, at: journal::now(), pid: 123, token: journal::Token::Legacy,
+        id: 77,
+        op: "copy".to_string(),
+        sources: vec![dir.join("old")],
+        destination: None,
+        trash: false,
+        at: journal::now(),
+        pid: 123,
+        token: journal::Token::Legacy,
     }));
-    let mut file = std::fs::OpenOptions::new().append(true).open(&path).expect("журнал");
-    file.write_all(b"{\"kind\":\"result\",\"id\":77,\"sta").expect("обрывок");
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .expect("журнал");
+    file.write_all(b"{\"kind\":\"result\",\"id\":77,\"sta")
+        .expect("обрывок");
     drop(file);
     let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
     shell.journal = journal::Journal::at(path);
@@ -109,7 +149,11 @@ fn a_new_operation_after_a_torn_journal_tail_remains_visible() {
     assert!(id.is_some());
     let items = shell.recovery_items().expect("журнал");
     assert_eq!(items.len(), 2, "оба намерения видны после обрыва");
-    assert!(items.iter().any(|(item, _)| item.intent.sources == vec![dir.join("new")]));
+    assert!(
+        items
+            .iter()
+            .any(|(item, _)| item.intent.sources == vec![dir.join("new")])
+    );
     shell.journal_result(id, "done");
     let items = shell.recovery_items().expect("журнал");
     assert_eq!(items.len(), 1);
@@ -122,20 +166,45 @@ fn damaged_journal_is_visible_and_cannot_be_dismissed_as_complete() {
     let dir = work_dir("recovery-damaged-warning");
     let path = dir.join("operations.jsonl");
     let journal = journal::Journal::at(path.clone());
-    let item = journal::Intent { id: 94, op: "copy".to_string(), sources: vec![dir.join("source")],
-        destination: None, trash: false, at: journal::now(), pid: 1, token: journal::Token::Legacy };
+    let item = journal::Intent {
+        id: 94,
+        op: "copy".to_string(),
+        sources: vec![dir.join("source")],
+        destination: None,
+        trash: false,
+        at: journal::now(),
+        pid: 1,
+        token: journal::Token::Legacy,
+    };
     assert!(journal.intent(&item));
     use std::io::Write;
-    let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
     file.write_all(b"{broken\n").unwrap();
     drop(file);
     let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).unwrap();
     shell.journal = journal::Journal::at(path.clone());
-    assert!(shell.recovery_text().contains("повреждённых строк журнала: 1"));
-    assert!(shell.history_text().contains("повреждённых строк журнала: 1"));
+    assert!(
+        shell
+            .recovery_text()
+            .contains("повреждённых строк журнала: 1")
+    );
+    assert!(
+        shell
+            .history_text()
+            .contains("повреждённых строк журнала: 1")
+    );
     assert!(shell.recovery_json()["warning"].as_str().is_some());
-    assert!(matches!(shell.recovery_dismiss(item.id, item.pid, item.at), Outcome::Question(_)));
-    assert_eq!(shell.dialog_choose(Choice::Yes), Outcome::Error("recovery-journal-corrupt".to_string()));
+    assert!(matches!(
+        shell.recovery_dismiss(item.id, item.pid, item.at),
+        Outcome::Question(_)
+    ));
+    assert_eq!(
+        shell.dialog_choose(Choice::Yes),
+        Outcome::Error("recovery-journal-corrupt".to_string())
+    );
     assert_eq!(journal.interrupted().unwrap().len(), 1);
     std::fs::write(&path, b"{broken\n").unwrap();
     assert!(shell.recovery_text().contains("повреждённых строк"));
@@ -235,7 +304,10 @@ fn partial_delete_is_recorded_as_partial_not_failed() {
     let second = dir.join("second.txt");
     std::fs::write(&first, b"one").unwrap();
     std::fs::write(&second, b"two").unwrap();
-    let targets = vec![tn_fs::ops::confirm(&first).unwrap(), tn_fs::ops::confirm(&second).unwrap()];
+    let targets = vec![
+        tn_fs::ops::confirm(&first).unwrap(),
+        tn_fs::ops::confirm(&second).unwrap(),
+    ];
     std::fs::write(&second, b"a different and longer file").unwrap();
     let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).unwrap();
     let journal_path = journal_at(&mut shell, &dir);
@@ -244,7 +316,10 @@ fn partial_delete_is_recorded_as_partial_not_failed() {
     let outcome = shell.wait_jobs(std::time::Duration::from_secs(30));
     assert!(matches!(outcome, Outcome::Error(_)));
     assert!(!first.exists());
-    assert_eq!(std::fs::read(&second).unwrap(), b"a different and longer file");
+    assert_eq!(
+        std::fs::read(&second).unwrap(),
+        b"a different and longer file"
+    );
     let last = shell.last_op.as_ref().expect("частичный отчёт");
     assert_eq!(last.report.state(), tn_fs::OpState::Partial);
     assert_eq!(last.report.removed, vec![first]);
@@ -260,12 +335,17 @@ fn uncertain_delete_is_visible_in_state_even_with_zero_completed_items() {
     let path = dir.join("tree");
     let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).unwrap();
     let report = OpReport {
-        error: Some(tn_fs::FsError::Io { path: Some(path.clone()), message: "ошибка удаления".to_string() }),
+        error: Some(tn_fs::FsError::Io {
+            path: Some(path.clone()),
+            message: "ошибка удаления".to_string(),
+        }),
         possibly_changed: vec![path.clone()],
         ..OpReport::default()
     };
     let outcome = shell.finish_planned("delete", 1, |_| Ok(report));
-    assert!(matches!(outcome, Outcome::Error(ref message) if message.contains("результат изменения неизвестен")));
+    assert!(
+        matches!(outcome, Outcome::Error(ref message) if message.contains("результат изменения неизвестен"))
+    );
     let state = shell.state_json();
     assert!(state.contains("\"state\":\"partial\""), "{state}");
     assert!(state.contains("\"possibly_changed\":"), "{state}");
@@ -284,9 +364,22 @@ fn failed_delete_does_not_reuse_an_old_partial_report_in_the_journal() {
     std::fs::write(&path, b"different and longer").unwrap();
     let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).unwrap();
     let journal_path = journal_at(&mut shell, &dir);
-    shell.remember_op("old", OpReport { files: 1, canceled: true, ..Default::default() });
-    assert!(matches!(shell.delete_exact(vec![target], DeleteMode::Permanent), Outcome::Queued(_)));
-    assert!(matches!(shell.wait_jobs(std::time::Duration::from_secs(30)), Outcome::Error(_)));
+    shell.remember_op(
+        "old",
+        OpReport {
+            files: 1,
+            canceled: true,
+            ..Default::default()
+        },
+    );
+    assert!(matches!(
+        shell.delete_exact(vec![target], DeleteMode::Permanent),
+        Outcome::Queued(_)
+    ));
+    assert!(matches!(
+        shell.wait_jobs(std::time::Duration::from_secs(30)),
+        Outcome::Error(_)
+    ));
     assert_eq!(lines(&journal_path)[1]["state"], "failed");
     assert_eq!(std::fs::read(path).unwrap(), b"different and longer");
     let _ = std::fs::remove_dir_all(dir);
@@ -345,7 +438,8 @@ fn an_interrupted_operation_is_reported_with_paths_and_time() {
         destination: Some(dir.clone()),
         trash: false,
         at: journal::now(),
-        pid: 4242, token: journal::Token::Legacy,
+        pid: 4242,
+        token: journal::Token::Legacy,
     };
     assert!(journal.intent(&entry), "запись сделана");
 
@@ -377,7 +471,8 @@ fn state_shows_the_report_until_it_is_resolved() {
         destination: Some(dir.clone()),
         trash: false,
         at: journal::now(),
-        pid: 1, token: journal::Token::Legacy,
+        pid: 1,
+        token: journal::Token::Legacy,
     });
 
     let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
@@ -405,7 +500,8 @@ fn restore_refuses_instead_of_pretending() {
         destination: Some(dir.clone()),
         trash: false,
         at: journal::now(),
-        pid: 1, token: journal::Token::Legacy,
+        pid: 1,
+        token: journal::Token::Legacy,
     });
     let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
     shell.journal = journal::Journal::at(path);
@@ -433,8 +529,13 @@ fn recovery_counts_dangling_symlinks_and_does_not_call_errors_missing() {
     let unknown = not_dir.join("child");
     let journal = journal::Journal::at(journal_path.clone());
     assert!(journal.intent(&journal::Intent {
-        id: 1, op: "move".into(), sources: vec![dangling.clone(), unknown.clone()],
-        destination: Some(unknown), trash: false, at: journal::now(), pid: 1,
+        id: 1,
+        op: "move".into(),
+        sources: vec![dangling.clone(), unknown.clone()],
+        destination: Some(unknown),
+        trash: false,
+        at: journal::now(),
+        pid: 1,
         token: journal::Token::Legacy,
     }));
     let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).unwrap();
@@ -470,7 +571,9 @@ fn clean_parts_asks_defaults_to_cancel_and_refuses_a_replaced_file() {
     assert!(matches!(shell.clean_parts(), Outcome::Question(_)));
     std::fs::rename(&part, &old).unwrap();
     std::fs::write(&part, b"different data").unwrap();
-    assert!(matches!(shell.dialog_choose(Choice::Yes), Outcome::Error(ref text) if text.contains("element-changed")));
+    assert!(
+        matches!(shell.dialog_choose(Choice::Yes), Outcome::Error(ref text) if text.contains("element-changed"))
+    );
     assert_eq!(std::fs::read(&part).unwrap(), b"different data");
     assert_eq!(std::fs::read(&old).unwrap(), b"old");
     let _ = std::fs::remove_dir_all(dir);
@@ -479,11 +582,20 @@ fn clean_parts_asks_defaults_to_cancel_and_refuses_a_replaced_file() {
 #[test]
 fn clean_parts_refuses_a_list_too_long_to_confirm() {
     let dir = work_dir("panel-clean-too-many");
-    for i in 0..6 { std::fs::write(dir.join(format!(".tn-part-{i}")), b"data").unwrap(); }
+    for i in 0..6 {
+        std::fs::write(dir.join(format!(".tn-part-{i}")), b"data").unwrap();
+    }
     let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).unwrap();
-    assert!(matches!(shell.clean_parts(), Outcome::Error(ref text) if text.starts_with("too-many-parts:")));
+    assert!(
+        matches!(shell.clean_parts(), Outcome::Error(ref text) if text.starts_with("too-many-parts:"))
+    );
     assert!(shell.dialog().is_none());
-    for i in 0..6 { assert_eq!(std::fs::read(dir.join(format!(".tn-part-{i}"))).unwrap(), b"data"); }
+    for i in 0..6 {
+        assert_eq!(
+            std::fs::read(dir.join(format!(".tn-part-{i}"))).unwrap(),
+            b"data"
+        );
+    }
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -495,7 +607,10 @@ fn another_open_dialog_cannot_be_replaced_by_clean_parts() {
     let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).unwrap();
     assert!(matches!(shell.clean_parts(), Outcome::Question(_)));
     let original = shell.dialog().unwrap().prompt.clone();
-    assert_eq!(shell.clean_parts(), Outcome::Error("dialog-already-open".into()));
+    assert_eq!(
+        shell.clean_parts(),
+        Outcome::Error("dialog-already-open".into())
+    );
     assert_eq!(shell.dialog().unwrap().prompt, original);
     assert_eq!(shell.recovery_pending_parts.len(), 1);
     assert_eq!(shell.dialog_choose(Choice::No), Outcome::Done);
@@ -512,8 +627,15 @@ fn clean_parts_refuses_symlinks() {
     let link = dir.join(".tn-part-link");
     std::os::unix::fs::symlink(&target, &link).unwrap();
     let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).unwrap();
-    assert!(matches!(shell.clean_parts(), Outcome::Error(ref text) if text.starts_with("recovery-not-a-file:")));
-    assert!(std::fs::symlink_metadata(link).unwrap().file_type().is_symlink());
+    assert!(
+        matches!(shell.clean_parts(), Outcome::Error(ref text) if text.starts_with("recovery-not-a-file:"))
+    );
+    assert!(
+        std::fs::symlink_metadata(link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
     assert_eq!(std::fs::read(target).unwrap(), b"keep");
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -531,7 +653,8 @@ fn cleaning_parts_asks_first_and_removes_only_after_yes() {
         destination: Some(dir.clone()),
         trash: false,
         at: journal::now(),
-        pid: 1, token: journal::Token::Legacy,
+        pid: 1,
+        token: journal::Token::Legacy,
     });
     let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
     shell.journal = journal::Journal::at(path.clone());
@@ -565,7 +688,8 @@ fn recovery_cleanup_refuses_a_part_replaced_after_the_question() {
         destination: Some(dir.clone()),
         trash: false,
         at: journal::now(),
-        pid: 1, token: journal::Token::Legacy,
+        pid: 1,
+        token: journal::Token::Legacy,
     });
     let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
     shell.journal = journal::Journal::at(path);
@@ -573,7 +697,10 @@ fn recovery_cleanup_refuses_a_part_replaced_after_the_question() {
     std::fs::rename(&part, &old).expect("прежний остаток");
     std::fs::write(&part, b"new").expect("другой файл");
     let answer = shell.dialog_choose(Choice::Yes);
-    assert!(matches!(answer, Outcome::Error(ref message) if message.contains("element-changed")), "{answer:?}");
+    assert!(
+        matches!(answer, Outcome::Error(ref message) if message.contains("element-changed")),
+        "{answer:?}"
+    );
     assert_eq!(std::fs::read(&part).expect("новый файл"), b"new");
     assert_eq!(shell.recovery_items().expect("чтение журнала").len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
@@ -587,32 +714,81 @@ fn dismiss_requires_confirmation_preserves_files_and_survives_restart() {
     std::fs::write(&source, b"source").expect("источник");
     std::fs::write(&part, b"part").expect("остаток");
     let path = dir.join("operations.jsonl");
-    let item = journal::Intent { id: 91, op: "move".to_string(), sources: vec![source.clone()],
-        destination: Some(dir.clone()), trash: false, at: journal::now(), pid: 1, token: journal::Token::Legacy};
+    let item = journal::Intent {
+        id: 91,
+        op: "move".to_string(),
+        sources: vec![source.clone()],
+        destination: Some(dir.clone()),
+        trash: false,
+        at: journal::now(),
+        pid: 1,
+        token: journal::Token::Legacy,
+    };
     assert!(journal::Journal::at(path.clone()).intent(&item));
     let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
     shell.journal = journal::Journal::at(path.clone());
-    assert!(shell.recovery_text().contains(&format!("id 91 pid 1 at {}", item.at)));
-    assert!(matches!(shell.recovery_dismiss(item.id, item.pid, item.at), Outcome::Question(_)));
-    assert_eq!(shell.dialog().and_then(Dialog::selected_choice), Some(Choice::Cancel));
-    assert!(shell.dialog().expect("вопрос").prompt.contains("Другой процесс может ещё работать"));
-    assert_eq!(shell.recovery_dismiss(item.id, item.pid, item.at), Outcome::Error("dialog-already-open".to_string()));
-    assert_eq!(shell.dialog_accept(), Outcome::Done, "Enter по умолчанию отменяет");
+    assert!(
+        shell
+            .recovery_text()
+            .contains(&format!("id 91 pid 1 at {}", item.at))
+    );
+    assert!(matches!(
+        shell.recovery_dismiss(item.id, item.pid, item.at),
+        Outcome::Question(_)
+    ));
+    assert_eq!(
+        shell.dialog().and_then(Dialog::selected_choice),
+        Some(Choice::Cancel)
+    );
+    assert!(
+        shell
+            .dialog()
+            .expect("вопрос")
+            .prompt
+            .contains("Другой процесс может ещё работать")
+    );
+    assert_eq!(
+        shell.recovery_dismiss(item.id, item.pid, item.at),
+        Outcome::Error("dialog-already-open".to_string())
+    );
+    assert_eq!(
+        shell.dialog_accept(),
+        Outcome::Done,
+        "Enter по умолчанию отменяет"
+    );
     assert_eq!(shell.recovery_items().expect("журнал").len(), 1);
-    assert!(matches!(shell.recovery_dismiss(item.id, item.pid, item.at), Outcome::Question(_)));
+    assert!(matches!(
+        shell.recovery_dismiss(item.id, item.pid, item.at),
+        Outcome::Question(_)
+    ));
     assert_eq!(shell.dialog_choose(Choice::No), Outcome::Done);
     assert_eq!(shell.recovery_items().expect("журнал").len(), 1);
-    assert!(matches!(shell.recovery_dismiss(item.id, item.pid, item.at), Outcome::Question(_)));
+    assert!(matches!(
+        shell.recovery_dismiss(item.id, item.pid, item.at),
+        Outcome::Question(_)
+    ));
     assert_eq!(shell.dialog_choose(Choice::Yes), Outcome::Done);
     assert!(shell.recovery_items().expect("журнал").is_empty());
-    assert!(shell.recovery_text().contains("скрытые записи остаются в истории"));
+    assert!(
+        shell
+            .recovery_text()
+            .contains("скрытые записи остаются в истории")
+    );
     assert_eq!(std::fs::read(source).expect("источник"), b"source");
     assert_eq!(std::fs::read(part).expect("остаток"), b"part");
-    assert!(shell.history_text().contains("скрыто человеком; исход неизвестен"));
+    assert!(
+        shell
+            .history_text()
+            .contains("скрыто человеком; исход неизвестен")
+    );
     let mut restarted = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
     restarted.journal = journal::Journal::at(path);
     assert!(restarted.recovery_items().expect("журнал").is_empty());
-    assert!(restarted.history_text().contains("скрыто человеком; исход неизвестен"));
+    assert!(
+        restarted
+            .history_text()
+            .contains("скрыто человеком; исход неизвестен")
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -621,14 +797,28 @@ fn dismiss_rechecks_the_selected_intent_after_the_question() {
     let dir = work_dir("recovery-dismiss-stale");
     let path = dir.join("operations.jsonl");
     let journal = journal::Journal::at(path.clone());
-    let item = journal::Intent { id: 92, op: "copy".to_string(), sources: vec![dir.join("source")],
-        destination: None, trash: false, at: journal::now(), pid: 1, token: journal::Token::Legacy};
+    let item = journal::Intent {
+        id: 92,
+        op: "copy".to_string(),
+        sources: vec![dir.join("source")],
+        destination: None,
+        trash: false,
+        at: journal::now(),
+        pid: 1,
+        token: journal::Token::Legacy,
+    };
     assert!(journal.intent(&item));
     let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
     shell.journal = journal::Journal::at(path);
-    assert!(matches!(shell.recovery_dismiss(item.id, item.pid, item.at), Outcome::Question(_)));
+    assert!(matches!(
+        shell.recovery_dismiss(item.id, item.pid, item.at),
+        Outcome::Question(_)
+    ));
     assert!(journal.result(item.id, "done"));
-    assert_eq!(shell.dialog_choose(Choice::Yes), Outcome::Error("recovery-changed".to_string()));
+    assert_eq!(
+        shell.dialog_choose(Choice::Yes),
+        Outcome::Error("recovery-changed".to_string())
+    );
     assert!(!shell.history_text().contains("скрыто человеком"));
     assert!(shell.history_text().contains("сделано"));
     let _ = std::fs::remove_dir_all(dir);
@@ -639,8 +829,16 @@ fn dismiss_refuses_a_current_process_or_an_ambiguous_selector() {
     let dir = work_dir("recovery-dismiss-ambiguous");
     let path = dir.join("operations.jsonl");
     let journal = journal::Journal::at(path.clone());
-    let item = journal::Intent { id: 93, op: "copy".to_string(), sources: vec![dir.join("a")],
-        destination: None, trash: false, at: journal::now(), pid: 1, token: journal::Token::Legacy};
+    let item = journal::Intent {
+        id: 93,
+        op: "copy".to_string(),
+        sources: vec![dir.join("a")],
+        destination: None,
+        trash: false,
+        at: journal::now(),
+        pid: 1,
+        token: journal::Token::Legacy,
+    };
     let mut other = item.clone();
     other.sources = vec![dir.join("b")];
     let mut current = item.clone();
@@ -651,8 +849,14 @@ fn dismiss_refuses_a_current_process_or_an_ambiguous_selector() {
     assert!(journal.intent(&current));
     let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
     shell.journal = journal::Journal::at(path);
-    assert_eq!(shell.recovery_dismiss(item.id, item.pid, item.at), Outcome::Error("recovery-ambiguous".to_string()));
-    assert_eq!(shell.recovery_dismiss(current.id, current.pid, current.at), Outcome::Error("recovery-current-process".to_string()));
+    assert_eq!(
+        shell.recovery_dismiss(item.id, item.pid, item.at),
+        Outcome::Error("recovery-ambiguous".to_string())
+    );
+    assert_eq!(
+        shell.recovery_dismiss(current.id, current.pid, current.at),
+        Outcome::Error("recovery-current-process".to_string())
+    );
     assert_eq!(shell.recovery_items().expect("журнал").len(), 3);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -666,13 +870,19 @@ fn a_queued_copy_is_closed_when_its_job_finishes() {
     let path = journal_at(&mut shell, &left);
     shell.settle_scans();
     shell.dispatch(Command::MarkFiles);
-    assert!(matches!(shell.dispatch(Command::Copy), Outcome::Question(_)));
+    assert!(matches!(
+        shell.dispatch(Command::Copy),
+        Outcome::Question(_)
+    ));
     assert!(matches!(shell.dialog_accept(), Outcome::Queued(_)));
     let done = shell.wait_jobs(std::time::Duration::from_secs(30));
     assert_eq!(done, Outcome::Done, "{done:?}");
 
     let entries = lines(&path);
-    assert_eq!(entries.first().map(|e| e["op"].clone()), Some(serde_json::json!("copy")));
+    assert_eq!(
+        entries.first().map(|e| e["op"].clone()),
+        Some(serde_json::json!("copy"))
+    );
     assert_eq!(
         entries.first().map(|e| e["destination"].clone()),
         Some(serde_json::json!(right.display().to_string()))

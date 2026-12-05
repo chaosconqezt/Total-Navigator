@@ -36,6 +36,16 @@ impl TrashedItem {
     }
 }
 
+/// Способ выбрать запись корзины. По исходному пути неоднозначные дубли отвергаются; по ID
+/// выбирается конкретный `.trashinfo` из результата [`list`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RestoreTarget {
+    /// Исходный путь; неоднозначные записи не угадываются.
+    Path(PathBuf),
+    /// Стабильный ID из `TrashedItem::id`.
+    Id(String),
+}
+
 /// Почему запись не вернулась. Причина называется словом, а не «ошибка»: человеку решать.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RestoreProblem {
@@ -66,7 +76,7 @@ impl RestoreProblem {
         match self {
             RestoreProblem::Occupied => "на исходном месте уже есть файл — не заменяю".to_string(),
             RestoreProblem::Missing => "в корзине такой записи нет".to_string(),
-            RestoreProblem::Twice => "с этим путём в корзине две записи — скажи, какая".to_string(),
+            RestoreProblem::Twice => "с этим путём в корзине несколько записей — выбери конкретную по ID из списка корзины".to_string(),
             RestoreProblem::Unavailable => "возврат пока только на Unix: на Windows своя корзина ещё не сделана".to_string(),
             RestoreProblem::Refused(detail) => format!("проверка не удалась: {detail}"),
         }
@@ -140,48 +150,98 @@ pub fn list() -> Result<Vec<TrashedItem>, FsError> {
     Ok(found)
 }
 
-/// Проверить запрос на возврат. Реальный возврат временно отключён на всех платформах:
-/// защиту от замены в платформенных реализациях не доказали. Записи корзины не изменяются.
-/// Отчёт по-прежнему различает отсутствие записи, неоднозначность и занятое имя.
+/// Вернуть записи, названные исходными путями. На Unix каждая запись сверяется с `.trashinfo` и
+/// переносится собственным `restore_one`; занятое имя и неоднозначность дают явный отказ. На
+/// платформах без проверенной реализации (сейчас Windows) содержимое корзины не изменяется.
 pub fn restore(targets: &[PathBuf], control: &dyn Control) -> Result<RestoreReport, FsError> {
-    let items = raw_list()?;
-    Ok(restore_using(targets, control, &items))
+    let targets = targets
+        .iter()
+        .cloned()
+        .map(RestoreTarget::Path)
+        .collect::<Vec<_>>();
+    restore_selected(&targets, control)
 }
 
-fn restore_using(targets: &[PathBuf], control: &dyn Control, items: &[trash::TrashItem]) -> RestoreReport {
+/// Вернуть точно названные записи корзины. `Path` сохраняет прежнее поведение, `Id` позволяет
+/// выбрать одну из нескольких записей, у которых совпадает исходный путь.
+pub fn restore_selected(
+    targets: &[RestoreTarget],
+    control: &dyn Control,
+) -> Result<RestoreReport, FsError> {
+    let items = raw_list()?;
+    Ok(restore_selected_using(targets, control, &items))
+}
+
+#[cfg(test)]
+fn restore_using(
+    targets: &[PathBuf],
+    control: &dyn Control,
+    items: &[trash::TrashItem],
+) -> RestoreReport {
+    let targets = targets
+        .iter()
+        .cloned()
+        .map(RestoreTarget::Path)
+        .collect::<Vec<_>>();
+    restore_selected_using(&targets, control, items)
+}
+
+fn restore_selected_using(
+    targets: &[RestoreTarget],
+    control: &dyn Control,
+    items: &[trash::TrashItem],
+) -> RestoreReport {
     let mut report = RestoreReport::default();
-    for (index, target) in targets.iter().enumerate() {
+    for (index, selector) in targets.iter().enumerate() {
         if control.is_cancelled() {
             report.canceled = true;
-            report.left.extend(targets[index..].iter().cloned());
+            report.left.extend(
+                targets[index..]
+                    .iter()
+                    .map(|remaining| selected_path(remaining, items)),
+            );
             break;
         }
-        let mut matches: Vec<&trash::TrashItem> = items
+        let target = selected_path(selector, items);
+        let matches: Vec<&trash::TrashItem> = items
             .iter()
-            .filter(|item| item.original_path() == *target)
+            .filter(|item| match selector {
+                RestoreTarget::Path(path) => item.original_path() == *path,
+                RestoreTarget::Id(id) => item.id.to_string_lossy() == id.as_str(),
+            })
             .collect();
-        matches.sort_by_key(|item| std::cmp::Reverse(item.time_deleted));
         let outcome = match matches.len() {
             0 => Err(RestoreProblem::Missing),
             _ if matches.len() > 1 => Err(RestoreProblem::Twice),
             // `exists()` следует по ссылке и считает висящую ссылку свободным именем.
-            _ => match occupied(target) {
+            _ => match occupied(&target) {
                 Ok(true) => Err(RestoreProblem::Occupied),
                 Err(error) => Err(RestoreProblem::Refused(format!(
                     "не удалось проверить назначение: {error}"
                 ))),
-                Ok(false) => restore_item(&matches[0], target),
+                Ok(false) => restore_item(&matches[0], &target),
             },
         };
         match outcome {
             Ok(()) => report.restored.push(target.clone()),
             Err(problem) => report.failed.push(RestoreFailure {
-                path: target.clone(),
+                path: target,
                 problem,
             }),
         }
     }
     report
+}
+
+fn selected_path(selector: &RestoreTarget, items: &[trash::TrashItem]) -> PathBuf {
+    match selector {
+        RestoreTarget::Path(path) => path.clone(),
+        RestoreTarget::Id(id) => items
+            .iter()
+            .find(|item| item.id.to_string_lossy() == id.as_str())
+            .map(trash::TrashItem::original_path)
+            .unwrap_or_else(|| PathBuf::from(id)),
+    }
 }
 
 /// Вернуть одну запись: на Unix — своим переносом по закреплённым каталогам.
@@ -225,8 +285,16 @@ mod tests {
         let target = dir.join("target");
         std::os::unix::fs::symlink(dir.join("missing"), &target).expect("висящая ссылка");
         assert!(!target.exists(), "обычная exists не видит ссылку");
-        assert!(occupied(&target).expect("проверка"), "имя занято самой ссылкой");
-        assert!(std::fs::symlink_metadata(&target).expect("ссылка на месте").file_type().is_symlink());
+        assert!(
+            occupied(&target).expect("проверка"),
+            "имя занято самой ссылкой"
+        );
+        assert!(
+            std::fs::symlink_metadata(&target)
+                .expect("ссылка на месте")
+                .file_type()
+                .is_symlink()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -244,7 +312,10 @@ mod tests {
             RestoreProblem::Unavailable,
             RestoreProblem::Refused("нет прав".to_string()),
         ] {
-            assert!(!problem.text().is_empty(), "у причины есть текст: {problem:?}");
+            assert!(
+                !problem.text().is_empty(),
+                "у причины есть текст: {problem:?}"
+            );
         }
     }
 
@@ -255,9 +326,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).unwrap();
         let target = dir.join("original");
-        let item = trash::TrashItem { id: "record.trashinfo".into(), name: "original".into(),
-            original_parent: dir.clone(), time_deleted: 1 };
-        let report = restore_using(&[target.clone()], &crate::ops::CancelToken::new(), &[item.clone()]);
+        let item = trash::TrashItem {
+            id: "record.trashinfo".into(),
+            name: "original".into(),
+            original_parent: dir.clone(),
+            time_deleted: 1,
+        };
+        let report = restore_using(
+            &[target.clone()],
+            &crate::ops::CancelToken::new(),
+            &[item.clone()],
+        );
         assert!(report.restored.is_empty());
         #[cfg(unix)]
         assert!(
@@ -289,7 +368,11 @@ mod tests {
             path: PathBuf::from("/b"),
             problem: RestoreProblem::Occupied,
         });
-        assert_eq!(report.state(), OpState::Partial, "часть вернулась, часть нет");
+        assert_eq!(
+            report.state(),
+            OpState::Partial,
+            "часть вернулась, часть нет"
+        );
 
         let only_failed = RestoreReport {
             failed: report.failed.clone(),

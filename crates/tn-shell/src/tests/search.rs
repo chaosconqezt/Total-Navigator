@@ -53,13 +53,19 @@ fn activating_a_search_panel_hit_keeps_focus_until_late_scan_batches_arrive() {
     let mut shell = Shell::new(&dir).expect("shell");
     shell.settle_scans();
 
-    assert!(matches!(shell.search_start("zzz-target.txt", "", false), Outcome::Done));
+    assert!(matches!(
+        shell.search_start("zzz-target.txt", "", false),
+        Outcome::Done
+    ));
     shell.wait_jobs(std::time::Duration::from_secs(30));
     assert_eq!(shell.search_to_panel(), Outcome::Done);
     assert_eq!(shell.dispatch(Command::Activate), Outcome::Done);
     shell.settle_scans();
     assert_eq!(
-        shell.pane(Side::Left).cursor_entry().map(|entry| entry.path()),
+        shell
+            .pane(Side::Left)
+            .cursor_entry()
+            .map(|entry| entry.path()),
         Some(target.as_path()),
         "попадание в поздней партии остаётся целью фокуса"
     );
@@ -69,12 +75,21 @@ fn activating_a_search_panel_hit_keeps_focus_until_late_scan_batches_arrive() {
 #[test]
 fn a_locked_tab_keeps_the_search_panel_when_activation_is_refused() {
     let (mut shell, dir) = search_shell("search-panel-locked");
-    assert!(matches!(shell.search_start("a.rs", "", false), Outcome::Done));
+    assert!(matches!(
+        shell.search_start("a.rs", "", false),
+        Outcome::Done
+    ));
     shell.wait_jobs(std::time::Duration::from_secs(30));
     assert_eq!(shell.search_to_panel(), Outcome::Done);
     assert_eq!(shell.dispatch(Command::LockTab), Outcome::Done);
-    assert_eq!(shell.dispatch(Command::Activate), Outcome::Error("locked-tab".to_string()));
-    assert!(shell.search_panel[Side::Left.index()].is_some(), "поиск не потерян");
+    assert_eq!(
+        shell.dispatch(Command::Activate),
+        Outcome::Error("locked-tab".to_string())
+    );
+    assert!(
+        shell.search_panel[Side::Left.index()].is_some(),
+        "поиск не потерян"
+    );
     assert_eq!(shell.pane(Side::Left).location(), dir.as_path());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -154,7 +169,8 @@ fn search_form_opens_with_four_fields() {
         "маска, содержимое, подкаталоги, режим шаблона"
     );
     assert_eq!(
-        dialog.fields()[3], "нет",
+        dialog.fields()[3],
+        "нет",
         "режим по умолчанию — подстрока, а не выражение"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -175,7 +191,8 @@ fn the_search_form_shows_and_applies_the_template_mode() {
     assert!(matches!(shell.search_open(), Outcome::Question(_)));
     let dialog = shell.dialog().expect("форма");
     assert_eq!(
-        dialog.fields()[3], "да",
+        dialog.fields()[3],
+        "да",
         "форма открылась с тем режимом, что запомнила дверь"
     );
 

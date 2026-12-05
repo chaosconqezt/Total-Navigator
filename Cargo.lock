@@ -7327,6 +7327,7 @@ version = "0.1.0"
 dependencies = [
  "serde_json",
  "tn-core",
+ "tn-fs",
  "tn-shell",
 ]
 

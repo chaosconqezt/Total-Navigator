@@ -24,7 +24,10 @@ pub const MAX_SPLIT_PARTS: u64 = 10_000;
 /// другое имя, а сборка искала бы не те байты. Строкой имя становится только там, где его
 /// показывают.
 pub fn part_path(path: &Path, index: usize) -> PathBuf {
-    let mut name = path.file_name().map(|name| name.to_os_string()).unwrap_or_default();
+    let mut name = path
+        .file_name()
+        .map(|name| name.to_os_string())
+        .unwrap_or_default();
     name.push(format!(".{index:0PART_DIGITS$}"));
     path.with_file_name(name)
 }
@@ -56,9 +59,20 @@ pub fn split_file_with(path: &Path, part_size: u64, control: &dyn Control) -> Op
 }
 
 /// Разбиение выбранного снимка: очередь не должна читать замену под прежним именем.
-pub fn split_file_confirmed_with(shot: &crate::ops::Snapshot, part_size: u64, control: &dyn Control) -> OpReport {
+pub fn split_file_confirmed_with(
+    shot: &crate::ops::Snapshot,
+    part_size: u64,
+    control: &dyn Control,
+) -> OpReport {
     let mut report = OpReport::default();
-    match split_into_checked(&shot.path, part_size, control, &mut report, Some(shot), |_| {}) {
+    match split_into_checked(
+        &shot.path,
+        part_size,
+        control,
+        &mut report,
+        Some(shot),
+        |_| {},
+    ) {
         Ok(()) => {}
         Err(FsError::Canceled) => report.canceled = true,
         Err(error) => report.error = Some(error),
@@ -78,44 +92,79 @@ fn split_into(
 
 /// Шов для детерминированной подмены завершённой части в тестах.
 fn split_into_with(
-    path: &Path, part_size: u64, control: &dyn Control, report: &mut OpReport,
+    path: &Path,
+    part_size: u64,
+    control: &dyn Control,
+    report: &mut OpReport,
     mut after_part_write: impl FnMut(&Path),
 ) -> Result<(), FsError> {
-    split_into_checked(path, part_size, control, report, None, &mut after_part_write)
+    split_into_checked(
+        path,
+        part_size,
+        control,
+        report,
+        None,
+        &mut after_part_write,
+    )
 }
 
 fn split_into_checked(
-    path: &Path, part_size: u64, control: &dyn Control, report: &mut OpReport,
-    expected: Option<&crate::ops::Snapshot>, mut after_part_write: impl FnMut(&Path),
+    path: &Path,
+    part_size: u64,
+    control: &dyn Control,
+    report: &mut OpReport,
+    expected: Option<&crate::ops::Snapshot>,
+    mut after_part_write: impl FnMut(&Path),
 ) -> Result<(), FsError> {
     if part_size == 0 {
-        return Err(FsError::Io { path: None, message: "нулевой размер части".to_string() });
+        return Err(FsError::Io {
+            path: None,
+            message: "нулевой размер части".to_string(),
+        });
     }
-    if expected.is_some_and(|shot| shot.path.as_path() != path || shot.is_symlink || shot.is_dir || !shot.still_same()) {
-        return Err(FsError::ElementChanged { path: path.to_path_buf() });
+    if expected.is_some_and(|shot| {
+        shot.path.as_path() != path || shot.is_symlink || shot.is_dir || !shot.still_same()
+    }) {
+        return Err(FsError::ElementChanged {
+            path: path.to_path_buf(),
+        });
     }
     // На Linux подтверждённый объект закрепляется при открытии, а не только по имени.
     #[cfg(target_os = "linux")]
     let mut source = if let Some(shot) = expected {
         crate::ops::open_regular_snapshot_read(shot)?
-    } else { crate::ops::open_regular_for_copy(path)? };
+    } else {
+        crate::ops::open_regular_for_copy(path)?
+    };
     #[cfg(not(target_os = "linux"))]
     let mut source = crate::ops::open_regular_for_copy(path)?;
-    let metadata = source.metadata().map_err(|error| FsError::from_io(&error, path))?;
+    let metadata = source
+        .metadata()
+        .map_err(|error| FsError::from_io(&error, path))?;
     let initial = crate::ops::snapshot_from_metadata(path, &metadata);
     if expected.is_some_and(|shot| !shot.same_element(&initial) || !shot.still_same()) {
-        return Err(FsError::ElementChanged { path: path.to_path_buf() });
+        return Err(FsError::ElementChanged {
+            path: path.to_path_buf(),
+        });
     }
     let size = metadata.len();
     let count = size.div_ceil(part_size);
     if count > MAX_SPLIT_PARTS {
-        return Err(FsError::Unsupported { what: "разбиение создаст больше 10000 частей" });
+        return Err(FsError::Unsupported {
+            what: "разбиение создаст больше 10000 частей",
+        });
     }
     for index in 1..=count {
-        let part = part_path(path, usize::try_from(index).map_err(|_| FsError::Io { path: Some(path.to_path_buf()), message: "too many parts".to_string() })?);
+        let part = part_path(
+            path,
+            usize::try_from(index).map_err(|_| FsError::Io {
+                path: Some(path.to_path_buf()),
+                message: "too many parts".to_string(),
+            })?,
+        );
         match std::fs::symlink_metadata(&part) {
             Ok(_) => return Err(FsError::AlreadyExists { path: part }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(FsError::from_io(&e, &part)),
         }
     }
@@ -127,29 +176,45 @@ fn split_into_checked(
         if control.is_cancelled() {
             return Err(FsError::Canceled);
         }
-        if remaining == 0 { break; }
+        if remaining == 0 {
+            break;
+        }
         // Не создаём неограниченно новые части у растущего источника: читаем только
         // размер, увиденный при открытии, затем проверяем снимок.
         let part_bytes = part_size.min(remaining);
-        let first_read = source.read(&mut buffer[..part_bytes.min(64 * 1024) as usize])
+        let first_read = source
+            .read(&mut buffer[..part_bytes.min(64 * 1024) as usize])
             .map_err(|error| FsError::from_io(&error, path))?;
-        if first_read == 0 { return Err(FsError::ElementChanged { path: path.to_path_buf() }); }
+        if first_read == 0 {
+            return Err(FsError::ElementChanged {
+                path: path.to_path_buf(),
+            });
+        }
         let part = part_path(path, index);
-        let mut target = std::fs::OpenOptions::new().write(true).create_new(true)
-            .open(&part).map_err(|error| FsError::from_io(&error, &part))?;
+        let mut target = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&part)
+            .map_err(|error| FsError::from_io(&error, &part))?;
         // Пока часть не дописана, она — остаток на диске; если запись сорвётся, отчёт назовёт её,
         // а не промолчит (`FM-84`, №3).
         report.parts_left.push(part.clone());
-        target.write_all(&buffer[..first_read]).map_err(|error| FsError::from_io(&error, &part))?;
+        target
+            .write_all(&buffer[..first_read])
+            .map_err(|error| FsError::from_io(&error, &part))?;
         let mut written = first_read as u64;
         while written < part_bytes {
-            if control.is_cancelled() { return Err(FsError::Canceled); }
+            if control.is_cancelled() {
+                return Err(FsError::Canceled);
+            }
             let want = (part_bytes - written).min(buffer.len() as u64) as usize;
             let read = source
                 .read(&mut buffer[..want])
                 .map_err(|error| FsError::from_io(&error, path))?;
             if read == 0 {
-                return Err(FsError::ElementChanged { path: path.to_path_buf() });
+                return Err(FsError::ElementChanged {
+                    path: path.to_path_buf(),
+                });
             }
             target
                 .write_all(&buffer[..read])
@@ -158,9 +223,13 @@ fn split_into_checked(
         }
         // Имя могли заменить, пока запись шла через открытый дескриптор. Не объявляем
         // подменённое имя готовой частью; оставляем его кандидатом на проверку.
-        target.sync_all().map_err(|error| FsError::from_io(&error, &part))?;
+        target
+            .sync_all()
+            .map_err(|error| FsError::from_io(&error, &part))?;
         after_part_write(&part);
-        let written_metadata = target.metadata().map_err(|error| FsError::from_io(&error, &part))?;
+        let written_metadata = target
+            .metadata()
+            .map_err(|error| FsError::from_io(&error, &part))?;
         let written_shot = crate::ops::snapshot_from_metadata(&part, &written_metadata);
         if !written_shot.still_same() {
             return Err(FsError::ElementChanged { path: part });
@@ -178,16 +247,22 @@ fn split_into_checked(
     for shot in &created_shots {
         if !shot.still_same() {
             report.possibly_changed.push(shot.path.clone());
-            return Err(FsError::ElementChanged { path: shot.path.clone() });
+            return Err(FsError::ElementChanged {
+                path: shot.path.clone(),
+            });
         }
     }
     // Не называем ряд полной копией, если источник изменился при чтении или имя сменилось.
-    let after_open = source.metadata().map_err(|error| FsError::from_io(&error, path))?;
+    let after_open = source
+        .metadata()
+        .map_err(|error| FsError::from_io(&error, path))?;
     let after_path = std::fs::metadata(path).map_err(|error| FsError::from_io(&error, path))?;
     if !initial.same_element(&crate::ops::snapshot_from_metadata(path, &after_open))
         || !initial.same_element(&crate::ops::snapshot_from_metadata(path, &after_path))
     {
-        return Err(FsError::ElementChanged { path: path.to_path_buf() });
+        return Err(FsError::ElementChanged {
+            path: path.to_path_buf(),
+        });
     }
     Ok(())
 }
@@ -262,33 +337,61 @@ fn join_into(first: &Path, control: &dyn Control, report: &mut OpReport) -> Resu
 
 /// Шов для проверки подмены между снимком очередной части и открытием.
 fn join_into_with(
-    first: &Path, control: &dyn Control, report: &mut OpReport,
-    mut before_open: impl FnMut(&Path), after_join_write: impl FnOnce(&Path),
+    first: &Path,
+    control: &dyn Control,
+    report: &mut OpReport,
+    mut before_open: impl FnMut(&Path),
+    after_join_write: impl FnOnce(&Path),
 ) -> Result<(), FsError> {
-    join_into_checked(first, control, report, None, &mut before_open, after_join_write)
+    join_into_checked(
+        first,
+        control,
+        report,
+        None,
+        &mut before_open,
+        after_join_write,
+    )
 }
 
 fn join_into_checked(
-    first: &Path, control: &dyn Control, report: &mut OpReport,
+    first: &Path,
+    control: &dyn Control,
+    report: &mut OpReport,
     expected: Option<&crate::ops::Snapshot>,
-    mut before_open: impl FnMut(&Path), after_join_write: impl FnOnce(&Path),
+    mut before_open: impl FnMut(&Path),
+    after_join_write: impl FnOnce(&Path),
 ) -> Result<(), FsError> {
-    let base = base_of_part(first)
-        .ok_or_else(|| FsError::Io { path: None, message: "это не часть файла".to_string() })?;
+    let base = base_of_part(first).ok_or_else(|| FsError::Io {
+        path: None,
+        message: "это не часть файла".to_string(),
+    })?;
     let start = part_index(first).unwrap_or(1);
+    if start != 1 {
+        return Err(FsError::Io {
+            path: Some(first.to_path_buf()),
+            message: "сборка должна начинаться с первой части (.001)".to_string(),
+        });
+    }
     // Проверка записи **до** открытия: канал без писателя заблокировал бы поток навсегда, а
     // устройство читалось бы мимо всякой отмены. Смотрим саму запись (`symlink_metadata`), не цель
     // ссылки: внутрь ссылки не идём (`FS-SAFETY.md` §7, `FM-72`, №3).
     let selected = check_part(first)?;
-    if expected.is_some_and(|shot| shot.path.as_path() != first || !shot.same_element(&selected) || !shot.still_same()) {
-        return Err(FsError::ElementChanged { path: first.to_path_buf() });
+    if expected.is_some_and(|shot| {
+        shot.path.as_path() != first || !shot.same_element(&selected) || !shot.still_same()
+    }) {
+        return Err(FsError::ElementChanged {
+            path: first.to_path_buf(),
+        });
     }
     // Ряд проверяется **до** создания результата: дыра в нумерации — отказ, а не файл с
     // дыркой посередине. Проверка идёт по каталогу, а не по ходу склейки: иначе отказ
     // случался бы, когда половина уже записана под финальным именем.
     let last = last_part(&base, start)?;
-    let mut target = std::fs::OpenOptions::new().write(true).create_new(true)
-        .open(&base).map_err(|error| FsError::from_io(&error, &base))?;
+    let mut target = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&base)
+        .map_err(|error| FsError::from_io(&error, &base))?;
     // Под финальным именем пока недособранное: если работа встанет, отчёт обязан это назвать.
     report.parts_left.push(base.clone());
     let mut index = start;
@@ -303,7 +406,9 @@ fn join_into_checked(
         // Даже последняя из ранее увиденных частей обязательна: её исчезновение — не конец ряда.
         let shot = match check_part(&part) {
             Ok(shot) => shot,
-            Err(FsError::NotFound { .. }) => return Err(FsError::MissingPart { path: part, index }),
+            Err(FsError::NotFound { .. }) => {
+                return Err(FsError::MissingPart { path: part, index });
+            }
             Err(error) => return Err(error),
         };
         if index == start && expected.is_some_and(|expected| !expected.same_element(&shot)) {
@@ -313,15 +418,22 @@ fn join_into_checked(
         #[cfg(target_os = "linux")]
         let mut source = match crate::ops::open_regular_snapshot_read(&shot) {
             Ok(file) => file,
-            Err(FsError::NotFound { .. }) => return Err(FsError::MissingPart { path: part, index }),
+            Err(FsError::NotFound { .. }) => {
+                return Err(FsError::MissingPart { path: part, index });
+            }
             Err(error) => return Err(error),
         };
         #[cfg(not(target_os = "linux"))]
         let mut source = {
             // На остальных ОС окно открытия остаётся: см. ограничение в FS-SAFETY.
-            let file = std::fs::File::open(&part).map_err(|error| FsError::from_io(&error, &part))?;
-            let meta = file.metadata().map_err(|error| FsError::from_io(&error, &part))?;
-            if !meta.file_type().is_file() || !shot.same_element(&crate::ops::snapshot_from_metadata(&part, &meta)) {
+            let file =
+                std::fs::File::open(&part).map_err(|error| FsError::from_io(&error, &part))?;
+            let meta = file
+                .metadata()
+                .map_err(|error| FsError::from_io(&error, &part))?;
+            if !meta.file_type().is_file()
+                || !shot.same_element(&crate::ops::snapshot_from_metadata(&part, &meta))
+            {
                 return Err(FsError::ElementChanged { path: part });
             }
             file
@@ -330,20 +442,30 @@ fn join_into_checked(
         // между файлами; недособранное имя уже отмечено в parts_left.
         let mut remaining = shot.size;
         while remaining > 0 {
-            if control.is_cancelled() { return Err(FsError::Canceled); }
+            if control.is_cancelled() {
+                return Err(FsError::Canceled);
+            }
             let want = remaining.min(buffer.len() as u64) as usize;
             let read = match source.read(&mut buffer[..want]) {
                 Ok(read) => read,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(FsError::from_io(&error, &part)),
             };
-            if read == 0 { return Err(FsError::ElementChanged { path: part }); }
-            target.write_all(&buffer[..read]).map_err(|error| FsError::from_io(&error, &base))?;
+            if read == 0 {
+                return Err(FsError::ElementChanged { path: part });
+            }
+            target
+                .write_all(&buffer[..read])
+                .map_err(|error| FsError::from_io(&error, &base))?;
             written += read as u64;
             remaining -= read as u64;
         }
-        let after = source.metadata().map_err(|error| FsError::from_io(&error, &part))?;
-        if !shot.same_element(&crate::ops::snapshot_from_metadata(&part, &after)) || !shot.still_same() {
+        let after = source
+            .metadata()
+            .map_err(|error| FsError::from_io(&error, &part))?;
+        if !shot.same_element(&crate::ops::snapshot_from_metadata(&part, &after))
+            || !shot.still_same()
+        {
             return Err(FsError::ElementChanged { path: part });
         }
         read_parts.push(shot);
@@ -354,15 +476,24 @@ fn join_into_checked(
     }
     for shot in &read_parts {
         if !shot.still_same() {
-            return Err(FsError::ElementChanged { path: shot.path.clone() });
+            return Err(FsError::ElementChanged {
+                path: shot.path.clone(),
+            });
         }
     }
     if has_part_after(&base, last)? {
-        return Err(FsError::Io { path: Some(base.clone()), message: "ряд частей изменился при сборке".to_string() });
+        return Err(FsError::Io {
+            path: Some(base.clone()),
+            message: "ряд частей изменился при сборке".to_string(),
+        });
     }
-    target.sync_all().map_err(|error| FsError::from_io(&error, &base))?;
+    target
+        .sync_all()
+        .map_err(|error| FsError::from_io(&error, &base))?;
     after_join_write(&base);
-    let output_metadata = target.metadata().map_err(|error| FsError::from_io(&error, &base))?;
+    let output_metadata = target
+        .metadata()
+        .map_err(|error| FsError::from_io(&error, &base))?;
     if !crate::ops::snapshot_from_metadata(&base, &output_metadata).still_same() {
         return Err(FsError::ElementChanged { path: base });
     }
@@ -381,10 +512,11 @@ fn join_into_checked(
     Ok(())
 }
 
-/// Запись под именем части — обычный файл? Ссылка тоже отказ: читать её цель без слова человека
+/// Запись под именем части — обычный файл? Ссылка тоже отказ: читать её цель без явного подтверждения
 /// не будем (`FS-SAFETY.md` §7).
 fn check_part(path: &Path) -> Result<crate::ops::Snapshot, FsError> {
-    let metadata = std::fs::symlink_metadata(path).map_err(|error| FsError::from_io(&error, path))?;
+    let metadata =
+        std::fs::symlink_metadata(path).map_err(|error| FsError::from_io(&error, path))?;
     if metadata.file_type().is_symlink() {
         return Err(FsError::Io {
             path: Some(path.to_path_buf()),
@@ -392,7 +524,9 @@ fn check_part(path: &Path) -> Result<crate::ops::Snapshot, FsError> {
         });
     }
     if !metadata.is_file() {
-        return Err(FsError::SpecialFile { path: path.to_path_buf() });
+        return Err(FsError::SpecialFile {
+            path: path.to_path_buf(),
+        });
     }
     Ok(crate::ops::snapshot_from_metadata(path, &metadata))
 }
@@ -435,7 +569,10 @@ fn last_part(base: &Path, start: usize) -> Result<usize, FsError> {
     let mut expected = start;
     for &index in &present {
         if index != expected {
-            return Err(FsError::MissingPart { path: part_path(base, expected), index: expected });
+            return Err(FsError::MissingPart {
+                path: part_path(base, expected),
+                index: expected,
+            });
         }
         if let Some(next) = expected.checked_add(1) {
             expected = next;
@@ -456,6 +593,28 @@ mod tests {
     }
 
     #[test]
+    fn join_refuses_to_publish_a_tail_part_under_the_full_base_name() {
+        let dir = dir("tail-start");
+        let base = dir.join("archive.bin");
+        let first = part_path(&base, 1);
+        let second = part_path(&base, 2);
+        std::fs::write(&first, b"first").expect("первая часть");
+        std::fs::write(&second, b"tail").expect("вторая часть");
+
+        let report = join_parts_with(&second, &crate::ops::CancelToken::new());
+        assert!(
+            matches!(&report.error, Some(FsError::Io { message, .. }) if message.contains("первой части")),
+            "сборка с .002 явно отвергнута: {report:?}"
+        );
+        assert!(
+            !base.exists(),
+            "усечённый результат под полным именем не создан"
+        );
+        assert!(report.created.is_empty() && report.parts_left.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn confirmed_sources_are_not_replaced_while_waiting() {
         let dir = dir("queued-replaced");
         let source = dir.join("source");
@@ -470,10 +629,16 @@ mod tests {
         std::fs::write(&first, b"other part").unwrap();
         let cancel = crate::ops::CancelToken::new();
         let split = split_file_confirmed_with(&source_shot, 2, &cancel);
-        assert!(matches!(&split.error, Some(FsError::ElementChanged { .. })), "{split:?}");
+        assert!(
+            matches!(&split.error, Some(FsError::ElementChanged { .. })),
+            "{split:?}"
+        );
         assert!(!part_path(&source, 1).exists());
         let join = join_parts_confirmed_with(&part_shot, &cancel);
-        assert!(matches!(&join.error, Some(FsError::ElementChanged { .. })), "{join:?}");
+        assert!(
+            matches!(&join.error, Some(FsError::ElementChanged { .. })),
+            "{join:?}"
+        );
         assert!(!dir.join("output").exists());
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -484,7 +649,10 @@ mod tests {
         let source = dir.join("source");
         std::fs::write(&source, vec![0; MAX_SPLIT_PARTS as usize + 1]).unwrap();
         let report = split_file_with(&source, 1, &crate::ops::CancelToken::new());
-        assert!(matches!(&report.error, Some(FsError::Unsupported { .. })), "{report:?}");
+        assert!(
+            matches!(&report.error, Some(FsError::Unsupported { .. })),
+            "{report:?}"
+        );
         assert!(!part_path(&source, 1).exists());
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -492,7 +660,10 @@ mod tests {
     #[test]
     fn a_last_part_that_disappears_after_the_scan_is_not_a_successful_join() {
         use std::sync::atomic::{AtomicBool, Ordering};
-        struct RemoveLast { last: PathBuf, done: AtomicBool }
+        struct RemoveLast {
+            last: PathBuf,
+            done: AtomicBool,
+        }
         impl Control for RemoveLast {
             fn is_cancelled(&self) -> bool {
                 if !self.done.swap(true, Ordering::SeqCst) {
@@ -507,9 +678,22 @@ mod tests {
         let last = part_path(&base, 2);
         std::fs::write(&first, b"first").expect("первая часть");
         std::fs::write(&last, b"last").expect("последняя часть");
-        let report = join_parts_with(&first, &RemoveLast { last: last.clone(), done: AtomicBool::new(false) });
-        assert!(matches!(&report.error, Some(FsError::MissingPart { path, index: 2 }) if path == &last), "{report:?}");
-        assert_eq!(report.parts_left, vec![base.clone()], "недособранный файл назван");
+        let report = join_parts_with(
+            &first,
+            &RemoveLast {
+                last: last.clone(),
+                done: AtomicBool::new(false),
+            },
+        );
+        assert!(
+            matches!(&report.error, Some(FsError::MissingPart { path, index: 2 }) if path == &last),
+            "{report:?}"
+        );
+        assert_eq!(
+            report.parts_left,
+            vec![base.clone()],
+            "недособранный файл назван"
+        );
         assert!(report.created.is_empty(), "результат не объявлен собранным");
         assert_eq!(std::fs::read(&base).expect("частичный результат"), b"first");
         assert_eq!(std::fs::read(&first).expect("исходная часть"), b"first");
@@ -519,12 +703,20 @@ mod tests {
     #[test]
     fn a_growing_part_does_not_extend_the_join_without_limit() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        struct Grow { path: PathBuf, calls: AtomicUsize }
+        struct Grow {
+            path: PathBuf,
+            calls: AtomicUsize,
+        }
         impl Control for Grow {
             fn is_cancelled(&self) -> bool {
                 if self.calls.fetch_add(1, Ordering::SeqCst) == 1 {
                     use std::io::Write as _;
-                    std::fs::OpenOptions::new().append(true).open(&self.path).unwrap().write_all(b"extra data").unwrap();
+                    std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(&self.path)
+                        .unwrap()
+                        .write_all(b"extra data")
+                        .unwrap();
                 }
                 false
             }
@@ -533,8 +725,17 @@ mod tests {
         let first = dir.join("file.001");
         let output = dir.join("file");
         std::fs::write(&first, b"abcd").unwrap();
-        let report = join_parts_with(&first, &Grow { path: first.clone(), calls: AtomicUsize::new(0) });
-        assert!(matches!(&report.error, Some(FsError::ElementChanged { .. })), "{report:?}");
+        let report = join_parts_with(
+            &first,
+            &Grow {
+                path: first.clone(),
+                calls: AtomicUsize::new(0),
+            },
+        );
+        assert!(
+            matches!(&report.error, Some(FsError::ElementChanged { .. })),
+            "{report:?}"
+        );
         assert_eq!(report.parts_left, vec![output.clone()]);
         assert_eq!(std::fs::read(output).unwrap(), b"abcd");
         let _ = std::fs::remove_dir_all(dir);
@@ -543,7 +744,10 @@ mod tests {
     #[test]
     fn a_part_changed_after_reading_stops_the_join() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        struct ChangeFirst { first: PathBuf, checks: AtomicUsize }
+        struct ChangeFirst {
+            first: PathBuf,
+            checks: AtomicUsize,
+        }
         impl Control for ChangeFirst {
             fn is_cancelled(&self) -> bool {
                 if self.checks.fetch_add(1, Ordering::SeqCst) == 1 {
@@ -557,9 +761,21 @@ mod tests {
         let first = part_path(&base, 1);
         std::fs::write(&first, b"first").expect("первая часть");
         std::fs::write(part_path(&base, 2), b"last").expect("вторая часть");
-        let report = join_parts_with(&first, &ChangeFirst { first: first.clone(), checks: AtomicUsize::new(0) });
-        assert!(matches!(&report.error, Some(FsError::ElementChanged { path }) if path == &first), "{report:?}");
-        assert!(report.created.is_empty(), "изменившийся ряд не считается собранным");
+        let report = join_parts_with(
+            &first,
+            &ChangeFirst {
+                first: first.clone(),
+                checks: AtomicUsize::new(0),
+            },
+        );
+        assert!(
+            matches!(&report.error, Some(FsError::ElementChanged { path }) if path == &first),
+            "{report:?}"
+        );
+        assert!(
+            report.created.is_empty(),
+            "изменившийся ряд не считается собранным"
+        );
         assert_eq!(report.parts_left, vec![base]);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -574,16 +790,28 @@ mod tests {
         std::fs::write(&first, b"first").unwrap();
         std::fs::write(&foreign, b"foreign").unwrap();
         let mut report = OpReport::default();
-        let error = join_into_with(&first, &crate::ops::CancelToken::new(), &mut report, |part| {
-            std::fs::rename(part, &saved).unwrap();
-            std::os::unix::fs::symlink(&foreign, part).unwrap();
-        }, |_| {}).unwrap_err();
+        let error = join_into_with(
+            &first,
+            &crate::ops::CancelToken::new(),
+            &mut report,
+            |part| {
+                std::fs::rename(part, &saved).unwrap();
+                std::os::unix::fs::symlink(&foreign, part).unwrap();
+            },
+            |_| {},
+        )
+        .unwrap_err();
         assert!(matches!(error, FsError::ElementChanged { .. }));
         assert!(report.created.is_empty());
         assert_eq!(report.parts_left, vec![root.join("whole")]);
         assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign");
         assert_eq!(std::fs::read(&saved).unwrap(), b"first");
-        assert!(std::fs::symlink_metadata(&first).unwrap().file_type().is_symlink());
+        assert!(
+            std::fs::symlink_metadata(&first)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -595,10 +823,17 @@ mod tests {
         let saved = root.join("saved-output");
         std::fs::write(&first, b"part data").unwrap();
         let mut report = OpReport::default();
-        let error = join_into_with(&first, &crate::ops::CancelToken::new(), &mut report, |_| {}, |path| {
-            std::fs::rename(path, &saved).unwrap();
-            std::fs::write(path, b"foreign").unwrap();
-        }).unwrap_err();
+        let error = join_into_with(
+            &first,
+            &crate::ops::CancelToken::new(),
+            &mut report,
+            |_| {},
+            |path| {
+                std::fs::rename(path, &saved).unwrap();
+                std::fs::write(path, b"foreign").unwrap();
+            },
+        )
+        .unwrap_err();
         assert!(matches!(error, FsError::ElementChanged { .. }));
         assert!(report.created.is_empty());
         assert_eq!(report.parts_left, vec![base.clone()]);
@@ -615,10 +850,17 @@ mod tests {
         let saved = root.join("saved-part");
         std::fs::write(&source, b"abcdef").unwrap();
         let mut report = OpReport::default();
-        let error = split_into_with(&source, 4, &crate::ops::CancelToken::new(), &mut report, |part| {
-            std::fs::rename(part, &saved).unwrap();
-            std::fs::write(part, b"foreign").unwrap();
-        }).unwrap_err();
+        let error = split_into_with(
+            &source,
+            4,
+            &crate::ops::CancelToken::new(),
+            &mut report,
+            |part| {
+                std::fs::rename(part, &saved).unwrap();
+                std::fs::write(part, b"foreign").unwrap();
+            },
+        )
+        .unwrap_err();
         let part = part_path(&source, 1);
         assert!(matches!(error, FsError::ElementChanged { .. }));
         assert!(report.created.is_empty());
@@ -634,7 +876,9 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         struct StopAfterFirstChunk(AtomicUsize);
         impl Control for StopAfterFirstChunk {
-            fn is_cancelled(&self) -> bool { self.0.fetch_add(1, Ordering::SeqCst) >= 2 }
+            fn is_cancelled(&self) -> bool {
+                self.0.fetch_add(1, Ordering::SeqCst) >= 2
+            }
         }
         let root = dir("cancel-large-join");
         let first = root.join("whole.001");
@@ -654,7 +898,9 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         struct StopAfterFirstChunk(AtomicUsize);
         impl Control for StopAfterFirstChunk {
-            fn is_cancelled(&self) -> bool { self.0.fetch_add(1, Ordering::SeqCst) >= 1 }
+            fn is_cancelled(&self) -> bool {
+                self.0.fetch_add(1, Ordering::SeqCst) >= 1
+            }
         }
         let root = dir("cancel-large-split");
         let source = root.join("source");
@@ -676,11 +922,24 @@ mod tests {
         std::fs::write(&source, b"abcdef").unwrap();
         let mut report = OpReport::default();
         let mut first = true;
-        let error = split_into_with(&source, 3, &crate::ops::CancelToken::new(), &mut report, |_| {
-            if first { first = false; std::fs::write(&source, b"new contents").unwrap(); }
-        }).unwrap_err();
+        let error = split_into_with(
+            &source,
+            3,
+            &crate::ops::CancelToken::new(),
+            &mut report,
+            |_| {
+                if first {
+                    first = false;
+                    std::fs::write(&source, b"new contents").unwrap();
+                }
+            },
+        )
+        .unwrap_err();
         assert!(matches!(error, FsError::ElementChanged { .. }));
-        assert!(!report.created.is_empty(), "уже созданные части остаются названы");
+        assert!(
+            !report.created.is_empty(),
+            "уже созданные части остаются названы"
+        );
         assert_eq!(std::fs::read(source).unwrap(), b"new contents");
         let _ = std::fs::remove_dir_all(root);
     }
@@ -692,9 +951,19 @@ mod tests {
         std::fs::write(&source, b"abcdef").unwrap();
         let mut report = OpReport::default();
         let mut grew = false;
-        let error = split_into_with(&source, 3, &crate::ops::CancelToken::new(), &mut report, |_| {
-            if !grew { grew = true; std::fs::write(&source, b"abcdefghijklmnop").unwrap(); }
-        }).unwrap_err();
+        let error = split_into_with(
+            &source,
+            3,
+            &crate::ops::CancelToken::new(),
+            &mut report,
+            |_| {
+                if !grew {
+                    grew = true;
+                    std::fs::write(&source, b"abcdefghijklmnop").unwrap();
+                }
+            },
+        )
+        .unwrap_err();
         assert!(matches!(error, FsError::ElementChanged { .. }));
         assert_eq!(report.created.len(), 2);
         assert!(!part_path(&source, 3).exists());

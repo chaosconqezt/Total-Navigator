@@ -26,22 +26,22 @@ impl Shell {
     ///
     /// Проверка «свободно ли» смотрит на файл: гонки здесь быть не может, потому что съёмка
     /// идёт в очереди, а имя выбирает поток интерфейса до постановки задачи.
-    pub fn dirsnapshot_free_name(&self, base: &str) -> String {
+    pub fn dirsnapshot_free_name(&self, base: &str) -> Result<String, tn_fs::error::FsError> {
         let base = if base.trim().is_empty() {
             self.dirsnapshot_base_name()
         } else {
             base.trim().to_string()
         };
-        if !dirsnapshot::snapshot_path(&base).exists() {
-            return base;
+        if !dirsnapshot::snapshot_path(&base)?.exists() {
+            return Ok(base);
         }
         for index in 2..1000 {
             let candidate = format!("{base}-{index}");
-            if !dirsnapshot::snapshot_path(&candidate).exists() {
-                return candidate;
+            if !dirsnapshot::snapshot_path(&candidate)?.exists() {
+                return Ok(candidate);
             }
         }
-        base
+        Ok(base)
     }
 
     /// Имя по умолчанию — имя каталога: «снимок Downloads» читается, «снимок» — нет.
@@ -60,7 +60,10 @@ impl Shell {
     /// перезапись стирает ту самую точку отсчёта, ради которой снимок и снимали.
     pub fn dirsnapshot_take(&mut self, name: &str) -> Outcome {
         let root = self.dirsnapshot_root();
-        let name = self.dirsnapshot_free_name(name);
+        let name = match self.dirsnapshot_free_name(name) {
+            Ok(name) => name,
+            Err(error) => return Outcome::Error(format!("каталог снимков недоступен: {error}")),
+        };
         let id = self.jobs.enqueue_report(
             "snapshot-take",
             vec![root.clone()],
@@ -144,7 +147,9 @@ impl Shell {
 
     /// Имена сохранённых снимков — по файлам в каталоге снимков.
     pub fn dirsnapshot_names(&self) -> Vec<String> {
-        let dir = dirsnapshot::snapshots_dir();
+        let Ok(dir) = dirsnapshot::snapshots_dir() else {
+            return Vec::new();
+        };
         let Ok(reader) = std::fs::read_dir(&dir) else {
             return Vec::new();
         };
@@ -164,10 +169,10 @@ impl Shell {
     pub fn dirsnapshot_list(&self) -> String {
         let names = self.dirsnapshot_names();
         if names.is_empty() {
-            return format!(
-                "снимков нет (каталог: {})",
-                dirsnapshot::snapshots_dir().display()
-            );
+            return match dirsnapshot::snapshots_dir() {
+                Ok(dir) => format!("снимков нет (каталог: {})", dir.display()),
+                Err(error) => format!("каталог снимков недоступен: {error}"),
+            };
         }
         names.join(", ")
     }
@@ -197,7 +202,12 @@ impl Shell {
         if name.is_empty() {
             return Outcome::Error("need-name: dirsnapshot delete <имя>".to_string());
         }
-        let path = dirsnapshot::snapshot_path(name);
+        let path = match dirsnapshot::snapshot_path(name) {
+            Ok(path) => path,
+            Err(error) => {
+                return Outcome::Error(format!("каталог снимков недоступен: {error}"));
+            }
+        };
         match std::fs::remove_file(&path) {
             Ok(()) => Outcome::Done,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -209,17 +219,20 @@ impl Shell {
 
     /// Каталог снимков — дверь `state` показывает, где они лежат.
     pub fn dirsnapshot_dir_text(&self) -> String {
-        dirsnapshot::snapshots_dir().display().to_string()
+        match dirsnapshot::snapshots_dir() {
+            Ok(dir) => dir.display().to_string(),
+            Err(error) => format!("недоступно: {error}"),
+        }
     }
 
     /// Путь файла снимка — для отчёта «где он лежит».
-    pub fn dirsnapshot_file(&self, name: &str) -> PathBuf {
+    pub fn dirsnapshot_file(&self, name: &str) -> Result<PathBuf, tn_fs::error::FsError> {
         dirsnapshot::snapshot_path(name)
     }
 
     /// Есть ли снимок с таким именем.
-    pub fn dirsnapshot_exists(&self, name: &str) -> bool {
-        dirsnapshot::snapshot_path(name).exists()
+    pub fn dirsnapshot_exists(&self, name: &str) -> Result<bool, tn_fs::error::FsError> {
+        Ok(dirsnapshot::snapshot_path(name)?.exists())
     }
 
     /// Что сравнивать: каталог активной панели (для подписи окна).
@@ -228,7 +241,7 @@ impl Shell {
     }
 
     /// Путь снимка для подписи — без привязки к панели.
-    pub fn dirsnapshot_path_of(name: &str) -> PathBuf {
+    pub fn dirsnapshot_path_of(name: &str) -> Result<PathBuf, tn_fs::error::FsError> {
         dirsnapshot::snapshot_path(name)
     }
 

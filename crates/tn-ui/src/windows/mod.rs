@@ -9,14 +9,17 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::Selectable as _;
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::IconName;
+use gpui_kit::component::{IconName, TitleBar};
 use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyWindowHandle, Bounds, FocusHandle, Hsla, KeyDownEvent, ObjectFit, Rems, SharedString,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, div, img, px, size,
+    Window, WindowBounds, WindowOptions, div, img, px, size,
 };
-use gpui_kit_theme::{RADIUS_CONTROL, ROW_HEIGHT, TEXT, TOOLBAR_CONTROL, TextToken as _};
+use gpui_kit_theme::roles::title_bar_look;
+use gpui_kit_theme::{
+    RADIUS_CONTROL, ROW_HEIGHT, TEXT, TITLE_BAR_HEIGHT, TOOLBAR_CONTROL, TextToken as _,
+};
 
 use crate::dialog::{dialog_layer, theme_button, theme_icon_button, theme_toggle_button};
 use crate::dropdown::{dropdown, dropdown_height, dropdown_layer, menu_bar};
@@ -571,16 +574,14 @@ fn window_palette(paper: tn_core::textwin::TextPaper, cx: &gpui_kit::App) -> Pal
 /// получает это число: иначе прокрутка считала бы по высоте главного окна и
 /// прятала конец файла за краем.
 fn text_rows(window: &Window, zoom: Zoom, banner: bool, has_toolbar: bool, reading: bool) -> usize {
-    // Шапка + футер; меню, тулбар правки и баннер — когда они видны.
-    // В чтении меню и тулбар скрыты; вертикальный `py_4` у колонки тоже отнимает место.
+    // Заголовок темы + шапка + футер; тулбар правки и баннер — когда они видны.
+    // Меню окон `F3`/`F4` живёт в заголовке, отдельной строки у него нет.
+    // В чтении тулбар скрыт; вертикальный `py_4` у колонки тоже отнимает место.
     // Шапка, футер и тулбар растут вместе с текстом: масштаб окна — один на всё
     // (`FM-59`, дыра 6). Высота строк панелей — своя, она от зума не зависит.
     let bar_h = chrome_bar_px(window, zoom);
     let r_h = row_px(window);
-    let mut chrome = bar_h + r_h;
-    if !reading {
-        chrome += r_h;
-    }
+    let mut chrome = f32::from(TITLE_BAR_HEIGHT) + bar_h + r_h;
     if has_toolbar {
         chrome += bar_h;
     }
@@ -763,10 +764,15 @@ impl WindowMenuState {
 /// компонент, что меню панелей («Справка» у правого края, строки высотой со строку панели, `✗` в
 /// своей колонке). Клик по названию раскрывает или сворачивает (как `F10`), наведение при раскрытом
 /// меню переводит на соседний раздел, как в TC.
+///
+/// Разделы живут в полосе заголовка темы — том же `TitleBar`, что у главного окна: хост кладёт
+/// возвращённую полосу в `title_bar(..., Some(bar))`, поэтому попап начинается ровно под заголовком,
+/// а справа остаются кнопки окна.
 fn window_menu<V: MenuHost>(
     menu: &WindowMenuState,
     palette: Palette,
     window: &Window,
+    menu_bar_visible: bool,
     section_x: std::rc::Rc<std::cell::RefCell<Vec<(usize, f32)>>>,
     cx: &mut Context<V>,
 ) -> (gpui_kit::Div, Option<gpui_kit::Div>) {
@@ -774,7 +780,10 @@ fn window_menu<V: MenuHost>(
     let viewport_width = f32::from(viewport.width);
     let viewport_height = f32::from(viewport.height);
     let bar_top = 0.0;
-    let bar_h = row_px(window);
+    // Полоса разделов — часть заголовка окна: её высота `TITLE_BAR_HEIGHT`, а не отдельная
+    // строка под ним. Попап начинается под заголовком; в режиме чтения полосы меню нет,
+    // поэтому и высота не резервируется.
+    let bar_h = if menu_bar_visible { f32::from(TITLE_BAR_HEIGHT) } else { 0.0 };
     let dropdown_top = bar_top + bar_h;
     let dropdown_max_h = (viewport_height - dropdown_top).max(0.0);
     let WindowMenuState {
@@ -787,6 +796,8 @@ fn window_menu<V: MenuHost>(
     let bar = menu_bar(
         sections,
         shown.then_some(open),
+        true,
+        title_bar_look(&palette, window.is_window_active()).foreground,
         palette,
         std::rc::Rc::clone(&section_x),
         cx,
@@ -812,11 +823,11 @@ fn window_menu<V: MenuHost>(
             .map(|(_, x)| *x)
             .unwrap_or(0.0)
             .min((viewport_width - MENU_MIN_WIDTH).max(0.0));
-        let need_scroll = dropdown_height(&lines, bar_h) > dropdown_max_h;
+        let need_scroll = dropdown_height(&lines, row_px(window)) > dropdown_max_h;
         let menu = dropdown(
             lines.clone(),
             anchor,
-            // Под полосой меню: самая верхняя полоса окна.
+            // Под полосой заголовка: меню — его часть.
             dropdown_top,
             palette,
             cx,
@@ -891,15 +902,14 @@ fn open_options(
     } else {
         Bounds::centered(parent.display_id, size(px(width), px(height)), cx)
     };
+    let mut titlebar = TitleBar::title_bar_options();
+    titlebar.title = Some(title.into());
     WindowOptions {
-        titlebar: Some(TitlebarOptions {
-            title: Some(title.into()),
-            ..Default::default()
-        }),
+        titlebar: Some(titlebar),
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(560.), px(360.))),
         display_id: parent.display_id,
-        ..WindowOptions::default()
+        ..TitleBar::window_options()
     }
 }
 

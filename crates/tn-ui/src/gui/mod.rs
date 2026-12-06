@@ -27,9 +27,13 @@ use crate::dialog::{
 use crate::dropdown::{dropdown, dropdown_layer, menu_bar};
 use crate::input::{Press, layered_key_text};
 use crate::roles::{Background, DIM_OPACITY, NameColor};
+use crate::titlebar::title_bar;
 use crate::view::{Pane, Row, pane_of};
-use gpui_kit_theme::roles::{RowLook, hover_background, pane_header_underline};
-use gpui_kit_theme::{MARK_BAR, MARK_SLOT, PANE_UNDERLINE, ROW_HEIGHT, TOOLBAR_CONTROL, TextToken as _};
+use gpui_kit_theme::roles::{RowLook, hover_background, pane_header_underline, title_bar_look};
+use gpui_kit_theme::{
+    MARK_BAR, MARK_SLOT, PANE_UNDERLINE, ROW_HEIGHT, TITLE_BAR_HEIGHT, TOOLBAR_CONTROL,
+    TextToken as _,
+};
 
 /// Ширина полосы прокрутки панели: та же, что у полос окон `F3`/`F4` (`SCROLLBAR_WIDTH`
 /// в `windows.rs`), чтобы полосы одного окна были одного вида.
@@ -893,6 +897,10 @@ pub struct NavigatorRoot {
     /// Подписка на перехват `Tab`. Держать её обязательно: `Subscription::drop`
     /// отписывает, и выроненная подписка молча возвращает баг «`Tab` не работает».
     _tab_interceptor: gpui_kit::Subscription,
+    /// Подписка на активность окна: заголовок темы различает активное и неактивное
+    /// окно, но кадр сам по себе при смене фокуса не приходит. Ставится из
+    /// `tn-app` после создания корня — там есть окно.
+    _activation: Option<gpui_kit::Subscription>,
     /// Сколько раз `Tab` пришёл перехватом. Нужно тесту окна: без счётчика нельзя
     /// отличить работающий перехват от случайного попадания в `on_key_down` —
     /// именно эта разница и держала баг живым при зелёном тесте.
@@ -930,7 +938,10 @@ fn menu_panel(
     cx: &mut Context<Self>,
 ) -> Option<gpui_kit::Div> {
     self.shell.menu()?;
-    let menu_bar_height = row_px(window);
+    // Полоса меню живёт в заголовке темы: попап начинается под ним, а не под
+    // строкой панели. Строки внутри попапа остаются высотой `ROW_HEIGHT`.
+    let menu_bar_height = f32::from(TITLE_BAR_HEIGHT);
+    let row_height = row_px(window);
     let lines: Vec<menu::MenuLine> = self.shell.menu_view();
     let open_section = self.shell.menu().map(|state| state.section);
     let measured = open_section.and_then(|index| {
@@ -944,7 +955,7 @@ fn menu_panel(
         .unwrap_or(self.menu_anchor)
         .min((viewport_width - MENU_MIN_WIDTH).max(0.0));
     let max_h = (viewport_height - menu_bar_height).max(0.0);
-    let need_scroll = crate::dropdown::dropdown_height(&lines, menu_bar_height) > max_h;
+    let need_scroll = crate::dropdown::dropdown_height(&lines, row_height) > max_h;
     let menu = dropdown(
         lines,
         anchor,
@@ -1187,8 +1198,17 @@ fn menu_panel(
             ],
             context_menu: None,
             _tab_interceptor: tab_interceptor,
+            _activation: None,
             tabs_intercepted: 0,
         }
+    }
+
+    /// Следит за активностью окна: полоса заголовка перерисовывается, когда окно
+    /// получает или теряет фокус, а не только при следующем действии.
+    pub fn watch_window_activation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._activation = Some(cx.observe_window_activation(window, |_, _, cx| {
+            cx.notify();
+        }));
     }
 
     /// Сколько `Tab` прошло перехватом. По этому числу тест окна понимает, что
@@ -1934,17 +1954,22 @@ fn menu_panel(
     }
 
     ///
-    /// Разделы идут слева подряд, а `RIGHT_SECTIONS` («Справка») прижаты к правому
-    /// краю, как в TC: между ними распорка на всю оставшуюся ширину.
-    fn menu_bar(&self, palette: Palette, cx: &mut Context<Self>) -> gpui_kit::Div {
+    /// Разделы идут слева подряд: полоса живёт в заголовке окна, а справа стоят
+    /// кнопки окна, поэтому «Справка» больше не прижимается к правому краю.
+    fn menu_bar(&self, palette: Palette, window: &Window, cx: &mut Context<Self>) -> gpui_kit::Div {
         let sections: Vec<(&'static str, &'static str)> = menu::SECTIONS
             .iter()
             .map(|section| (section.id, section.title))
             .collect();
         let open = self.shell.menu().map(|state| state.section);
+        // Полоса живёт в заголовке окна: высота и цвет текста — роли заголовка,
+        // «Справка» не прижимается вправо (там кнопки окна).
+        let text = title_bar_look(&palette, window.is_window_active()).foreground;
         menu_bar(
             &sections,
             open,
+            true,
+            text,
             palette,
             std::rc::Rc::clone(&self.section_x),
             cx,
@@ -2847,7 +2872,16 @@ impl Render for NavigatorRoot {
                 this.col_resizing = None;
                 cx.notify();
             }));
-        let menu = self.menu_bar(palette, cx);
+        // Полоса заголовка — первый ребёнок корня: меню панелей переехало в неё
+        // слева, а кнопки окна заняли правый край. В корне остаются
+        // `toolbar → panes`, как и было.
+        let menu = self.menu_bar(palette, window, cx);
+        let titlebar = title_bar(
+            palette,
+            window,
+            self.title.clone(),
+            Some(menu.into_any_element()),
+        );
         let toolbar = self.toolbar(palette, window, cx);
         // Нижняя полоса клавиш — штатные flex-кнопки `gpui-kit` одинаковой доли
         // ширины на всю строку с центрированной подписью и тонкими разделителями.
@@ -3173,7 +3207,7 @@ impl Render for NavigatorRoot {
                     cx.notify();
                 }
             }))
-            .child(menu)
+            .child(titlebar)
             .child(toolbar)
             .child(panes)
             .child(summaries)

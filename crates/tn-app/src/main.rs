@@ -9,6 +9,7 @@
 
 use std::path::PathBuf;
 
+use gpui_kit::component::TitleBar;
 use gpui_kit::prelude::*;
 use gpui_kit::{WindowOptions, point, px, size};
 use tn_shell::Shell;
@@ -22,8 +23,10 @@ Total Navigator — двухпанельный файловый менеджер
     tn --help        эта справка
     tn --version     версия
 
-Привязки клавиш лежат в $TN_CONFIG_DIR/keys.conf, иначе в
-$XDG_CONFIG_HOME/total-navigator/keys.conf, иначе в ~/.config/total-navigator/keys.conf.
+Привязки клавиш лежат в $TN_CONFIG_DIR/keys.conf; на Windows — в
+%APPDATA%\\total-navigator\\keys.conf (иначе, если задан, %USERPROFILE%\\AppData\\Roaming\\total-navigator\\keys.conf);
+затем в $XDG_CONFIG_HOME/total-navigator/keys.conf, иначе в $HOME/.config/total-navigator/keys.conf.
+Пути переменных должны быть абсолютными; без пользовательского каталога настройки недоступны.
 Для агента есть текстовый протокол без окна: tn-tui (docs/HEADLESS.md).
 ";
 
@@ -61,17 +64,18 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
         gpui_kit::init(cx);
+        // Свой заголовок — только путём темы: `window_options()` выключает нативную
+        // рамку и оставляет одну полосу `tn-ui::titlebar`.
+        let mut titlebar = TitleBar::title_bar_options();
+        titlebar.title = Some("Total Navigator".into());
         let options = WindowOptions {
-            titlebar: Some(gpui_kit::TitlebarOptions {
-                title: Some("Total Navigator".into()),
-                ..Default::default()
-            }),
+            titlebar: Some(titlebar),
             window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds {
                 origin: point(px(80.), px(80.)),
                 size: size(px(1180.), px(760.)),
             })),
             window_min_size: Some(size(px(640.), px(420.))),
-            ..Default::default()
+            ..TitleBar::window_options()
         };
         let opened = gpui_kit::open_window(options, cx, move |window, cx| {
             // Семейная тема ставится до первого кадра. `install` требует окно, поэтому это первое действие
@@ -92,7 +96,11 @@ fn main() {
                     cx,
                 ));
             }
-            cx.new(|cx| NavigatorRoot::new(shell, cx))
+            let root = cx.new(|cx| NavigatorRoot::new(shell, cx));
+            // Активность окна красит полосу заголовка: подписка ставится здесь,
+            // потому что `NavigatorRoot::new` не получает окно (его зовут и тесты).
+            root.update(cx, |root, cx| root.watch_window_activation(window, cx));
+            root
         });
         if let Ok((_, content)) = &opened
             && let Some(keys) = std::env::var_os("TN_AUTOKEY")

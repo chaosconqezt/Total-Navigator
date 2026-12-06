@@ -28,7 +28,7 @@ impl Shell {
         let journal = if cfg!(test) {
             journal::Journal::muted()
         } else {
-            let journal = journal::Journal::open();
+            let journal = journal::Journal::open()?;
             journal.trim();
             journal
         };
@@ -39,6 +39,32 @@ impl Shell {
             let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             std::env::temp_dir().join(format!("tn-test-trash-{}-{id}", std::process::id()))
         });
+        // В unit-тестах конфиг изолирован и не зависит от HOME/XDG: каждый Shell получает свой
+        // путь. Интеграционные тесты задают TN_CONFIG_DIR дочернему процессу и отдельно проверяют
+        // production resolver.
+        let test_config_root = if cfg!(test) {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("tn-test-config-{}-{id}", std::process::id()));
+            Some(if path.is_absolute() {
+                path
+            } else {
+                std::env::current_dir()
+                    .map_err(|error| FsError::from_io(&error, Path::new(".")))?
+                    .join(path)
+            })
+        } else {
+            None
+        };
+        let queries_path = match &test_config_root {
+            Some(root) => root.join("queries.json"),
+            None => tn_fs::search::queries_path()?,
+        };
+        let keys_path = match &test_config_root {
+            Some(root) => root.join("keys.conf"),
+            None => tn_fs::config::keys_path()?,
+        };
         let mut shell = Self {
             branch: [false; 2],
             branch_jobs: [None, None],
@@ -64,7 +90,7 @@ impl Shell {
             search: SearchState::default(),
             search_panel: [None, None],
             saved_queries: Vec::new(),
-            queries_path: tn_fs::search::queries_path(),
+            queries_path,
             queries_note: None,
             query_edit: None,
             pending_query_save: None,
@@ -110,7 +136,7 @@ impl Shell {
             staged_entries: [Vec::new(), Vec::new()],
             staged_cursor: [None, None],
             finished_scans: Vec::new(),
-            keys_path: tn_fs::config::keys_path(),
+            keys_path,
             keys_note: None,
             last_job: None,
             views: HashMap::new(),

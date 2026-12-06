@@ -567,17 +567,22 @@ fn read_windows(path: &Path) -> Result<Attributes, FsError> {
 
 #[cfg(windows)]
 fn write_windows(path: &Path, attributes: Attributes) -> Result<(), FsError> {
+    write_windows_with(path, attributes, resolve_system_attrib, run_attrib_process)
+}
+
+/// Windows-вызов с внедрёнными resolver/runner: тесты могут проверить выбранный exe,
+/// не запуская `attrib` и не трогая глобальный `PATH`.
+#[cfg(windows)]
+fn write_windows_with(
+    path: &Path,
+    attributes: Attributes,
+    resolve: impl FnOnce() -> std::io::Result<std::path::PathBuf>,
+    run: impl FnOnce(&Path, &[String], &Path) -> std::io::Result<std::process::Output>,
+) -> Result<(), FsError> {
     // «Только чтение» ставит `std` (свой `unsafe` рабочее пространство запрещает линтом). Скрытый,
     // системный и архивный `std` ставить не умеет, а `SetFileAttributesW` требует `unsafe` — поэтому
     // три бита едут через штатный `attrib`. Вызов идёт по действию человека, а не в кадре.
     let current = read_windows(path)?;
-    if current.readonly != attributes.readonly {
-        let metadata = std::fs::metadata(path).map_err(|error| FsError::from_io(&error, path))?;
-        let mut permissions = metadata.permissions();
-        permissions.set_readonly(attributes.readonly);
-        std::fs::set_permissions(path, permissions)
-            .map_err(|error| FsError::from_io(&error, path))?;
-    }
 
     // Буквы те же, что в диалоге: `h`, `s`, `a`.
     let mut flags: Vec<String> = Vec::new();
@@ -588,22 +593,145 @@ fn write_windows(path: &Path, attributes: Attributes) -> Result<(), FsError> {
             flags.push(format!("{}{letter}", if want { '+' } else { '-' }));
         }
     }
-    if flags.is_empty() {
-        return Ok(());
+
+    // Разрешить exe до первого изменения: если системный путь недоступен, не менять хотя бы
+    // «только чтение» и затем сообщать о частичном применении. Resolver не ищет через PATH.
+    let executable = if flags.is_empty() {
+        None
+    } else {
+        Some(resolve_attrib_for_path(path, resolve)?)
+    };
+
+    if current.readonly != attributes.readonly {
+        let metadata = std::fs::metadata(path).map_err(|error| FsError::from_io(&error, path))?;
+        let mut permissions = metadata.permissions();
+        permissions.set_readonly(attributes.readonly);
+        std::fs::set_permissions(path, permissions)
+            .map_err(|error| FsError::from_io(&error, path))?;
     }
 
-    let status = std::process::Command::new("attrib")
-        .args(&flags)
-        .arg(path)
-        .output()
-        .map_err(|error| FsError::from_io(&error, path))?;
-    if !status.status.success() {
-        return Err(FsError::Io {
+    if let Some(executable) = executable {
+        let output = run(&executable, &flags, path).map_err(|error| FsError::Io {
             path: Some(path.to_path_buf()),
-            message: String::from_utf8_lossy(&status.stdout).trim().to_string(),
-        });
+            message: format!("не удалось запустить системный attrib.exe: {error}"),
+        })?;
+        if !output.status.success() {
+            return Err(FsError::Io {
+                path: Some(path.to_path_buf()),
+                message: String::from_utf8_lossy(&output.stdout).trim().to_string(),
+            });
+        }
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn is_local_drive_absolute(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+
+    path.has_root()
+        && matches!(
+            path.components().next(),
+            Some(Component::Prefix(prefix))
+                if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        )
+}
+
+/// Разрешает только локальный, абсолютный `SystemRoot\System32\attrib.exe` из доверенного
+/// источника; canonicalize исключает выход через промежуточную ссылку за пределы System32.
+#[cfg(windows)]
+fn resolve_attrib_from_system_root(system_root: &Path) -> std::io::Result<std::path::PathBuf> {
+    let invalid_root = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "SystemRoot must be an absolute local drive path",
+        )
+    };
+    if !is_local_drive_absolute(system_root) {
+        return Err(invalid_root());
+    }
+
+    let root = std::fs::canonicalize(system_root)?;
+    if !is_local_drive_absolute(&root) {
+        return Err(invalid_root());
+    }
+    let system_dir = std::fs::canonicalize(root.join("System32"))?;
+    if system_dir == root || !system_dir.starts_with(&root) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "System32 resolved outside SystemRoot",
+        ));
+    }
+
+    let executable = std::fs::canonicalize(system_dir.join("attrib.exe"))?;
+    if executable == system_dir || !executable.starts_with(&system_dir) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "attrib.exe resolved outside System32",
+        ));
+    }
+    if !std::fs::metadata(&executable)?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "System32\\attrib.exe is not a regular file",
+        ));
+    }
+    Ok(executable)
+}
+
+/// HKLM задаёт корень установленной Windows; переменные окружения и `PATH` не участвуют.
+#[cfg(windows)]
+fn resolve_system_attrib() -> std::io::Result<std::path::PathBuf> {
+    use winreg::RegKey;
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let current_version = hklm.open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")?;
+    let system_root: String = current_version.get_value("SystemRoot")?;
+    resolve_attrib_from_system_root(Path::new(&system_root))
+}
+
+/// `Command::new` получает проверенный абсолютный путь, а не короткое имя для поиска через PATH.
+#[cfg(windows)]
+fn run_attrib_process(
+    executable: &Path,
+    flags: &[String],
+    path: &Path,
+) -> std::io::Result<std::process::Output> {
+    std::process::Command::new(executable)
+        .args(flags)
+        .arg(path)
+        .output()
+}
+
+#[cfg(windows)]
+fn resolve_attrib_for_path(
+    path: &Path,
+    resolve: impl FnOnce() -> std::io::Result<std::path::PathBuf>,
+) -> Result<std::path::PathBuf, FsError> {
+    let executable = resolve().map_err(|error| FsError::Io {
+        path: Some(path.to_path_buf()),
+        message: format!("не удалось безопасно разрешить системный attrib.exe: {error}"),
+    })?;
+    if !is_local_drive_absolute(&executable) {
+        return Err(FsError::Io {
+            path: Some(path.to_path_buf()),
+            message:
+                "путь к системному attrib.exe не является локальным абсолютным; запуск отменён"
+                    .to_string(),
+        });
+    }
+    let is_attrib = executable
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|name| name.eq_ignore_ascii_case("attrib.exe"));
+    if !is_attrib {
+        return Err(FsError::Io {
+            path: Some(path.to_path_buf()),
+            message: "resolver вернул путь не к attrib.exe; запуск отменён".to_string(),
+        });
+    }
+    Ok(executable)
 }
 
 #[cfg(test)]
@@ -641,6 +769,144 @@ mod tests {
         assert_eq!(attributes.mask(), READONLY | ARCHIVE);
         // Чужие биты (0x400 — reparse point) в маску не попадают.
         assert_eq!(Attributes::from_mask(0x400).mask(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_runner_uses_verified_system_path_not_path_spoof() {
+        use std::os::windows::process::ExitStatusExt as _;
+
+        let root =
+            std::env::temp_dir().join(format!("tn-attrs-attrib-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let system_root = root.join("trusted-windows");
+        let system32 = system_root.join("System32");
+        let path_spoof = root.join("path-spoof");
+        std::fs::create_dir_all(&system32).unwrap();
+        std::fs::create_dir_all(&path_spoof).unwrap();
+
+        let system_executable = system32.join("attrib.exe");
+        let spoof_executable = path_spoof.join("attrib.exe");
+        std::fs::write(&system_executable, b"test placeholder; never executed").unwrap();
+        std::fs::write(&spoof_executable, b"PATH decoy; never executed").unwrap();
+        let target = root.join("target.bin");
+        std::fs::write(&target, b"target").unwrap();
+
+        let expected_executable = resolve_attrib_from_system_root(&system_root).unwrap();
+        assert_eq!(
+            expected_executable,
+            std::fs::canonicalize(&system_executable).unwrap()
+        );
+        assert_ne!(
+            expected_executable,
+            std::fs::canonicalize(&spoof_executable).unwrap(),
+            "same-basename candidate in a PATH-like directory must not be selected"
+        );
+
+        let current = read_windows(&target).unwrap();
+        let desired = Attributes {
+            hidden: !current.hidden,
+            ..current
+        };
+        let mut calls = Vec::new();
+        // PATH не меняется глобально: поддельный кандидат существует на диске, а внедрённый
+        // runner доказывает, какой абсолютный путь получил бы запуск. Ни один exe не выполняется.
+        let result = write_windows_with(
+            &target,
+            desired,
+            || resolve_attrib_from_system_root(&system_root),
+            |executable, flags, target| {
+                calls.push((
+                    executable.to_path_buf(),
+                    flags.to_vec(),
+                    target.to_path_buf(),
+                ));
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                })
+            },
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, expected_executable);
+        assert_eq!(
+            calls[0].0,
+            std::fs::canonicalize(&system_executable).unwrap()
+        );
+        assert!(calls[0].0.is_absolute());
+        assert_eq!(
+            calls[0].1,
+            vec![format!("{}h", if desired.hidden { '+' } else { '-' })]
+        );
+        assert_eq!(calls[0].2, target);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_runner_rejects_relative_resolver_path_without_fallback() {
+        use std::os::windows::process::ExitStatusExt as _;
+
+        let root =
+            std::env::temp_dir().join(format!("tn-attrs-attrib-relative-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let target = root.join("target.bin");
+        std::fs::write(&target, b"target").unwrap();
+
+        let current = read_windows(&target).unwrap();
+        let desired = Attributes {
+            hidden: !current.hidden,
+            ..current
+        };
+        let mut runner_called = false;
+        let result = write_windows_with(
+            &target,
+            desired,
+            || Ok(std::path::PathBuf::from("attrib.exe")),
+            |_, _, _| {
+                runner_called = true;
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                })
+            },
+        );
+        assert!(result.is_err(), "relative exe path must fail closed");
+        assert!(!runner_called, "a relative path could be resolved via PATH");
+        assert_eq!(read_windows(&target).unwrap(), current);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_system_resolver_checks_registry_path_without_executing_attrib() {
+        let executable = resolve_system_attrib().unwrap();
+        assert!(executable.is_absolute());
+        assert!(std::fs::metadata(&executable).unwrap().is_file());
+        assert!(
+            executable
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .is_some_and(|name| name.eq_ignore_ascii_case("attrib.exe"))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_system_resolver_refuses_missing_attrib_in_root() {
+        let root =
+            std::env::temp_dir().join(format!("tn-attrs-attrib-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("System32")).unwrap();
+        let result = resolve_attrib_from_system_root(&root);
+        assert!(result.is_err(), "missing system binary must not use PATH");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(target_os = "linux")]

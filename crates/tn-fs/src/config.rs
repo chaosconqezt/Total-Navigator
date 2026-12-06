@@ -1,8 +1,11 @@
 //! Настройки на диске: единственное место, где программа пишет свои файлы.
-//! Путь один: `$TN_CONFIG_DIR`, иначе `$XDG_CONFIG_HOME/total-navigator`, иначе
-//! `$HOME/.config/total-navigator` (переменная нужна тестам — иначе прогон переписывал бы настоящие
-//! настройки). Изменение настроек использует временный файл и публикацию без замены;
-//! прежняя версия сохраняется в резерве и называется в предупреждении.
+//! Путь один: `$TN_CONFIG_DIR`; на Windows — `%APPDATA%\total-navigator` (или `%USERPROFILE%`
+//! при отсутствии `APPDATA`); затем `$XDG_CONFIG_HOME/total-navigator`, затем
+//! `$HOME/.config/total-navigator` (вне Windows также `%USERPROFILE%`, если нет `HOME`).
+//! Пути должны быть абсолютными; если подходящего пользовательского каталога нет, запись
+//! отказывает, а не уходит в общий temp или текущий каталог. Изменение настроек использует
+//! временный файл и публикацию без замены; прежняя версия сохраняется в резерве и называется в
+//! предупреждении.
 
 use std::path::{Path, PathBuf};
 
@@ -13,45 +16,73 @@ use crate::error::FsError;
 const CONFIG_READ_LIMIT: u64 = 1024 * 1024;
 
 /// Каталог настроек. Не создаётся: создаст `write`.
-pub fn dir() -> PathBuf {
+/// Если нет ни одного пользовательского каталога, отказываем, а не пишем постоянные данные
+/// приложения в общий системный temp.
+pub fn dir() -> Result<PathBuf, FsError> {
     dir_from(|name| std::env::var_os(name))
 }
 
 /// Каталог настроек по значениям переменных окружения.
 /// Без `#[cfg]` и без чтения окружения — чтобы правила проверялись тестом на любой системе. Windows
-/// не знает `HOME` и `XDG_CONFIG_HOME`: раньше `dir()` брал `HOME`, не находил и возвращал
-/// `.config/total-navigator` — **путь относительно текущего каталога**, и настройки уезжали туда.
-fn dir_from(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
+/// не знает `HOME` и `XDG_CONFIG_HOME`: прежний fallback в системный temp мог следовать по заранее
+/// созданной чужой папке или symlink.
+fn dir_from(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Result<PathBuf, FsError> {
     if let Some(dir) = env("TN_CONFIG_DIR") {
-        return PathBuf::from(dir);
+        return absolute_config_dir("TN_CONFIG_DIR", dir, &[]);
     }
     if cfg!(windows) {
         // `%APPDATA%` — то же место, куда пишут настройки программы Windows.
         if let Some(dir) = env("APPDATA") {
-            return PathBuf::from(dir).join("total-navigator");
+            return absolute_config_dir("APPDATA", dir, &["total-navigator"]);
         }
         if let Some(profile) = env("USERPROFILE") {
-            return PathBuf::from(profile)
-                .join("AppData")
-                .join("Roaming")
-                .join("total-navigator");
+            return absolute_config_dir(
+                "USERPROFILE",
+                profile,
+                &["AppData", "Roaming", "total-navigator"],
+            );
         }
     }
     if let Some(dir) = env("XDG_CONFIG_HOME") {
-        return PathBuf::from(dir).join("total-navigator");
+        return absolute_config_dir("XDG_CONFIG_HOME", dir, &["total-navigator"]);
     }
-    // Последняя опора — домашний каталог. Ни его, ни прочих переменных нет —
-    // остаётся системный временный каталог: писать в текущий каталог нельзя,
-    // оттуда настройки не найдутся при следующем запуске.
-    match env("HOME").or_else(|| env("USERPROFILE")) {
-        Some(home) => PathBuf::from(home).join(".config").join("total-navigator"),
-        None => std::env::temp_dir().join("total-navigator"),
+    if let Some(home) = env("HOME") {
+        return absolute_config_dir("HOME", home, &[".config", "total-navigator"]);
     }
+    if let Some(profile) = env("USERPROFILE") {
+        return absolute_config_dir("USERPROFILE", profile, &[".config", "total-navigator"]);
+    }
+    Err(FsError::Io {
+        path: None,
+        message: "нет пользовательского каталога настроек; задайте TN_CONFIG_DIR, APPDATA, XDG_CONFIG_HOME, HOME или USERPROFILE".to_string(),
+    })
+}
+
+fn absolute_config_dir(
+    variable: &str,
+    value: std::ffi::OsString,
+    components: &[&str],
+) -> Result<PathBuf, FsError> {
+    let mut path = PathBuf::from(value);
+    if !path.is_absolute() {
+        return Err(FsError::Io {
+            path: Some(path),
+            message: format!("{variable} должен содержать абсолютный путь"),
+        });
+    }
+    for component in components {
+        path.push(component);
+    }
+    Ok(path)
 }
 
 /// Путь файла настроек клавиш.
-pub fn keys_path() -> PathBuf {
-    dir().join("keys.conf")
+pub fn keys_path() -> Result<PathBuf, FsError> {
+    keys_path_from(|name| std::env::var_os(name))
+}
+
+fn keys_path_from(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Result<PathBuf, FsError> {
+    Ok(dir_from(env)?.join("keys.conf"))
 }
 
 /// Прочитать файл, если он есть. Отсутствие файла — не ошибка: это умолчания.
@@ -301,42 +332,75 @@ mod tests {
     }
 
     #[test]
-    fn the_directory_is_never_relative_to_the_current_one() {
-        // Нет `HOME` — раньше выходило `.config/total-navigator`, то есть настройки
-        // писались в каталог, из которого запустили программу.
+    fn missing_or_relative_config_environment_refuses_unsafe_fallbacks() {
         let none = |_: &str| None;
-        let path = dir_from(none);
-        assert!(path.is_absolute(), "путь настроек абсолютный: {path:?}");
-        let xdg = |name: &str| (name == "XDG_CONFIG_HOME").then(|| "/xdg".into());
-        assert_eq!(dir_from(xdg), PathBuf::from("/xdg/total-navigator"));
-        let home = |name: &str| (name == "HOME").then(|| "/home/tn".into());
-        assert_eq!(
-            dir_from(home),
-            PathBuf::from("/home/tn/.config/total-navigator")
+        let error = dir_from(none).expect_err("без user dir не пишем в общий temp");
+        assert!(
+            error
+                .to_string()
+                .contains("нет пользовательского каталога настроек")
         );
-        let override_all = |name: &str| (name == "TN_CONFIG_DIR").then(|| "/tmp/tn".into());
+
+        let root = std::env::current_dir().expect("абсолютный рабочий каталог");
+        let xdg_path = root.join("tn-test-xdg");
+        let xdg =
+            |name: &str| (name == "XDG_CONFIG_HOME").then(|| xdg_path.as_os_str().to_os_string());
+        assert_eq!(dir_from(xdg).unwrap(), xdg_path.join("total-navigator"));
+        let home_path = root.join("tn-test-home");
+        let home = |name: &str| (name == "HOME").then(|| home_path.as_os_str().to_os_string());
         assert_eq!(
-            dir_from(override_all),
-            PathBuf::from("/tmp/tn"),
+            dir_from(home).unwrap(),
+            home_path.join(".config").join("total-navigator")
+        );
+        let override_path = root.join("tn-test-config");
+        let override_all = |name: &str| {
+            (name == "TN_CONFIG_DIR").then(|| override_path.as_os_str().to_os_string())
+        };
+        assert_eq!(
+            dir_from(override_all).unwrap(),
+            override_path,
             "переменная главнее"
+        );
+        let relative = |name: &str| (name == "TN_CONFIG_DIR").then(|| "relative".into());
+        let error = dir_from(relative).expect_err("относительный путь зависит от cwd");
+        assert!(error.to_string().contains("абсолютный путь"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_config_path_prefers_appdata_then_userprofile() {
+        let root = std::env::current_dir().expect("абсолютный рабочий каталог");
+        let appdata_path = root.join("tn-test-appdata");
+        let appdata =
+            |name: &str| (name == "APPDATA").then(|| appdata_path.as_os_str().to_os_string());
+        assert_eq!(
+            dir_from(appdata).unwrap(),
+            appdata_path.join("total-navigator")
+        );
+
+        let profile_path = root.join("tn-test-profile");
+        let profile =
+            |name: &str| (name == "USERPROFILE").then(|| profile_path.as_os_str().to_os_string());
+        assert_eq!(
+            dir_from(profile).unwrap(),
+            profile_path
+                .join("AppData")
+                .join("Roaming")
+                .join("total-navigator")
         );
     }
 
     #[test]
-    fn the_path_can_be_moved_by_the_environment() {
-        // Тесты идут параллельно в одном процессе: переменную трогаем только здесь
-        // и сразу возвращаем, иначе она протекла бы в другие тесты.
-        let before = std::env::var_os("TN_CONFIG_DIR");
-        // SAFETY: единственный тест, который трогает эту переменную.
-        unsafe {
-            std::env::set_var("TN_CONFIG_DIR", "/tmp/tn-cfg-point");
-        }
-        assert_eq!(keys_path(), PathBuf::from("/tmp/tn-cfg-point/keys.conf"));
-        unsafe {
-            match before {
-                Some(value) => std::env::set_var("TN_CONFIG_DIR", value),
-                None => std::env::remove_var("TN_CONFIG_DIR"),
-            }
-        }
+    fn the_keys_path_uses_the_injected_environment_without_mutating_process_state() {
+        let override_path = std::env::current_dir()
+            .expect("абсолютный рабочий каталог")
+            .join("tn-test-config");
+        let env = |name: &str| {
+            (name == "TN_CONFIG_DIR").then(|| override_path.as_os_str().to_os_string())
+        };
+        assert_eq!(
+            keys_path_from(env).unwrap(),
+            override_path.join("keys.conf")
+        );
     }
 }

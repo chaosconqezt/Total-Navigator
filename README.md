@@ -71,10 +71,15 @@ ext4 (`export CARGO_TARGET_DIR=/var/tmp/tn-target`). Windows-овский `_targ
 ## Где лежат настройки
 
 ```
-$TN_CONFIG_DIR/keys.conf
-$XDG_CONFIG_HOME/total-navigator/keys.conf      (Linux, если XDG_CONFIG_HOME задан)
-~/.config/total-navigator/keys.conf             (иначе)
+$TN_CONFIG_DIR/keys.conf                                      (если задан)
+%APPDATA%\total-navigator\keys.conf                        (Windows)
+%USERPROFILE%\AppData\Roaming\total-navigator\keys.conf (Windows, если APPDATA нет, а USERPROFILE задан)
+$XDG_CONFIG_HOME/total-navigator/keys.conf                    (если задан)
+$HOME/.config/total-navigator/keys.conf                       (последний fallback; вне Windows — USERPROFILE, если нет HOME)
 ```
+
+Пути из переменных должны быть абсолютными. Если пользовательский каталог не найден, запуск
+отказывает вместо записи в общий временный каталог или текущую папку.
 
 Файл содержит **только отличия от умолчаний** — переназначенное в экране клавиш
 (`Ctrl+Shift+K`). Удалить строку = вернуть умолчание. Сбросить всё: удалить файл.

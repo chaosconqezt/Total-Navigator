@@ -951,7 +951,6 @@ fn run_dirsnapshot(
     save: bool,
     control: &dyn Control,
 ) -> Finished {
-    let path = tn_fs::dirsnapshot::snapshot_path(name);
     let mut done = DirSnapshotDone {
         name: name.to_string(),
         root: root.to_path_buf(),
@@ -959,6 +958,18 @@ fn run_dirsnapshot(
         diff: None,
         saved: false,
         error: None,
+    };
+    let path = match tn_fs::dirsnapshot::snapshot_path(name) {
+        Ok(path) => path,
+        Err(error) => {
+            done.error = Some(error.to_string());
+            let mut finished = Finished::from_work(work, Err(error));
+            finished.moving = false;
+            finished.destination = PathBuf::new();
+            finished.trash = false;
+            finished.dirsnapshot = Some(done);
+            return finished;
+        }
     };
     let result = if compare {
         // Читаем снимок: нет файла — это «ещё не снимали», а не «каталог не менялся».

@@ -3415,8 +3415,10 @@ fn remove_with(
 /// другой элемент, удаление встаёт с `element-changed`, а не снимает «то, что сейчас по пути».
 /// Стоп на первом расхождении: отчёт называет, что удалено, а что осталось.
 ///
-/// Окно между сверкой и `remove_file`/`remove_dir` остаётся: атомарной сверки с удалением
-/// в `std` нет. Каталоги снимаются рекурсивно (`delete.rs`), корзина — `trashbin.rs`.
+/// Linux окончательно удаляет через `renameat2(NOREPLACE)` в приватный карантин и повторную
+/// сверку; вложенные записи удаляются тем же способом в локальном stage каталога. Не-Linux ветка
+/// остаётся path-based, а same-UID/уже открытые дескрипторы не изолируются. Корзина — отдельный
+/// путь (`trashbin.rs`).
 pub fn remove_exact(
     targets: &[Confirmed],
     mode: DeleteMode,
@@ -3551,9 +3553,17 @@ fn remove_one_checked(
     }
 }
 
-/// Linux: удерживаем родительский каталог и проверяем выбранную запись через O_PATH.
-/// Это предотвращает перенаправление unlink в подменённый родитель, но НЕ делает
-/// unlinkat условным по inode: заключительное имя всё ещё можно заменить до вызова.
+/// Linux: удерживаем родителя и сначала атомарно переносим выбранную запись в приватный
+/// sibling-каталог (0700), затем сверяем её inode и только после этого удаляем. Исходное имя
+/// сохраняется внутри `.tn-delete-stage-*`, чтобы остаток после аварийного завершения был
+/// распознаваем. Подмена исходного имени обнаруживается и возвращается без перезаписи. Каталог
+/// родителя с group/world-write без sticky bit отвергается.
+///
+/// `unlinkat` по-прежнему принимает имя, не ожидаемый inode: same-UID процесс может заменить
+/// staged entry после проверки, и будет снята новая запись. Cleanup stage также сравнивает inode
+/// перед `unlinkat(REMOVEDIR)`, но окно остаётся: удалится только пустая замена, непустая вернёт
+/// `ENOTEMPTY`. `0700` не изолирует процесс с теми же правами/доступом через FD; принятая модель
+/// угроз считает same-UID доверенным и не обещает защиту от него. Non-Linux путь остаётся отдельным риском по пути.
 #[cfg(target_os = "linux")]
 fn remove_one_checked_linux_with(
     path: &Path,
@@ -3563,7 +3573,8 @@ fn remove_one_checked_linux_with(
     before_check: impl FnOnce(),
     before_unlink: impl FnOnce(),
 ) -> Result<RemovedItem, RemoveFailure> {
-    use rustix::fs::{self, AtFlags, Mode, OFlags};
+    use rustix::fs::{self, AtFlags, Mode, OFlags, RenameFlags};
+    use rustix::io::Errno;
     use std::os::unix::fs::MetadataExt;
     if mode == DeleteMode::Trash {
         return Err(trash_removal_unavailable().into());
@@ -3640,49 +3651,587 @@ fn remove_one_checked_linux_with(
         }
         .into());
     }
+
+    let (stage_path, stage_name, stage_fd) = create_linux_delete_stage(&parent_fd, parent)?;
+    if !parent_matches() {
+        let failure = FsError::ElementChanged {
+            path: parent.to_path_buf(),
+        };
+        return Err(cleanup_empty_delete_stage(
+            failure.into(),
+            &parent_fd,
+            &stage_name,
+            &stage_fd,
+            &stage_path,
+        ));
+    }
+
+    // Тестовый seam теперь стоит непосредственно перед атомарным карантинным rename.
     before_unlink();
-    let is_dir = shot.is_dir && !shot.is_symlink;
-    let flags = if is_dir {
-        AtFlags::REMOVEDIR
-    } else {
-        AtFlags::empty()
-    };
-    if let Err(error) = fs::unlinkat(&parent_fd, name, flags) {
-        let error = io_error(error);
-        if is_dir && error.kind() == std::io::ErrorKind::DirectoryNotEmpty {
-            if mode == DeleteMode::Permanent {
-                return remove_tree_checked(&parent_fd, name, path, &shot, control);
-            }
-            return Err(FsError::Io { path: Some(path.to_path_buf()),
-                message: "непустой каталог: окончательное рекурсивное удаление отключено для этого режима".to_string() }.into());
+    if !parent_matches() {
+        let failure = FsError::ElementChanged {
+            path: parent.to_path_buf(),
+        };
+        return Err(cleanup_empty_delete_stage(
+            failure.into(),
+            &parent_fd,
+            &stage_name,
+            &stage_fd,
+            &stage_path,
+        ));
+    }
+
+    // Keep the original basename inside the quarantine: if the process crashes mid-delete,
+    // the leftover tree remains recognizable and can be restored from the hidden stage directory.
+    let staged_name = name;
+    if let Err(error) = fs::renameat_with(
+        &parent_fd,
+        name,
+        &stage_fd,
+        staged_name,
+        RenameFlags::NOREPLACE,
+    ) {
+        if error == Errno::NOENT {
+            let failure = FsError::ElementChanged {
+                path: path.to_path_buf(),
+            };
+            return Err(cleanup_empty_delete_stage(
+                failure.into(),
+                &parent_fd,
+                &stage_name,
+                &stage_fd,
+                &stage_path,
+            ));
         }
-        return Err(RemoveFailure::uncertain(FsError::from_io(&error, path)));
+        let io = io_error(error);
+        let failure = RemoveFailure::uncertain(FsError::Io {
+            path: Some(path.to_path_buf()),
+            message: format!(
+                "атомарная подготовка удаления завершилась ошибкой ({io}); проверьте источник {} и служебное место {}",
+                path.display(),
+                stage_path.display()
+            ),
+        });
+        return Err(cleanup_empty_delete_stage(
+            failure,
+            &parent_fd,
+            &stage_name,
+            &stage_fd,
+            &stage_path,
+        ));
+    }
+
+    let staged_path = stage_path.join(Path::new(staged_name));
+    let staged_handle = match fs::openat(
+        &stage_fd,
+        staged_name,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => std::fs::File::from(fd),
+        Err(error) => {
+            let restore = restore_linux_staged_entry(
+                &stage_fd,
+                staged_name,
+                &parent_fd,
+                name,
+                &stage_name,
+                &stage_path,
+                path,
+                &staged_path,
+            );
+            return match restore {
+                Ok(()) => Err(FsError::from_io(&io_error(error), path).into()),
+                Err(failure) => Err(failure),
+            };
+        }
+    };
+    let staged_meta = match staged_handle.metadata() {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            let restore = restore_linux_staged_entry(
+                &stage_fd,
+                staged_name,
+                &parent_fd,
+                name,
+                &stage_name,
+                &stage_path,
+                path,
+                &staged_path,
+            );
+            return match restore {
+                Ok(()) => Err(FsError::from_io(&error, path).into()),
+                Err(failure) => Err(failure),
+            };
+        }
+    };
+    if !shot.same_element(&snapshot_from_metadata(path, &staged_meta)) {
+        restore_linux_staged_entry(
+            &stage_fd,
+            staged_name,
+            &parent_fd,
+            name,
+            &stage_name,
+            &stage_path,
+            path,
+            &staged_path,
+        )?;
+        return Err(FsError::ElementChanged {
+            path: path.to_path_buf(),
+        }
+        .into());
     }
     if !parent_matches() {
-        return Err(RemoveFailure::uncertain(FsError::Io { path: Some(path.to_path_buf()),
-            message: "запись удалена из удерживаемого каталога, но его путь изменился; проверьте оба места".to_string() }));
+        restore_linux_staged_entry(
+            &stage_fd,
+            staged_name,
+            &parent_fd,
+            name,
+            &stage_name,
+            &stage_path,
+            path,
+            &staged_path,
+        )?;
+        return Err(FsError::ElementChanged {
+            path: parent.to_path_buf(),
+        }
+        .into());
     }
+
+    if let Some(expected) = expected
+        && let Some(before_tree) = &expected.tree
+    {
+        match tree_matches_after_move(before_tree, path, &staged_path) {
+            Ok(true) => {}
+            Ok(false) => {
+                restore_linux_staged_entry(
+                    &stage_fd,
+                    staged_name,
+                    &parent_fd,
+                    name,
+                    &stage_name,
+                    &stage_path,
+                    path,
+                    &staged_path,
+                )?;
+                return Err(FsError::ElementChanged {
+                    path: path.to_path_buf(),
+                }
+                .into());
+            }
+            Err(error) => {
+                restore_linux_staged_entry(
+                    &stage_fd,
+                    staged_name,
+                    &parent_fd,
+                    name,
+                    &stage_name,
+                    &stage_path,
+                    path,
+                    &staged_path,
+                )?;
+                return Err(error.into());
+            }
+        }
+    }
+    if !parent_matches() {
+        restore_linux_staged_entry(
+            &stage_fd,
+            staged_name,
+            &parent_fd,
+            name,
+            &stage_name,
+            &stage_path,
+            path,
+            &staged_path,
+        )?;
+        return Err(FsError::ElementChanged {
+            path: parent.to_path_buf(),
+        }
+        .into());
+    }
+
+    let is_dir = shot.is_dir && !shot.is_symlink;
+    let item = if is_dir {
+        match fs::unlinkat(&stage_fd, staged_name, AtFlags::REMOVEDIR) {
+            Ok(()) => RemovedItem::only(shot.clone()),
+            Err(Errno::NOTEMPTY) => {
+                match remove_tree_checked(&stage_fd, staged_name, path, &shot, control) {
+                    Ok(item) => item,
+                    Err(failure) => {
+                        let still_staged =
+                            match fs::statat(&stage_fd, staged_name, AtFlags::SYMLINK_NOFOLLOW) {
+                                Ok(_) => true,
+                                Err(Errno::NOENT) => false,
+                                Err(_) => true,
+                            };
+                        if still_staged {
+                            return Err(note_staged_leftover(failure, &staged_path));
+                        }
+                        return Err(cleanup_empty_delete_stage(
+                            failure,
+                            &parent_fd,
+                            &stage_name,
+                            &stage_fd,
+                            &stage_path,
+                        ));
+                    }
+                }
+            }
+            Err(error) => {
+                let io = io_error(error);
+                return Err(staged_delete_failure(
+                    path,
+                    &staged_path,
+                    format!(
+                        "не удалось удалить выбранный каталог из карантина ({io}); остаток не удалён"
+                    ),
+                ));
+            }
+        }
+    } else {
+        if let Err(error) = fs::unlinkat(&stage_fd, staged_name, AtFlags::empty()) {
+            let io = io_error(error);
+            return Err(staged_delete_failure(
+                path,
+                &staged_path,
+                format!(
+                    "не удалось удалить выбранную запись из карантина ({io}); остаток не удалён"
+                ),
+            ));
+        }
+        RemovedItem::only(shot.clone())
+    };
+
+    if !parent_matches() {
+        let failure = RemoveFailure::uncertain(FsError::Io {
+            path: Some(path.to_path_buf()),
+            message: "выбранный объект удалён из закреплённого родителя, но путь родителя изменился; проверьте служебное место".to_string(),
+        });
+        return Err(cleanup_empty_delete_stage(
+            failure,
+            &parent_fd,
+            &stage_name,
+            &stage_fd,
+            &stage_path,
+        ));
+    }
+    if std::fs::symlink_metadata(path).is_ok() {
+        let failure = RemoveFailure::uncertain(FsError::Io {
+            path: Some(path.to_path_buf()),
+            message: "выбранный объект удалён, но исходное имя занято новой записью; новая запись не тронута".to_string(),
+        });
+        return Err(cleanup_empty_delete_stage(
+            failure,
+            &parent_fd,
+            &stage_name,
+            &stage_fd,
+            &stage_path,
+        ));
+    }
+
     // Изменение числа ссылок может обнаружить подмену имени после проверки, но не доказывает,
     // что удалено именно выбранное имя: параллельный unlink/link меняет тот же счётчик.
-    let after = handle.metadata().map_err(|error| RemoveFailure::uncertain(FsError::Io {
-        path: Some(path.to_path_buf()), message: format!("удаление выполнено, но выбранный объект не удалось перепроверить ({error}); проверьте путь вручную"),
-    }))?;
+    let after = match handle.metadata() {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            let failure = RemoveFailure::uncertain(FsError::Io {
+                path: Some(path.to_path_buf()),
+                message: format!(
+                    "удаление выполнено, но выбранный объект не удалось перепроверить ({error}); проверьте результат вручную"
+                ),
+            });
+            return Err(cleanup_empty_delete_stage(
+                failure,
+                &parent_fd,
+                &stage_name,
+                &stage_fd,
+                &stage_path,
+            ));
+        }
+    };
     let links_match = if is_dir {
         after.nlink() == 0
     } else {
         after.nlink().checked_add(1) == Some(opened.nlink())
     };
     if !links_match {
-        return Err(RemoveFailure::uncertain(FsError::Io { path: Some(path.to_path_buf()),
-            message: "удаление выполнено, но число ссылок выбранного объекта изменилось неожиданно; возможно, удалена другая запись, проверьте путь вручную".to_string() }));
+        let failure = RemoveFailure::uncertain(FsError::Io {
+            path: Some(path.to_path_buf()),
+            message: "удаление выполнено, но число ссылок выбранного объекта изменилось неожиданно; проверьте результат вручную".to_string(),
+        });
+        return Err(cleanup_empty_delete_stage(
+            failure,
+            &parent_fd,
+            &stage_name,
+            &stage_fd,
+            &stage_path,
+        ));
     }
-    Ok(RemovedItem::only(shot))
+    if let Err(error) = remove_linux_delete_stage(&parent_fd, &stage_name, &stage_fd, &stage_path) {
+        let mut failure = staged_delete_failure(
+            path,
+            &stage_path,
+            format!("объект удалён, но пустой служебный каталог не удалось убрать ({error})"),
+        );
+        failure.notes.extend(item.notes);
+        return Err(failure);
+    }
+    Ok(item)
+}
+
+#[cfg(target_os = "linux")]
+fn create_linux_delete_stage(
+    parent_fd: &std::fs::File,
+    parent: &Path,
+) -> Result<(PathBuf, std::ffi::OsString, std::fs::File), FsError> {
+    use rustix::fs::{self, AtFlags, Mode, OFlags};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let parent_meta = parent_fd
+        .metadata()
+        .map_err(|error| FsError::from_io(&error, parent))?;
+    let parent_mode = parent_meta.permissions().mode();
+    if parent_mode & 0o022 != 0 && parent_mode & 0o1000 == 0 {
+        return Err(FsError::Unsupported {
+            what: "безопасное окончательное удаление из общего каталога без sticky bit",
+        });
+    }
+    let io_error =
+        |error: rustix::io::Errno| std::io::Error::from_raw_os_error(error.raw_os_error());
+
+    for _ in 0..64 {
+        let stage_path = temporary_path(parent, "delete-stage");
+        let Some(stage_name) = stage_path.file_name().map(|name| name.to_os_string()) else {
+            continue;
+        };
+        match fs::mkdirat(
+            parent_fd,
+            stage_name.as_os_str(),
+            Mode::from_raw_mode(0o700),
+        ) {
+            Ok(()) => {
+                let stage_fd = match fs::openat(
+                    parent_fd,
+                    stage_name.as_os_str(),
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                ) {
+                    Ok(fd) => std::fs::File::from(fd),
+                    Err(error) => {
+                        let io = io_error(error);
+                        let _ = fs::unlinkat(parent_fd, stage_name.as_os_str(), AtFlags::REMOVEDIR);
+                        return Err(FsError::from_io(&io, &stage_path));
+                    }
+                };
+                if let Err(error) = stage_fd.set_permissions(std::fs::Permissions::from_mode(0o700))
+                {
+                    let _ = fs::unlinkat(parent_fd, stage_name.as_os_str(), AtFlags::REMOVEDIR);
+                    return Err(FsError::from_io(&error, &stage_path));
+                }
+                let metadata = match stage_fd.metadata() {
+                    Ok(metadata) => metadata,
+                    Err(error) => {
+                        let failure = FsError::from_io(&error, &stage_path);
+                        return match remove_linux_delete_stage(
+                            parent_fd,
+                            stage_name.as_os_str(),
+                            &stage_fd,
+                            &stage_path,
+                        ) {
+                            Ok(()) => Err(failure),
+                            Err(cleanup) => Err(FsError::Io {
+                                path: Some(stage_path),
+                                message: format!(
+                                    "не удалось проверить или убрать служебный каталог ({failure}; {cleanup})"
+                                ),
+                            }),
+                        };
+                    }
+                };
+                if !metadata.is_dir()
+                    || metadata.uid() != rustix::process::geteuid().as_raw()
+                    || metadata.permissions().mode() & 0o777 != 0o700
+                {
+                    let failure = FsError::ElementChanged {
+                        path: stage_path.clone(),
+                    };
+                    return match remove_linux_delete_stage(
+                        parent_fd,
+                        stage_name.as_os_str(),
+                        &stage_fd,
+                        &stage_path,
+                    ) {
+                        Ok(()) => Err(failure),
+                        Err(cleanup) => Err(FsError::Io {
+                            path: Some(stage_path),
+                            message: format!(
+                                "служебный каталог изменился и не удалён ({failure}; {cleanup})"
+                            ),
+                        }),
+                    };
+                }
+                return Ok((stage_path, stage_name, stage_fd));
+            }
+            Err(error) if io_error(error).kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(FsError::from_io(&io_error(error), &stage_path)),
+        }
+    }
+    Err(FsError::Io {
+        path: Some(parent.to_path_buf()),
+        message: "не удалось создать приватное место для безопасного удаления".to_string(),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn remove_linux_delete_stage(
+    parent_fd: &std::fs::File,
+    stage_name: &std::ffi::OsStr,
+    stage_fd: &std::fs::File,
+    stage_path: &Path,
+) -> Result<(), FsError> {
+    use rustix::fs::{self, AtFlags, Mode, OFlags};
+    use std::os::unix::fs::MetadataExt;
+
+    let named = std::fs::File::from(
+        fs::openat(
+            parent_fd,
+            stage_name,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|error| {
+            FsError::from_io(
+                &std::io::Error::from_raw_os_error(error.raw_os_error()),
+                stage_path,
+            )
+        })?,
+    );
+    let held = stage_fd
+        .metadata()
+        .map_err(|error| FsError::from_io(&error, stage_path))?;
+    let current = named
+        .metadata()
+        .map_err(|error| FsError::from_io(&error, stage_path))?;
+    if held.dev() != current.dev() || held.ino() != current.ino() {
+        return Err(FsError::ElementChanged {
+            path: stage_path.to_path_buf(),
+        });
+    }
+    fs::unlinkat(parent_fd, stage_name, AtFlags::REMOVEDIR).map_err(|error| {
+        FsError::from_io(
+            &std::io::Error::from_raw_os_error(error.raw_os_error()),
+            stage_path,
+        )
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn restore_linux_staged_entry(
+    stage_fd: &std::fs::File,
+    staged_name: &std::ffi::OsStr,
+    parent_fd: &std::fs::File,
+    original_name: &std::ffi::OsStr,
+    stage_name: &std::ffi::OsStr,
+    stage_path: &Path,
+    path: &Path,
+    staged_path: &Path,
+) -> Result<(), RemoveFailure> {
+    use rustix::fs::{RenameFlags, renameat_with};
+    let restore = renameat_with(
+        stage_fd,
+        staged_name,
+        parent_fd,
+        original_name,
+        RenameFlags::NOREPLACE,
+    );
+    if let Err(error) = restore {
+        return Err(staged_delete_failure(
+            path,
+            staged_path,
+            format!(
+                "не удалось безопасно вернуть запись на исходное имя (ошибка {}); запись оставлена в карантине",
+                error.raw_os_error()
+            ),
+        ));
+    }
+    remove_linux_delete_stage(parent_fd, stage_name, stage_fd, stage_path).map_err(|error| {
+        staged_delete_failure(
+            path,
+            stage_path,
+            format!("запись возвращена, но пустой карантин не удалось убрать ({error})"),
+        )
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn cleanup_empty_delete_stage(
+    mut failure: RemoveFailure,
+    parent_fd: &std::fs::File,
+    stage_name: &std::ffi::OsStr,
+    stage_fd: &std::fs::File,
+    stage_path: &Path,
+) -> RemoveFailure {
+    if let Err(error) = remove_linux_delete_stage(parent_fd, stage_name, stage_fd, stage_path) {
+        failure.possible_change = true;
+        failure.notes.push(format!(
+            "служебный каталог удаления остался по пути {} ({error})",
+            stage_path.display()
+        ));
+    }
+    failure
+}
+
+#[cfg(target_os = "linux")]
+fn staged_delete_failure(path: &Path, staged_path: &Path, message: String) -> RemoveFailure {
+    RemoveFailure {
+        error: Box::new(FsError::Io {
+            path: Some(path.to_path_buf()),
+            message,
+        }),
+        possible_change: true,
+        notes: vec![format!(
+            "служебное место с непроверенным остатком: {}",
+            staged_path.display()
+        )],
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn note_staged_leftover(mut failure: RemoveFailure, staged_path: &Path) -> RemoveFailure {
+    failure.notes.push(format!(
+        "остаток дерева оставлен в служебном месте: {}",
+        staged_path.display()
+    ));
+    failure
+}
+
+#[cfg(target_os = "linux")]
+fn tree_matches_after_move(
+    before: &[Snapshot],
+    original_root: &Path,
+    moved_root: &Path,
+) -> Result<bool, FsError> {
+    let after = tree_snapshot(moved_root)?;
+    if before.len() != after.len() {
+        return Ok(false);
+    }
+    for (expected, seen) in before.iter().zip(&after) {
+        let Ok(relative) = expected.path.strip_prefix(original_root) else {
+            return Ok(false);
+        };
+        if seen.path != moved_root.join(relative) || !expected.same_element(seen) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Каталог не пуст: снимаем содержимое по закреплённым дескрипторам (`delete.rs`).
 ///
-/// Успех проверяется по факту исчезновения имени, а не по «системный вызов не выдал ошибку»:
-/// если после обхода по пути всё ещё что-то есть, это `possibly_changed`, а не «удалено».
+/// `parent_fd/name` указывает на карантинную запись; `path` остаётся только исходным display-путём.
+/// Успех проверяется и по факту исчезновения исходного имени: если оно занято снова, это
+/// `possibly_changed`, а не «удалено».
 #[cfg(target_os = "linux")]
 fn remove_tree_checked(
     parent_fd: &std::fs::File,
@@ -3707,7 +4256,7 @@ fn remove_tree_checked(
         if leftovers.len() > shown.len() {
             shown.push(format!("…и ещё {}", leftovers.len() - shown.len()));
         }
-        format!("осталось на месте: {}", shown.join(", "))
+        format!("обход не завершён для исходных путей: {}", shown.join(", "))
     };
     match delete::remove_tree(parent_fd, name, path, control) {
         Ok(removed) => {
@@ -5886,6 +6435,273 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Контрпример для удаления уже перенесённой записи: FD и совпавший inode до `unlinkat`
+    /// не привязывают удаление к этому объекту. Процесс того же UID может заменить имя внутри
+    /// приватного stage, и syscall снимет новую запись под тем же именем.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn quarantined_name_can_be_replaced_after_identity_check_before_unlinkat() {
+        use rustix::fs::{self, AtFlags, Mode, OFlags, RenameFlags};
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_dir("unlink-staged-identity-counterexample");
+        let selected = root.join("selected");
+        let stage_path = root.join(".tn-delete-stage-test");
+        let saved = root.join("saved-selected");
+        std::fs::write(&selected, b"selected").unwrap();
+        std::fs::create_dir(&stage_path).unwrap();
+        std::fs::set_permissions(&stage_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let parent = fs::open(
+            &root,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let stage = fs::openat(
+            &parent,
+            ".tn-delete-stage-test",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        fs::renameat_with(
+            &parent,
+            "selected",
+            &stage,
+            "selected",
+            RenameFlags::NOREPLACE,
+        )
+        .unwrap();
+        let selected_fd = fs::openat(
+            &stage,
+            "selected",
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let held = fs::fstat(&selected_fd).unwrap();
+        let named = fs::statat(&stage, "selected", AtFlags::SYMLINK_NOFOLLOW).unwrap();
+        assert_eq!((held.st_dev, held.st_ino), (named.st_dev, named.st_ino));
+
+        std::fs::rename(stage_path.join("selected"), &saved).unwrap();
+        std::fs::write(stage_path.join("selected"), b"replacement").unwrap();
+        fs::unlinkat(&stage, "selected", AtFlags::empty()).unwrap();
+
+        assert_eq!(std::fs::read(&saved).unwrap(), b"selected");
+        assert!(!stage_path.join("selected").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Контрпример именно для уборки пустого stage: сравнение открытого каталога с именем
+    /// не привязывает последующий `unlinkat(REMOVEDIR)` к тому же inode. Под тем же UID имя
+    /// можно заменить после проверки; syscall снимет новую пустую папку, а старый stage останется
+    /// под другим именем. Это граница гарантии, а не допустимый сценарий удаления чужих данных.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rmdir_by_name_can_remove_a_replacement_empty_stage_after_identity_check() {
+        use rustix::fs::{self, AtFlags, Mode, OFlags};
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_dir("rmdir-stage-identity-counterexample");
+        let stage_name = std::ffi::OsStr::new(".tn-delete-stage-test");
+        let stage = root.join(stage_name);
+        let moved_stage = root.join("moved-stage");
+        std::fs::create_dir(&stage).unwrap();
+        std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let parent = fs::open(
+            &root,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let stage_fd = fs::openat(
+            &parent,
+            stage_name,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+
+        // Это те же две проверки, которыми начинается cleanup: открытый объект совпадает
+        // с текущим именем. Между ними и unlinkat другой процесс того же UID может вмешаться.
+        let held = fs::fstat(&stage_fd).unwrap();
+        let named = fs::statat(&parent, stage_name, AtFlags::SYMLINK_NOFOLLOW).unwrap();
+        assert_eq!((held.st_dev, held.st_ino), (named.st_dev, named.st_ino));
+
+        std::fs::rename(&stage, &moved_stage).unwrap();
+        std::fs::create_dir(&stage).unwrap();
+        let replacement = fs::statat(&parent, stage_name, AtFlags::SYMLINK_NOFOLLOW).unwrap();
+        assert_ne!(
+            (held.st_dev, held.st_ino),
+            (replacement.st_dev, replacement.st_ino)
+        );
+
+        fs::unlinkat(&parent, stage_name, AtFlags::REMOVEDIR).unwrap();
+
+        assert!(
+            !stage.exists(),
+            "rmdir снял пустую папку, появившуюся под тем же именем"
+        );
+        assert!(
+            moved_stage.is_dir(),
+            "исходный stage сохранился под новым именем"
+        );
+        let still_held = fs::fstat(&stage_fd).unwrap();
+        assert_eq!(
+            (held.st_dev, held.st_ino),
+            (still_held.st_dev, still_held.st_ino)
+        );
+
+        // Граница ущерба от этого syscall: непустую замену `rmdir` не снимает.
+        let guarded_name = std::ffi::OsStr::new(".tn-delete-stage-nonempty-test");
+        let guarded = root.join(guarded_name);
+        let moved_guarded = root.join("moved-nonempty-stage");
+        std::fs::create_dir(&guarded).unwrap();
+        std::fs::set_permissions(&guarded, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let guarded_fd = fs::openat(
+            &parent,
+            guarded_name,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let guarded_held = fs::fstat(&guarded_fd).unwrap();
+        let guarded_named = fs::statat(&parent, guarded_name, AtFlags::SYMLINK_NOFOLLOW).unwrap();
+        assert_eq!(
+            (guarded_held.st_dev, guarded_held.st_ino),
+            (guarded_named.st_dev, guarded_named.st_ino)
+        );
+        std::fs::rename(&guarded, &moved_guarded).unwrap();
+        std::fs::create_dir(&guarded).unwrap();
+        std::fs::write(guarded.join("marker"), b"keep").unwrap();
+        assert_eq!(
+            fs::unlinkat(&parent, guarded_name, AtFlags::REMOVEDIR),
+            Err(rustix::io::Errno::NOTEMPTY)
+        );
+        assert_eq!(std::fs::read(guarded.join("marker")).unwrap(), b"keep");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_delete_restores_a_nested_file_substituted_after_stat_before_quarantine() {
+        use rustix::fs::{Mode, OFlags};
+
+        let root = temp_dir("nested-leaf-quarantine-race");
+        let tree = root.join("tree");
+        let leaf = tree.join("leaf");
+        let saved = root.join("saved");
+        std::fs::create_dir(&tree).unwrap();
+        std::fs::write(&leaf, b"selected").unwrap();
+        let parent = std::fs::File::from(
+            rustix::fs::open(
+                &root,
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .unwrap(),
+        );
+        let mut injected = false;
+        let failure = crate::delete::remove_tree_with(
+            &parent,
+            std::ffi::OsStr::new("tree"),
+            &tree,
+            &CancelToken::new(),
+            || {
+                assert!(!injected, "в дереве единственный лист");
+                injected = true;
+                std::fs::rename(&leaf, &saved).unwrap();
+                std::fs::write(&leaf, b"foreign").unwrap();
+            },
+        )
+        .unwrap_err();
+        match failure {
+            crate::delete::Failure::Partial {
+                error,
+                removed,
+                leftovers,
+            } => {
+                assert!(
+                    matches!(error.as_ref(), FsError::ElementChanged { .. }),
+                    "{error:?}"
+                );
+                assert_eq!(removed.files, 0);
+                assert!(leftovers.contains(&leaf), "{leftovers:?}");
+            }
+            crate::delete::Failure::Canceled { .. } => panic!("не ожидалась отмена"),
+        }
+        assert!(injected);
+        assert_eq!(std::fs::read(&saved).unwrap(), b"selected");
+        assert_eq!(std::fs::read(&leaf).unwrap(), b"foreign");
+        let remaining: Vec<_> = std::fs::read_dir(&tree)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(remaining, vec![std::ffi::OsString::from("leaf")]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_delete_restores_a_nested_directory_substituted_before_quarantine() {
+        use rustix::fs::{Mode, OFlags};
+
+        let root = temp_dir("nested-directory-quarantine-race");
+        let tree = root.join("tree");
+        let child = tree.join("child");
+        let saved = root.join("saved");
+        std::fs::create_dir(&tree).unwrap();
+        std::fs::create_dir(&child).unwrap();
+        let parent = std::fs::File::from(
+            rustix::fs::open(
+                &root,
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .unwrap(),
+        );
+        let mut injected = false;
+        let failure = crate::delete::remove_tree_with(
+            &parent,
+            std::ffi::OsStr::new("tree"),
+            &tree,
+            &CancelToken::new(),
+            || {
+                assert!(!injected, "в дереве единственный пустой каталог");
+                injected = true;
+                std::fs::rename(&child, &saved).unwrap();
+                std::fs::create_dir(&child).unwrap();
+            },
+        )
+        .unwrap_err();
+        match failure {
+            crate::delete::Failure::Partial {
+                error,
+                removed,
+                leftovers,
+            } => {
+                assert!(
+                    matches!(error.as_ref(), FsError::ElementChanged { .. }),
+                    "{error:?}"
+                );
+                assert_eq!(removed.dirs, 0);
+                assert!(leftovers.contains(&child), "{leftovers:?}");
+            }
+            crate::delete::Failure::Canceled { .. } => panic!("не ожидалась отмена"),
+        }
+        assert!(injected);
+        assert!(
+            saved.is_dir(),
+            "выбранный каталог сохранён под резервным именем"
+        );
+        assert!(
+            child.is_dir(),
+            "подставленный каталог восстановлен без удаления"
+        );
+        assert_eq!(std::fs::read_dir(&tree).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_delete_refuses_a_replaced_parent_before_unlink() {
@@ -5919,7 +6735,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn linux_delete_anchors_parent_and_reports_a_late_parent_swap() {
+    fn linux_delete_refuses_a_parent_swap_before_quarantining_the_entry() {
         let root = temp_dir("unlink-parent-after-check");
         let parent = root.join("parent");
         let saved = root.join("saved");
@@ -5927,7 +6743,7 @@ mod tests {
         let selected = parent.join("file");
         std::fs::write(&selected, b"selected").unwrap();
         let chosen = confirm(&selected).unwrap();
-        let report = remove_exact_with(
+        let error = remove_exact_with(
             &[chosen],
             DeleteMode::Permanent,
             &CancelToken::new(),
@@ -5946,12 +6762,10 @@ mod tests {
                 )
             },
         )
-        .unwrap();
-        assert_eq!(report.state(), OpState::Partial);
-        assert_eq!(report.possibly_changed, vec![selected.clone()]);
-        assert!(report.removed.is_empty());
+        .unwrap_err();
+        assert!(matches!(error, FsError::ElementChanged { .. }));
         assert_eq!(std::fs::read(&selected).unwrap(), b"foreign");
-        assert!(!saved.join("file").exists());
+        assert_eq!(std::fs::read(saved.join("file")).unwrap(), b"selected");
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -6033,13 +6847,13 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn linux_delete_reports_a_file_substituted_after_the_final_check() {
+    fn linux_delete_restores_a_file_substituted_before_quarantine() {
         let root = temp_dir("unlink-entry-after-check");
         let selected = root.join("file");
         let saved = root.join("saved");
         std::fs::write(&selected, b"selected").unwrap();
         let chosen = confirm(&selected).unwrap();
-        let report = remove_exact_with(
+        let error = remove_exact_with(
             &[chosen],
             DeleteMode::Permanent,
             &CancelToken::new(),
@@ -6057,31 +6871,22 @@ mod tests {
                 )
             },
         )
-        .unwrap();
-        assert_eq!(report.state(), OpState::Partial);
-        assert_eq!(report.possibly_changed, vec![selected.clone()]);
-        assert!(report.removed.is_empty());
-        assert!(
-            report
-                .error
-                .unwrap()
-                .wire()
-                .contains("возможно, удалена другая запись")
-        );
+        .unwrap_err();
+        assert!(matches!(error, FsError::ElementChanged { .. }));
         assert_eq!(std::fs::read(&saved).unwrap(), b"selected");
-        assert!(!selected.exists());
+        assert_eq!(std::fs::read(&selected).unwrap(), b"foreign");
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn linux_delete_reports_a_directory_substituted_after_the_final_check() {
+    fn linux_delete_restores_a_directory_substituted_before_quarantine() {
         let root = temp_dir("rmdir-entry-after-check");
         let selected = root.join("directory");
         let saved = root.join("saved");
         std::fs::create_dir(&selected).unwrap();
         let chosen = confirm(&selected).unwrap();
-        let report = remove_exact_with(
+        let error = remove_exact_with(
             &[chosen],
             DeleteMode::Permanent,
             &CancelToken::new(),
@@ -6099,12 +6904,64 @@ mod tests {
                 )
             },
         )
-        .unwrap();
-        assert_eq!(report.state(), OpState::Partial);
-        assert_eq!(report.possibly_changed, vec![selected.clone()]);
-        assert!(report.removed.is_empty());
+        .unwrap_err();
+        assert!(matches!(error, FsError::ElementChanged { .. }));
         assert!(saved.is_dir());
-        assert!(!selected.exists());
+        assert!(selected.is_dir());
+        assert_eq!(std::fs::read_dir(&selected).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_delete_restores_a_tree_changed_before_quarantine() {
+        let root = temp_dir("unlink-tree-after-check");
+        let selected = root.join("tree");
+        let chosen_file = selected.join("chosen");
+        let late_file = selected.join("late");
+        std::fs::create_dir(&selected).unwrap();
+        std::fs::write(&chosen_file, b"chosen").unwrap();
+        let chosen = confirm(&selected).unwrap();
+        let error = remove_exact_with(
+            &[chosen],
+            DeleteMode::Permanent,
+            &CancelToken::new(),
+            |path, expected, mode| {
+                remove_one_checked_linux_with(
+                    path,
+                    Some(expected),
+                    mode,
+                    &CancelToken::new(),
+                    || {},
+                    || std::fs::write(&late_file, b"late").unwrap(),
+                )
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(error, FsError::ElementChanged { .. }));
+        assert_eq!(std::fs::read(&chosen_file).unwrap(), b"chosen");
+        assert_eq!(std::fs::read(&late_file).unwrap(), b"late");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_delete_refuses_a_group_or_world_writable_non_sticky_parent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_dir("delete-shared-parent");
+        let selected = root.join("file");
+        std::fs::write(&selected, b"keep").unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let error = remove_exact(
+            &[confirm(&selected).unwrap()],
+            DeleteMode::Permanent,
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+        assert!(matches!(error, FsError::Unsupported { .. }));
+        assert_eq!(std::fs::read(&selected).unwrap(), b"keep");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -314,8 +314,8 @@ impl SavedQuery {
 }
 
 /// Имя файла сохранённых запросов рядом с настройками: тот же каталог и защищённая публикация.
-pub fn queries_path() -> PathBuf {
-    crate::config::dir().join("queries.json")
+pub fn queries_path() -> Result<PathBuf, FsError> {
+    Ok(crate::config::dir()?.join("queries.json"))
 }
 
 /// Что прочиталось из файла запросов: сами запросы и — если файл битый — причина.

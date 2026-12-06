@@ -1,5 +1,6 @@
 use super::*;
 use crate::gui::wheel_rows_accumulated;
+use crate::titlebar::title_bar;
 
 pub struct ViewerWindow {
     pub(super) root: gpui_kit::Entity<NavigatorRoot>,
@@ -21,6 +22,9 @@ pub struct ViewerWindow {
     /// встаёт под своим названием — так же, как меню панелей (`NavigatorRoot::section_x`).
     section_x: std::rc::Rc<std::cell::RefCell<Vec<(usize, f32)>>>,
     title: String,
+    /// Активность окна: полоса заголовка различает фокус, а кадр при его смене
+    /// сам не приходит.
+    _activation: gpui_kit::Subscription,
 }
 
 impl ViewerWindow {
@@ -31,6 +35,7 @@ impl ViewerWindow {
     ) -> Self {
         let focus = cx.focus_handle().tab_stop(true);
         let root_changes = cx.observe(&root, |_, _, cx| cx.notify());
+        let activation = cx.observe_window_activation(window, |_, _, cx| cx.notify());
         // Крестик окна — это тоже «закрыть просмотр», а не оставить модель
         // смотреть в пустоту. `Esc` проходит тот же путь, что и клавиша.
         let closing = root.clone();
@@ -57,6 +62,7 @@ impl ViewerWindow {
             search: None,
             section_x: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
             title: String::new(),
+            _activation: activation,
         }
     }
 
@@ -372,6 +378,18 @@ impl Render for ViewerWindow {
         } else {
             None
         };
+        let window_name = {
+            let root = self.root.read(cx);
+            root.shell()
+                .viewer_title()
+                .unwrap_or_else(|| "просмотр".to_string())
+        };
+        let menu_bar_visible = !reading
+            || self
+                .root
+                .read(cx)
+                .shell()
+                .window_menu_is_open(tn_core::winmenu::WindowKind::Viewer);
         let (menu_bar, menu_open) = {
             let state = WindowMenuState::read(
                 tn_core::winmenu::WindowKind::Viewer,
@@ -381,10 +399,31 @@ impl Render for ViewerWindow {
                 &state,
                 palette,
                 window,
+                menu_bar_visible,
                 std::rc::Rc::clone(&self.section_x),
                 cx,
             )
         };
+        let closing = self.root.clone();
+        // Меню окна — в полосе заголовка темы, как у главного окна; в режиме чтения его
+        // нет, остаётся только имя.
+        let titlebar = title_bar(
+            palette,
+            window,
+            window_name,
+            menu_bar_visible.then(|| menu_bar.into_any_element()),
+        )
+        .on_close_window(move |_, _, cx| {
+            // Тот же путь, что `on_window_should_close`: модель закрывает
+            // просмотр, а окно убирает `apply_windows`.
+            let closing = closing.clone();
+            cx.defer(move |cx| {
+                closing.update(cx, |root, cx| {
+                    root.close_viewer();
+                    cx.notify();
+                });
+            });
+        });
         let root = self.root.read(cx);
         let shell = root.shell();
         // Числа поиска считаем сразу, а не внутри `.children(...)`: замыкание утащило бы в себя
@@ -599,10 +638,10 @@ impl Render for ViewerWindow {
                     cx.notify();
                 }),
             )
-            // Шапка: слева название и режим, справа действия штатными кнопками темы.
-            // Меню — самая верхняя полоса под заголовком окна (как в главном окне и TC).
-            // В режиме чтения скрывается и открывается `F10` поверх окна (`FM-50`, п. 6).
-            .children((!reading || shell.window_menu_is_open(tn_core::winmenu::WindowKind::Viewer)).then_some(menu_bar))
+            // Заголовок темы: меню слева в самой полосе (как в главном окне и TC),
+            // имя — из модели. В режиме чтения меню скрывается и открывается `F10`
+            // поверх окна (`FM-50`, п. 6).
+            .child(titlebar)
             // Панель действий окна просмотра: переключатели → действия (без дублирования имени и `×` в обычном режиме).
             .child(
                 chrome_bar(palette)

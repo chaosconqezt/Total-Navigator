@@ -3,14 +3,18 @@
 //! Строки — `tn_core::menu::MenuLine` (подпись, клавиша, `✗`, выбор), разделы — `(id, title)`, где
 //! `RIGHT_SECTIONS` («Справка») прижаты к правому краю. Сетка одна: полоса `MENU_BAR_HEIGHT`, строка
 //! `ROW_HEIGHT`, `✗` в своей колонке, клавиша справа.
+//!
+//! У главного окна разделы живут в полосе заголовка (`titlebar.rs`): высота — `TITLE_BAR_HEIGHT`,
+//! разделы идут подряд слева, потому что справа стоят кнопки окна. У окон `F3`/`F4` — та же полоса
+//! заголовка: меню внутри неё, высота `TITLE_BAR_HEIGHT`, разделы слева.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use gpui_kit::prelude::*;
-use gpui_kit::{Context, IntoElement, MouseButton, Window, div, px};
+use gpui_kit::{Context, Hsla, IntoElement, MouseButton, Window, div, px};
 use gpui_kit_theme::roles::{RowLook, hover_background};
-use gpui_kit_theme::{RADIUS_SURFACE, ROW_HEIGHT, TextToken as _};
+use gpui_kit_theme::{RADIUS_SURFACE, ROW_HEIGHT, TITLE_BAR_HEIGHT, TextToken as _};
 
 use tn_core::menu::{self, MenuLine};
 
@@ -20,9 +24,16 @@ use crate::gui::{MENU_MIN_WIDTH, Palette, fade};
 /// правому краю, как в TC — между ними распорка на всю оставшуюся ширину. `open` — индекс
 /// раскрытого раздела (`None`, если меню свёрнуто). Отрисовка измеряет `x`-координату каждого
 /// раздела в `section_x`: по ней выпадающий список встаёт ровно под своим названием.
+///
+/// `in_title_bar` — полоса живёт в заголовке окна: высота `TITLE_BAR_HEIGHT`, фон и
+/// рамку рисует заголовок, разделы идут слева без распорки (справа кнопки окна). Так у главного
+/// окна и у `F3`/`F4`; иначе — своя полоса `ROW_HEIGHT` с «Справкой» справа (оставлено для
+/// одиночной полосы вне заголовка).
 pub(crate) fn menu_bar<V: 'static>(
     sections: &[(&'static str, &'static str)],
     open: Option<usize>,
+    in_title_bar: bool,
+    text: Hsla,
     palette: Palette,
     section_x: Rc<RefCell<Vec<(usize, f32)>>>,
     cx: &mut Context<V>,
@@ -38,10 +49,13 @@ pub(crate) fn menu_bar<V: 'static>(
         div()
             .id(format!("menu-section-{index}"))
             .px_1()
-            .text_color(if active { palette.accent } else { palette.text })
+            .text_color(if active { palette.accent } else { text })
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this: &mut V, event: &gpui_kit::MouseDownEvent, _w, cx| {
+                cx.listener(move |this: &mut V, event: &gpui_kit::MouseDownEvent, window, cx| {
+                    // Полоса меню живёт внутри `TitleBar`: компонент не должен
+                    // принять нажатие за начало перетаскивания окна.
+                    window.prevent_default();
                     click(this, index, f32::from(event.position.x).max(0.0), cx);
                 }),
             )
@@ -59,19 +73,26 @@ pub(crate) fn menu_bar<V: 'static>(
     // Порядок детей и порядок их границ совпадают: по этой карте отрисовка
     // скажет, где стоит каждый раздел (`None` — распорка).
     let mut order: Vec<Option<usize>> = Vec::new();
-    for (index, (id, title)) in sections.iter().enumerate() {
-        if !menu::RIGHT_SECTIONS.contains(id) {
+    if in_title_bar {
+        for (index, (_id, title)) in sections.iter().enumerate() {
             children.push(tab(index, title, cx));
             order.push(Some(index));
         }
-    }
-    // Распорка: она и держит «Справку» у правого края.
-    children.push(div().flex_1().into_any_element());
-    order.push(None);
-    for (index, (id, title)) in sections.iter().enumerate() {
-        if menu::RIGHT_SECTIONS.contains(id) {
-            children.push(tab(index, title, cx));
-            order.push(Some(index));
+    } else {
+        for (index, (id, title)) in sections.iter().enumerate() {
+            if !menu::RIGHT_SECTIONS.contains(id) {
+                children.push(tab(index, title, cx));
+                order.push(Some(index));
+            }
+        }
+        // Распорка: она и держит «Справку» у правого края.
+        children.push(div().flex_1().into_any_element());
+        order.push(None);
+        for (index, (id, title)) in sections.iter().enumerate() {
+            if menu::RIGHT_SECTIONS.contains(id) {
+                children.push(tab(index, title, cx));
+                order.push(Some(index));
+            }
         }
     }
     div()
@@ -80,11 +101,14 @@ pub(crate) fn menu_bar<V: 'static>(
         .items_center()
         .gap_3()
         .px_2()
-        .h(ROW_HEIGHT)
         .text_body()
-        .bg(palette.chrome)
-        .border_b_1()
-        .border_color(palette.border)
+        .when(!in_title_bar, |this| {
+            this.h(ROW_HEIGHT)
+                .bg(palette.chrome)
+                .border_b_1()
+                .border_color(palette.border)
+        })
+        .when(in_title_bar, |this| this.h(TITLE_BAR_HEIGHT).gap_2())
         // Границы разделов знает только отрисовка; из них берётся якорь меню.
         .on_children_prepainted(move |bounds, _window, _cx| {
             let mut xs = section_x.borrow_mut();

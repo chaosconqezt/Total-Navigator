@@ -32,6 +32,8 @@ experimental-linux-delete = []
 # `unsafe_code = "deny"`. Согласована человеком в карточке FM-93.
 [target.'cfg(windows)'.dependencies]
 atomicwrites = "=0.4.4"
+# Чтение установленного SystemRoot из HKLM без небезопасного Win32-вызова.
+winreg = "=0.56.0"
 # `FileId` на Windows: том и файловый индекс из дескриптора, а не путь.
 # Безопасный API: снимок переживает переименование в резерв и обратно.
 file-id = "=0.2.3"

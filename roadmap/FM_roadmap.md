@@ -65,6 +65,7 @@
 
 - [~] **F4-20** полосы панелей, шапка `F4`, подсветка строки, каретка — `tasks/f4-020-polosa-paneley-shapka-podsvetka-karetka.md`
 - [~] **FM-88** окно — ввод символов, фокус, слои и вёрстка (аудит GUI 03.12) — `tasks/fm-088-vvod-fokus-sloi-i-verstka-gui.md`
+- [~] **FM-106** кастомный заголовок окна семейной темы (меню в полосе) — `tasks/fm-106-kastomnyy-title-bar.md`
 - [~] **FM-49** окна `F3`/`F4` — мышь в полосе прокрутки, маркеры и вид текста — `tasks/fm-049-f3-f4-mysh-polosa-i-vid.md`
 
 ### редактор
@@ -81,7 +82,7 @@
 ### платформа
 
 - [ ] **FM-98** безопасная вставка пути в Windows command line — `tasks/fm-098-bezopasnaya-vstavka-puti-windows-command-line.md`
-- [ ] **FM-105** правила регистра для массового переименования — `tasks/fm-105-volume-aware-rename-rules.md`
+- [~] **FM-105** правила регистра для массового переименования — `tasks/fm-105-volume-aware-rename-rules.md`
 
 ### идеи
 

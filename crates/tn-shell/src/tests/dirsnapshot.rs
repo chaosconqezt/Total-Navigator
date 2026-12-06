@@ -21,7 +21,9 @@ fn unique_name(tag: &str) -> String {
 }
 
 fn drop_snapshot(name: &str) {
-    let _ = std::fs::remove_file(dirsnapshot::snapshot_path(name));
+    if let Ok(path) = dirsnapshot::snapshot_path(name) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 #[test]
@@ -43,7 +45,7 @@ fn taking_a_snapshot_writes_it_and_the_state_names_it() {
     let made = taken.made.as_ref().expect("данные есть");
     assert_eq!(made.entries.len(), 3, "{:?}", made.entries);
     assert_eq!(dirsnapshot::snapshot_bytes(made), 30);
-    assert!(dirsnapshot::snapshot_path(&name).exists());
+    assert!(dirsnapshot::snapshot_path(&name).unwrap().exists());
     // И в `state` он тоже назван.
     assert!(shell.dirsnapshot_names().contains(&name));
     drop_snapshot(&name);
@@ -120,10 +122,10 @@ fn a_second_take_under_the_same_name_does_not_overwrite_silently() {
     shell.settle_scans();
     let name = unique_name("free");
     // Занять имя файлом.
-    let path = dirsnapshot::snapshot_path(&name);
+    let path = dirsnapshot::snapshot_path(&name).unwrap();
     std::fs::create_dir_all(path.parent().expect("каталог")).expect("каталог снимков");
     std::fs::write(&path, "{}").expect("занять имя");
-    let free = shell.dirsnapshot_free_name(&name);
+    let free = shell.dirsnapshot_free_name(&name).unwrap();
     assert_ne!(free, name, "имя занято — предлагается другое: {free}");
     assert!(free.starts_with(&name), "и оно рядом: {free}");
     drop_snapshot(&name);
@@ -138,10 +140,10 @@ fn a_snapshot_file_can_be_deleted_and_a_missing_one_is_named() {
     let name = unique_name("delete");
     assert!(matches!(shell.dirsnapshot_take(&name), Outcome::Queued(_)));
     let _ = shell.wait_jobs(std::time::Duration::from_secs(30));
-    assert!(shell.dirsnapshot_exists(&name));
+    assert!(shell.dirsnapshot_exists(&name).unwrap());
 
     assert_eq!(shell.dirsnapshot_delete(&name), Outcome::Done);
-    assert!(!shell.dirsnapshot_exists(&name), "файл удалён");
+    assert!(!shell.dirsnapshot_exists(&name).unwrap(), "файл удалён");
     // Второй раз — честный отказ с именем, а не тихое «готово».
     assert_eq!(
         shell.dirsnapshot_delete(&name),

@@ -69,6 +69,7 @@ tn-core  →  tn-fs  →  tn-shell  →  { tn-tui, tn-ui → tn-app }
 | Роль строки (без цветов) | `tn-ui/src/roles.rs::row_style` |
 | Вью-модель, знак отметки, счётчики | `tn-ui/src/view.rs` |
 | Краска окна, диалоги, меню-бар | `tn-ui/src/gui/mod.rs` |
+| Полоса заголовка темы (общая для семьи) | `gpui-kit-theme::title_bar`; в TN — `tn-ui/src/titlebar.rs` |
 | Разбор клавиши в окне | `tn-ui/src/input.rs::binding` |
 | Протокол `tn-tui` | `tn-tui/src/main.rs` + `docs/HEADLESS.md` §3 |
 | Тема и палитра | `gpui-kit-theme::Palette`; ставит `tn-app` |

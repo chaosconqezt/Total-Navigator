@@ -29,6 +29,7 @@
 
 - [~] **F4-20** полосы панелей, шапка `F4`, подсветка строки, каретка — `tasks/f4-020-polosa-paneley-shapka-podsvetka-karetka.md`
 - [~] **FM-88** окно — ввод символов, фокус, слои и вёрстка (аудит GUI 03.12) — `tasks/fm-088-vvod-fokus-sloi-i-verstka-gui.md`
+- [~] **FM-106** кастомный заголовок окна семейной темы (меню в полосе) — `tasks/fm-106-kastomnyy-title-bar.md`
 - [ ] **FM-17** Экран «старт невозможен» вместо диалога поверх пустого окна — `tasks/fm-017-ekran-start-nevozmozhen-vmesto-dialoga-p.md`
 - [ ] **FM-18** Меню по правой кнопке (ПКМ) — там, где мышь, и для того, на чём она стоит — `tasks/fm-018-menu-po-pravoy-knopke.md`
 - [~] **FM-49** окна `F3`/`F4` — мышь в полосе прокрутки, маркеры и вид текста — `tasks/fm-049-f3-f4-mysh-polosa-i-vid.md`

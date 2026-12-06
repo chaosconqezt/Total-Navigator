@@ -1,5 +1,6 @@
 use super::*;
 use crate::gui::wheel_rows_accumulated;
+use crate::titlebar::title_bar;
 
 impl EditorWindow {
     /// «Поиск…» (`Ctrl+F`) в меню правки открывает полосу в самом окне — как у просмотра.
@@ -65,6 +66,9 @@ pub struct EditorWindow {
     /// `Some` — полоса видна и забирает буквы себе, иначе они уходили бы в текст.
     search: Option<String>,
     title: String,
+    /// Активность окна: полоса заголовка различает фокус, а кадр при его смене
+    /// сам не приходит.
+    _activation: gpui_kit::Subscription,
 }
 
 impl EditorWindow {
@@ -75,6 +79,7 @@ impl EditorWindow {
     ) -> Self {
         let focus = cx.focus_handle().tab_stop(true);
         let root_changes = cx.observe(&root, |_, _, cx| cx.notify());
+        let activation = cx.observe_window_activation(window, |_, _, cx| cx.notify());
         // Не перехватываем клавиши другого окна или сфокусированной кнопки.
         let weak = cx.weak_entity();
         let editor_focus = focus.clone();
@@ -157,6 +162,7 @@ impl EditorWindow {
             section_x: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
             search: None,
             title: String::new(),
+            _activation: activation,
         }
     }
 
@@ -521,6 +527,28 @@ impl Render for EditorWindow {
         } else {
             None
         };
+        let window_name = {
+            let root = self.root.read(cx);
+            let shell = root.shell();
+            let file_name = shell
+                .editor()
+                .and_then(|editor| editor.path().file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "правка".to_string());
+            let dirty = shell.editor().is_some_and(|editor| editor.is_dirty());
+            tn_core::textwin::editor_window_titles(
+                &file_name,
+                dirty,
+                shell.editor_external_change(),
+            )
+            .0
+        };
+        let menu_bar_visible = !reading
+            || self
+                .root
+                .read(cx)
+                .shell()
+                .window_menu_is_open(tn_core::winmenu::WindowKind::Editor);
         let (menu_bar, menu_open) = {
             let state = WindowMenuState::read(
                 tn_core::winmenu::WindowKind::Editor,
@@ -530,10 +558,40 @@ impl Render for EditorWindow {
                 &state,
                 palette,
                 window,
+                menu_bar_visible,
                 std::rc::Rc::clone(&self.section_x),
                 cx,
             )
         };
+        let closing = self.root.clone();
+        // Меню окна — в полосе заголовка темы, как у главного окна; в режиме чтения его
+        // нет, остаётся только имя.
+        let titlebar = title_bar(
+            palette,
+            window,
+            window_name,
+            menu_bar_visible.then(|| menu_bar.into_any_element()),
+        )
+        .on_close_window(move |_, _, cx| {
+            // Тот же путь, что `on_window_should_close`: модальный слой не даёт
+            // закрыть окно, а грязный буфер отвечает вопросом «Сохранить?».
+            let blocked = {
+                let shell = closing.read(cx).shell();
+                shell.dialog().is_some()
+                    || shell.palette().is_some()
+                    || shell.keys_screen().is_some()
+            };
+            if blocked {
+                return;
+            }
+            let closing = closing.clone();
+            cx.defer(move |cx| {
+                closing.update(cx, |root, cx| {
+                    root.close_editor();
+                    cx.notify();
+                });
+            });
+        });
         // Палитру собираем до чтения модели: её элементы держат слушателей, а
         // `root.read` ниже занимает `cx` до конца кадра.
         let colors = color_strip(&self.root, palette, cx);
@@ -685,10 +743,10 @@ impl Render for EditorWindow {
                     cx.notify();
                 }),
             )
-            // Шапка: слева название и метка «изменён», справа действия — тот же порядок,
-            // Меню — самая верхняя полоса под заголовком окна (как в главном окне и TC).
-            // В режиме чтения скрывается и открывается `F10` поверх окна (`FM-50`, п. 6).
-            .children((!reading || shell.window_menu_is_open(tn_core::winmenu::WindowKind::Editor)).then_some(menu_bar))
+            // Заголовок темы: меню слева в самой полосе (как в главном окне и TC),
+            // имя и метка «изменён» — из модели. В режиме чтения меню скрывается
+            // и открывается `F10` поверх окна (`FM-50`, п. 6).
+            .child(titlebar)
             // Панель режимов окна правки: переключатели → действия (без дублирования имени и `×` в обычном режиме).
             .child(
                 chrome_bar(palette)
@@ -1376,10 +1434,6 @@ pub fn open_viewer(
         cx,
     );
     gpui_kit::open_window(options, cx, move |window, cx| {
-        // Окно открывается после главного, тему заново никто не ставит:
-        // нативный заголовок Windows рисует из настроек персонализации, поэтому
-        // прибиваем его к семейной роли руками.
-        gpui_kit_theme::style_title_bar(window, cx);
         cx.new(|cx| ViewerWindow::new(root.clone(), window, cx))
     })
     .ok()
@@ -1400,8 +1454,6 @@ pub fn open_editor(
         cx,
     );
     gpui_kit::open_window(options, cx, move |window, cx| {
-        // То же, что у окна просмотра: нативный заголовок иначе остаётся серым.
-        gpui_kit_theme::style_title_bar(window, cx);
         cx.new(|cx| EditorWindow::new(root.clone(), window, cx))
     })
     .ok()

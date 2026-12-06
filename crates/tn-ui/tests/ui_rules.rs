@@ -367,9 +367,51 @@ fn the_window_menus_are_the_same_dropdown_as_the_panels() {
     assert!(
         windows.contains("let menu_open = shown.then")
             && windows.contains("(bar, menu_open)")
-            && windows.contains(".then_some(menu_bar)")
+            && windows.matches("menu_bar_visible.then(|| menu_bar.into_any_element())").count() == 2
             && windows.contains(".children(menu_open)"),
-        "полоса разделов — в потоке, раскрывашка — поверх содержимого"
+        "полоса разделов — в полосе заголовка, раскрывашка — поверх содержимого"
+    );
+}
+
+#[test]
+fn the_title_bar_uses_the_theme_path() {
+    // `FM-106`: свой заголовок — только путём темы. `TitleBar::window_options()`
+    // выключает нативную рамку и рисует одну полосу; ручной `style_title_bar`
+    // оставил бы вторую (или спорил бы с ней на WSL), а свой набор подписей
+    // меню разошёлся бы с протоколом.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read = |file: &str| {
+        fs::read_to_string(root.join(file)).unwrap_or_else(|_| panic!("{file} читается"))
+    };
+    let main = read("../tn-app/src/main.rs");
+    let windows = read("src/windows/mod.rs");
+    assert!(
+        main.contains("TitleBar::title_bar_options()") && main.contains("..TitleBar::window_options()"),
+        "главное окно обязано собирать `WindowOptions` как стенд темы: `title_bar_options()` и `..TitleBar::window_options()`"
+    );
+    assert!(
+        windows.contains("TitleBar::title_bar_options()") && windows.contains("..TitleBar::window_options()"),
+        "окна `F3`/`F4` обязаны идти тем же путём `TitleBar::window_options()`"
+    );
+    let titlebar = read("src/titlebar.rs");
+    assert!(
+        titlebar.contains("gpui_kit_theme::title_bar"),
+        "полоса заголовка должна приходить из `gpui-kit-theme`, а не собираться в TN"
+    );
+    assert!(
+        !titlebar.contains("window_control_area") && !titlebar.contains("start_window_move"),
+        "в TN снова своё перетаскивание: им владеет `gpui_kit::component::TitleBar` из theme-kit"
+    );
+    for file in ["../tn-app/src/main.rs", "src/windows/viewer.rs", "src/windows/editor.rs"] {
+        assert!(
+            !read(file).contains("style_title_bar"),
+            "`{file}` снова правит нативный заголовок руками — это делает `TitleBar::window_options()`"
+        );
+    }
+    let gui = read("src/gui/mod.rs");
+    assert!(
+        gui.contains("menu_view()") && gui.contains("self.shell.menu()"),
+        "меню главного окна — из модели (`menu_view` + `Shell::menu`), а не локальный `open_menu`"
     );
 }
 
@@ -510,6 +552,9 @@ fn dialogs_controls_and_buttons_come_strictly_from_gpui_kit_and_theme() {
             // колонки оглавления (заход 119) — это список заголовков, а не кнопка: она
             // ведёт окно на строку той же дверью модели, что `view goto`.
             "windows/mod.rs" | "windows/viewer.rs" | "windows/editor.rs" => 5,
+            // Заголовок окна: перетаскивание (левая/правая кнопка) и три зоны
+            // `window_control_area` (Min/Max/Close) — это зоны окна, а не `Button`.
+            "titlebar.rs" => 5,
             _ => 0,
         };
         if mouse_downs > allowed_mouse_downs {

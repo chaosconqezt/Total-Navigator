@@ -35,7 +35,9 @@ set -u
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT" || exit 2
 
-WORK="$(mktemp -d)"
+WORK="$(mktemp -d)" || exit 2
+# Конфиг-путь обязан быть абсолютным; `TMPDIR` у `mktemp` может быть задан относительно.
+WORK="$(CDPATH= cd -- "$WORK" && pwd)" || exit 2
 # `TN_AUDIT_KEEP=1` оставляет каталог прогона: по нему видно, ПОЧЕМУ фильтр ругается,
 # и это можно прислать вместо пересказа.
 if [ "${TN_AUDIT_KEEP:-0}" = 1 ]; then

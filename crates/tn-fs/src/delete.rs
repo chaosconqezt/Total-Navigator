@@ -1,27 +1,38 @@
 //! Рекурсивное окончательное удаление по закреплённым дескрипторам (`FM-092`).
 //!
-//! Почему так, а не `remove_dir_all`: в `FS-SAFETY.md` уже принято, что удаление не должно
-//! следовать за родителем, подменённым после проверки. Одиночное удаление закрепляет каталог
-//! дескриптором (`remove_one_checked_linux_with`); здесь тот же приём применяется к дереву:
+//! Почему так, а не `remove_dir_all`: Linux сначала переносит выбранный корень в соседний
+//! приватный каталог 0700 (`remove_one_checked_linux_with`) и сверяет его личность уже там.
+//! Здесь дерево обходится от закреплённых дескрипторов:
 //!
-//! * обходим только открытые каталоги (`openat` с `O_NOFOLLOW` от закреплённого родителя),
-//!   поэтому симлинк на каталог удаляется как ссылка, а не разворачивается;
-//! * состав каждого каталога снимается один раз, **до** удаления: удаляем ровно то, что видели.
-//!   Запись, появившаяся позже, не трогается — она останется, и `rmdir` на ней честно откажет;
-//! * запись, подменённая между `statat` и системным вызовом, не удаляется: сверяем `dev`+`ino`
-//!   открытого дескриптора с тем, что видели;
+//! * открываем каталоги `openat` с `O_NOFOLLOW`, поэтому симлинк на каталог удаляется как ссылка,
+//!   а не разворачивается;
+//! * состав каждого каталога снимается один раз, **до** обхода: имена, добавленные позже, не
+//!   обрабатываются, и `rmdir` на них отказывает;
+//! * перед снятием вложенный объект закрепляется дескриптором (`O_PATH | O_NOFOLLOW` для листа),
+//!   имя атомарно переносится `renameat2(NOREPLACE)` в соседний приватный каталог 0700, а личность
+//!   перенесённой записи сверяется с закреплённым объектом до `unlinkat`/`rmdir`; последующий
+//!   `unlinkat(stage_fd, name)` всё ещё выбирает текущую запись по имени, поэтому same-UID подмена
+//!   между сравнением и удалением не закрыта. Контрпримеры для обычного и уже карантинированного
+//!   имени находятся в `ops::tests::directory_fd_and_open_file_do_not_make_unlinkat_identity_checked`
+//!   и `ops::tests::quarantined_name_can_be_replaced_after_identity_check_before_unlinkat`;
+//! * cleanup приватного stage тоже завершается `unlinkat(parent, name, REMOVEDIR)` после сравнения
+//!   inode. Тест `ops::tests::rmdir_by_name_can_remove_a_replacement_empty_stage_after_identity_check`
+//!   показывает, что процесс того же UID может подменить имя между сравнением и вызовом: будет
+//!   снята новая пустая папка. Непустая замена остаётся из-за `ENOTEMPTY`, но `0700` не изолирует
+//!   от того же UID или процесса с доступом через уже открытый дескриптор; это не граница защиты
+//!   от процессов с теми же правами;
 //! * отмена и ошибка не объявляются успехом: возвращается `Partial`/`Canceled` с числом снятого
-//!   и именами того, что осталось.
+//!   и именами оставшегося дерева/служебного места.
 //!
-//! Чего это **не** даёт: `unlinkat` всё ещё не условен по inode — между сверкой и вызовом имя
-//! может быть подменено некооперативным процессом. Это тот же предел, что у одиночного удаления,
-//! и он назван в `FS-SAFETY.md`. Атомарного «снять, если это тот объект» в Unix нет.
+//! Аварийный `.tn-delete-stage-*` может остаться внутри дерева; автоматического восстановления
+//! нет. Остаточные пределы и модель доверенного каталога описаны в `FS-SAFETY.md` §7.
 
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags};
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, RenameFlags};
 use rustix::io::Errno;
 
 use crate::error::FsError;
@@ -29,6 +40,8 @@ use crate::ops::Control;
 
 /// Предел вложенности: дерево глубже человеку не нужно, а рекурсия обязана кончиться.
 pub(crate) const MAX_DEPTH: usize = 512;
+
+static NEXT_PRIVATE_STAGE: AtomicU64 = AtomicU64::new(0);
 
 /// Сколько записей снято. Считается по вложенным элементам; сам выбранный каталог считает
 /// вызывающий, как и раньше.
@@ -57,12 +70,35 @@ pub(crate) enum Failure {
 
 /// Удалить каталог `name` внутри закреплённого `parent` со всем содержимым.
 ///
-/// `display` — путь для сообщений; по нему ничего не открывается.
+/// `name` уже должен быть перенесён вызывающим в приватный staging-каталог.
+/// `display` — исходный путь только для сообщений; по нему ничего не открывается.
 pub(crate) fn remove_tree(
     parent: &std::fs::File,
     name: &OsStr,
     display: &Path,
     control: &dyn Control,
+) -> Result<Removed, Failure> {
+    remove_tree_inner(parent, name, display, control, || {})
+}
+
+/// Детерминированный seam для регрессии подмены вложенного имени после `statat`.
+#[cfg(test)]
+pub(crate) fn remove_tree_with(
+    parent: &std::fs::File,
+    name: &OsStr,
+    display: &Path,
+    control: &dyn Control,
+    before_quarantine: impl FnMut(),
+) -> Result<Removed, Failure> {
+    remove_tree_inner(parent, name, display, control, before_quarantine)
+}
+
+fn remove_tree_inner(
+    parent: &std::fs::File,
+    name: &OsStr,
+    display: &Path,
+    control: &dyn Control,
+    mut before_quarantine: impl FnMut(),
 ) -> Result<Removed, Failure> {
     let root = std::fs::File::from(
         match rustix::fs::openat(
@@ -83,6 +119,7 @@ pub(crate) fn remove_tree(
     );
     let mut walk = Walk {
         control,
+        before_quarantine: &mut before_quarantine,
         removed: Removed::default(),
         leftovers: Vec::new(),
         canceled: false,
@@ -128,22 +165,65 @@ pub(crate) fn remove_tree(
 
 struct Walk<'a> {
     control: &'a dyn Control,
+    before_quarantine: &'a mut dyn FnMut(),
     removed: Removed,
     leftovers: Vec<PathBuf>,
     canceled: bool,
+}
+
+struct PrivateStage {
+    name: OsString,
+    fd: std::fs::File,
 }
 
 impl Walk<'_> {
     /// Снять содержимое открытого каталога. Сам каталог снимает вызывающий: он держит его имя.
     fn walk(&mut self, dir: &std::fs::File, display: &Path, depth: usize) -> Result<(), FsError> {
         if depth >= MAX_DEPTH {
+            self.leftovers.push(display.to_path_buf());
             return Err(FsError::Io {
                 path: Some(display.to_path_buf()),
                 message: format!("вложенность глубже {MAX_DEPTH} уровней: удаление остановлено"),
             });
         }
-        // Состав снимается один раз и до удаления: это и есть «удаляем то, что видели».
-        let names = read_names(dir, display)?;
+        // Снимок имён ограничивает обход: поздние новые имена этим проходом не обрабатываются.
+        let names = match read_names(dir, display) {
+            Ok(names) => names,
+            Err(error) => {
+                self.leftovers.push(display.to_path_buf());
+                return Err(error);
+            }
+        };
+        if names.is_empty() {
+            return Ok(());
+        }
+        let stage = match create_private_stage(dir, display, &names) {
+            Ok(stage) => stage,
+            Err(error) => {
+                self.leftovers.push(display.to_path_buf());
+                return Err(error);
+            }
+        };
+
+        let result = self.walk_names(dir, &stage, display, depth, &names);
+        if let Err(cleanup) = remove_empty_private_stage(dir, &stage, display) {
+            // При непустом/переименованном stage оставляем его, не трогая неизвестные записи.
+            self.leftovers.push(display.join(&stage.name));
+            if result.is_ok() {
+                return Err(cleanup);
+            }
+        }
+        result
+    }
+
+    fn walk_names(
+        &mut self,
+        dir: &std::fs::File,
+        stage: &PrivateStage,
+        display: &Path,
+        depth: usize,
+        names: &[OsString],
+    ) -> Result<(), FsError> {
         for (index, name) in names.iter().enumerate() {
             if self.control.is_cancelled() {
                 self.canceled = true;
@@ -163,75 +243,264 @@ impl Walk<'_> {
                 }
             };
             if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
-                self.descend(dir, name, &child, &stat, depth)?;
-            } else {
-                let flags = AtFlags::empty();
-                match rustix::fs::unlinkat(dir, name.as_os_str(), flags) {
-                    Ok(()) => {
-                        self.removed.files += 1;
-                        self.removed.bytes += stat.st_size as u64;
+                let opened = match rustix::fs::openat(
+                    dir,
+                    name,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map(std::fs::File::from)
+                {
+                    Ok(fd) => fd,
+                    Err(Errno::NOENT) => continue,
+                    Err(error) => {
+                        self.leftovers.push(child);
+                        return Err(io_error(error, display));
                     }
-                    Err(Errno::NOENT) => {}
+                };
+                let opened_stat = match rustix::fs::fstat(&opened) {
+                    Ok(now) => now,
+                    Err(error) => {
+                        self.leftovers.push(child.clone());
+                        return Err(io_error(error, &child));
+                    }
+                };
+                if !same_entry(&opened_stat, &stat) {
+                    self.leftovers.push(child.clone());
+                    return Err(FsError::ElementChanged { path: child });
+                }
+                let inside = self.walk(&opened, &child, depth + 1);
+                inside?;
+                if self.canceled {
+                    self.leftovers.push(child);
+                    for rest in &names[index + 1..] {
+                        self.leftovers.push(display.join(rest));
+                    }
+                    return Ok(());
+                }
+
+                (self.before_quarantine)();
+                if let Err(error) =
+                    quarantine_entry(dir, stage, name.as_os_str(), &opened_stat, &child)
+                {
+                    self.leftovers.push(child);
+                    return Err(error);
+                }
+                match rustix::fs::unlinkat(&stage.fd, name.as_os_str(), AtFlags::REMOVEDIR) {
+                    Ok(()) => self.removed.dirs += 1,
+                    Err(Errno::NOTEMPTY) => {
+                        self.leftovers.push(child.clone());
+                        return Err(FsError::Io {
+                            path: Some(child),
+                            message: "каталог изменился после обхода и остался в служебном месте; новые записи не тронуты".to_string(),
+                        });
+                    }
                     Err(error) => {
                         self.leftovers.push(child);
                         return Err(io_error(error, display));
                     }
                 }
+                drop(opened);
+            } else {
+                let opened = match rustix::fs::openat(
+                    dir,
+                    name,
+                    OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map(std::fs::File::from)
+                {
+                    Ok(fd) => fd,
+                    Err(error) => {
+                        self.leftovers.push(child.clone());
+                        return Err(io_error(error, &child));
+                    }
+                };
+                let opened_stat = match rustix::fs::fstat(&opened) {
+                    Ok(now) => now,
+                    Err(error) => {
+                        self.leftovers.push(child.clone());
+                        return Err(io_error(error, &child));
+                    }
+                };
+                if !same_entry(&opened_stat, &stat) {
+                    self.leftovers.push(child.clone());
+                    return Err(FsError::ElementChanged { path: child });
+                }
+                (self.before_quarantine)();
+                if let Err(error) =
+                    quarantine_entry(dir, stage, name.as_os_str(), &opened_stat, &child)
+                {
+                    self.leftovers.push(child);
+                    return Err(error);
+                }
+                match rustix::fs::unlinkat(&stage.fd, name.as_os_str(), AtFlags::empty()) {
+                    Ok(()) => {
+                        self.removed.files += 1;
+                        self.removed.bytes += stat.st_size as u64;
+                    }
+                    Err(error) => {
+                        self.leftovers.push(child.clone());
+                        return Err(io_error(error, &child));
+                    }
+                }
+                drop(opened);
             }
         }
         Ok(())
     }
+}
 
-    fn descend(
-        &mut self,
-        dir: &std::fs::File,
-        name: &OsStr,
-        child: &Path,
-        seen: &rustix::fs::Stat,
-        depth: usize,
-    ) -> Result<(), FsError> {
-        let opened = match rustix::fs::openat(
+fn create_private_stage(
+    dir: &std::fs::File,
+    display: &Path,
+    reserved_names: &[OsString],
+) -> Result<PrivateStage, FsError> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let io_error = |error: Errno| std::io::Error::from_raw_os_error(error.raw_os_error());
+    for _ in 0..64 {
+        let sequence = NEXT_PRIVATE_STAGE.fetch_add(1, Ordering::Relaxed);
+        let name = OsString::from(format!(
+            ".tn-delete-stage-{}-{sequence}",
+            std::process::id()
+        ));
+        if reserved_names.iter().any(|reserved| reserved == &name) {
+            continue;
+        }
+        match rustix::fs::mkdirat(dir, name.as_os_str(), Mode::from_raw_mode(0o700)) {
+            Ok(()) => {}
+            Err(error) if io_error(error).kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(FsError::from_io(&io_error(error), display)),
+        }
+
+        let fd = match rustix::fs::openat(
             dir,
-            name,
+            name.as_os_str(),
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
-        )
-        .map(std::fs::File::from)
-        {
-            Ok(fd) => fd,
-            Err(Errno::NOENT) => return Ok(()),
-            Err(_) => {
-                // Между statat и openat имя перестало быть каталогом (или перестало открываться).
-                self.leftovers.push(child.to_path_buf());
-                return Ok(());
-            }
+        ) {
+            Ok(fd) => std::fs::File::from(fd),
+            Err(error) => return Err(FsError::from_io(&io_error(error), display)),
         };
-        // Закрепили — сверяем: тот ли это каталог, который видели.
-        let matches = rustix::fs::fstat(&opened)
-            .is_ok_and(|now| now.st_dev == seen.st_dev && now.st_ino == seen.st_ino);
-        if !matches {
-            self.leftovers.push(child.to_path_buf());
-            return Ok(());
+        let metadata = fd
+            .metadata()
+            .map_err(|error| FsError::from_io(&error, display))?;
+        if !metadata.is_dir() || metadata.uid() != rustix::process::geteuid().as_raw() {
+            return Err(FsError::ElementChanged {
+                path: display.to_path_buf(),
+            });
         }
-        let inside = self.walk(&opened, child, depth + 1);
-        drop(opened);
-        inside?;
-        if self.canceled {
-            self.leftovers.push(child.to_path_buf());
-            return Ok(());
+        // Umask не должен случайно сделать stage недоступным самому удалению.
+        fd.set_permissions(std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| FsError::from_io(&error, display))?;
+        let metadata = fd
+            .metadata()
+            .map_err(|error| FsError::from_io(&error, display))?;
+        if !metadata.is_dir()
+            || metadata.uid() != rustix::process::geteuid().as_raw()
+            || metadata.permissions().mode() & 0o777 != 0o700
+        {
+            return Err(FsError::ElementChanged {
+                path: display.to_path_buf(),
+            });
         }
-        match rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR) {
-            Ok(()) => self.removed.dirs += 1,
-            Err(Errno::NOENT) => {}
-            // Каталог наполнился после снятия состава — остаётся целиком и называется.
-            Err(Errno::NOTEMPTY) => self.leftovers.push(child.to_path_buf()),
-            Err(error) => {
-                self.leftovers.push(child.to_path_buf());
-                return Err(io_error(error, child));
-            }
+        let held =
+            rustix::fs::fstat(&fd).map_err(|error| FsError::from_io(&io_error(error), display))?;
+        let named = rustix::fs::statat(dir, name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|error| FsError::from_io(&io_error(error), display))?;
+        if !same_entry(&held, &named) {
+            return Err(FsError::ElementChanged {
+                path: display.to_path_buf(),
+            });
         }
-        Ok(())
+        return Ok(PrivateStage { name, fd });
     }
+    Err(FsError::Io {
+        path: Some(display.to_path_buf()),
+        message: "не удалось создать приватное место для безопасного удаления".to_string(),
+    })
+}
+
+/// Перенести запись в закреплённый приватный stage и сверить inode уже после rename.
+fn quarantine_entry(
+    parent: &std::fs::File,
+    stage: &PrivateStage,
+    name: &OsStr,
+    expected: &rustix::fs::Stat,
+    display: &Path,
+) -> Result<(), FsError> {
+    match rustix::fs::renameat_with(parent, name, &stage.fd, name, RenameFlags::NOREPLACE) {
+        Ok(()) => {}
+        Err(Errno::NOENT) => {
+            return Err(FsError::ElementChanged {
+                path: display.to_path_buf(),
+            });
+        }
+        Err(error) => return Err(io_error(error, display)),
+    }
+
+    let moved = match rustix::fs::statat(&stage.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => stat,
+        Err(error) => {
+            let failure = io_error(error, display);
+            return match rustix::fs::renameat_with(
+                &stage.fd,
+                name,
+                parent,
+                name,
+                RenameFlags::NOREPLACE,
+            ) {
+                Ok(()) => Err(failure),
+                Err(restore) => Err(FsError::Io {
+                    path: Some(display.to_path_buf()),
+                    message: format!(
+                        "после карантинного переноса запись не прочитана ({failure}); безопасное возвращение не удалось ({}), проверьте скрытый .tn-delete-stage-*",
+                        restore.raw_os_error()
+                    ),
+                }),
+            };
+        }
+    };
+    if same_entry(&moved, expected) {
+        return Ok(());
+    }
+
+    match rustix::fs::renameat_with(&stage.fd, name, parent, name, RenameFlags::NOREPLACE) {
+        Ok(()) => Err(FsError::ElementChanged {
+            path: display.to_path_buf(),
+        }),
+        Err(error) => Err(FsError::Io {
+            path: Some(display.to_path_buf()),
+            message: format!(
+                "после карантинного переноса обнаружена подмена; запись оставлена в скрытом .tn-delete-stage-* (не удалось вернуть без перезаписи: {})",
+                error.raw_os_error()
+            ),
+        }),
+    }
+}
+
+fn remove_empty_private_stage(
+    parent: &std::fs::File,
+    stage: &PrivateStage,
+    display: &Path,
+) -> Result<(), FsError> {
+    let held = rustix::fs::fstat(&stage.fd).map_err(|error| io_error(error, display))?;
+    let named = rustix::fs::statat(parent, stage.name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|error| io_error(error, display))?;
+    if !same_entry(&held, &named) {
+        return Err(FsError::ElementChanged {
+            path: display.to_path_buf(),
+        });
+    }
+    rustix::fs::unlinkat(parent, stage.name.as_os_str(), AtFlags::REMOVEDIR)
+        .map_err(|error| io_error(error, display))
+}
+
+fn same_entry(left: &rustix::fs::Stat, right: &rustix::fs::Stat) -> bool {
+    left.st_dev == right.st_dev
+        && left.st_ino == right.st_ino
+        && FileType::from_raw_mode(left.st_mode) == FileType::from_raw_mode(right.st_mode)
 }
 
 fn read_names(dir: &std::fs::File, display: &Path) -> Result<Vec<OsString>, FsError> {

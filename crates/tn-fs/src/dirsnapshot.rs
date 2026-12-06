@@ -428,14 +428,14 @@ pub(crate) fn modified_ms(time: Option<std::time::SystemTime>) -> Option<u64> {
 
 /// Каталог снимков: `config::dir()/snapshots` (`FM-71`, вилка A). Снимок не должен
 /// копироваться вместе с данными и уезжать в чужой бэкап — рядом с каталогом он стал бы
-/// «файлом, которого не было».
-pub fn snapshots_dir() -> PathBuf {
-    crate::config::dir().join("snapshots")
+/// «файлом, которого не было». Ошибка каталога настроек не подменяется общим temp-путём.
+pub fn snapshots_dir() -> Result<PathBuf, FsError> {
+    Ok(crate::config::dir()?.join("snapshots"))
 }
 
 /// Путь файла снимка по имени. Имя — от человека; всё, что может увести из каталога,
 /// заменяется: имя снимка не должно уметь писать куда угодно.
-pub fn snapshot_path(name: &str) -> PathBuf {
+pub fn snapshot_path(name: &str) -> Result<PathBuf, FsError> {
     let safe: String = name
         .chars()
         .map(|ch| match ch {
@@ -449,7 +449,7 @@ pub fn snapshot_path(name: &str) -> PathBuf {
         "" | "." | ".." => "снимок",
         other => other,
     };
-    snapshots_dir().join(format!("{safe}.json"))
+    Ok(snapshots_dir()?.join(format!("{safe}.json")))
 }
 
 /// Записать снимок: атомарно (`config::write` — временный файл и `rename`), поэтому
@@ -795,9 +795,9 @@ mod tests {
 
     #[test]
     fn a_snapshot_name_cannot_escape_its_directory() {
-        let base = snapshots_dir();
+        let base = snapshots_dir().unwrap();
         for evil in ["../../etc/passwd", "a/b", "..", ".", ""] {
-            let path = snapshot_path(evil);
+            let path = snapshot_path(evil).unwrap();
             assert_eq!(
                 path.parent(),
                 Some(base.as_path()),
@@ -809,7 +809,10 @@ mod tests {
     #[test]
     fn the_snapshots_live_next_to_the_settings_not_next_to_the_data() {
         // Вилка A: снимок в `config::dir()`, а не рядом с каталогом — иначе он уедет в копию.
-        assert_eq!(snapshots_dir(), crate::config::dir().join("snapshots"));
+        assert_eq!(
+            snapshots_dir().unwrap(),
+            crate::config::dir().unwrap().join("snapshots")
+        );
     }
 
     #[test]

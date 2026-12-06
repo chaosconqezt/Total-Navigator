@@ -269,8 +269,8 @@ fn open_journal_append(path: &Path, create: bool) -> std::io::Result<std::fs::Fi
 
 impl Journal {
     /// Журнал в каталоге настроек — там же, где клавиши и прочие настройки (вилка A).
-    pub(crate) fn open() -> Self {
-        Self::at(tn_fs::config::dir().join(JOURNAL_NAME))
+    pub(crate) fn open() -> Result<Self, tn_fs::error::FsError> {
+        Ok(Self::at(tn_fs::config::dir()?.join(JOURNAL_NAME)))
     }
 
     /// Журнал по явному пути: так его видят тесты, и так человек может убрать файл руками.

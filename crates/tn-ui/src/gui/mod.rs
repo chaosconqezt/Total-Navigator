@@ -44,6 +44,12 @@ fn row_px(window: &Window) -> f32 {
     f32::from(ROW_HEIGHT.to_pixels(window.rem_size()))
 }
 
+/// Плотная высота строки файловой панели (~1.35 rem): меньше воздуха между строками,
+/// больше файлов помещается на экран при сохранении читаемости.
+fn panel_row_px(window: &Window) -> f32 {
+    (row_px(window) * 0.78).round().max(18.0)
+}
+
 /// Высота полосы с контролом темы: меню, тулбар и вкладки стоят на одной сетке.
 fn toolbar_px(window: &Window) -> f32 {
     f32::from(TOOLBAR_CONTROL.to_pixels(window.rem_size()))
@@ -63,6 +69,7 @@ fn visible_rows(window: &Window, reserved_px: f32) -> usize {
     visible_rows_for_reserved(
         f32::from(window.viewport_size().height),
         row_px(window),
+        panel_row_px(window),
         toolbar_px(window),
         reserved_px,
     )
@@ -73,13 +80,19 @@ fn visible_rows(window: &Window, reserved_px: f32) -> usize {
 /// тестовой сборке — иначе это мёртвый код рядом с единственной рабочей дверью.
 #[cfg(test)]
 fn visible_rows_for(viewport_height: f32, row: f32, bar: f32) -> usize {
-    visible_rows_for_reserved(viewport_height, row, bar, 0.0)
+    visible_rows_for_reserved(viewport_height, row, row, bar, 0.0)
 }
 
-fn visible_rows_for_reserved(viewport_height: f32, row: f32, bar: f32, reserved_px: f32) -> usize {
-    let chrome = row * 7.0 + bar + 8.0 + reserved_px.max(0.0);
-    let usable = (viewport_height - chrome).max(row);
-    ((usable / row).floor() as usize).clamp(1, 500)
+fn visible_rows_for_reserved(
+    viewport_height: f32,
+    chrome_row: f32,
+    panel_row: f32,
+    bar: f32,
+    reserved_px: f32,
+) -> usize {
+    let chrome = chrome_row * 7.0 + bar + 8.0 + reserved_px.max(0.0);
+    let usable = (viewport_height - chrome).max(panel_row);
+    ((usable / panel_row).floor() as usize).clamp(1, 500)
 }
 
 /// Верх первой нарисованной строки панели, в координатах окна.
@@ -108,7 +121,7 @@ pub(crate) fn fade(color: Hsla, factor: f32) -> Hsla {
     }
 }
 
-// ---- Строки и панели ---------------------------------------------------
+// Строки и панели
 
 /// Колесо в строки списка: плюс — вниз по списку.
 ///
@@ -811,7 +824,7 @@ fn status_text(outcome: &Outcome) -> String {
     }
 }
 
-// ---- Окно --------------------------------------------------------------
+// Окно
 
 /// Заголовок окна: имя каталога и путь — по заголовку видно, где ты, даже если окно свёрнуто в
 /// панель задач.
@@ -829,8 +842,8 @@ enum ColResizeKind {
 #[derive(Clone, Copy)]
 enum ContextMenuKind {
     Row,
-    /// Пустое место панели: меню про каталог, а не про строку под мышью (`FM-18`, зона
-    /// `PanelEmpty`). Состав — только действия над текущим каталогом, поэтому курсор панели
+    /// Пустое место панели: меню про каталог, а не про строку под мышью. Состав — только
+    /// действия над текущим каталогом, поэтому курсор панели
     /// этот щелчок не двигает.
     PanelEmpty,
     Tab { side: Side },
@@ -1473,7 +1486,7 @@ fn menu_panel(
     ) -> gpui_kit::Div {
         let model = pane_of(&self.shell.snapshot(side));
         let window_range = model.window(rows_visible);
-        let row_height = row_px(window);
+        let row_height = panel_row_px(window);
         let tree_mode = self.shell.pane(side).tree_mode();
         let tree_rows = if tree_mode {
             self.shell.pane(side).directory_tree().visible_rows()
@@ -2048,7 +2061,7 @@ fn menu_panel(
 
     /// Подсказки пути — каталоги, начинающиеся с набранного имени.
     ///
-    /// Сама логика — в модели (`Shell::path_completions`, `FM-59`): окно не ходит
+    /// Сама логика — в модели (`Shell::path_completions`): окно не ходит
     /// в `std::fs` за спиной `tn-fs` (`AGENTS.md` §5.4). Функция лишь остаётся
     /// статической дверью для фонового исполнителя (`path_completions`).
     fn scan_path_completions(input: &str) -> Vec<std::path::PathBuf> {
@@ -2067,7 +2080,7 @@ fn menu_panel(
                 tn_core::command::Command::ClipboardNames,
                 tn_core::command::Command::Attributes,
             ],
-            // Пустое место панели (`FM-18`, зона `PanelEmpty`): что делает каталог, а не файл.
+            // Пустое место панели что делает каталог, а не файл.
             // Новых команд не заводим — все четыре уже есть в карте клавиш и меню-баре.
             ContextMenuKind::PanelEmpty => vec![
                 tn_core::command::Command::CreateDir,
@@ -2268,7 +2281,7 @@ fn menu_panel(
     }
 
     /// Поиск в окне правки — той же дверью, что у протокола (`editor search`):
-    /// полоса в окне и команда считают одно и то же (I16, `FM-49`, п. 8).
+    /// Полоса в окне и команда считают одно и то же (I16).
     pub(crate) fn editor_search(&mut self, query: &str) {
         let outcome = self.shell.editor_search(query);
         self.status = status_text(&outcome);
@@ -2362,7 +2375,7 @@ fn menu_panel(
         self.status = status_text(&outcome);
     }
 
-    /// Протяжка мышью вышла за верх или низ окна: `FM-49`, п. 3. Окно сообщает только
+    /// Протяжка мышью вышла за верх или низ окна: Окно сообщает только
     /// край (`-1` вверх, `1` вниз), строку прокручивает и выделение продолжает модель.
     pub(crate) fn viewer_auto_scroll(&mut self, direction: isize) {
         let outcome = self.shell.viewer_auto_scroll(direction);
@@ -2749,7 +2762,19 @@ impl Render for NavigatorRoot {
         self.sync_windows(window, cx);
         // Высота окна — тоже отложенным эффектом и только когда она изменилась:
         // `set_window_rows` двигает прокрутку панелей, а это правка модели.
-        let rows_visible = visible_rows(window, reserved_px);
+        let panel_row = panel_row_px(window);
+        let estimated_rows = visible_rows(window, reserved_px);
+        let measured_pane_rows = self.panel_scroll[0]
+            .bounds
+            .get()
+            .or_else(|| self.panel_scroll[1].bounds.get())
+            .filter(|(_, h)| *h > 0.0)
+            .map(|(_, h)| ((h / panel_row).floor() as usize).clamp(1, 500));
+        let rows_visible = match measured_pane_rows {
+            Some(pane) if layout.stacked && !layout.hide_inactive => (pane * 2).clamp(1, 500),
+            Some(pane) => pane,
+            None => estimated_rows,
+        };
         if self.shell.window_rows() != rows_visible {
             let root = cx.entity();
             cx.defer(move |cx| {

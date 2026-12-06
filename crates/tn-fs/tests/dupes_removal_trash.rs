@@ -1,4 +1,4 @@
-//! FM-61: реальная корзина в отдельном процессе с изолированным XDG_DATA_HOME.
+//! Реальная корзина в отдельном процессе с изолированным XDG_DATA_HOME.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 #[cfg(target_os = "linux")]

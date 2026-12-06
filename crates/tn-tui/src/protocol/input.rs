@@ -14,7 +14,7 @@ pub(super) fn handle(
 ) -> Option<Control> {
     match command {
         "key" => {
-            // `key @viewer down` — клавиша названному окну (`FM-48`): при двух открытых
+            // `key @viewer down` — клавиша названному окну: при двух открытых
             // окнах порядок «правка, потом просмотр» иначе решает за человека.
             let (window, rest) = match rest.strip_prefix('@') {
                 Some(tail) => {

@@ -2,7 +2,7 @@ use super::*;
 use crate::gui::wheel_rows_accumulated;
 use crate::titlebar::title_bar;
 
-/// Раздел меню окна, из которого собирается меню правой кнопки (`FM-18`, зона `Viewer`).
+/// Раздел меню окна, из которого собирается меню правой кнопки.
 /// Подписи и клавиши берутся из модели — окно своих строк не пишет.
 const VIEWER_CONTEXT_SECTION: &str = "edit";
 
@@ -13,7 +13,7 @@ pub struct ViewerWindow {
     scroll_pointer: ScrollPointer,
     wheel_remainder: f32,
     /// Границы видимого поля текста: по ним решается, вышла ли протяжка за край
-    /// (`FM-49`, п. 3). Своих чисел окно не выдумывает — только измеряет.
+    /// Своих чисел окно не выдумывает — только измеряет.
     pub(super) body: ScrollPointer,
     /// Смена модели (поиск, прокрутка из другого окна, вотчер) обязана дойти до
     /// этого окна: чтение `Entity` в `render` само подписки не создаёт.
@@ -22,7 +22,7 @@ pub struct ViewerWindow {
     /// `Some` — полоса видна и забирает буквы себе, иначе они уходили бы в
     /// привязки (`n` листало бы совпадения вместо того, чтобы печататься).
     pub(super) search: Option<String>,
-    /// Меню по правой кнопке (`FM-18`, зона `Viewer`): строки — из «Правки» меню окна.
+    /// Меню по правой кнопке строки — из «Правки» меню окна.
     context_menu: Option<TextMenu>,
     /// Где отрисованы названия разделов меню (`x` в координатах окна): по ним раскрывашка
     /// встаёт под своим названием — так же, как меню панелей (`NavigatorRoot::section_x`).
@@ -349,7 +349,7 @@ impl Render for ViewerWindow {
             window.focus(&self.focus, cx);
         }
         self.focus_initialized |= self.focus.is_focused(window);
-        // Бумага и режим чтения — из модели (`FM-50`): окно не держит своего фона, иначе
+        // Бумага и режим чтения — из модели: окно не держит своего фона, иначе
         // `Ctrl+Shift+D` перекрашивал бы его в обход `state`.
         let (paper, reading) = {
             let root = self.root.read(cx);
@@ -442,7 +442,7 @@ impl Render for ViewerWindow {
                 cx,
             )
         };
-        // Меню по правой кнопке (`FM-18`, зона `Viewer`) — тем же компонентом, что меню
+        // Меню по правой кнопке — тем же компонентом, что меню
         // окна и панелей, поэтому сетка строк и рамка у них одна.
         let context_layer: Option<gpui_kit::Div> = self.context_menu.map(|menu| {
             let (lines, chords) = text_menu_lines(
@@ -538,7 +538,7 @@ impl Render for ViewerWindow {
             .map(|(path, info)| (path.to_path_buf(), info.clone()));
         let has_markup = shell.viewer_has_markup();
         let raw = shell.viewer_raw_enabled();
-        // Колонка оглавления: флаг и заголовки — модели (`FM-49`, п. 9). Заголовки тот же
+        // Колонка оглавления: флаг и заголовки — модели. Заголовки тот же
         // разбор, что у списка `Ctrl+J`: второго кода оглавления нет.
         let outline_column = shell.viewer_outline_column();
         // Заголовки спрашиваем всегда: кнопка в шапке нужна и тогда, когда колонка свёрнута.
@@ -651,7 +651,7 @@ impl Render for ViewerWindow {
             }
             parts
         };
-        // Режим чтения: футер ужимается до одной строки — «строка N из M · 125 %» (`FM-50`, п. 6).
+        // Режим чтения: футер ужимается до одной строки — «строка N из M · 125 %».
         // Части файла (размер, кодировка, концы строк) в этом режиме не нужны: их видно
         // кнопками шапки, а чтению они не помогают.
         let fact_parts: Vec<String> = if reading {
@@ -663,7 +663,7 @@ impl Render for ViewerWindow {
         };
         // Подпись клавиши — из модели, а не строкой: переназначение `Ctrl+Shift+M`
         // обязано дойти до этой подсказки, а у окна своя карта (`F5` здесь —
-        // перечитывание, а не копия, как в общей карте; `FM-59`).
+        // Перечитывание, а не копия, как в общей карте;.
         let refresh_key = shell.text_window_key(Command::ReloadViewer, "f5");
 
         let window_border = cx.theme().window_border;
@@ -680,7 +680,7 @@ impl Render for ViewerWindow {
             .text_body()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
-            // Правая кнопка в окне — меню у мыши (`FM-18`): то же содержимое, что у раздела
+            // Правая кнопка в окне — меню у мыши: то же содержимое, что у раздела
             // «Правка» в меню окна, только открывается там, где щёлкнули.
             .on_mouse_down(
                 gpui_kit::MouseButton::Right,
@@ -733,7 +733,7 @@ impl Render for ViewerWindow {
             )
             // Заголовок темы: меню слева в самой полосе (как в главном окне и TC),
             // имя — из модели. В режиме чтения меню скрывается и открывается `F10`
-            // поверх окна (`FM-50`, п. 6).
+            // Поверх окна.
             .child(titlebar)
             // Панель действий окна просмотра: переключатели → действия (без дублирования имени и `×` в обычном режиме).
             .child(
@@ -921,10 +921,11 @@ impl Render for ViewerWindow {
                         .flex_1()
                         .min_w(px(0.))
                         .overflow_hidden()
+                        .cursor(CursorStyle::IBeam)
                         .font_family(mono)
                         .text_size(text_size)
                         .line_height(row_height);
-                    // Режим чтения: колонка ~80 знаков по центру и воздух по краям (`FM-50`, п. 6).
+                    // Режим чтения: колонка ~80 знаков по центру и воздух по краям.
                     if reading {
                         text_column = text_column
                             .w_full()
@@ -948,12 +949,23 @@ impl Render for ViewerWindow {
                     });
                     // Строки собираем сразу: `cx.listener` ниже берёт `cx` на время вызова,
                     // и ленивый итератор утащил бы ссылку в замыкание, а футер снова берёт `cx`.
+                    let mut last_row_abs = scroll;
                     text_column = text_column.children(rows.iter().enumerate().map(|(index, row)| {
                         let matched = hit.is_some_and(|line| row.number.trim() == line.to_string());
                         let color = class_color(palette, row.class).unwrap_or(palette.text);
-                        // Номер строки в файле: каретка и выделение живут в координатах
-                        // файла, а не окна.
-                        let row_abs = scroll + index;
+                        // Номер строки в файле: при переносе продолжение строки имеет пустой
+                        // номер — наследуем последний разобранный логический номер.
+                        let row_abs = if let Ok(n) = row.number.trim().parse::<usize>() {
+                            let abs = n.saturating_sub(1);
+                            last_row_abs = abs;
+                            abs
+                        } else if wrap {
+                            last_row_abs
+                        } else {
+                            let abs = scroll + index;
+                            last_row_abs = abs;
+                            abs
+                        };
                         let mut line = div().flex().flex_row().w_full().px_2();
                         if wrap {
                             // Перенос: высота строки свободная, иначе вторая
@@ -1121,9 +1133,24 @@ impl Render for ViewerWindow {
                             // встали бы не на те знаки. Поэтому строка с кареткой/выделением
                             // рисуется сырым текстом, как до `dea6f32`.
                             .child(if caret.is_some() || selected.is_some() || !marks.is_empty() {
-                                text_line(palette, &visible_text, caret, selected, &marks, wrap)
+                                let md_runs: &[tn_core::markdown::Run] =
+                                    if markdown_mode && !row.runs.is_empty() && width_shift == 0 {
+                                        &row.runs
+                                    } else {
+                                        &[]
+                                    };
+                                text_line(
+                                    palette,
+                                    &visible_text,
+                                    caret,
+                                    selected,
+                                    &marks,
+                                    md_runs,
+                                    char_width,
+                                    wrap,
+                                )
                             } else if markdown_mode && !row.runs.is_empty() && width_shift == 0 {
-                                markdown_line(palette, &row.runs, wrap)
+                                markdown_line(palette, &row.runs, char_width, wrap)
                             } else {
                                 ansi_line(palette, &raw_text, wrap)
                             });

@@ -87,7 +87,7 @@
 - `Button::new(` вне `dialog.rs`: кнопки окна — зоны `window_control_area`, а не `gpui_kit::Button`.
 - Анимации, тени, скругления «для красоты»; `remove_window` у `F3`/`F4`.
 - Правку `gpui-kit-theme` (в т.ч. `skills/ui/SKILL.md` §17): это отдельный репозиторий темы,
-  делает человек; в TN — только синк по `docs/SKILLS.md`.
+  делает человек; в TN — только синк по `AGENTS.md` §9.
 
 ## Доказано
 

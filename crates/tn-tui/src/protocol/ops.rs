@@ -76,8 +76,8 @@ pub(super) fn handle(
         }
         // Поиск файлов `Alt+F7`: форма, запуск по маске, отмена и закрытие.
         // `state` показывает `search{hits,scanned,truncated,cancelled,running,saved,note}`.
-        // Сюда же две двери карточек: попадания панелью (`FM-69`) и сохранённые условия
-        // (`FM-65`) — у них один вход `SearchQuery`, значит и одна семья дверей.
+        // Сюда же две двери карточек: попадания панелью и сохранённые условия
+        // — у них один вход `SearchQuery`, значит и одна семья дверей.
         "search" => {
             let (sub, arg) = match rest.split_once(' ') {
                 Some((sub, arg)) => (sub, arg.trim()),
@@ -89,7 +89,7 @@ pub(super) fn handle(
                 "cancel" => shell.search_cancel(),
                 "close" => shell.search_close(),
                 "content" => shell.search_start("", arg, true),
-                // `search content-regex <шаблон>` — то же, но выражением (`FM-67`).
+                // `search content-regex <шаблон>` — то же, но выражением.
                 "content-regex" => shell.search_content_regex(arg),
                 // `search regex [on|off|toggle]` — режим шаблона; без аргумента печатает текущий.
                 "regex" => {
@@ -140,7 +140,7 @@ pub(super) fn handle(
         "mkdir" => report(&mut out, shell.create_dir_here(rest)),
         "touch" => report(&mut out, shell.create_file_here(rest)),
         "rename" => report(&mut out, shell.rename_cursor(rest)),
-        // Опция «проверить копию после записи» (`FM-60`): `off` (по умолчанию), `size`, `crc32`,
+        // Опция «проверить копию после записи»: `off` (по умолчанию), `size`, `crc32`,
         // `sha256`. Она в `state.transfer.verify` и относится к задачам, поставленным после неё.
         "verify" => {
             if rest.is_empty() {
@@ -165,7 +165,7 @@ pub(super) fn handle(
             }
         }
         "clean-parts" => report(&mut out, shell.clean_parts()),
-        // Корзина (`FM-77`): список доступен, возврат временно отказывает с причиной.
+        // Корзина: список доступен, возврат временно отказывает с причиной.
         "trash-list" => match shell.trash_items() {
             Ok(items) if items.is_empty() => {
                 let _ = writeln!(out, "trash: none");
@@ -209,7 +209,7 @@ pub(super) fn handle(
                 );
             }
         }
-        // Снимок каталога (`FM-71`): снять, сравнить, посмотреть. Съёмка и сравнение —
+        // Снимок каталога: снять, сравнить, посмотреть. Съёмка и сравнение —
         // задачи очереди (обход дерева не в потоке окна), список и удаление — сразу.
         "snapshot" => {
             let (sub, arg) = match rest.split_once(' ') {
@@ -273,7 +273,7 @@ pub(super) fn handle(
                 }
             }
         }
-        // Одинаковые файлы (`FM-61`): поиск — задача в очереди, отчёт — в `state.dupes`.
+        // Одинаковые файлы: поиск — задача в очереди, отчёт — в `state.dupes`.
         "dupes" => match rest.split_whitespace().next().unwrap_or("") {
             "" | "start" => report(
                 &mut out,
@@ -299,7 +299,7 @@ pub(super) fn handle(
             }
         },
         // Удаление из отчёта — только в корзину и только по названным путям: «удалить все дубли»
-        // одной командой здесь нет намеренно (`FM-61`).
+        // одной командой здесь нет намеренно.
         "dupes-remove" => {
             let targets: Vec<std::path::PathBuf> = rest
                 .split_whitespace()
@@ -307,13 +307,13 @@ pub(super) fn handle(
                 .collect();
             report(&mut out, shell.remove_duplicates(&targets));
         }
-        // История операций (`FM-82`): чтение журнала, ни одной команды, меняющей диск.
+        // История операций: чтение журнала, ни одной команды, меняющей диск.
         "history-list" => {
             for line in shell.history_text().lines() {
                 let _ = writeln!(out, "{line}");
             }
         }
-        // Восстановление после аварии (`FM-62`): отчёт и явные действия. Отчёт печатается
+        // Восстановление после аварии: отчёт и явные действия. Отчёт печатается
         // строками, как `parts`: он читается глазами, а не разбирается как итог операции.
         "recovery" => match rest {
             "" | "check" => {

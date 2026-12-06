@@ -33,7 +33,7 @@ pub fn part_path(path: &Path, index: usize) -> PathBuf {
 }
 
 /// Разбить файл на части по `part_size` байт. Возвращает список частей — для звонящих, которым итог
-/// не нужен; кому нужен (панель, протокол) — `split_file_with`, он отвечает `OpReport` (`FM-84`).
+/// не нужен; кому нужен (панель, протокол) — `split_file_with`, он отвечает `OpReport`.
 pub fn split_file(path: &Path, part_size: u64) -> Result<Vec<PathBuf>, FsError> {
     let report = split_file_with(path, part_size, &crate::ops::CancelToken::new());
     match report.error {
@@ -47,7 +47,7 @@ pub fn split_file(path: &Path, part_size: u64) -> Result<Vec<PathBuf>, FsError> 
 ///
 /// Отмена посреди разбиения оставляет уже готовые части на диске — они называются в `created`, а
 /// недописанная часть — в `parts_left` (`FS-SAFETY.md` §1.5). Раньше ответ был списком путей, и
-/// сказать «половина сделана» было нечем (`FM-84`).
+/// сказать «половина сделана» было нечем.
 pub fn split_file_with(path: &Path, part_size: u64, control: &dyn Control) -> OpReport {
     let mut report = OpReport::default();
     match split_into(path, part_size, control, &mut report) {
@@ -197,7 +197,7 @@ fn split_into_checked(
             .open(&part)
             .map_err(|error| FsError::from_io(&error, &part))?;
         // Пока часть не дописана, она — остаток на диске; если запись сорвётся, отчёт назовёт её,
-        // а не промолчит (`FM-84`, №3).
+        // а не промолчит.
         report.parts_left.push(part.clone());
         target
             .write_all(&buffer[..first_read])
@@ -276,7 +276,7 @@ pub fn part_index(path: &Path) -> Option<usize> {
     let suffix = path.extension()?.to_str()?;
     // Не «ровно три цифры», а **не меньше**: `part_path` печатает `.1000` для тысячной части
     // (ширина — минимум), и разбор, знавший только `NNN`, не видел хвост за `.999`. Пробы и
-    // проверка дыр пользуются этим же разбором — одним на всё дерево (`FM-72`, №1).
+    // проверка дыр пользуются этим же разбором — одним на всё дерево.
     if suffix.len() < PART_DIGITS || !suffix.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
@@ -306,7 +306,7 @@ pub fn join_parts(first: &Path) -> Result<PathBuf, FsError> {
     }
 }
 
-/// То же с отменой и с итогом (`FM-84`): склеенный файл называется в `created`, недособранный —
+/// То же с отменой и с итогом: склеенный файл называется в `created`, недособранный —
 /// в `parts_left`. Отмена посреди склейки оставляет файл под финальным именем, и он виден в панели:
 /// промолчать об этом значило бы оставить человека с половиной файла, о которой он не знает.
 pub fn join_parts_with(first: &Path, control: &dyn Control) -> OpReport {
@@ -374,7 +374,7 @@ fn join_into_checked(
     }
     // Проверка записи **до** открытия: канал без писателя заблокировал бы поток навсегда, а
     // устройство читалось бы мимо всякой отмены. Смотрим саму запись (`symlink_metadata`), не цель
-    // ссылки: внутрь ссылки не идём (`FS-SAFETY.md` §7, `FM-72`, №3).
+    // Ссылки: внутрь ссылки не идём (`FS-SAFETY.md` §7).
     let selected = check_part(first)?;
     if expected.is_some_and(|shot| {
         shot.path.as_path() != first || !shot.same_element(&selected) || !shot.still_same()
@@ -504,7 +504,7 @@ fn join_into_checked(
     report.created.push(base.clone());
     // Полнота ряда: пропуск в середине виден по каталогу, а **последней** части — нет: коду неоткуда
     // узнать, что ряд должен был быть длиннее. Обещать «собрано всё» нечем, поэтому отчёт говорит,
-    // сколько частей вошло, и что полнота не подтверждена (`FM-72`, №5).
+    // сколько частей вошло, и что полнота не подтверждена.
     report.notes.push(format!(
         "частей: {}; полнота ряда не подтверждена — длина файла неизвестна",
         read_parts.len()

@@ -238,7 +238,7 @@ fn unknown_commands_and_keys_answer_honestly_instead_of_silence() {
 
 #[test]
 fn the_removed_undo_door_is_named_instead_of_silently_doing_nothing() {
-    // Файловая отмена снесена (`FM-76`, `UNDO.md`). Дверь не должна притворяться живой:
+    // Файловая отмена снесена (`UNDO.md`). Дверь не должна притворяться живой:
     // ответ — обычный отказ с подсказкой, а `state` не обещает блока `undo`.
     let dir = fixture();
     let answers = run(&["undo", "state", "quit"], &dir);
@@ -1903,7 +1903,7 @@ fn palette_searches_the_same_registry_and_runs_the_first_match() {
         "{}",
         answers[1]
     );
-    // Enter выполнил первую команду — F5 открыл диалог передачи (заход 114), задачу он ещё не ставит.
+    // Enter выполнил первую команду — F5 открыл диалог передачи, задачу он ещё не ставит.
     assert_eq!(answers[2], "question: Копировать");
     // Второй Enter подтвердил назначение — и только теперь задача в очереди.
     assert_eq!(answers[3], "queued: 1");
@@ -2703,7 +2703,7 @@ fn alt_mnemonics_and_the_menu_by_name_open_the_expected_section() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Смешанные концы строк и «Сохранить как…» в правке — двери протокола (заход 49):
+/// Смешанные концы строк и «Сохранить как…» в правке — двери протокола:
 /// `F2` спрашивает, «Отмена» не пишет, «как было» сохраняет смесь, «к LF» приводит,
 /// `editor save-as` создаёт файл и не затирает существующий.
 #[test]
@@ -2932,10 +2932,10 @@ fn top_level_keys(state: &str, block: &str) -> Vec<String> {
     keys
 }
 
-/// Шапка и футер двух окон — из одного снимка модели (заход 51): `state.viewer` и
+/// Шапка и футер двух окон — из одного снимка модели: `state.viewer` и
 /// `state.editor` отвечают одинаковым набором полей, футер называет место и режим,
 /// а показ невидимых символов — одно состояние на оба окна.
-/// Клавиша, назвавшая окно, уходит ему — и фокус переезжает за ней (`FM-48`).
+/// Клавиша, назвавшая окно, уходит ему — и фокус переезжает за ней.
 /// Переход к строке у двух окон один, отказ тоже; у просмотра есть «Игнорировать».
 #[test]
 fn a_key_can_name_its_window_and_a_goto_is_one_door() {
@@ -3119,7 +3119,7 @@ fn both_text_windows_report_one_set_of_fields_and_show_specials() {
     );
 }
 
-/// `FM-45`: перенос и сдвиг — состояние строк, а не окна. Протокол обязан видеть то же окно, что
+/// перенос и сдвиг — состояние строк, а не окна. Протокол обязан видеть то же окно, что
 /// человек: `view` печатает сложенные строки, `view right` двигает их, `state` называет числа.
 #[test]
 fn wrap_and_shift_are_visible_in_the_view_and_in_the_state() {
@@ -3181,7 +3181,7 @@ fn wrap_and_shift_are_visible_in_the_view_and_in_the_state() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `FM-45`: у правки сдвиг появляется впервые, и каретка не уезжает за край окна.
+/// у правки сдвиг появляется впервые, и каретка не уезжает за край окна.
 #[test]
 fn the_editor_has_a_shift_too_and_the_caret_stays_visible() {
     let dir = fixture();
@@ -3205,7 +3205,7 @@ fn the_editor_has_a_shift_too_and_the_caret_stays_visible() {
 
 #[test]
 fn the_recovery_door_reports_what_the_journal_knows() {
-    // `FM-62`: после падения видно, что началось, — но не обещание отмены. Дверь отвечает
+    // после падения видно, что началось, — но не обещание отмены. Дверь отвечает
     // словами и строками, `state.recovery` — числами, а «восстановить» честно отказывает.
     let dir = fixture();
     let answers = run(&["recovery", "state", "quit"], &dir);
@@ -3316,7 +3316,7 @@ fn recovery_dismiss_is_explicit_and_does_not_modify_files() {
 
 #[test]
 fn the_verify_door_sets_the_option_and_names_bad_names() {
-    // `FM-60`: проверка копии — опция, и она видна машине. Дверь без аргумента отвечает значением,
+    // проверка копии — опция, и она видна машине. Дверь без аргумента отвечает значением,
     // с аргументом — ставит; неизвестное имя — отказ, а не «включил, как понял».
     let dir = fixture();
     let answers = run(
@@ -3336,7 +3336,7 @@ fn the_verify_door_sets_the_option_and_names_bad_names() {
 
 #[test]
 fn the_history_door_shows_what_was_done_and_changes_nothing() {
-    // `FM-82`: история — отчёт. Сначала удаление (журнал получает намерение и итог), потом история:
+    // история — отчёт. Сначала удаление (журнал получает намерение и итог), потом история:
     // операция названа, а каталог после чтения истории тот же.
     let dir = fixture();
     std::fs::write(dir.join("gone.txt"), b"x").expect("файл");
@@ -3389,7 +3389,7 @@ fn the_history_door_shows_what_was_done_and_changes_nothing() {
 
 #[test]
 fn the_trash_doors_answer_with_a_reason_not_with_silence() {
-    // `FM-77`: три честных ответа на «что в корзине» — список, «ничего нет» или причина, почему
+    // три честных ответа на «что в корзине» — список, «ничего нет» или причина, почему
     // корзины нет. Пустого ответа без слов не бывает, и «вернуть» без причины не отказывает.
     let dir = fixture();
     let answers = run(
@@ -3427,7 +3427,7 @@ fn the_trash_doors_answer_with_a_reason_not_with_silence() {
 #[cfg(unix)]
 #[test]
 fn trash_restore_brings_a_trashed_file_back_through_the_door() {
-    // `FM-92`: F8 увозит файл в корзину, `trash-list` его показывает, `trash-restore` возвращает
+    // F8 увозит файл в корзину, `trash-list` его показывает, `trash-restore` возвращает
     // **на то же место** и снимает запись. Корзина своя (`XDG_DATA_HOME` в фикстуре), поэтому
     // проверяется весь путь, а не догадка о нём.
     let dir = fixture();
@@ -3437,7 +3437,7 @@ fn trash_restore_brings_a_trashed_file_back_through_the_door() {
     std::fs::write(&file, b"x").expect("файл корзины");
     // Два запуска: сначала файл уезжает, потом приложение закрывается и открывается снова.
     // Возврат обязан работать для корзины, а не для памяти прошлого процесса.
-    // `F8` с 06.12 спрашивает всегда — и по протокольной клавише тоже: сначала
+    // `F8` с спрашивает всегда — и по протокольной клавише тоже: сначала
     // вопрос, потом `answer yes` ставит отправку в очередь. (Дверь `delete trash`
     // идёт мимо вопроса, но этот тест проверяет именно путь клавиши.)
     let trashed = run_with_xdg(
@@ -3535,7 +3535,7 @@ fn trash_restore_brings_a_trashed_file_back_through_the_door() {
 
 #[test]
 fn the_dupes_doors_give_a_report_and_refuse_to_delete_by_guess() {
-    // `FM-61`: поиск — отчёт (группы в `state.dupes`), удаление — только названными путями и
+    // поиск — отчёт (группы в `state.dupes`), удаление — только названными путями и
     // только в корзину. «Удалить все дубли» одной командой здесь нет намеренно.
     let dir = fixture();
     std::fs::write(dir.join("twin-1.txt"), b"same bytes").expect("файл");
@@ -3639,7 +3639,7 @@ fn alt_f7_opens_and_runs_a_file_search_from_the_keyboard_protocol() {
 
 #[test]
 fn the_search_panel_and_saved_queries_work_through_the_protocol() {
-    // Слитая пара (`FM-69` + `FM-65`): попадания панелью и сохранённые условия. Двери — одной
+    // Слитая пара попадания панелью и сохранённые условия. Двери — одной
     // семьёй, потому что вход у них один: запрос, которым собрана панель, и есть то, что
     // сохраняется в файл.
     let dir = fixture();
@@ -3735,7 +3735,7 @@ fn a_search_door_refuses_a_missing_name_and_a_rename_without_an_arrow() {
 
 #[test]
 fn the_mouse_doors_of_the_panels_are_in_the_protocol() {
-    // `FM-51`: у мыши панелей нет своей логики — окно зовёт те же двери, что протокол.
+    // у мыши панелей нет своей логики — окно зовёт те же двери, что протокол.
     // `sort-column` — клик по заголовку (повторный переворачивает), `panels split` — граница,
     // `tab select`/`tab move` — клик и перетаскивание вкладки.
     let dir = fixture();
@@ -3840,7 +3840,7 @@ fn tabs_take_a_click_and_a_drag_through_the_protocol() {
 
 #[test]
 fn the_paper_and_the_reading_mode_are_model_state_in_the_protocol() {
-    // `FM-50`: бумага и режим чтения — состояние модели, а не окна, поэтому их видно и ставят
+    // бумага и режим чтения — состояние модели, а не окна, поэтому их видно и ставят
     // протоколом. Сценарий — тот же, что в карточке: `view paper dark`, `view reading on`,
     // `off` (перенос возвращается прежним), `view paper system`.
     let dir = fixture();
@@ -3941,7 +3941,7 @@ fn normalised_state(
     value
 }
 
-/// **`FM-59`, п. 1: сквозной сценарий паритета.**
+/// **сквозной сценарий паритета.**
 ///
 /// Прогон «навигация → отметка → копия → отмена → отчёт» двумя путями: дверями протокола
 /// (`cursor <row>`, `mark all`, `copy`, `job cancel`) и теми же шагами так, как их делает
@@ -4053,7 +4053,7 @@ fn the_window_and_the_protocol_walk_the_same_scenario_to_the_same_model() {
     );
 }
 
-/// **`FM-59`, дыра 5: дверь `spoken` — то, что диктор обязан произнести.**
+/// **дверь `spoken` — то, что диктор обязан произнести.**
 ///
 /// Сама разметка для скринридера живёт во вьюхе и проверяется человеком (`SMOKE.md` §2б).
 /// Здесь — текст, без которого разметке нечего читать: имя строки, тип, отметка, панель

@@ -160,7 +160,7 @@ pub const EDITOR_MENUS: &[WindowMenu] = &[
                 label: "Заменить…",
                 chord: "ctrl-shift-f",
             },
-            // `FM-95`: тот же переключатель, что у двери `edit replace-regex`. Пункт-ключ,
+            // тот же переключатель, что у двери `edit replace-regex`. Пункт-ключ,
             // а не `Toggle`: отметку `✓` брать неоткуда без второго состояния в модели окна,
             // а режим и так назван в подписи поля формы замены («Выражение»).
             WindowEntry::Key {
@@ -338,7 +338,7 @@ pub const EDITOR_MENUS: &[WindowMenu] = &[
                 chord: "",
             },
             WindowEntry::Separator,
-            // `FM-50`: наши пункты — в TC ни режима чтения, ни бумаги окна нет (`KEYS.md` §7d).
+            // наши пункты — в TC ни режима чтения, ни бумаги окна нет (`KEYS.md` §7d).
             // Переключатель жмёт клавишу, `✓` читается из модели (`reading_mode`).
             WindowEntry::Toggle {
                 label: "Режим чтения",
@@ -560,7 +560,7 @@ pub const VIEWER_MENUS: &[WindowMenu] = &[
                 chord: "f6",
                 id: "cursor",
             },
-            // `FM-50`: те же два пункта, что в правке, — состояние одно на оба окна.
+            // те же два пункта, что в правке, — состояние одно на оба окна.
             WindowEntry::Toggle {
                 label: "Режим чтения",
                 chord: "f11",
@@ -847,9 +847,9 @@ pub const VIEWER_MENUS: &[WindowMenu] = &[
                 chord: "",
             },
             // micro: поиск по регулярному выражению **в тексте окна**. Остаётся `✗`:
-            // `FM-67` сделал выражение у поиска **файлов** и у замены, а `Ctrl+F` в окне
+            // выражение у поиска **файлов** и у замены уже есть, а `Ctrl+F` в окне
             // ищет подстрокой и режима не имеет. `Ctrl+Alt+S` здесь не подходит — он про
-            // форму `Alt+F7`, и `FM-95` не должен выдавать одно за другое.
+            // форму `Alt+F7`, и выдавать одно за другое нельзя.
             WindowEntry::Missing {
                 label: "Поиск по регулярному выражению",
                 chord: "",
@@ -930,14 +930,14 @@ pub fn command_allowed_under_text_window(command: crate::command::Command) -> bo
             | Command::IgnoreExternalChange
             | Command::FindText
             | Command::ReplaceText
-            // `FM-95`: режим замены — про текст под окном правки, а не про панель.
+            // режим замены — про текст под окном правки, а не про панель.
             | Command::ToggleReplaceRegex
             | Command::GotoLine
             | Command::ZoomIn
             | Command::ZoomOut
             | Command::ZoomReset
             | Command::ToggleWrap
-            // `FM-50`: бумага и режим чтения — про окно текста, а не про панель под ним.
+            // бумага и режим чтения — про окно текста, а не про панель под ним.
             | Command::ToggleReadingMode
             | Command::CycleTextPaper
             // Стрелки и страницы: в TUI они приходят командой, а `dispatch`
@@ -1097,7 +1097,7 @@ mod tests {
     #[test]
     fn lister_points_that_we_lack_are_marked_and_never_press_anything() {
         // Печать, страницы без декодера и «Открыть…» — `✗`: пункт виден (в Lister он есть),
-        // но не жмётся. Выделение и текстовый курсор с захода 52 работают — их место
+        // но не жмётся. Выделение и текстовый курсор работают — их место
         // в соседнем тесте.
         for (section, label) in [
             ("file", "Открыть…"),

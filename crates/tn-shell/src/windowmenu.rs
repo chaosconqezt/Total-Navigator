@@ -378,7 +378,7 @@ impl Shell {
     fn window_toggle_on(&self, kind: WindowKind, id: &str) -> bool {
         match (kind, id) {
             (_, "wrap") => self.text_wrap,
-            // `FM-50`: `✓` у «Режима чтения» — то же состояние, что рисует окно.
+            // `✓` у «Режима чтения» — то же состояние, что рисует окно.
             (_, "reading") => self.reading_mode,
             (WindowKind::Viewer, "follow") => self.viewer_follow,
             (WindowKind::Viewer, "ansi") => self.viewer_ansi_enabled(),

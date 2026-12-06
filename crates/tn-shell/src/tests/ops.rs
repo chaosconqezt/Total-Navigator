@@ -102,7 +102,7 @@ fn the_hint_line_names_the_marks() {
         shell.hint_line()
     );
 
-    // Создание каталога сводку не меняет: обещать отмену больше нечем (`FM-76`).
+    // Создание каталога сводку не меняет: обещать отмену больше нечем.
     let outcome = shell.create_dir_here("made");
     assert_eq!(outcome, Outcome::Done);
     assert!(dir.join("made").is_dir(), "каталог создан");
@@ -294,7 +294,7 @@ fn properties_on_the_parent_row_describe_the_current_directory() {
 #[cfg(unix)]
 #[test]
 fn attributes_are_edited_in_the_properties_window() {
-    // Контракт изменился в заходе 29: «Атрибуты» открывают **то же** окно, что
+    // «Атрибуты» открывают **то же** окно, что
     // и «Свойства», — отдельного текстового диалога прав больше нет (`UI.md` §6).
     // Проверяем главное: галочка в этом окне доходит до файла.
     use std::os::unix::fs::PermissionsExt as _;
@@ -634,7 +634,7 @@ fn counting_every_folder_queues_one_job_per_folder() {
 
 #[test]
 fn a_cancelled_size_job_leaves_no_number_at_all() {
-    // Отмена счёта — не «ноль файлов» (`FM-64D`): ноль читался бы как «каталог пуст».
+    // Отмена счёта — не «ноль файлов»: ноль читался бы как «каталог пуст».
     // Тест жмёт отмену на уже поставленной задаче и проверяет, что числа не появилось.
     let dir = work_dir("size-cancelled");
     std::fs::create_dir_all(dir.join("folder")).expect("каталог");
@@ -836,7 +836,7 @@ fn an_interrupted_copy_of_a_directory_names_what_it_created() {
 
 #[test]
 fn a_failed_first_step_does_not_send_the_rest_of_the_operation() {
-    // Аудит к `FM-89`, №3: ответ на конфликт ставил **две** независимые задачи — первый элемент и
+    // Ответ на конфликт ставил **две** независимые задачи — первый элемент и
     // весь остаток. Отказ первого («назначение изменилось после подтверждения») не мешал остатку
     // разложить файлы, и человек видел «частично» там, где не сделано ничего.
     let dir = work_dir("rest-after-failure");
@@ -858,7 +858,7 @@ fn a_failed_first_step_does_not_send_the_rest_of_the_operation() {
     let question = shell.wait_jobs(std::time::Duration::from_secs(30));
     assert!(matches!(question, Outcome::Question(_)), "{question:?}");
     // Ответ получен, но работа ещё стоит: подменяем **источник** первого шага — сверка выбора
-    // обязана отказать (`FM-89`), а остаток после отказа ехать не должен.
+    // обязана отказать, а остаток после отказа ехать не должен.
     shell.pause_jobs();
     assert!(matches!(
         shell.dialog_choose(Choice::Overwrite),
@@ -883,7 +883,7 @@ fn a_failed_first_step_does_not_send_the_rest_of_the_operation() {
 
 #[test]
 fn the_rest_of_a_move_carries_the_snapshots_of_the_selection() {
-    // Аудит к `FM-89`, №1: остаток после конфликта нёс только пути. Если второй файл подменили,
+    // Остаток после конфликта нёс только пути. Если второй файл подменили,
     // пока человек отвечал на вопрос, перенос уносил бы уже другой файл.
     let dir = work_dir("rest-snapshots");
     let left = dir.join("left");
@@ -928,7 +928,7 @@ fn the_rest_of_a_move_carries_the_snapshots_of_the_selection() {
 
 #[test]
 fn a_second_question_waits_its_turn_instead_of_evicting_the_first() {
-    // Аудит к `FM-89`, №2: `pending_op` — один слот, а `dialog_open` заменял открытый вопрос.
+    // `pending_op` — один слот, а `dialog_open` заменял открытый вопрос.
     // Две задачи доходили до конфликтов, и второй вопрос съедал первый вместе с его ответом.
     let dir = work_dir("two-questions");
     let left = dir.join("left");
@@ -1228,7 +1228,7 @@ fn a_search_result_waits_for_an_existing_conflict_question() {
 #[cfg(unix)]
 #[test]
 fn mass_rename_applies_the_rule_to_the_bytes_of_a_name_that_is_not_utf8() {
-    // `FM-75`: правило «добавить префикс» раньше пересобирало имя из строки, где не-UTF-8 байт уже
+    // правило «добавить префикс» раньше пересобирало имя из строки, где не-UTF-8 байт уже
     // заменён на `U+FFFD`: содержимое оставалось, имя — нет. Теперь правило применяется к байтам.
     use std::os::unix::ffi::OsStrExt;
     let dir = work_dir("mass-rename-bytes-rule");
@@ -1304,7 +1304,7 @@ fn continuing_after_the_low_space_question_checks_the_selected_element() {
     // то же имя. Так подмена видна по одной личности (`dev`+`ino`) и не зависит от разрешения
     // часов файловой системы: перезапись того же файла тем же размером на грубых часах выглядела бы
     // «тем же элементом», и тест краснел бы через раз — а правило говорит про **элемент**, не про
-    // байты (аудит `FM-89`, №1).
+    // Байты.
     shell.pause_jobs();
     assert!(matches!(
         shell.dialog_choose(Choice::Yes),
@@ -1330,7 +1330,7 @@ fn continuing_after_the_low_space_question_checks_the_selected_element() {
 #[cfg(target_os = "linux")]
 #[test]
 fn mass_rename_marks_unknown_case_sensitivity_and_uses_no_replace() {
-    // `FM-105`: unknown preview must warn instead of inheriting `cfg!(windows)`; on the
+    // unknown preview must warn instead of inheriting `cfg!(windows)`; on the
     // case-sensitive Linux test filesystem the target is free and is applied without replacement.
     let dir = work_dir("mass-rename-case");
     std::fs::write(dir.join("Readme.txt"), b"neighbour").expect("сосед");
@@ -1375,7 +1375,7 @@ fn mass_rename_marks_unknown_case_sensitivity_and_uses_no_replace() {
 
 #[test]
 fn a_checksum_list_with_a_bad_line_does_not_report_a_complete_check() {
-    // `FM-55`, №13: прежде мусорная строка `.sfv` выбрасывалась молча, и отчёт «итого: 1 файл,
+    // прежде мусорная строка `.sfv` выбрасывалась молча, и отчёт «итого: 1 файл,
     // расхождений 0» читался как полная проверка списка.
     let dir = work_dir("sfv-skip");
     std::fs::write(dir.join("file.bin"), b"123456789").expect("файл");
@@ -1414,7 +1414,7 @@ fn a_checksum_list_with_a_bad_line_does_not_report_a_complete_check() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// ---- Проверка копии после записи (`FM-60`) ------------------------------------------------
+// Проверка копии после записи
 
 #[test]
 fn the_verify_option_is_a_setting_of_the_transfer_not_a_fact_about_it() {
@@ -1455,7 +1455,7 @@ fn the_verify_option_is_a_setting_of_the_transfer_not_a_fact_about_it() {
 
     assert_eq!(shell.set_verify("off"), Outcome::Done);
 
-    // `FM-95`: тот же режим двигается из окна — клавишей, без имени режима. Дорога одна:
+    // тот же режим двигается из окна — клавишей, без имени режима. Дорога одна:
     // `cycle_verify` идёт через `set_verify`, поэтому оболочка и очередь узнают одно и то же,
     // а `state` показывает то, с чем уйдёт следующая копия.
     assert_eq!(shell.cycle_verify(), Outcome::Done);

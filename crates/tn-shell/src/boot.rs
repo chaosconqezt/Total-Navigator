@@ -152,7 +152,7 @@ impl Shell {
             text_cols: [None, None],
             text_zoom: TEXT_ZOOM_DEFAULT,
             text_wrap: false,
-            // Бумага — по теме ОС, режим чтения выключен по умолчанию (`FM-50`).
+            // Бумага — по теме ОС, режим чтения выключен по умолчанию.
             text_paper: tn_core::textwin::TextPaper::System,
             reading_mode: false,
             reading_wrap_was: None,
@@ -192,7 +192,7 @@ impl Shell {
         shell.load(Side::Right, right, false)?;
         shell.load_keys();
         // Сохранённые запросы читаются на старте: битый файл не роняет запуск, а называется
-        // причиной в `state.search.note` (`FM-65`).
+        // причиной в `state.search.note`.
         shell.load_saved_queries();
         Ok(shell)
     }
@@ -206,7 +206,7 @@ impl Shell {
     /// такого каталога» обязана прозвучать здесь, а не когда-нибудь потом.
     pub(crate) fn load(&mut self, side: Side, path: &Path, record: bool) -> Result<(), FsError> {
         // Показ каталога — это ответ на вопрос «что в этой папке»: список поиска на панели
-        // закрывается, иначе панель показывала бы попадания под видом нового каталога (`FM-69`).
+        // закрывается, иначе панель показывала бы попадания под видом нового каталога.
         let _ = self.search_panel_off(side, "панель вернулась к каталогу");
         let epoch = self.request_scan(side, path, record, true);
         let start = Instant::now();
@@ -257,7 +257,7 @@ impl Shell {
         record: bool,
         waiter: bool,
     ) -> u64 {
-        // Панель показывает список поиска (`FM-69`): чтение каталога её не заменяет. Запрос не
+        // Панель показывает список поиска: чтение каталога её не заменяет. Запрос не
         // отправляем вовсе — иначе ответ пришёл бы и затёр строки списка.
         if self.search_panel[side.index()].is_some() {
             return self.scan_epoch[side.index()];
@@ -381,7 +381,7 @@ impl Shell {
             }
             return;
         }
-        // Ответ на чтение, заказанное до списка поиска (`FM-69`): панель показывает попадания,
+        // Ответ на чтение, заказанное до списка поиска: панель показывает попадания,
         // и каталог поверх них был бы подменой. Запись снимается, ожидающий получает «готово».
         if self.search_panel[side.index()].is_some() {
             self.stats.stale += 1;
@@ -477,7 +477,7 @@ impl Shell {
                     self.stats.errors += 1;
                     // Партии уже показаны, и ожидающий получил `Ok` — значит префикс каталога
                     // выглядит законченным списком. Причина теперь едет вместе со списком
-                    // (`FM-55`, №10: `Ok` сразу, но с честным «неполон»).
+                    // (`Ok` сразу, но с честным «неполон»).
                     if applied {
                         self.scan_failed[side.index()] = Some(error.to_string());
                     }

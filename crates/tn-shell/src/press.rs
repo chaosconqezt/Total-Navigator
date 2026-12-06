@@ -10,7 +10,7 @@ impl Shell {
     /// Диалоги, меню, палитра и настройка клавиш принадлежат оболочке, поэтому забирают клавишу и здесь.
     pub fn press_in(&mut self, kind: tn_core::winmenu::WindowKind, text: &str) -> Outcome {
         // Клавиша, назвавшая окно, оставляет фокус там: `state.text.focus` не гадает,
-        // куда уйдёт следующая (`FM-48`).
+        // куда уйдёт следующая.
         let open = match kind {
             tn_core::winmenu::WindowKind::Viewer => self.viewer.is_some(),
             tn_core::winmenu::WindowKind::Editor => self.editor.is_some(),
@@ -109,7 +109,7 @@ impl Shell {
             .unwrap_or(false);
         // Переименование: второй `Shift+F6` не открывает диалог заново, а прыгает выделением.
         // Список сохранённых запросов: `Delete` и `Shift+F6` здесь про запросы, а не про файлы
-        // панели (`FM-65`). Иначе клавиша ушла бы в общий диспетчер и тронула файлы под списком.
+        // панели. Иначе клавиша ушла бы в общий диспетчер и тронула файлы под списком.
         let is_queries = self.pending_pick == Some(crate::PickAction::SavedQuery)
             && self
                 .dialog
@@ -150,7 +150,7 @@ impl Shell {
                 Some(Outcome::Done)
             }
             "enter" if is_properties && !has_changes => Some(Outcome::Done),
-            // Переименование (`FM-52`): `Shift+F6` при открытом окне переключает выделение
+            // Переименование: `Shift+F6` при открытом окне переключает выделение
             // «основа ↔ всё имя». Диалог забирает клавишу сам (I20) — до панели она не доходит.
             "shift-f6" if is_rename => Some(self.dialog_toggle_rename_selection()),
             // Запрос — не файл: удаление без подтверждения, переименование — только имени.
@@ -170,7 +170,7 @@ impl Shell {
             "tab" | "down" if !has_input => Some(self.dialog_move_choice(1)),
             // Диалог с полем (`переименование`, `фильтр`, `путь`) — не форма и не карточка:
             // раньше `Tab` здесь молча глох (`None` → `Outcome::Done`), и человек не мог
-            // уйти с поля на кнопки, не отпуская мышь (`FM-59`, дыра 7). Круг: поле → «Ок» →
+            // Уйти с поля на кнопки, не отпуская мышь. Круг: поле → «Ок» →
             // «Отмена» → поле. У формы свой `Tab` выше, у карточки свой.
             "tab" | "shift-tab" if has_input => {
                 Some(self.dialog_move_choice(if text == "tab" { 1 } else { -1 }))

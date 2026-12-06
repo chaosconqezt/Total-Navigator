@@ -55,7 +55,7 @@ pub(super) fn handle(
                 let _ = writeln!(out, "error: usage: quick [on|off|toggle|wait]");
             }
         },
-        // Бумага окон `F3`/`F4` (`FM-59`): одна дверь без приставки окна — без слова
+        // Бумага окон `F3`/`F4`: одна дверь без приставки окна — без слова
         // по кругу, со словом явно. Раньше её знал только `view paper`, и паритетный
         // сценарий на правку шёл через чужое имя.
         "paper" => {
@@ -68,7 +68,7 @@ pub(super) fn handle(
             };
             report(&mut out, outcome);
         }
-        // Высота окна числом (`FM-59`): окно сообщает модели, сколько строк видно, —
+        // Высота окна числом: окно сообщает модели, сколько строк видно, —
         // что в окне делает `set_viewer_rows`/`set_window_rows`, то здесь делает `rows`.
         // Без числа — сколько строк сейчас видит модель. Панели — `panel`;
         // окно текста — `viewer`/`editor`.
@@ -152,13 +152,13 @@ pub(super) fn handle(
                 // из `arg` целиком: в нём бывают пробелы.
                 "save-as" if !arg.is_empty() => shell.editor_save_as(Path::new(arg)),
                 "overwrite" => shell.editor_overwrite(),
-                // Один переход к строке на два окна (`FM-48`): `0x…` в правке — честный
+                // Один переход к строке на два окна: `0x…` в правке — честный
                 // отказ `not-hex-view`, у просмотра — смещение в hex-виде.
                 "goto" if !arg.is_empty() => {
                     shell.goto_text(tn_core::winmenu::WindowKind::Editor, arg)
                 }
                 "goto" => Outcome::Error("bad-line: empty".to_string()),
-                // Ширина окна правки и сдвиг по горизонтали (`FM-45`): то же, что `cols` у
+                // Ширина окна правки и сдвиг по горизонтали: то же, что `cols` у
                 // просмотра. Без числа `left`/`right` шагают на 4 знака — как `Alt+←`/`Alt+→`.
                 "cols" => match arg.parse::<usize>() {
                     Ok(cols) => {
@@ -297,7 +297,7 @@ pub(super) fn handle(
                         Outcome::Error("usage: editor toolbar [press <id>]".to_string())
                     }
                 }
-                // Видимые строки правки с номером строки файла (`FM-59`): по ним агент
+                // Видимые строки правки с номером строки файла: по ним агент
                 // адресует мышь и проверяет, что окно и протокол считают строку одинаково.
                 // Продолжение перенесённой строки печатается без номера — `-`.
                 "rows" => {
@@ -314,7 +314,7 @@ pub(super) fn handle(
                     }
                     Outcome::Done
                 }
-                // Мышь в тексте правки — та же дверь, что у окна (`FM-49`, `FM-59`):
+                // Мышь в тексте правки — та же дверь, что у окна:
                 // `1` клик — каретка, `2` — слово, `3` — строка; номер строки окна
                 // один к одному с `editor rows`.
                 "click" => {
@@ -354,7 +354,7 @@ pub(super) fn handle(
                         ),
                     }
                 }
-                // Отпустили кнопку: протяжка кончилась у того окна, где она шла (`FM-49`, п. 3).
+                // Отпустили кнопку: протяжка кончилась у того окна, где она шла.
                 "drag-end" => {
                     let was = shell.text_drag_end();
                     if was {
@@ -370,7 +370,7 @@ pub(super) fn handle(
                     other => Outcome::Error(format!("usage: editor auto-scroll up|down (не {other})")),
                 },
                 // Пара скобок под кареткой: строки и колонки обеих — то, что красит окно
-                // (`FM-49`, п. 5). `none` — пары нет, это не ошибка.
+                // `none` — пары нет, это не ошибка.
                 "pair" => {
                     match shell.editor_bracket_pair() {
                         Some(((row1, col1), (row2, col2))) => {
@@ -411,7 +411,7 @@ pub(super) fn handle(
             "" => {
                 let _ = write!(out, "{}", shell.render_editor());
             }
-            // Режим окна замены (`FM-67`): без аргумента печатает, с аргументом переключает —
+            // Режим окна замены: без аргумента печатает, с аргументом переключает —
             // как `verify` у копии. Глагол один, чтобы агент не держал в голове два имени.
             "replace-regex" => {
                 let _ = writeln!(out, "replace-regex: {}", shell.editor_replace_regex_text());
@@ -446,7 +446,7 @@ pub(super) fn handle(
                         );
                     }
                 } else if let Some(pattern) = other.strip_prefix("regex-count ") {
-                    // Сколько замен сделает выражение — без правки (`FM-67`). Битое выражение —
+                    // Сколько замен сделает выражение — без правки. Битое выражение —
                     // ошибка словами, а не `matches: 0`.
                     match shell.editor_regex_count(pattern.trim()) {
                         Some(count) => {
@@ -503,7 +503,7 @@ pub(super) fn handle(
                 "problem" => report(&mut out, shell.viewer_next_problem(1)),
                 "problem-prev" => report(&mut out, shell.viewer_next_problem(-1)),
                 // Возможности окна `F3` из первой версии.
-                // Ширина окна просмотра: от неё зависит перенос (`FM-45`).
+                // Ширина окна просмотра: от неё зависит перенос.
                 "cols" => {
                     let outcome = match arg.parse::<usize>() {
                         Ok(cols) => {
@@ -531,12 +531,12 @@ pub(super) fn handle(
                     report(&mut out, Outcome::Done);
                 }
                 // Строка или смещение: в hex-виде поле принимает `0x1A40`.
-                // Разбор тот же, что у `Ctrl+G` и у правки (`FM-48`).
+                // Разбор тот же, что у `Ctrl+G` и у правки.
                 "goto" => report(
                     &mut out,
                     shell.goto_text(tn_core::winmenu::WindowKind::Viewer, arg),
                 ),
-                // «Игнорировать» в баннере внешней правки — без окна (`FM-48`):
+                // «Игнорировать» в баннере внешней правки — без окна:
                 // метка на диске становится точкой отсчёта, баннер гаснет.
                 "ignore-change" => report(&mut out, shell.viewer_ignore_external_change()),
                 // К заголовку разметки: номер из `view outline` или часть
@@ -548,7 +548,7 @@ pub(super) fn handle(
                     let _ = write!(out, "{}", shell.viewer_outline_text());
                     report(&mut out, Outcome::Done);
                 }
-                // Оглавление колонкой (`FM-49`, п. 9): то же состояние, что у кнопки в шапке
+                // Оглавление колонкой то же состояние, что у кнопки в шапке
                 // окна. Без слова — переключить, со словом — поставить явно.
                 "outline-column" => {
                     let outcome = match arg {
@@ -681,7 +681,7 @@ pub(super) fn handle(
                 // (без сессии — `no-clipboard`).
                 "copy" => report(&mut out, shell.viewer_copy_text()),
                 // Каретка просмотра (`F6`, как в Lister): без неё выделять нечего.
-                // Бумага окон `F3`/`F4` (`FM-50`): без слова — по кругу, как клавиша.
+                // Бумага окон `F3`/`F4`: без слова — по кругу, как клавиша.
                 "paper" => {
                     let outcome = match arg {
                         "" => shell.cycle_text_paper(),
@@ -745,7 +745,7 @@ pub(super) fn handle(
                         let _ = writeln!(out, "error: bad-specials: {other}");
                     }
                 },
-                // Видимые строки просмотра с номером строки файла (`FM-59`): у hex —
+                // Видимые строки просмотра с номером строки файла: у hex —
                 // смещение. Продолжение перенесённой строки и служебные строки — `-`.
                 "rows" => {
                     let rows = shell.viewer_row_list();
@@ -760,7 +760,7 @@ pub(super) fn handle(
                         }
                     }
                 }
-                // Мышь в тексте просмотра — одна дверь с окном (`FM-49`, `FM-59`):
+                // Мышь в тексте просмотра — одна дверь с окном:
                 // `1` клик — каретка, `2` — слово (его вхождения видны в `state.viewer.word`),
                 // `3` — логическая строка. При включённом переносе отказ `wrap-on`, как у окна.
                 "click" => {

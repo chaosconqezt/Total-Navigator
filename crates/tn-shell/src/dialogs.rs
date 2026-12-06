@@ -343,7 +343,7 @@ impl Shell {
         let was_filter = self.dialog.as_ref().is_some_and(Dialog::is_filter);
         self.dialog = None;
         self.pending_op = None;
-        // **Список, закрытый без выбора, не оставляет намерения** (`FM-95`).
+        // **Список, закрытый без выбора, не оставляет намерения**.
         //
         // `pending_pick` раньше переживал отмену: для `GoTo` это было безобидно (следующий
         // список всё равно его перезапишет), а для `TrashRestore` — нет. Человек открыл
@@ -391,7 +391,7 @@ impl Shell {
     pub fn dialog_choose(&mut self, choice: Choice) -> Outcome {
         let outcome = self.dialog_choose_now(choice);
         // Ответ закрыл вопрос — показываем следующий отложенный, если он ждал своей очереди
-        // (`FM-89`, №2): иначе второй вопрос так и остался бы без ответа, а его задача — без
+        // Иначе второй вопрос так и остался бы без ответа, а его задача — без
         // продолжения.
         if self.dialog.is_none() {
             self.dialog_owner = DialogOwner::Main;
@@ -421,12 +421,12 @@ impl Shell {
             self.pending_op = None;
             self.editor_intent = None;
             self.query_edit = None;
-            // **«Отмена» — такой же отказ, как `Esc`** (`FM-97`): список, закрытый кнопкой,
+            // **«Отмена» — такой же отказ, как `Esc`**: список, закрытый кнопкой,
             // не оставляет намерения. Иначе выбор в следующем списке выполнил бы действие
             // закрытого — для `TrashRestore` это возврат файла, которого не выбирали.
             self.pending_pick = None;
             // «Нет» — такой же отказ, как `Esc`: подтверждение относится к ответу, которого не будет,
-            // и оставленный снимок однажды удалил бы старый выбор (`FM-85`, уточнено аудитом).
+            // И оставленный снимок однажды удалил бы старый выбор.
             self.pending_delete = None;
             self.pending_transfer = None;
             self.recovery_pending_parts.clear();
@@ -454,7 +454,7 @@ impl Shell {
             DialogKind::Name(NameAction::CreateDir) => self.create_dir_here(&dialog.text),
             DialogKind::Name(NameAction::CreateFile) => self.create_file_here(&dialog.text),
             DialogKind::Name(NameAction::Rename) => self.rename_from_dialog(&dialog.text),
-            // Имя сохранённого запроса (`FM-65`): файлов не касается, только вход поиска.
+            // Имя сохранённого запроса: файлов не касается, только вход поиска.
             DialogKind::Name(NameAction::QuerySave) => self.apply_query_save_now(&dialog.text),
             DialogKind::Name(NameAction::QueryRename) => match self.query_edit {
                 Some(crate::QueryEdit::Rename(index)) => {
@@ -512,7 +512,7 @@ impl Shell {
                         _ => DeleteMode::Permanent,
                     };
                     // Снимок из вопроса, а не новый: вопрос и действие относятся к одному
-                    // элементу, иначе имя подменили бы между ними (`FM-85`).
+                    // элементу, иначе имя подменили бы между ними.
                     match self.pending_delete.take() {
                         Some(targets) => self.delete_exact(targets, mode),
                         // Дверь, поднявшая вопрос без снимков (протокол, старый путь):
@@ -520,9 +520,9 @@ impl Shell {
                         None => self.delete_selection(mode),
                     }
                 }
-                // Уборка временных файлов прерванной операции (`FM-62`): список был в вопросе,
+                // Уборка временных файлов прерванной операции: список был в вопросе,
                 // удаление — окончательное и только по «да».
-                // Дубль имени запроса (`FM-65`, вилка C): «да» заменяет запись, «нет» оставляет как было.
+                // Дубль имени запроса «да» заменяет запись, «нет» оставляет как было.
                 ConfirmAction::QueryReplace => match choice {
                     Choice::Yes => match self.pending_query_save.take() {
                         Some(saved) => self.store_query_now(saved),
@@ -655,7 +655,7 @@ impl Shell {
                         )
                     };
                     let subdirs = yes(2);
-                    // Четвёртое поле — режим шаблона (`FM-95`): форма не только показывает
+                    // Четвёртое поле — режим шаблона: форма не только показывает
                     // режим из состояния, но и меняет его. Поле молча не спорит с дверью:
                     // `search_start_with` записывает выбор в `search.regex`, и `state` его видит.
                     let regex = yes(3);
@@ -722,7 +722,7 @@ impl Shell {
                     let find = fields.first().cloned().unwrap_or_default();
                     let replace = fields.get(1).cloned().unwrap_or_default();
                     // Режим виден по подписям полей: окно выражения называет первое поле
-                    // «Выражение» (`FM-67`). Спрашивать второй раз «это выражение?» — лишний
+                    // «Выражение». Спрашивать второй раз «это выражение?» — лишний
                     // шаг; угадывать по виду строки — нельзя: `\d+` бывает и подстрокой.
                     if dialog.field_labels() == tn_core::dialog::REPLACE_REGEX_FIELD_LABELS {
                         self.editor_replace_regex(&find, &replace, false)

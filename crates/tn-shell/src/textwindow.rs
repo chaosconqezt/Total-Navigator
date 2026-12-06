@@ -14,7 +14,7 @@ pub(crate) struct TextWindow {
     path: PathBuf,
     /// Верх окна: с какой строки начинается экран.
     scroll: usize,
-    /// Сдвиг по горизонтали, в знаках: `Alt+←`/`Alt+→` (`FM-45`). Живёт здесь, потому что
+    /// Сдвиг по горизонтали, в знаках: `Alt+←`/`Alt+→`. Живёт здесь, потому что
     /// «начало строки срезано» — свойство окна, а не одного просмотра; у правки его прежде не было.
     hscroll: usize,
     /// Запрос поиска: им же заполняется форма, его повторяют `F3` и `n`.
@@ -36,7 +36,7 @@ pub(crate) struct TextWindow {
 
 impl Shell {
     /// Кнопку мыши отпустили: протяжка в текстовом окне кончилась — у того окна, где она была.
-    /// `true` — протяжка действительно шла (`FM-49`, п. 3).
+    /// `true` — протяжка действительно шла.
     pub fn text_drag_end(&mut self) -> bool {
         let mut was = false;
         if let Some(viewer) = self.viewer.as_mut() {
@@ -185,7 +185,7 @@ impl Shell {
         self.viewer.as_ref().and_then(|viewer| viewer.cursor())
     }
 
-    /// Куда идёт клавиша без приставки и что называет `state.text.focus` (`FM-48`).
+    /// Куда идёт клавиша без приставки и что называет `state.text.focus`.
     pub fn text_focus(&self) -> Option<tn_core::winmenu::WindowKind> {
         self.text_focus
     }
@@ -196,7 +196,7 @@ impl Shell {
         self.text_focus = kind;
     }
 
-    /// Один переход к строке на два окна (`FM-48`): `12` — строка, `0x1A40` — смещение
+    /// Один переход к строке на два окна: `12` — строка, `0x1A40` — смещение
     /// у просмотра (в правке честный отказ: буфер не hex), отказ `line-out-of-range` общий.
     pub fn goto_text(&mut self, kind: tn_core::winmenu::WindowKind, input: &str) -> Outcome {
         let text = input.trim();
@@ -223,7 +223,7 @@ impl Shell {
         }
     }
 
-    /// Один опрос отпечатка файла на два окна (`FM-48`): у просмотра и правки это одно
+    /// Один опрос отпечатка файла на два окна: у просмотра и правки это одно
     /// правило — «метка не та, и её не принимали кнопкой „Игнорировать“».
     pub fn watch_text_now(&mut self, kind: tn_core::winmenu::WindowKind) -> bool {
         let changed = match kind {
@@ -355,7 +355,7 @@ impl TextWindow {
     }
 
     /// Сдвинуть окно по горизонтали: `Alt+←`/`Alt+→`. `false` — сдвигать некуда, и это честный
-    /// отказ, а не тишина (`FM-45`). `limit` — длина самой длинной строки: дальше двигать нечего.
+    /// отказ, а не тишина. `limit` — длина самой длинной строки: дальше двигать нечего.
     pub(crate) fn shift_horizontal(&mut self, delta: isize, limit: usize) -> bool {
         let next = if delta < 0 {
             self.hscroll.saturating_sub(delta.unsigned_abs())

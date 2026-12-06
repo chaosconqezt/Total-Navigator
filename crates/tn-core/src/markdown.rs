@@ -40,6 +40,7 @@ pub enum MarkdownSpan {
     Text(String),
     Strong(String),
     Emphasis(String),
+    Strike(String),
     Code(String),
     Link(String),
 }
@@ -188,8 +189,8 @@ pub fn parse(lines: &[String]) -> Vec<MarkdownLine> {
     while index < lines.len() {
         let raw = &lines[index];
         let trimmed = raw.trim_start();
-        if let Some(marker) = fence {
-            if is_fence(trimmed, marker) {
+        if let Some((marker, open_len)) = fence {
+            if is_fence(trimmed, marker, open_len) {
                 fence = None;
                 parsed.push(code_marker());
             } else {
@@ -198,8 +199,8 @@ pub fn parse(lines: &[String]) -> Vec<MarkdownLine> {
             index += 1;
             continue;
         }
-        if let Some(marker) = fence_marker(trimmed) {
-            fence = Some(marker);
+        if let Some((marker, open_len)) = fence_marker(trimmed) {
+            fence = Some((marker, open_len));
             parsed.push(code_marker());
             index += 1;
             continue;
@@ -297,14 +298,41 @@ fn push_table(block: &[String], parsed: &mut Vec<MarkdownLine>) {
 }
 
 /// Ячейки строки таблицы: без крайних `|`, с обрезанными пробелами.
+/// Разделитель `|` внутри обратных кавычек или экранированный `\|` не режет ячейку.
 fn table_cells(line: &str) -> Option<Vec<String>> {
     let trimmed = line.trim();
     if !trimmed.contains('|') {
         return None;
     }
     let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
-    let inner = inner.strip_suffix('|').unwrap_or(inner);
-    let cells: Vec<String> = inner.split('|').map(|cell| cell.trim().to_string()).collect();
+    let inner = if inner.ends_with('|') && !inner.ends_with("\\|") {
+        &inner[..inner.len() - 1]
+    } else {
+        inner
+    };
+    let mut cells = Vec::new();
+    let mut current = String::new();
+    let mut chars = inner.chars().peekable();
+    let mut in_code = false;
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && chars.peek() == Some(&'|') && !in_code {
+            current.push('|');
+            chars.next();
+            continue;
+        }
+        if ch == '`' {
+            in_code = !in_code;
+            current.push(ch);
+            continue;
+        }
+        if ch == '|' && !in_code {
+            cells.push(current.trim().to_string());
+            current.clear();
+            continue;
+        }
+        current.push(ch);
+    }
+    cells.push(current.trim().to_string());
     if cells.is_empty() {
         None
     } else {
@@ -332,6 +360,7 @@ fn plain_inline(text: &str) -> String {
             MarkdownSpan::Text(text)
             | MarkdownSpan::Strong(text)
             | MarkdownSpan::Emphasis(text)
+            | MarkdownSpan::Strike(text)
             | MarkdownSpan::Code(text)
             | MarkdownSpan::Link(text) => text,
         })
@@ -405,11 +434,21 @@ fn heading(text: &str) -> Option<(u8, &str)> {
         return None;
     }
     let rest = &text[hashes..];
-    match rest.strip_prefix(' ') {
-        Some(rest) => Some((hashes as u8, rest)),
-        None if rest.is_empty() => Some((hashes as u8, "")),
-        None => None,
-    }
+    let body = match rest.strip_prefix(' ').or_else(|| rest.strip_prefix('\t')) {
+        Some(rest) => rest,
+        None if rest.is_empty() => "",
+        None => return None,
+    };
+    let trimmed_end = body.trim_end();
+    let without_trailing = trimmed_end.trim_end_matches('#');
+    let clean = if without_trailing.len() < trimmed_end.len()
+        && (without_trailing.is_empty() || without_trailing.ends_with([' ', '\t']))
+    {
+        without_trailing.trim_end()
+    } else {
+        body
+    };
+    Some((hashes as u8, clean))
 }
 
 fn is_rule(text: &str) -> bool {
@@ -436,7 +475,7 @@ fn bullet(text: &str) -> Option<&str> {
             if rest.is_empty() {
                 return Some("");
             }
-            if let Some(rest) = rest.strip_prefix(' ') {
+            if let Some(rest) = rest.strip_prefix(' ').or_else(|| rest.strip_prefix('\t')) {
                 return Some(rest);
             }
         }
@@ -473,21 +512,18 @@ fn indent_level(raw: &str) -> u8 {
     ((width / 2).min(3)) as u8
 }
 
-fn fence_marker(text: &str) -> Option<char> {
-    if text.starts_with("```") {
-        Some('`')
-    } else if text.starts_with("~~~") {
-        Some('~')
-    } else {
-        None
+fn fence_marker(text: &str) -> Option<(char, usize)> {
+    let marker = text.chars().next()?;
+    if !matches!(marker, '`' | '~') {
+        return None;
     }
+    let count = text.chars().take_while(|ch| *ch == marker).count();
+    (count >= 3).then_some((marker, count))
 }
 
-fn is_fence(text: &str, marker: char) -> bool {
-    text.chars()
-        .take_while(|character| *character == marker)
-        .count()
-        >= 3
+fn is_fence(text: &str, marker: char, min_len: usize) -> bool {
+    let count = text.chars().take_while(|ch| *ch == marker).count();
+    count >= min_len && text[count * marker.len_utf8()..].trim().is_empty()
 }
 
 fn code_marker() -> MarkdownLine {
@@ -509,16 +545,31 @@ fn code_line(raw: &str) -> MarkdownLine {
 fn inline(text: &str) -> Vec<MarkdownSpan> {
     let mut spans = Vec::new();
     let mut buffer = String::new();
-    let mut rest = text;
+    let mut offset = 0usize;
 
-    while !rest.is_empty() {
-        if let Some((span, consumed)) = next_span(rest) {
+    while offset < text.len() {
+        let rest = &text[offset..];
+        let prev_char = text[..offset].chars().next_back();
+        if let Some(after_slash) = rest.strip_prefix('\\') {
+            let mut after = after_slash.chars();
+            if let Some(escaped) = after.next()
+                && matches!(
+                    escaped,
+                    '\\' | '`' | '*' | '_' | '[' | ']' | '(' | ')' | '~' | '#' | '|' | '-' | '!'
+                )
+            {
+                buffer.push(escaped);
+                offset += 1 + escaped.len_utf8();
+                continue;
+            }
+        }
+        if let Some((span, consumed)) = next_span(rest, prev_char) {
             push_text(&mut buffer, &mut spans);
             spans.push(span);
-            rest = &rest[consumed..];
+            offset += consumed;
         } else if let Some(character) = rest.chars().next() {
             buffer.push(character);
-            rest = &rest[character.len_utf8()..];
+            offset += character.len_utf8();
         } else {
             break;
         }
@@ -528,6 +579,10 @@ fn inline(text: &str) -> Vec<MarkdownSpan> {
     spans
 }
 
+fn is_word_char(ch: Option<char>) -> bool {
+    ch.is_some_and(|c| c.is_alphanumeric() || c == '_')
+}
+
 fn push_text(buffer: &mut String, spans: &mut Vec<MarkdownSpan>) {
     if buffer.is_empty() {
         return;
@@ -535,48 +590,109 @@ fn push_text(buffer: &mut String, spans: &mut Vec<MarkdownSpan>) {
     spans.push(MarkdownSpan::Text(std::mem::take(buffer)));
 }
 
-fn next_span(text: &str) -> Option<(MarkdownSpan, usize)> {
-    if let Some(rest) = text.strip_prefix('`')
-        && let Some(end) = rest.find('`')
-        && end > 0
-    {
-        return Some((MarkdownSpan::Code(rest[..end].to_string()), end + 2));
+fn find_closing_paren(text: &str) -> Option<usize> {
+    let mut depth = 1usize;
+    for (idx, ch) in text.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
     }
+    None
+}
 
-    for marker in ["**", "__"] {
-        if let Some(rest) = text.strip_prefix(marker)
-            && let Some(end) = rest.find(marker)
-            && end > 0
-        {
-            return Some((
-                MarkdownSpan::Strong(rest[..end].to_string()),
-                marker.len() + end + marker.len(),
-            ));
+fn next_span(text: &str, prev_char: Option<char>) -> Option<(MarkdownSpan, usize)> {
+    // Инлайн-код: одна или несколько обратных кавычек (закрытие тем же числом кавычек).
+    if text.starts_with('`') {
+        let ticks = text.chars().take_while(|ch| *ch == '`').count();
+        let fence = &text[..ticks];
+        let rest = &text[ticks..];
+        let mut search_from = 0usize;
+        while let Some(pos) = rest[search_from..].find(fence) {
+            let end = search_from + pos;
+            let after_end = &rest[end + ticks..];
+            if !after_end.starts_with('`') && end > 0 {
+                let inner = rest[..end].trim();
+                let code = if inner.is_empty() { &rest[..end] } else { inner };
+                return Some((MarkdownSpan::Code(code.to_string()), ticks + end + ticks));
+            }
+            let skip = rest[end..].chars().take_while(|ch| *ch == '`').count();
+            search_from = end + skip;
         }
     }
 
-    for marker in ['*', '_'] {
-        if let Some(rest) = text.strip_prefix(marker)
-            && let Some(end) = rest.find(marker)
-            && end > 0
-        {
-            let inner = &rest[..end];
-            if !inner.starts_with(' ') && !inner.ends_with(' ') {
-                return Some((MarkdownSpan::Emphasis(inner.to_string()), end + 2));
+    // Зачёркивание `~~текст~~` (соответствует `MdMark::Strike`).
+    if let Some(rest) = text.strip_prefix("~~")
+        && let Some(end) = rest.find("~~")
+        && end > 0
+    {
+        return Some((MarkdownSpan::Strike(rest[..end].to_string()), 2 + end + 2));
+    }
+
+    for marker in ["**", "__"] {
+        if let Some(rest) = text.strip_prefix(marker) {
+            if marker == "__" && is_word_char(prev_char) {
+                continue;
+            }
+            if let Some(end) = rest.find(marker)
+                && end > 0
+            {
+                let next_char = rest[end + marker.len()..].chars().next();
+                if marker == "__" && is_word_char(next_char) {
+                    continue;
+                }
+                return Some((
+                    MarkdownSpan::Strong(rest[..end].to_string()),
+                    marker.len() + end + marker.len(),
+                ));
             }
         }
     }
 
-    if let Some(rest) = text.strip_prefix('[')
+    for marker in ['*', '_'] {
+        if let Some(rest) = text.strip_prefix(marker) {
+            if marker == '_' && is_word_char(prev_char) {
+                continue;
+            }
+            if let Some(end) = rest.find(marker)
+                && end > 0
+            {
+                let inner = &rest[..end];
+                let next_char = rest[end + 1..].chars().next();
+                if marker == '_' && is_word_char(next_char) {
+                    continue;
+                }
+                if !inner.starts_with(' ') && !inner.ends_with(' ') {
+                    return Some((MarkdownSpan::Emphasis(inner.to_string()), end + 2));
+                }
+            }
+        }
+    }
+
+    // Картинка `![alt](url)` или ссылка `[label](url)` с поддержкой вложенных скобок в URL.
+    let (link_prefix, rest) = if let Some(rest) = text.strip_prefix("![") {
+        (2usize, Some(rest))
+    } else if let Some(rest) = text.strip_prefix('[') {
+        (1usize, Some(rest))
+    } else {
+        (0usize, None)
+    };
+    if let Some(rest) = rest
         && let Some(close) = rest.find("](")
         && close > 0
     {
         let after = &rest[close + 2..];
-        if let Some(end) = after.find(')') {
+        if let Some(end) = find_closing_paren(after) {
             let label = &rest[..close];
             return Some((
                 MarkdownSpan::Link(label.to_string()),
-                1 + close + 2 + end + 1,
+                link_prefix + close + 2 + end + 1,
             ));
         }
     }
@@ -590,6 +706,7 @@ pub enum RunStyle {
     Text,
     Strong,
     Emphasis,
+    Strike,
     Code,
     Link,
 }
@@ -657,6 +774,7 @@ pub fn render(line: &MarkdownLine) -> RenderedLine {
             MarkdownSpan::Text(text) => (text, RunStyle::Text),
             MarkdownSpan::Strong(text) => (text, RunStyle::Strong),
             MarkdownSpan::Emphasis(text) => (text, RunStyle::Emphasis),
+            MarkdownSpan::Strike(text) => (text, RunStyle::Strike),
             MarkdownSpan::Code(text) => (text, RunStyle::Code),
             MarkdownSpan::Link(text) => (text, RunStyle::Link),
         };
@@ -790,6 +908,7 @@ pub fn outline_from(markup: &[MarkdownLine]) -> Vec<Heading> {
                         MarkdownSpan::Text(text)
                         | MarkdownSpan::Strong(text)
                         | MarkdownSpan::Emphasis(text)
+                        | MarkdownSpan::Strike(text)
                         | MarkdownSpan::Code(text)
                         | MarkdownSpan::Link(text) => text.as_str(),
                     })
@@ -1101,5 +1220,54 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn snake_case_is_not_emphasis_and_strike_and_escapes_work() {
+        let document = parse(&lines(
+            "my_var_name и my__foo__bar не курсив, а _курсив_ и ~~зачёркнутый~~ и \\*звёздочка\\*\n",
+        ));
+        assert_eq!(
+            document[0].spans,
+            vec![
+                MarkdownSpan::Text("my_var_name и my__foo__bar не курсив, а ".to_string()),
+                MarkdownSpan::Emphasis("курсив".to_string()),
+                MarkdownSpan::Text(" и ".to_string()),
+                MarkdownSpan::Strike("зачёркнутый".to_string()),
+                MarkdownSpan::Text(" и *звёздочка*".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn links_with_nested_parens_images_and_double_backticks_parse_cleanly() {
+        let document = parse(&lines(
+            "[Rust](https://en.wikipedia.org/wiki/Rust_(lang)) ![pic](a.png) ``a ` b``\n",
+        ));
+        assert_eq!(
+            document[0].spans,
+            vec![
+                MarkdownSpan::Link("Rust".to_string()),
+                MarkdownSpan::Text(" ".to_string()),
+                MarkdownSpan::Link("pic".to_string()),
+                MarkdownSpan::Text(" ".to_string()),
+                MarkdownSpan::Code("a ` b".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn four_backtick_fence_is_not_closed_by_three_and_table_keeps_escaped_pipes() {
+        let document = parse(&lines(
+            "````md\n```\n````\n| col | code |\n| --- | --- |\n| a\\|b | `x|y` |\n",
+        ));
+        assert_eq!(document[0].kind, MarkdownKind::Code);
+        assert_eq!(document[1].kind, MarkdownKind::Code);
+        assert_eq!(document[1].spans, vec![MarkdownSpan::Text("```".to_string())]);
+        assert_eq!(document[2].kind, MarkdownKind::Code);
+        assert!(matches!(
+            &document[5].kind,
+            MarkdownKind::TableRow { cells, .. } if cells == &vec!["a|b".to_string(), "x|y".to_string()]
+        ));
     }
 }

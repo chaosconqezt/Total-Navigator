@@ -3,7 +3,7 @@
 //! обращения к диску.
 
 /// Байты имени: ключ адресации записи. На Unix имя — это байты, и два разных не-UTF-8 имени
-/// должны оставаться разными ключами (`FM-75`). На Windows `std` не отдаёт WTF-16 наружу, и там
+/// должны оставаться разными ключами. На Windows `std` не отдаёт WTF-16 наружу, и там
 /// ключом остаётся потерянная копия — различие названо в `docs/FS-SAFETY.md` §5.
 #[cfg(unix)]
 pub fn name_key(name: &std::ffi::OsStr) -> Vec<u8> {
@@ -242,7 +242,7 @@ mod tests {
 
 /// Правила для имени, которое **не читается как UTF-8**: то, что имеет смысл для байтов.
 /// Строковые правила (`check_name`) к такому имени не применить — они принимают `&str`, а
-/// приведение к строке заменило бы байт на `U+FFFD` и «исправило» имя (`FM-75`).
+/// приведение к строке заменило бы байт на `U+FFFD` и «исправило» имя.
 pub fn check_name_bytes(bytes: &[u8]) -> Result<(), NameProblem> {
     if bytes.is_empty() {
         return Err(NameProblem::Empty);
@@ -270,7 +270,7 @@ pub fn check_name_bytes(bytes: &[u8]) -> Result<(), NameProblem> {
 mod byte_tests {
     use super::{NameProblem, check_name_bytes};
 
-    /// `FM-75`: байтовое имя проверяется байтовыми правилами, а не строковыми.
+    /// байтовое имя проверяется байтовыми правилами, а не строковыми.
     #[test]
     fn a_byte_name_is_checked_without_reading_it_as_text() {
         assert_eq!(check_name_bytes(b"caf\xE9.txt"), Ok(()));

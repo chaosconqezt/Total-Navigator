@@ -384,7 +384,7 @@ fn a_file_that_appeared_from_outside_needs_no_refresh_in_the_window() {
 
 #[test]
 fn a_catalog_that_stops_reading_half_way_says_the_list_is_incomplete() {
-    // `FM-55`, №10. Прежде чтение, упавшее после первой партии, оставляло в панели префикс
+    // Прежде чтение, упавшее после первой партии, оставляло в панели префикс
     // каталога, а причина уходила только в `stats.errors`: ожидающий получал `Ok` и видел
     // «список», которого на диске нет.
     let dir = work_dir("scan-partial");

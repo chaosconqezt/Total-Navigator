@@ -239,7 +239,7 @@ pub const SECTIONS: &[MenuSection] = &[
         entries: &[
             MenuEntry::Missing("Список команд", ""),
             MenuEntry::Item(Command::SearchFiles),
-            // Две двери к тому же поиску: попадания панелью и сохранённые условия (`FM-69`, `FM-65`).
+            // Две двери к тому же поиску: попадания панелью и сохранённые условия.
             MenuEntry::Item(Command::SearchToPanel),
             MenuEntry::Item(Command::SearchSaveQuery),
             MenuEntry::Item(Command::SearchQueries),
@@ -291,7 +291,7 @@ pub const SECTIONS: &[MenuSection] = &[
             MenuEntry::Item(Command::ToggleHidden),
             MenuEntry::Item(Command::FocusFilter),
             MenuEntry::Separator,
-            // `FM-95`: двери, которые были только у протокола (`search regex`,
+            // двери, которые были только у протокола (`search regex`,
             // `edit replace-regex`, `snapshot`), получили вход из окна. Живут в «Custom»:
             // в TC таких пунктов нет, а в TC-разделах у нас только карта TC (I14).
             MenuEntry::Item(Command::ToggleSearchRegex),
@@ -299,7 +299,7 @@ pub const SECTIONS: &[MenuSection] = &[
             MenuEntry::Item(Command::DirSnapshot),
             MenuEntry::Item(Command::CycleVerify),
             MenuEntry::Separator,
-            // `FM-95`: экраны, у которых раньше была только дверь протокола.
+            // экраны, у которых раньше была только дверь протокола.
             MenuEntry::Item(Command::TrashList),
             MenuEntry::Item(Command::LeftoverParts),
             MenuEntry::Item(Command::Recovery),
@@ -352,7 +352,7 @@ pub const NOT_IN_MENU: &[(&str, &str)] = &[
     ("clear_filter", "Escape: снятие нашего быстрого фильтра, в меню TC такого пункта нет"),
     ("go_to_other_pane", "Ctrl+I: переход в каталог другой панели — у TC для этого пункты «Открыть каталог в левой/правой панели»"),
     ("toggle_mark", "Insert: отметка клавишей; пункта «Отметить/снять» в меню TC нет"),
-    // `FM-50`: обе функции наши — в TC нет ни режима чтения, ни бумаги окна. Пункты стоят в
+    // обе функции наши — в TC нет ни режима чтения, ни бумаги окна. Пункты стоят в
     // разделе «Вид» **меню окон** `F3`/`F4` (`winmenu::WindowEntry::Toggle/Key`), а главное меню
     // остаётся картой TC (I14), поэтому места в нём им нет.
     ("toggle_reading_mode", "F11 в окнах F3/F4: пункт — в разделе «Вид» меню окна, в TC такой функции нет"),
@@ -610,7 +610,7 @@ pub fn title(command: Command) -> &'static str {
         Command::CommandPalette => "Палитра команд",
         Command::KeySettings => "Настройка клавиш",
         Command::CleanParts => "Убрать остатки операций",
-        // `FM-95`: подпись называет режим, в который переключит, — как `✓` у переключателей.
+        // подпись называет режим, в который переключит, — как `✓` у переключателей.
         Command::ToggleSearchRegex => "Поиск: шаблон вместо подстроки",
         Command::ToggleReplaceRegex => "Замена: шаблон вместо подстроки",
         Command::DirSnapshot => "Снимок каталога и сравнение",

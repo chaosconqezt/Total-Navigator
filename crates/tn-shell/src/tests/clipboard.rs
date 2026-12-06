@@ -206,7 +206,7 @@ fn replacement_after_cut_is_not_moved_by_paste() {
 
 #[test]
 fn finishing_a_paste_does_not_clear_a_clipboard_that_changed_meanwhile() {
-    // Приёмка `FM-89`, пункт 4: правило «буфер чистится, только если он всё ещё про эту вставку»
+    // Приёмка : правило «буфер чистится, только если он всё ещё про эту вставку»
     // проверялось юнит-тестом чистой функции `clipboard_after_paste`. Через очередь проверки не
     // было: вызов на месте мог исчезнуть, а тест остался бы зелёным (найдено при закрытии).
     let left = work_dir("paste-clipboard-left");

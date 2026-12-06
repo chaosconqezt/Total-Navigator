@@ -67,7 +67,7 @@ fn join_never_replaces_an_existing_output() {
     assert!(split::join_parts(&first).is_err());
     assert_eq!(fs::read(old).unwrap(), b"precious");
 }
-/// `FM-53`, №4: отмена убирает своё и останавливается перед чужим. Прежде здесь было «всё или
+/// отмена убирает своё и останавливается перед чужим. Прежде здесь было «всё или
 /// ничего»: один новый файл внутри оставлял нетронутым и наше, а назвать его было некому.
 #[test]
 fn merge_nested_file_collision_is_refused_without_replacing_bytes() {
@@ -292,7 +292,7 @@ impl Control for EditChildDuringCopy {
 #[test]
 fn a_child_edited_after_the_copy_stops_the_move() {
     // Сверка корня видит inode, размер и время **каталога**: правка содержимого ребёнка их не меняет
-    // (`FM-53`, №1). Нужен другой том — внутри тома перенос это `rename`, и сверять нечего.
+    // Нужен другой том — внутри тома перенос это `rename`, и сверять нечего.
     let f = Fixture::new();
     let Some(other) = other_volume(&f, "child-edited") else {
         eprintln!("SKIP: writable second volume unavailable");
@@ -311,7 +311,7 @@ fn a_child_edited_after_the_copy_stops_the_move() {
     assert!(error.to_string().contains("содержимое источника изменилось"), "{error}");
     assert!(dir.join("a-first").exists(), "источник обязан остаться");
     assert_eq!(fs::read(dir.join("a-first")).unwrap(), b"edited later");
-    // `FM-74`, №2: копия уже готова и лежит в назначении — отчёт обязан её назвать, иначе внутри
+    // копия уже готова и лежит в назначении — отчёт обязан её назвать, иначе внутри
     // нового тома оказывается дерево, о котором не знает никто.
     assert!(
         report.created.iter().any(|path| path == &other.0.join("tree")),
@@ -322,7 +322,7 @@ fn a_child_edited_after_the_copy_stops_the_move() {
 
 #[test]
 fn overwrite_after_the_dialog_does_not_take_a_different_destination() {
-    // Между ответом «заменить» и публикацией по пути может оказаться другое (`FM-53`, №2).
+    // Между ответом «заменить» и публикацией по пути может оказаться другое.
     let f = Fixture::new();
     let src = f.write("left/file", b"source");
     let target = f.write("right/file", b"first");
@@ -370,7 +370,7 @@ fn overwrite_with_a_matching_snapshot_still_works() {
 
 #[test]
 fn file_over_a_directory_is_refused_not_replaced() {
-    // Решение 03.12 по `FM-53`, №5: замена необратима, поэтому отказ — и никакого скрытого
+    // Решение по: замена необратима, поэтому отказ — и никакого скрытого
     // `.tn-backup-*` с чужим деревом в назначении.
     let f = Fixture::new();
     let src = f.write("left/d", b"a file now");
@@ -442,7 +442,7 @@ fn a_remove_that_fails_on_a_later_path_names_what_was_already_deleted() {
 
 #[test]
 fn removal_refuses_a_different_element_under_the_same_path() {
-    // `FM-80`: удаляется выбранный элемент, а не «то, что сейчас по пути». Снимок берётся в момент
+    // удаляется выбранный элемент, а не «то, что сейчас по пути». Снимок берётся в момент
     // выбора; подмена под тем же именем — отказ `element-changed`, новый файл цел.
     let f = Fixture::new();
     let chosen = f.write("left/chosen.txt", b"ours");
@@ -493,7 +493,7 @@ fn a_mass_removal_stops_at_the_first_changed_element_and_names_what_went() {
 
 #[test]
 fn a_root_that_appeared_while_we_looked_is_never_named_as_created() {
-    // `FM-74`, №1: корень считается нашим, только если его создал наш `create_dir`. Здесь каталог
+    // корень считается нашим, только если его создал наш `create_dir`. Здесь каталог
     // уже есть (с чужим файлом внутри) — значит, копия пишет в чужое дерево, и отчёт обязан сказать
     // «объединено», а не «создано нами».
     let f = Fixture::new();
@@ -528,7 +528,7 @@ fn a_root_that_appeared_while_we_looked_is_never_named_as_created() {
 
 #[test]
 fn a_replaced_file_inside_a_tree_is_named_before_the_next_file() {
-    // `FM-74`, №3: «необратимое» попадает в отчёт **по ходу**, а не после успеха всего дерева.
+    // «необратимое» попадает в отчёт **по ходу**, а не после успеха всего дерева.
     // Отменяем сразу после первого файла: замена уже случилась, и отчёт обязан её помнить.
     let f = Fixture::new();
     let source = f.path("left/tree");
@@ -567,7 +567,7 @@ fn a_replaced_file_inside_a_tree_is_named_before_the_next_file() {
     );
 }
 
-// ---- FM-84: у всех операций один итог -------------------------------------------------
+// У всех операций один итог
 
 /// Отмена по числу **проверок**, а не файлов: разбиение и склейка отчитываются о каждой части, и
 /// `add_file` у них не зовётся — отменять надо там, где спрашивают.
@@ -659,7 +659,7 @@ fn a_canceled_join_names_the_half_made_file() {
     assert_eq!(report.state(), tn_fs::OpState::Partial, "остаток без ошибки — неполный итог");
 }
 
-// ---- FM-86: отказы по всем операциям --------------------------------------------------
+// Отказы по всем операциям
 
 /// Отмена, считающая проверки: удаление спрашивает её на каждом пути.
 #[cfg(unix)]
@@ -914,7 +914,7 @@ fn a_join_that_meets_a_special_file_on_the_way_names_the_half_file() {
     assert_eq!(report.state(), tn_fs::OpState::Partial);
 }
 
-// ---- FM-54: ссылка — запись, а не её цель ---------------------------------------------
+// Ссылка — запись, а не её цель
 
 #[cfg(unix)]
 #[test]
@@ -1025,7 +1025,7 @@ fn content_search_does_not_read_through_a_link() {
     );
 }
 
-// ---- FM-72: сборка частей ------------------------------------------------------------
+// Сборка частей
 
 #[test]
 fn the_part_number_is_a_field_not_exactly_three_digits() {
@@ -1115,7 +1115,7 @@ fn a_joined_file_is_never_declared_complete_without_proof() {
     assert_eq!(report.summary().as_deref(), Some(note.as_str()), "оговорка видна в итоге");
 }
 
-// ---- аудит 03.12: промежутки, которые прежние тесты не проверяли -----------------------
+// Аудит: промежутки, которые прежние тесты не проверяли
 
 #[test]
 fn a_destination_replaced_during_the_copy_is_not_overwritten_at_publication() {
@@ -1338,7 +1338,7 @@ impl Control for EditKeepingStamp {
 
 #[test]
 fn a_source_edited_with_its_stamp_restored_is_not_removed_by_a_move() {
-    // Аудит к `FM-53`, №2: снимок дерева сравнивает метаданные, а не байты. Правка с восстановленным
+    // Снимок дерева сравнивает метаданные, а не байты. Правка с восстановленным
     // временем изменения проходила мимо сверки — и источник снимался, унося новую правку.
     let f = Fixture::new();
     let source = f.write("left/note.txt", b"OLD");
@@ -1365,7 +1365,7 @@ fn a_source_edited_with_its_stamp_restored_is_not_removed_by_a_move() {
     let _ = fs::remove_dir_all(&other);
 }
 
-// ---- аудит 03.12: «Сохранить как…» и смена кодировки --------------------------------
+// Аудит: «Сохранить как…» и смена кодировки
 
 #[test]
 fn saving_a_new_file_never_replaces_one_that_appeared_meanwhile() {
@@ -1425,7 +1425,7 @@ fn switching_to_a_codepage_that_cannot_read_the_bytes_is_refused() {
 
 #[test]
 fn a_move_by_confirmed_elements_refuses_a_source_that_became_another_file() {
-    // Аудит к `FM-89`: очередь носила пути, а не элементы. Пока задача ждала, по тому же пути
+    // Очередь носила пути, а не элементы. Пока задача ждала, по тому же пути
     // оказался другой файл — перенос унёс бы его (на одном томе это `rename`, то есть чужой файл
     // уехал бы в назначение, а выбранный человеком остался бы ни с чем).
     let f = Fixture::new();
@@ -1482,7 +1482,7 @@ fn a_move_by_confirmed_elements_still_works_when_nothing_changed() {
 #[cfg(unix)]
 #[test]
 fn a_replacement_with_the_same_size_and_stamp_is_still_someone_else_on_unix() {
-    // `FM-57`: на Windows идентичность — канонический путь, и файл, подставленный с теми же
+    // на Windows идентичность — канонический путь, и файл, подставленный с теми же
     // размером и временем изменения, проверку пройдёт (это названо в карточке как непроверенное).
     // На Unix `dev`+`ino` такую подмену видят: новый файл — новая запись, сколько бы он ни весил и
     // когда бы его ни положили.

@@ -334,7 +334,7 @@ fn header_bar<V: 'static>(
             theme_icon_button("dialog-close", IconName::Close)
                 .ghost()
                 // Подсказка — из модели, как у кнопок тулбара и шапок: название действия и
-                // клавиша отмены. Литералов в окне нет (`FM-42`).
+                // клавиша отмены. Литералов в окне нет.
                 .tooltip(tn_core::menu::tooltip("Закрыть", Some(tn_core::menu::CLOSE_KEY)))
                 .on_click(cx.listener(move |this, _, _window, cx| {
                     close(this, cx);
@@ -1149,7 +1149,7 @@ fn progress_bar_track(
         )
 }
 
-/// Модальное окно хода операции: текущий файл, две полосы и кнопка «Остановить» (`FM-43`).
+/// Модальное окно хода операции: текущий файл, две полосы и кнопка «Остановить».
 pub(crate) fn progress_layer<V: 'static>(
     job: &tn_shell::Current,
     palette: Palette,

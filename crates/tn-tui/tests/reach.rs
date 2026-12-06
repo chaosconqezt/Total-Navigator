@@ -1,11 +1,9 @@
 //! **У двери протокола есть вход из окна — или названо, почему нет.**
 //!
-//! Повод — заход 136. `I16` говорит: фича сначала наблюдаема протоколом, потом рисуется;
-//! «дверь есть, окна нет» — незакрытая дыра рендера, а не «сделано». Заходы 134–135 добавили
-//! двери `snapshot` (девять подкоманд) и `search regex` — и ни одна из них не была достижима
-//! из окна. Поймать это было нечем: сторожа `docs.rs` следят только за тем, что каждая дверь
-//! **описана** (`HEADLESS.md`) и каждая привязка записана (`KEYS.md`). Описанная, но не
-//! нажимаемая дверь проходила все проверки.
+//! `I16`: фича сначала наблюдаема протоколом, потом рисуется; «дверь есть, окна нет» —
+//! незакрытая дыра рендера, а не «сделано». Сторожа `docs.rs` следят только за тем, что каждая
+//! дверь **описана** (`HEADLESS.md`) и привязка записана (`KEYS.md`); описанная, но не
+//! нажимаемая дверь все проверки проходила — это правило её ловит.
 //!
 //! Правило, которое здесь стережётся, узкое и проверяемое:
 //!
@@ -39,32 +37,32 @@ fn read(relative: &str) -> String {
     fs::read_to_string(&path).unwrap_or_else(|error| panic!("{} читается: {error}", path.display()))
 }
 
-/// **Двери, которые заход 136 обязан был довести до окна.**
+/// **Двери, доведённые до окна.**
 ///
-/// Список закрыт намеренно: это не «все команды», а долг за конкретные заходы. Команда,
+/// Список закрыт намеренно: это не «все команды», а обещанный минимум. Команда,
 /// добавленная здесь, обязана иметь и клавишу, и пункт меню. Если вход из окна
 /// невозможен по природе (дверь только для агента — `wait`, `job`, `spoken`),
 /// её здесь быть не должно: такие двери описываются в `HEADLESS.md`, а не тут.
 ///
-/// * `ToggleSearchRegex` — `search regex on|off` (`FM-67`): режим шаблона в форме поиска.
-/// * `ToggleReplaceRegex` — `edit replace-regex` (`FM-67`): режим окна замены в правке.
-/// * `DirSnapshot` — `snapshot take` + `snapshot compare` (`FM-71`): снимок каталога.
-/// * `CycleVerify` — `verify off|size|crc32|sha256` (`FM-60`): проверка копии после записи.
+/// * `ToggleSearchRegex` — `search regex on|off`: режим шаблона в форме поиска.
+/// * `ToggleReplaceRegex` — `edit replace-regex`: режим окна замены в правке.
+/// * `DirSnapshot` — `snapshot take` + `snapshot compare`: снимок каталога.
+/// * `CycleVerify` — `verify off|size|crc32|sha256`: проверка копии после записи.
 ///
 /// Заход 137 добавил пять, найденных сверкой **всех** 76 дверей: у `trash-list`,
 /// `parts`, `recovery` и `dupes` не было даже `Command` — человек за окном не мог
 /// ни увидеть их, ни нажать, хотя `F8` тихо кладёт файлы в корзину.
 const KEEP: &[(&str, &str)] = &[
-    ("toggle_search_regex", "FM-67: search regex on|off"),
-    ("toggle_replace_regex", "FM-67: edit replace-regex"),
-    ("dir_snapshot", "FM-71: snapshot take/compare"),
-    ("cycle_verify", "FM-60: verify off|size|crc32|sha256"),
-    // Сверка всех 76 дверей (заход 137): у этих пяти не было даже `Command`.
-    ("trash_list", "FM-92: trash-list"),
-    ("leftover_parts", "FM-62: parts"),
-    ("recovery", "FM-62: recovery"),
-    ("find_duplicates", "FM-61: dupes"),
-    ("directory_tree", "FM-35: дерево каталогов, Ctrl+F8"),
+    ("toggle_search_regex", "search regex on|off"),
+    ("toggle_replace_regex", "edit replace-regex"),
+    ("dir_snapshot", "snapshot take/compare"),
+    ("cycle_verify", "verify off|size|crc32|sha256"),
+    // Сверка всех 76 дверей списка.
+    ("trash_list", "trash-list"),
+    ("leftover_parts", "parts"),
+    ("recovery", "recovery"),
+    ("find_duplicates", "dupes"),
+    ("directory_tree", "дерево каталогов, Ctrl+F8"),
 ];
 
 fn command_source() -> String {

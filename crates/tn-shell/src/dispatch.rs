@@ -10,7 +10,7 @@ impl Shell {
     pub(crate) fn dispatch_command(&mut self, command: Command) -> Outcome {
         // Открытое окно текста забирает навигацию: стрелки и страницы листают файл,
         // а курсор панели стоит там, где его оставили (I20). Какое из двух окон —
-        // решает фокус (`state.text.focus`, `FM-48`): раньше порядок был зашит как
+        // Решает фокус (`state.text.focus`): раньше порядок был зашит как
         // «правка, потом просмотр», и стрелка при двух окнах всегда уходила правке.
         let order = match self.text_focus() {
             Some(tn_core::winmenu::WindowKind::Viewer) => [
@@ -57,7 +57,7 @@ impl Shell {
     }
 
     /// Навигация окна текста одной рукой: `Some` — клавиша была его, окно открыто.
-    /// Одно правило на оба окна, чтобы порядок не расходился с фокусом (`FM-48`).
+    /// Одно правило на оба окна, чтобы порядок не расходился с фокусом.
     fn text_window_command(
         &mut self,
         kind: tn_core::winmenu::WindowKind,
@@ -227,7 +227,7 @@ impl Shell {
                 Outcome::Done
             }
             Command::Refresh => {
-                // В списке попаданий «обновить» — перезапуск того же поиска (`FM-69`, вилка A):
+                // В списке попаданий «обновить» — перезапуск того же поиска
                 // чтение каталога превратило бы панель в каталог, а она не он.
                 if self.search_panel[side.index()].is_some() {
                     return Some(self.search_panel_refresh(side));
@@ -332,7 +332,7 @@ impl Shell {
             Command::CycleTextPaper => self.cycle_text_paper(),
             Command::PanelsEqualSize => {
                 // «Одинаковые размеры» — это и флаг, и сама доля: без второго окно осталось бы
-                // прежним, а `state` говорил бы «поровну» (`FM-51`, п. 3).
+                // Прежним, а `state` говорил бы «поровну».
                 self.layout.equal = true;
                 self.layout.split = PANEL_SPLIT_EQUAL;
                 Outcome::Done
@@ -527,7 +527,7 @@ impl Shell {
             Command::SearchToPanel => self.search_to_panel(),
             Command::SearchSaveQuery => self.search_save_query(),
             Command::SearchQueries => self.search_queries(),
-            // Режим шаблона формы поиска — из окна (`FM-95`): дверь `search regex on|off`
+            // Режим шаблона формы поиска — из окна: дверь `search regex on|off`
             // была первой, а окно переключить не могло. Режим живёт в `search.regex`, и
             // следующий `Alt+F7` показывает его четвёртым полем формы.
             Command::ToggleSearchRegex => self.search_regex("toggle"),
@@ -600,15 +600,15 @@ impl Shell {
             Command::Attributes => self.show_properties(),
             Command::Shortcut => self.create_shortcut_here(),
             Command::CleanParts => self.clean_parts(),
-            // `FM-95`: четыре экрана, у которых была только дверь протокола.
+            // четыре экрана, у которых была только дверь протокола.
             Command::TrashList => self.open_trash_list(),
             Command::LeftoverParts => self.open_leftover_parts(),
             Command::Recovery => self.open_recovery(),
             Command::FindDuplicates => self.open_duplicates(),
-            // Снимок каталога (`FM-71`): из окна не было ни одной двери — теперь одна
+            // Снимок каталога: из окна не было ни одной двери — теперь одна
             // клавиша делает то же, что `snapshot take`, а следующим нажатием `snapshot compare`.
             Command::DirSnapshot => self.dir_snapshot(),
-            // Проверка копии (`FM-60`, `FM-95`): режим двигается по кругу той же дорогой,
+            // Проверка копии: режим двигается по кругу той же дорогой,
             // что дверь `verify` — через `set_verify`, который пишет и в оболочку, и в очередь.
             Command::CycleVerify => self.cycle_verify(),
             Command::ClipboardCopy => self.clipboard_set(false),
@@ -690,7 +690,7 @@ impl Shell {
             Command::ZoomReset => self.zoom_reset(),
             Command::ToggleWrap => self.wrap_toggle(),
             Command::EditorNew => self.editor_new(),
-            // Режим окна замены — из окна правки (`FM-95`): дверь `edit replace-regex` была
+            // Режим окна замены — из окна правки: дверь `edit replace-regex` была
             // первой, а окно переключателя не имело. Следующий `Ctrl+Shift+F` откроет форму
             // с полем «Выражение» — тем же, что у двери.
             Command::ToggleReplaceRegex => self.editor_replace_regex_mode("toggle"),
@@ -751,7 +751,7 @@ impl Shell {
         let path = entry.path().to_path_buf();
         if !entry.is_dir() {
             // У файла размер известен сразу и он полон: снимаем возможную старую
-            // пометку «посчитан не целиком» от прошлого счёта каталога (`FM-64D`).
+            // Пометку «посчитан не целиком» от прошлого счёта каталога.
             self.measured_partial.remove(&path);
             self.measured.insert(path, entry.size());
             return Outcome::Done;
@@ -793,7 +793,7 @@ impl Shell {
     }
 
     /// Вопрос об удалении: снимки снимаются **сейчас**, пока человек смотрит на панель, и едут вместе
-    /// с вопросом — ответ относится к тем же элементам, а не к тому, что окажется по пути (`FM-85`).
+    /// с вопросом — ответ относится к тем же элементам, а не к тому, что окажется по пути.
     fn ask_delete(&mut self, action: ConfirmAction) -> Outcome {
         let paths = self.selection(self.active);
         if paths.is_empty() {

@@ -53,7 +53,7 @@ pub(crate) fn handle(
     }
     match command {
         // Диктор и агент спрашивают одно и то же: что произнести про состояние.
-        // Дверь одна на три вопроса — `row`, `panel`, `dialog` (`FM-59`, дыра 5).
+        // Дверь одна на три вопроса — `row`, `panel`, `dialog`.
         "spoken" => {
             match tn_shell::spoken::say(shell, rest.trim()) {
                 Some(text) => {
@@ -121,7 +121,7 @@ pub(super) fn dialog_title_id(dialog: &tn_core::dialog::Dialog) -> &'static str 
         DialogKind::Name(NameAction::CreateDir) => "create-dir",
         DialogKind::Name(NameAction::CreateFile) => "create-file",
         DialogKind::Name(NameAction::Rename) => "rename",
-        // Имя запроса — не имя файла: у `state.dialog.kind` своё слово (`FM-65`).
+        // Имя запроса — не имя файла: у `state.dialog.kind` своё слово.
         DialogKind::Name(NameAction::QuerySave) => "query-save",
         DialogKind::Name(NameAction::QueryRename) => "query-rename",
         DialogKind::Mask(MaskAction::Mark) => "mark-mask",
@@ -136,7 +136,7 @@ pub(super) fn dialog_title_id(dialog: &tn_core::dialog::Dialog) -> &'static str 
         DialogKind::Confirm(ConfirmAction::LowSpace) => "confirm-low-space",
         // «Концы строк разные» — вопрос перед `F2` (`F4-17`).
         DialogKind::Confirm(ConfirmAction::EditorMixedEol) => "confirm-editor-mixed-eol",
-        // «Убрать временные файлы прерванной операции» (`FM-62`).
+        // «Убрать временные файлы прерванной операции».
         DialogKind::Confirm(ConfirmAction::RecoveryClean) => "confirm-recovery-clean",
         DialogKind::Confirm(ConfirmAction::RecoveryDismiss) => "confirm-recovery-dismiss",
         DialogKind::Conflict => "conflict",

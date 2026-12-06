@@ -2,7 +2,7 @@ use super::*;
 use crate::gui::wheel_rows_accumulated;
 use crate::titlebar::title_bar;
 
-/// Раздел меню окна, из которого собирается меню правой кнопки (`FM-18`, зона `Editor`).
+/// Раздел меню окна, из которого собирается меню правой кнопки.
 const EDITOR_CONTEXT_SECTION: &str = "edit";
 
 impl EditorWindow {
@@ -46,7 +46,7 @@ menu_host!(
     |shell| shell.editor().is_none()
 );
 
-// ---- Правка -------------------------------------------------------------
+// Правка
 
 /// Окно правки: тот же каркас, что у просмотра, плюс каретка и статус «изменён».
 pub struct EditorWindow {
@@ -64,11 +64,11 @@ pub struct EditorWindow {
     _tab_interceptor: gpui_kit::Subscription,
     /// Где отрисованы названия разделов меню — якорь раскрывашки (как у просмотра).
     section_x: std::rc::Rc<std::cell::RefCell<Vec<(usize, f32)>>>,
-    /// Строка поиска в правке — та же полоса, что в просмотре (`FM-49`, п. 8):
+    /// Строка поиска в правке — та же полоса, что в просмотре
     /// `Ctrl+F` открывает её в окне, модальный диалог остаётся для замены по всему файлу.
     /// `Some` — полоса видна и забирает буквы себе, иначе они уходили бы в текст.
     search: Option<String>,
-    /// Меню по правой кнопке (`FM-18`, зона `Editor`): строки — из «Правки» меню окна.
+    /// Меню по правой кнопке строки — из «Правки» меню окна.
     context_menu: Option<TextMenu>,
     title: String,
     /// Активность окна: полоса заголовка различает фокус, а кадр при его смене
@@ -440,7 +440,7 @@ impl EditorWindow {
         // Ввод, клавиши правки, кегль и перенос решает модель (`tn-shell`):
         // здесь только пересылка — так окно и протокол не расходятся.
         let Some(text) = text else { return };
-        // `Ctrl+F` открывает полосу в окне, а не диалог главного окна (`FM-49`, п. 8):
+        // `Ctrl+F` открывает полосу в окне, а не диалог главного окна
         // за спиной окна диалог пришлось бы искать. Сама полоса зовёт дверь модели
         // `editor_search` — то же, что сделал бы диалог.
         let find_shortcut = self
@@ -497,7 +497,7 @@ impl Render for EditorWindow {
             window.focus(&self.focus, cx);
         }
         self.focus_initialized |= self.focus.is_focused(window);
-        // Бумага и режим чтения — одна модель на оба окна (`FM-50`).
+        // Бумага и режим чтения — одна модель на оба окна.
         let (paper, reading) = {
             let root = self.root.read(cx);
             let shell = root.shell();
@@ -626,7 +626,7 @@ impl Render for EditorWindow {
                 });
             });
         });
-        // Меню по правой кнопке (`FM-18`, зона `Editor`) — тем же компонентом, что меню
+        // Меню по правой кнопке — тем же компонентом, что меню
         // окна и панелей.
         let context_layer: Option<gpui_kit::Div> = self.context_menu.map(|menu| {
             let (lines, chords) = text_menu_lines(
@@ -698,7 +698,7 @@ impl Render for EditorWindow {
         let check = shell.editor_check_label();
         let error_line = shell.editor_error_line();
         // Вхождения слова из двойного клика, пара скобок под кареткой и уровни отступов —
-        // считает модель (`FM-49`), окно только красит. Все три читаются раз на кадр:
+        // считает модель, окно только красит. Все три читаются раз на кадр:
         // слово пересчитывается при смене слова, пара — только когда каретка рядом со скобкой.
         let word = shell.editor_word();
         let word_shown = word
@@ -782,7 +782,7 @@ impl Render for EditorWindow {
             .text_body()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
-            // Правая кнопка в окне — меню у мыши (`FM-18`): то же содержимое, что у раздела
+            // Правая кнопка в окне — меню у мыши: то же содержимое, что у раздела
             // «Правка» в меню окна, только открывается там, где щёлкнули.
             .on_mouse_down(
                 gpui_kit::MouseButton::Right,
@@ -834,7 +834,7 @@ impl Render for EditorWindow {
             )
             // Заголовок темы: меню слева в самой полосе (как в главном окне и TC),
             // имя и метка «изменён» — из модели. В режиме чтения меню скрывается
-            // и открывается `F10` поверх окна (`FM-50`, п. 6).
+            // И открывается `F10` поверх окна.
             .child(titlebar)
             // Панель режимов окна правки: переключатели → действия (без дублирования имени и `×` в обычном режиме).
             .child(
@@ -886,7 +886,7 @@ impl Render for EditorWindow {
                                 .selected(read_only)
                                 // Название — из реестра команд, а клавиша — **окна**:
                                 // у `ToggleReadOnly` привязки в карте нет вовсе, а в окне
-                                // правки `Ctrl+R` значит именно это (`FM-59`, дыра 11).
+                                // Правки `Ctrl+R` значит именно это.
                                 // Раньше здесь стоял `shortcut_label`, и подсказка молчала.
                                 .tooltip(tn_core::menu::tooltip(
                                     tn_core::menu::title(Command::ToggleReadOnly),
@@ -915,7 +915,7 @@ impl Render for EditorWindow {
                                         // (`editor_cycle_encoding`), а в карте панелей эта же
                                         // клавиша листает историю ввода. Своей команды у двери
                                         // нет, поэтому подпись берётся из клавиши окна, а чужая
-                                        // команда не подставляется вовсе (`FM-59`, дыра 11).
+                                        // Команда не подставляется вовсе.
                                         Some(
                                             &shell
                                                 .text_window_key(
@@ -940,7 +940,6 @@ impl Render for EditorWindow {
                                         &format!("Концы строк · {line_ending}"),
                                         // Кнопка жмёт `editor_toggle_line_ending`, а клавиша
                                         // окна — `Ctrl+Shift+E`; карта панелей про неё не знает
-                                        // (`FM-59`, дыра 11).
                                         Some(
                                             &shell
                                                 .text_window_key(Command::ToggleLineEnding, "ctrl-shift-e")
@@ -1031,7 +1030,7 @@ impl Render for EditorWindow {
                     .text_size(text_size)
                     .line_height(row_height)
                     // Режим чтения: та же колонка, что в просмотре, и тот же воздух —
-                    // иначе два окна читались бы по-разному (`FM-50`, п. 6).
+                    // Иначе два окна читались бы по-разному.
                     .when(reading, |this| this.max_w(px(READING_WIDTH)).mx_auto().px_6().py_4())
                     .when(!reading, |this| this.pt_1())
                     .child(
@@ -1041,6 +1040,7 @@ impl Render for EditorWindow {
                             .flex_1()
                             .min_w(px(0.))
                             .overflow_hidden()
+                            .cursor(CursorStyle::IBeam)
                             // `move` тут нельзя: `cx.listener` ниже берёт `cx` на время
                             // вызова, и ленивый итератор утащил бы ссылку в замыкание — а
                             // футер под телом снова берёт `cx`. Собираем строки сразу.
@@ -1059,22 +1059,28 @@ impl Render for EditorWindow {
                                     );
                                 }
                             })
-                            .children(rows.iter().enumerate().map(|(offset, row)| {
+                            .children({
+                                let mut last_number = top;
+                                let mut row_elements = Vec::with_capacity(rows.len());
+                                for (offset, row) in rows.iter().enumerate() {
                                 // Номер строки файла — из снимка модели, а не из позиции
                                 // в списке: при переносе (`wrap`) одна строка файла даёт
-                                // несколько строк показа, и у продолжения номера нет
-                                // (`FM-59`). Позиция в списке — номер строки окна, ею
-                                // нельзя ни каретку искать, ни ошибку клеить.
-                                let number = row
-                                    .number
-                                    .trim()
-                                    .parse::<usize>()
-                                    .map_or(top + offset, |line| line.saturating_sub(1));
-                                // Каретка — плашкой на знаке под ней, а не вставленным
-                                // символом: строка не сдвигается, а за концом строки
-                                // виден пробел. Строки уже сдвинуты за кареткой.
-                                let caret = (number == cursor_row)
-                                    .then(|| cursor_col.saturating_sub(h_offset));
+                                // несколько строк показа, и у продолжения номера нет —
+                                // наследуем последний разобранный логический номер.
+                                let number = if let Ok(line) = row.number.trim().parse::<usize>() {
+                                    let n = line.saturating_sub(1);
+                                    last_number = n;
+                                    n
+                                } else if wrap {
+                                    last_number
+                                } else {
+                                    let n = top + offset;
+                                    last_number = n;
+                                    n
+                                };
+                                // Каретка не рисуется на колонке 0, если она уехала левее `h_offset`.
+                                let caret = (number == cursor_row && cursor_col >= h_offset)
+                                    .then(|| cursor_col - h_offset);
                                 // `Editor::rows` уже применил effective_hscroll.
                                 let text = row.text.clone();
                                 let color =
@@ -1173,7 +1179,7 @@ impl Render for EditorWindow {
                                         ),
                                     )
                                     // Правая кнопка по строке — каретка туда, где щёлкнули,
-                                    // и меню у мыши (`FM-18`).
+                                    // и меню у мыши.
                                     .on_mouse_down(
                                         gpui_kit::MouseButton::Right,
                                         cx.listener(
@@ -1238,79 +1244,85 @@ impl Render for EditorWindow {
                                 // Целиком выделенная строка — сплошной плашкой: цвет
                                 // выделения тот же, что у знаков, поэтому куски не спорят.
                                 if whole_row {
-                                    line = line.bg(fade(palette.accent, SELECTION_ALPHA));
+                                    line = line.bg(selection_bg(&palette));
                                 } else if number == cursor_row {
                                     line = line.bg(fade(palette.accent, 0.12));
                                 }
-                                line.child(
-                                    div()
-                                        .w(px(gutter_w))
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .justify_end()
-                                        .pr_2()
-                                        .text_color(palette.text_muted)
-                                        .child(gutter),
-                                )
-                                .child(
-                                    div()
-                                        .relative()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .overflow_hidden()
-                                        .when(wrap, |this| this.whitespace_normal())
-                                        .when(!wrap, |this| this.whitespace_nowrap())
-                                        .text_color(color)
-                                        // Линии уровня — до текста: они фон, а не помеха буквам.
-                                        .children((0..indent_level).map(|step| {
-                                            div()
-                                                .absolute()
-                                                .top(px(0.))
-                                                .left(px(step as f32 * indent_step))
-                                                .w(px(1.))
-                                                .h(row_height)
-                                                .bg(fade(palette.text_muted, GUIDE_ALPHA))
-                                        }))
-                                        .child(text_line(palette,
-                                            &text,
-                                            caret,
-                                            // Границы — в координатах показанной строки: `text`
-                                            // уже срезан на `h_offset`, поэтому и колонки
-                                            // выделения сдвигаются на него же. Без этого при
-                                            // `Alt+→` подсветка уезжала влево от букв.
-                                            selection
-                                            .filter(|_| !whole_row)
-                                            .and_then(
-                                                |((start_row, start_col), (end_row, end_col))| {
-                                                    (number >= start_row && number <= end_row)
-                                                        .then(|| {
-                                                            let len = text.chars().count();
-                                                            let start = if number == start_row {
-                                                                start_col
-                                                            } else {
-                                                                0
-                                                            };
-                                                            let end = if number == end_row {
-                                                                end_col
-                                                            } else {
-                                                                row.text.chars().count()
-                                                            };
-                                                            let start = start
-                                                                .saturating_sub(h_offset)
-                                                                .min(len);
-                                                            let end = end
-                                                                .saturating_sub(h_offset)
-                                                                .min(len);
-                                                            (start, end)
-                                                        })
-                                                        .filter(|(start, end)| start < end)
-                                                },
-                                            ),
-                                            &marks,
-                                            wrap,
-                                        )),
-                                )
-                            }).collect::<Vec<_>>()),
+                                row_elements.push(
+                                    line.child(
+                                        div()
+                                            .w(px(gutter_w))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .justify_end()
+                                            .pr_2()
+                                            .text_color(palette.text_muted)
+                                            .child(gutter),
+                                    )
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .overflow_hidden()
+                                            .when(wrap, |this| this.whitespace_normal())
+                                            .when(!wrap, |this| this.whitespace_nowrap())
+                                            .text_color(color)
+                                            // Линии уровня — до текста: они фон, а не помеха буквам.
+                                            .children((0..indent_level).map(|step| {
+                                                div()
+                                                    .absolute()
+                                                    .top(px(0.))
+                                                    .left(px(step as f32 * indent_step))
+                                                    .w(px(1.))
+                                                    .h(row_height)
+                                                    .bg(fade(palette.text_muted, GUIDE_ALPHA))
+                                            }))
+                                            .child(text_line(palette,
+                                                &text,
+                                                caret,
+                                                // Границы — в координатах показанной строки: `text`
+                                                // уже срезан на `h_offset`, поэтому и колонки
+                                                // выделения сдвигаются на него же. Без этого при
+                                                // `Alt+→` подсветка уезжала влево от букв.
+                                                selection
+                                                .filter(|_| !whole_row)
+                                                .and_then(
+                                                    |((start_row, start_col), (end_row, end_col))| {
+                                                        (number >= start_row && number <= end_row)
+                                                            .then(|| {
+                                                                let len = text.chars().count();
+                                                                let start = if number == start_row {
+                                                                    start_col
+                                                                } else {
+                                                                    0
+                                                                };
+                                                                let end = if number == end_row {
+                                                                    end_col
+                                                                } else {
+                                                                    row.text.chars().count()
+                                                                };
+                                                                let start = start
+                                                                    .saturating_sub(h_offset)
+                                                                    .min(len);
+                                                                let end = end
+                                                                    .saturating_sub(h_offset)
+                                                                    .min(len);
+                                                                (start, end)
+                                                            })
+                                                            .filter(|(start, end)| start < end)
+                                                    },
+                                                ),
+                                                &marks,
+                                                &[],
+                                                char_width,
+                                                wrap,
+                                            )),
+                                    ),
+                                );
+                                }
+                                row_elements
+                            }),
                     )
                     .child(scroll_bar(
                         "editor-scrollbar",
@@ -1324,7 +1336,7 @@ impl Render for EditorWindow {
                     ))
                     .children(colors),
             )
-            // Строка поиска — над футером, та же полоса, что в просмотре (`FM-49`, п. 8).
+            // Строка поиска — над футером, та же полоса, что в просмотре.
             .children(self.search.as_ref().map(|query| {
                 let (matches, current) = search_counts;
                 search_bar(palette, radius_control, query, matches, current)
@@ -1336,7 +1348,7 @@ impl Render for EditorWindow {
                 status_bar(palette)
                     .child(
                         status_facts()
-                            // Режим чтения: место в файле и кегль одной строкой (`FM-50`, п. 6).
+                            // Режим чтения: место в файле и кегль одной строкой.
                             // В обычном режиме сохраняем подробный статус каретки.
                             .child(status_fact(if reading {
                                 format!("строка {} из {total} · {} %", cursor_row + 1, zoom.percent())
@@ -1530,7 +1542,7 @@ fn color_strip(
     )
 }
 
-// ---- Открытие окон из главного окна -------------------------------------
+// Открытие окон из главного окна
 
 /// Открыть окно просмотра. `None` — платформа не дала окно; тогда остаётся обычная панель, и это не
 /// повод падать. Окно открывается через `gpui_kit::open_window`, а не сырым `cx.open_window`: тогда

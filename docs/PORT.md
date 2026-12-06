@@ -10,7 +10,7 @@
 
 | Модуль первой версии | Куда | Что даёт | Отличия от источника |
 |---|---|---|---|
-| `fm-fs/src/textfile.rs` (371) | `tn-fs/src/textfile.rs` | определение кодировки (UTF-8/CP1251/UTF-16), концы строк, BOM, лимит 8 МиБ, атомарная запись | `FsError::from_io`, `write_bytes_atomically_checked` (сверка после записи, `FM-60`); +8 тестов |
+| `fm-fs/src/textfile.rs` (371) | `tn-fs/src/textfile.rs` | определение кодировки (UTF-8/CP1251/UTF-16), концы строк, BOM, лимит 8 МиБ, атомарная запись | `FsError::from_io`, `write_bytes_atomically_checked` (сверка после записи); +8 тестов |
 | `fm-fs/src/paged.rs` (423) | `tn-fs/src/paged.rs` | постраничное чтение больших файлов, hex-окно | адаптирован под `FsError` |
 | `fm-core/src/highlight.rs` (511) | `tn-core/src/highlight.rs` | уровни логов, unified diff, ANSI — тона строк | `LineClass: Default`; добавлены тона Markdown (`Heading`, `Quote`, `Code`, `Rule`) |
 | `fm-core/src/indent.rs` (169) | `tn-core/src/indent.rs` | ступенька отступа как одна правка (indent/outdent) | **исправлен баг**: `BlockEdit::range` — заменяемый кусок текста, а не `start..start + new_len` |

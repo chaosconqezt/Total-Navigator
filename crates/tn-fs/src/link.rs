@@ -145,7 +145,7 @@ pub fn is_symlink(path: &Path) -> bool {
 ///
 /// У ссылки прав нет: `symlink_metadata` вернул бы `0777` — выдуманный режим, из которого «только
 /// чтение» даёт `0555` для **цели** и добавляет ей право на исполнение. Поэтому у ссылки — `None`,
-/// а менять её права отказывается `set_permissions` (`FM-54`, №3).
+/// а менять её права отказывается `set_permissions`.
 pub fn permissions(path: &Path) -> Option<Perms> {
     let metadata = std::fs::symlink_metadata(path).ok()?;
     if metadata.file_type().is_symlink() {
@@ -169,7 +169,7 @@ pub fn permissions(path: &Path) -> Option<Perms> {
 ///
 /// Для ссылки — отказ `symlink-attributes`: `std::fs::set_permissions` идёт **по ссылке** и меняет
 /// режим чужого файла. Правило §7 «ссылка это запись, её цель — чужая запись» действует и здесь:
-/// без явного подтверждения цель не трогается (`FM-54`, №3).
+/// без явного подтверждения цель не трогается.
 pub fn set_permissions(path: &Path, perms: Perms) -> Result<(), FsError> {
     #[cfg(target_os = "linux")]
     {

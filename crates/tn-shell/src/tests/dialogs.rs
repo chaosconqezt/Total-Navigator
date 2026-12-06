@@ -76,7 +76,7 @@ fn marking_by_name_from_the_menu_takes_the_right_files() {
 
 #[test]
 fn a_regex_replacement_counts_before_it_touches_the_buffer() {
-    // Приёмка `FM-67`: «число совпадений, показанное до замены, равно числу замен».
+    // Приёмка: «число совпадений, показанное до замены, равно числу замен».
     // Число берётся у той же функции, что отвечает двери `edit regex-count`, и сверяется
     // с тем, что стало в буфере — не по вере в код, а по тексту.
     let dir = work_dir("regex-replace-count");
@@ -191,7 +191,7 @@ fn a_dry_run_counts_and_changes_nothing() {
 
 #[test]
 fn the_replace_window_remembers_which_kind_of_pattern_it_asks_for() {
-    // Режим окна замены помнится между вызовами (`FM-67`): иначе человек, однажды сменивший
+    // Режим окна замены помнится между вызовами: иначе человек, однажды сменивший
     // подстроку на выражение, каждый раз ищет переключатель заново.
     let dir = work_dir("replace-mode");
     let path = dir.join("x.txt");
@@ -801,7 +801,7 @@ fn split_and_join_run_from_the_dialog_and_restore_the_bytes() {
 
 #[test]
 fn a_split_in_the_queue_answers_with_the_same_report_as_a_copy() {
-    // `FM-84`: разбиение и склейка отвечают `OpReport`, как копия и удаление, — итог в `last_op`
+    // разбиение и склейка отвечают `OpReport`, как копия и удаление, — итог в `last_op`
     // называет готовые части, а не только их число.
     let dir = work_dir("split-report");
     std::fs::write(dir.join("payload.bin"), vec![9u8; 700]).expect("файл");
@@ -1005,7 +1005,7 @@ fn properties_dialog_supports_row_click_toggle_and_direct_date_typing() {
 
 #[test]
 fn delete_question_removes_the_element_it_asked_about() {
-    // `FM-85`: вопрос несёт снимок, а не имя. Пока человек смотрит на вопрос, по тому же пути
+    // вопрос несёт снимок, а не имя. Пока человек смотрит на вопрос, по тому же пути
     // мог оказаться другой файл — и удалять его нельзя.
     let dir = work_dir("delete-element");
     let chosen = dir.join("chosen.txt");
@@ -1216,7 +1216,7 @@ fn delete_question_shows_the_names_of_the_selected_items() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `FM-52`: `Shift+F6` при открытом переименовании переключает выделение «основа ↔ всё имя»,
+/// `Shift+F6` при открытом переименовании переключает выделение «основа ↔ всё имя»,
 /// а не открывает диалог второй раз. Видно и в модели, и в `state`.
 #[test]
 fn shift_f6_switches_the_rename_selection_without_reopening_the_dialog() {
@@ -1266,7 +1266,7 @@ fn shift_f6_switches_the_rename_selection_without_reopening_the_dialog() {
 
 #[test]
 fn a_refused_delete_question_leaves_no_confirmation_behind() {
-    // Аудит к `FM-85`: `Esc` снимок выбрасывал, а «Нет» — нет. Открытый после этого вопрос об
+    // `Esc` снимок выбрасывал, а «Нет» — нет. Открытый после этого вопрос об
     // удалении без нового снимка мог сработать по старому выбору.
     let dir = work_dir("delete-refused");
     for name in ["one.txt", "two.txt"] {
@@ -1338,7 +1338,7 @@ fn transfer_dialog_opens_with_destination_and_confirms_or_cancels() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// **`FM-59`, дыра 7: фокус диалогов — `Tab`, `Enter`, `Esc`.**
+/// **фокус диалогов — `Tab`, `Enter`, `Esc`.**
 ///
 /// Три обещания, которые человек проверяет руками, а тест — здесь:
 /// 1. `Tab` не глохнет: в диалоге с полем он уводит на кнопки и ходит по кругу;

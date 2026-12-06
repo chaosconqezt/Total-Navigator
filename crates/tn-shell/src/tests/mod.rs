@@ -40,7 +40,7 @@ pub(crate) fn work_dir(name: &str) -> PathBuf {
     dir
 }
 
-// ---- Перенос возможностей редактора из первой версии (F4) ------------
+// Перенос возможностей редактора из первой версии (F4)
 
 pub(crate) fn shell_with_editor(name: &str, contents: &[u8]) -> (Shell, PathBuf) {
     let dir = work_dir(name);
@@ -58,7 +58,7 @@ pub(crate) fn expect_clean_save(shell: &mut Shell, outcome: Outcome) {
     assert!(shell.dialog().is_none(), "лишних диалогов после записи нет");
 }
 
-// ---- Перенос возможностей просмотра из первой версии (F3) -------------
+// Перенос возможностей просмотра из первой версии (F3)
 
 /// Курсор на файл по имени — так тесты не зависят от порядка строк.
 /// Поставить курсор карточки свойств на строку с именем: строки адресуются
@@ -107,7 +107,7 @@ fn cursor_to_side(shell: &mut Shell, side: Side, name: &str) {
     shell.set_cursor_row(position + 1);
 }
 
-// ---- Поиск файлов `Alt+F7` ------------------------------------------
+// Поиск файлов `Alt+F7`
 
 fn search_shell(name: &str) -> (Shell, PathBuf) {
     let dir = work_dir(name);
@@ -121,7 +121,7 @@ fn search_shell(name: &str) -> (Shell, PathBuf) {
     (shell, dir)
 }
 
-// ---- Системный буфер обмена (`Инструменты`, десять пунктов TC) --------
+// Системный буфер обмена (`Инструменты`, десять пунктов TC)
 
 fn clipboard_shell(name: &str) -> (Shell, PathBuf) {
     let dir = work_dir(name);
@@ -136,7 +136,7 @@ fn clipboard_shell(name: &str) -> (Shell, PathBuf) {
     (shell, dir)
 }
 
-// ---- Эскизы и быстрый просмотр `Ctrl+Q` -----------------------------
+// Эскизы и быстрый просмотр `Ctrl+Q`
 
 pub(crate) fn picture(path: &Path) {
     let mut image = image::RgbImage::new(40, 20);

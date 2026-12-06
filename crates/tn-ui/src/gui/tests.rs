@@ -85,9 +85,9 @@ use super::*;
     fn conditional_filter_and_status_rows_reduce_the_visible_row_budget() {
         let row = 20.0;
         let bar = 32.0;
-        let base = visible_rows_for_reserved(1000.0, row, bar, 0.0);
-        let status = visible_rows_for_reserved(1000.0, row, bar, 22.0);
-        let two_filters = visible_rows_for_reserved(1000.0, row, bar, row * 2.0);
+        let base = visible_rows_for_reserved(1000.0, row, row, bar, 0.0);
+        let status = visible_rows_for_reserved(1000.0, row, row, bar, 22.0);
+        let two_filters = visible_rows_for_reserved(1000.0, row, row, bar, row * 2.0);
         assert!(status < base, "строка статуса должна уменьшать бюджет: {status} < {base}");
         assert!(two_filters < base, "фильтры обеих панелей должны уменьшать бюджет: {two_filters} < {base}");
     }

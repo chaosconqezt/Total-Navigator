@@ -201,7 +201,7 @@ fn line_endings_switch_marks_dirty_and_survives_a_save() {
         shell.editor_set_line_ending("CRLF-old"),
         Outcome::Error(ref message) if message.starts_with("unknown-line-ending")
     ));
-    // `CR` — известный конец строки с захода 77 (`FM-73`): файл с одиночным `CR` пишется теми же
+    // `CR` — известный конец строки: файл с одиночным `CR` пишется теми же
     // байтами, и выбрать этот стиль руками тоже можно.
     assert_eq!(shell.editor_set_line_ending("CR"), Outcome::Done);
     let outcome = shell.editor_save();
@@ -209,7 +209,7 @@ fn line_endings_switch_marks_dirty_and_survives_a_save() {
     assert_eq!(std::fs::read(&path).expect("файл"), b"one\rtwo\r");
 }
 
-// ---- Заход 49: усечённый файл и смешанные концы строк (`F4-16`, `F4-17`) ----
+// Заход 49: усечённый файл и смешанные концы строк (`F4-16`, `F4-17`)
 
 /// Файл больше `EDIT_LIMIT` открывается началом и сразу «только для чтения»: правка
 /// ушла бы в начало, а хвост потерялся бы молча (`F4-16`).
@@ -439,7 +439,7 @@ fn a_plain_move_drops_the_selection_while_the_mouse_drag_keeps_it() {
 
 #[test]
 fn switching_to_a_codepage_that_cannot_read_the_bytes_is_refused() {
-    // Аудит к `FM-73`: в открытом окне смена кодировки шла через мягкий разбор, и первый же `F2`
+    // В открытом окне смена кодировки шла через мягкий разбор, и первый же `F2`
     // положил бы на диск `U+FFFD` вместо байта 0xE9.
     let (mut shell, path) = shell_with_editor("encoding-strict", b"caf\xE9 au lait\n");
     // Файл открылся как 1252 — иначе текст не прочитать.
@@ -473,7 +473,7 @@ fn switching_to_a_codepage_that_cannot_read_the_bytes_is_refused() {
 
 #[test]
 fn save_as_never_replaces_a_file_that_appeared_while_the_dialog_was_open() {
-    // Аудит к `FM-73`: проверка «имени нет» и запись — не одно и то же. Здесь проверяется
+    // Проверка «имени нет» и запись — не одно и то же. Здесь проверяется
     // договор с человеком (файл появился — отказ, файл цел); само окно между проверкой и
     // публикацией закрыто в `tn_fs::write_text_file_new` и доказано в `tn-fs/tests/audit_regressions.rs`.
     let (mut shell, dir_path) = shell_with_editor("save-as-race", b"text\n");
@@ -491,7 +491,7 @@ fn save_as_never_replaces_a_file_that_appeared_while_the_dialog_was_open() {
 
 #[test]
 fn a_truncated_buffer_refuses_to_become_a_new_file() {
-    // Приёмка `FM-90`, пункт 1, вторая половина: «копия такого буфера запрещена». Усечённый
+    // «копия такого буфера запрещена». Усечённый
     // буфер — это начало файла; «Сохранить как…» выдало бы половину за целое, и никто бы этого
     // не заметил: у копии правильное имя, правильные концы строк и правдоподобный размер.
     let dir = work_dir("truncated-save-as");
@@ -523,7 +523,7 @@ fn a_truncated_buffer_refuses_to_become_a_new_file() {
 
 #[test]
 fn cancelling_the_second_question_keeps_the_window_and_the_file() {
-    // Приёмка `FM-90`, пункт 4: «Отмена» на втором вопросе оставляет и окно, и файл как были.
+    // Приёмка : «Отмена» на втором вопросе оставляет и окно, и файл как были.
     // Заодно проверяется, что намерение снято: иначе следующее `F2` неожиданно закрыло бы окно
     // после отмены операции закрытия.
     let (mut shell, path) = shell_with_editor("cancel-second-question", b"one\n");
@@ -558,7 +558,7 @@ fn cancelling_the_second_question_keeps_the_window_and_the_file() {
 
 #[test]
 fn save_as_keeps_the_mixed_line_endings_it_copied() {
-    // Аудит к `FM-73`: копия смешанного файла получала один стиль концов строк — байты копии
+    // Копия смешанного файла получала один стиль концов строк — байты копии
     // отличались от байтов файла, из которого её сделали, и никто об этом не сказал.
     let (mut shell, path) = shell_with_editor("save-as-mixed", b"a\r\nb\nc\r");
     let dir = path.parent().expect("каталог").to_path_buf();
@@ -574,7 +574,7 @@ fn save_as_keeps_the_mixed_line_endings_it_copied() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn closing_an_editor_goes_through_the_second_question() {
-    // Аудит к `FM-90`: ответ «Сохранить» при закрытии мог потянуть второй вопрос (файл правили
+    // Ответ «Сохранить» при закрытии мог потянуть второй вопрос (файл правили
     // снаружи). После ответа на него запись шла, а закрытие терялось — окно оставалось открытым.
     let (mut shell, path) = shell_with_editor("close-second-question", b"one\n");
     shell.editor_type("X");
@@ -622,7 +622,7 @@ fn opening_another_file_goes_through_the_second_question() {
 
 #[test]
 fn the_reload_toolbar_button_names_the_key_the_window_really_uses() {
-    // Находка `FM-59` п. 5: подсказка брала `shortcut_label(Refresh)` из карты панелей,
+    // Подсказка брала `shortcut_label(Refresh)` из карты панелей,
     // а там первая привязка `Ctrl+R` — в окне правки эта клавиша переключает
     // «только чтение». Кнопка же жмёт `f5`, то есть перечитывание с диска.
     let (shell, path) = shell_with_editor("tooltip-reload", b"one\n");
@@ -646,7 +646,7 @@ fn the_reload_toolbar_button_names_the_key_the_window_really_uses() {
 
 #[test]
 fn the_encoding_and_line_ending_buttons_name_their_own_keys() {
-    // Находка `FM-59`, дыра 11: кнопка кодировки подписывалась клавишей концов строк,
+    // Кнопка кодировки подписывалась клавишей концов строк,
     // а кнопка концов строк — командой панели, которой окно не пользуется: в окне
     // `Ctrl+E` меняет кодировку, `Ctrl+Shift+E` — концы строк, а в карте панелей те же
     // клавиши листают историю ввода и чистят командную строку.
@@ -671,7 +671,7 @@ fn the_encoding_and_line_ending_buttons_name_their_own_keys() {
     let _ = std::fs::remove_dir_all(path.parent().unwrap_or(&path));
 }
 
-/// **`FM-59`, дыра 2: перенос текста в `F4` работает, а не обещается.**
+/// **перенос текста в `F4` работает, а не обещается.**
 ///
 /// Окно правки (`GUI.md` §3) показывает длинную строку сломанной по ширине окна, и
 /// у продолжения номера строки нет — это та же строка файла. В модели перенос был
@@ -682,7 +682,7 @@ fn a_long_line_is_broken_by_width_only_when_wrap_is_on() {
     let long = "x".repeat(120);
     let (mut shell, path) = shell_with_editor("editor-wrap", format!("{long}\nвторая").as_bytes());
 
-    // Ширина окна — состояние модели: ею и считается перенос (`FM-45`).
+    // Ширина окна — состояние модели: ею и считается перенос.
     shell.set_text_cols(tn_core::winmenu::WindowKind::Editor, Some(20));
 
     // Без переноса: одна строка файла — одна строка окна.
@@ -711,7 +711,7 @@ fn a_long_line_is_broken_by_width_only_when_wrap_is_on() {
         wrapped.len()
     );
     // Номер — только у начала строки файла; продолжение остаётся без номера, иначе
-    // клик по продолжению и маркер ошибки уезжали бы на выдуманную строку (`FM-59`, дыра 10).
+    // Клик по продолжению и маркер ошибки уезжали бы на выдуманную строку.
     let numbers: Vec<&str> = wrapped.iter().map(|row| row.number.trim()).collect();
     assert_eq!(numbers[0], "1", "начало длинной строки — номер 1");
     assert!(

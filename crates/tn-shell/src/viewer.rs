@@ -79,7 +79,7 @@ pub struct Viewer {
     anchor: Option<(usize, usize)>,
     /// Исходный диапазон клика для обратной протяжки целыми словами/строками.
     pointer_origin: Option<((usize, usize), (usize, usize))>,
-    /// Слово под выделением и его вхождения в файл (`FM-49`): футеру — счётчик, тексту —
+    /// Слово под выделением и его вхождения в файл: футеру — счётчик, тексту —
     /// мягкая подсветка. Пересчитываются при смене слова, а не в каждом кадре.
     word: Option<String>,
     word_matches: Vec<(usize, usize)>,
@@ -484,7 +484,7 @@ impl Viewer {
         &mut self.window
     }
 
-    // ---- текстовый курсор и выделение ---------------------------------
+    // текстовый курсор и выделение
 
     /// Есть ли у этого показа текст, в котором можно поставить каретку.
     /// Картинка — не текст, каретки там нет. Markdown с включённой кареткой окно
@@ -593,7 +593,7 @@ impl Viewer {
         true
     }
 
-    /// Слово под выделением: только если выделено ровно слово (`FM-49`).
+    /// Слово под выделением: только если выделено ровно слово.
     pub fn selected_word(&self) -> Option<&str> {
         self.word.as_deref()
     }
@@ -653,7 +653,7 @@ impl Viewer {
     }
 
     /// Протяжка ушла за верхний (`direction < 0`) или нижний край: окно едет на строку,
-    /// а каретка дотягивает выделение до первой/последней видимой строки (`FM-49`, п. 3).
+    /// А каретка дотягивает выделение до первой/последней видимой строки.
     /// `false` — тянуть нечего: окно уже у края, каретки нет или это не протяжка.
     pub fn pointer_drag_overflow(
         &mut self,
@@ -705,7 +705,7 @@ impl Viewer {
         col: usize,
         granularity: tn_core::edit::Granularity,
     ) -> bool {
-        // Нажатие — начало протяжки (`FM-49`): автопрокрутка за краем опирается на это.
+        // Нажатие — начало протяжки: автопрокрутка за краем опирается на это.
         self.dragging = true;
         if !self.can_have_cursor() {
             return false;
@@ -965,7 +965,7 @@ impl Viewer {
             .and_then(|index| self.matches.get(index).copied())
     }
 
-    /// Видимые строки — **как их видно** (`FM-45`): при переносе логическая строка ломается по
+    /// Видимые строки — **как их видно**: при переносе логическая строка ломается по
     /// `cols`, при выключенном переносе сдвиг срезает её начало. Окно и протокол берут одно и то же
     /// отсюда, поэтому «в окне одно, в `view` другое» невозможно по построению.
     pub fn rows(&self, visible: usize, wrap: bool, cols: usize) -> Vec<ViewerRow> {
@@ -1019,7 +1019,7 @@ impl Viewer {
                     ),
                 };
                 let class = self.classes.get(index).copied().unwrap_or_default();
-                // Один источник строк для окна и протокола (`FM-45`): перенос ломает строку по
+                // Один источник строк для окна и протокола: перенос ломает строку по
                 // ширине окна, сдвиг срезает начало. Номер строки — только у первого куска:
                 // продолжение принадлежит той же строке файла.
                 if wrap {
@@ -2048,7 +2048,7 @@ impl Shell {
         Outcome::Done
     }
 
-    /// Слово под выделением и подпись счётчика — футеру и `state` (`FM-49`).
+    /// Слово под выделением и подпись счётчика — футеру и `state`.
     pub fn viewer_word(&self) -> Option<(String, Vec<(usize, usize)>)> {
         let viewer = self.viewer.as_ref()?;
         let word = viewer.selected_word()?.to_string();
@@ -2064,7 +2064,7 @@ impl Shell {
     }
 
     /// Протяжка мышью ушла за край окна: прокрутить на строку и дотянуть выделение
-    /// до крайней видимой строки (`FM-49`, п. 3). Состояние «тянем» — в модели, поэтому
+    /// До крайней видимой строки. Состояние «тянем» — в модели, поэтому
     /// окно зовёт эту дверь, а не считает само, чья это протяжка.
     pub fn viewer_auto_scroll(&mut self, direction: isize) -> Outcome {
         let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Viewer);
@@ -2081,7 +2081,7 @@ impl Shell {
         Outcome::Done
     }
 
-    /// `Ctrl+J` в колонку: оглавление слева от текста (`FM-49`, п. 9). Флаг — модели,
+    /// `Ctrl+J` в колонку: оглавление слева от текста. Флаг — модели,
     /// список заголовков тот же, что у списка `Ctrl+J`; второй арифметики нет.
     pub fn toggle_outline_column(&mut self) -> Outcome {
         if self.viewer.is_none() {
@@ -2259,7 +2259,6 @@ impl Shell {
             tn_fs::copy_file_as(&source, target)
         } else {
             // Как и «Сохранить как…» в правке: новый файл, а не замена появившегося
-            // (аудит к `FM-73`).
             tn_fs::write_text_file_new(
                 target,
                 &viewer.plain_text(),
@@ -2309,7 +2308,7 @@ impl Shell {
     pub fn viewer_rows(&self) -> Vec<ViewerRow> {
         match self.viewer.as_ref() {
             Some(viewer) => {
-                // Перенос и ширина — состояние модели (`FM-45`), поэтому строки считаются здесь,
+                // Перенос и ширина — состояние модели, поэтому строки считаются здесь,
                 // а не в окне: `view`, `frame` и GPUI получают один и тот же материал.
                 let mut rows = viewer.rows(
                     self.text_rows_count(tn_core::winmenu::WindowKind::Viewer),
@@ -2330,7 +2329,7 @@ impl Shell {
     }
 
     /// Видимые строки просмотра с номером строки файла (у hex — смещение) —
-    /// единственный вход для мыши (`view click`/`view drag`) и для паритета (`FM-59`).
+    /// единственный вход для мыши (`view click`/`view drag`) и для паритета.
     ///
     /// `None` — строка, у которой номера нет: продолжение перенесённой строки
     /// (та же строка файла, что у предыдущей видимой), карточка картинки, «файл
@@ -2365,7 +2364,7 @@ impl Shell {
         self.text_rows_count(tn_core::winmenu::WindowKind::Viewer)
     }
 
-    /// Ширина окна текста в знаках: без неё перенос строк считать нечем (`FM-45`).
+    /// Ширина окна текста в знаках: без неё перенос строк считать нечем.
     pub(super) fn text_cols_count(&self, kind: tn_core::winmenu::WindowKind) -> usize {
         self.text_cols[kind.index()]
             .unwrap_or(DEFAULT_TEXT_COLS)
@@ -2375,7 +2374,7 @@ impl Shell {
     /// Окно сообщает свою ширину: `view cols <n>`, `editor cols <n>` или настоящая ширина окна
     /// в GPUI. `None` возвращает умолчание.
     pub fn set_text_cols(&mut self, kind: tn_core::winmenu::WindowKind, cols: Option<usize>) {
-        // Ширина — состояние модели: ею считается перенос, и она же уходит в `state` (`FM-45`).
+        // Ширина — состояние модели: ею считается перенос, и она же уходит в `state`.
         self.text_cols[kind.index()] = cols.map(|cols| cols.clamp(1, 500));
     }
 
@@ -2435,7 +2434,7 @@ impl Shell {
     /// `Alt+←`/`Alt+→`: сдвиг окна просмотра по горизонтали.
     /// Только без переноса: при переносе строка ломается по краю, и сдвиг срезал бы её начало,
     /// показывая середину вместо целого.
-    /// `Alt+←`/`Alt+→` в правке: сдвиг появляется у неё впервые (`FM-45`). Правило то же, что
+    /// `Alt+←`/`Alt+→` в правке: сдвиг появляется у неё впервые. Правило то же, что
     /// у просмотра: при переносе сдвиг не нужен — строка уже сломана по краю.
     pub fn editor_shift_horizontal(&mut self, delta: isize) -> Outcome {
         if self.text_wrap {
@@ -2616,7 +2615,7 @@ impl Shell {
         self.poll_text_watch(tn_core::winmenu::WindowKind::Viewer)
     }
 
-    /// «Игнорировать» в баннере просмотра — та же дверь, что у правки (`FM-48`):
+    /// «Игнорировать» в баннере просмотра — та же дверь, что у правки:
     /// метка файла на диске становится точкой отсчёта, окно остаётся как было.
     pub fn viewer_ignore_external_change(&mut self) -> Outcome {
         let Some(viewer) = self.viewer.as_mut() else {
@@ -3605,7 +3604,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // ---- Оглавление, статистика и справки (заход 32) -----------------------
+    // Оглавление, статистика и справки
 
     fn shell_with_note(name: &str) -> (Shell, PathBuf) {
         let dir = work_dir(name);
@@ -4513,7 +4512,7 @@ mod tests {
         assert_eq!(shown(&shell), if before { unmarked } else { marked });
         let _ = std::fs::remove_dir_all(&dir);
     }
-    /// `FM-49`, п. 6: двойной клик по слову даёт счётчик вхождений и подпись футера,
+    /// Двойной клик по слову даёт счётчик вхождений и подпись футера,
     /// а не просто выделение. Считает модель — окно только красит.
     #[test]
     fn a_double_click_counts_the_occurrences_of_the_word() {
@@ -4536,7 +4535,7 @@ mod tests {
         assert!(shell.viewer_word().is_none(), "выделено не слово");
     }
 
-    /// `FM-49`, п. 4: строки для рисок на треке берутся из совпадений поиска — без повторов.
+    /// Строки для рисок на треке берутся из совпадений поиска — без повторов.
     #[test]
     fn the_track_marks_are_the_lines_of_the_search_matches() {
         let (mut shell, _) = shell_with_viewer("viewer-track-marks", b"foo foo\nbar\nfoo\n");
@@ -4550,7 +4549,7 @@ mod tests {
         assert!(state.contains("\"track\":{\"matches\":[0,2]"), "{state}");
     }
 
-    /// `FM-49`, п. 3: протяжка за нижний край прокручивает окно на строку и дотягивает
+    /// Протяжка за нижний край прокручивает окно на строку и дотягивает
     /// выделение до последней видимой строки. Без нажатия автопрокрутки нет: тянуть нечего.
     #[test]
     fn dragging_past_the_edge_scrolls_the_viewer_and_keeps_the_selection() {
@@ -4579,7 +4578,7 @@ mod tests {
         );
     }
 
-    /// `FM-49`, п. 9: колонка оглавления — флаг модели и те же заголовки, что у списка.
+    /// Колонка оглавления — флаг модели и те же заголовки, что у списка.
     #[test]
     fn the_outline_column_is_model_state_with_the_same_headings() {
         let dir = work_dir("viewer-outline-column");

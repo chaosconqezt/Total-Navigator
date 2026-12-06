@@ -13,8 +13,9 @@ use gpui_kit::component::{IconName, TitleBar};
 use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyWindowHandle, Bounds, FocusHandle, Hsla, KeyDownEvent, ObjectFit, Rems, SharedString,
-    Window, WindowBounds, WindowOptions, div, img, px, size,
+    AnyWindowHandle, Bounds, CursorStyle, FocusHandle, HighlightStyle, Hsla, KeyDownEvent,
+    ObjectFit, Rems, Rgba, SharedString, StrikethroughStyle, StyledText, Window, WindowBounds,
+    WindowOptions, div, img, px, size,
 };
 use gpui_kit_theme::roles::title_bar_look;
 use gpui_kit_theme::{
@@ -42,7 +43,7 @@ fn editor_gutter(zoom: Zoom) -> f32 {
     GUTTER_WIDTH * zoom.scale()
 }
 
-/// Ширина поля номеров у просмотра: в режиме чтения и в разметке его нет (`FM-50`).
+/// Ширина поля номеров у просмотра: в режиме чтения и в разметке его нет.
 fn viewer_gutter(reading: bool, markdown_mode: bool, zoom: Zoom) -> f32 {
     if reading || markdown_mode {
         0.0
@@ -51,21 +52,24 @@ fn viewer_gutter(reading: bool, markdown_mode: bool, zoom: Zoom) -> f32 {
     }
 }
 
-/// Строка текста с кареткой и выделением — одна на оба окна.
+/// Строка текста с кареткой, выделением и (при наличии) стилями Markdown — одна на оба окна.
 ///
-/// Каретка — плашка под знаком (вставленный `▏` сдвигал бы всю строку), выделение — тот же
-/// акцент, что у плашки активной панели, только прозрачнее: человек видит выделение и каретку
-/// одним цветом и различает их плотностью. Окно не считает ни одного числа — границы приходят
-/// из модели (`state.viewer.selection` / `state.editor.selection`).
+/// Рисуется единым `StyledText` с `HighlightStyle`-диапазонами без дробления на отдельные `div`,
+/// поэтому клик, протяжка и выделение никогда не вызывают сдвига букв или скачков переноса.
+/// Каретка в режиме без переноса — абсолютная 2px-черта по ширине моноширинного знака; при
+/// переносе — акцентная плашка на знаке под курсором.
+#[allow(clippy::too_many_arguments)]
 fn text_line(
     palette: Palette,
     text: &str,
     caret: Option<usize>,
     selected: Option<(usize, usize)>,
     marks: &[LineMark],
+    runs: &[tn_core::markdown::Run],
+    char_width: f32,
     wrap: bool,
 ) -> gpui_kit::Div {
-    let chars: Vec<char> = text.chars().collect();
+    let mut chars: Vec<char> = text.chars().collect();
     let len = chars.len();
     let selection = selected
         .filter(|(start, end)| start < end)
@@ -79,79 +83,163 @@ fn text_line(
             (start < end).then_some(LineMark { start, end, ..*mark })
         })
         .collect();
-    if selection.is_none() && caret.is_none() && marks.is_empty() {
-        return div().child(text.to_string());
+
+    // В режиме переноса каретка за концом строки подсвечивается на добавленном пробеле;
+    // без переноса каретка рисуется абсолютной чертой и строку не меняет вовсе.
+    let wrap_caret_at_end = wrap && caret == Some(len);
+    if wrap_caret_at_end {
+        chars.push(' ');
     }
-    // Куски строки режутся по **всем** границам сразу: выделение, каретка, вхождения
-    // слова и пара скобок. Иначе подсветка слова наезжала бы на выделение и цвет
-    // зависел бы от порядка, в котором их нарисовали.
-    let mark_at = |index: usize| {
-        marks
-            .iter()
-            .position(|mark| index >= mark.start && index < mark.end)
-    };
-    // Каретка за концом строки рисуется пробелом: строка не сдвигается.
-    let total = if caret == Some(len) { len + 1 } else { len };
-    let selected_at =
-        |index: usize| selection.is_some_and(|(start, end)| index >= start && index < end);
-    let mut line = div().flex().flex_row().when(wrap, |this| this.flex_wrap());
-    let mut index = 0;
-    while index < total {
-        // Плашка каретки — **ровно один знак**. Раньше кусок тянулся до конца строки
-        // (остановка была только на следующей границе), и каретка красила всю строку
-        // целиком — человек увидел это первым же кадром на живой машине.
-        let limit = if caret == Some(index) {
-            (index + 1).min(total)
-        } else {
-            total
-        };
-        let mut end = index + 1;
-        while end < limit
-            && caret != Some(end)
-            && selected_at(end) == selected_at(index)
-            && mark_at(end) == mark_at(index)
+    let display_text: String = chars.iter().collect();
+    let total_chars = chars.len();
+
+    // Побайтовые смещения для каждого символа (`char_idx -> byte_offset`).
+    let mut byte_offsets = Vec::with_capacity(total_chars + 1);
+    let mut byte_pos = 0usize;
+    for ch in &chars {
+        byte_offsets.push(byte_pos);
+        byte_pos += ch.len_utf8();
+    }
+    byte_offsets.push(byte_pos);
+
+    // Диапазоны стилей Markdown в символьных координатах строки.
+    let mut run_ranges: Vec<(usize, usize, tn_core::markdown::RunStyle)> = Vec::new();
+    if !runs.is_empty() {
+        let mut cursor_ch = 0usize;
+        for run in runs {
+            let rlen = run.text.chars().count();
+            let start = cursor_ch.min(len);
+            let end = (cursor_ch + rlen).min(len);
+            if start < end && run.style != tn_core::markdown::RunStyle::Text {
+                run_ranges.push((start, end, run.style));
+            }
+            cursor_ch += rlen;
+        }
+    }
+
+    let wrap_caret_char = wrap.then_some(caret).flatten();
+    let has_highlights = !run_ranges.is_empty()
+        || !marks.is_empty()
+        || selection.is_some()
+        || wrap_caret_char.is_some();
+
+    let styled = if has_highlights && total_chars > 0 {
+        let mut boundaries = vec![0usize, total_chars];
+        for (s, e, _) in &run_ranges {
+            boundaries.push(*s);
+            boundaries.push(*e);
+        }
+        for m in &marks {
+            boundaries.push(m.start);
+            boundaries.push(m.end);
+        }
+        if let Some((s, e)) = selection {
+            boundaries.push(s);
+            boundaries.push(e);
+        }
+        if let Some(c) = wrap_caret_char
+            && c < total_chars
         {
-            end += 1;
+            boundaries.push(c);
+            boundaries.push(c + 1);
         }
-        let mut chunk: String = chars[index.min(len)..end.min(len)].iter().collect();
-        if end > len {
-            chunk.push(' ');
+        boundaries.sort_unstable();
+        boundaries.dedup();
+
+        let mut highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
+        for pair in boundaries.windows(2) {
+            let s = pair[0];
+            let e = pair[1];
+            if s >= e {
+                continue;
+            }
+            let mut style = HighlightStyle::default();
+            let mut any = false;
+
+            if let Some((_, _, run_style)) = run_ranges.iter().find(|(rs, re, _)| s >= *rs && e <= *re) {
+                match run_style {
+                    tn_core::markdown::RunStyle::Text => {}
+                    tn_core::markdown::RunStyle::Strong => {
+                        style.color = Some(palette.accent);
+                        any = true;
+                    }
+                    tn_core::markdown::RunStyle::Emphasis => {
+                        style.color = Some(palette.success);
+                        any = true;
+                    }
+                    tn_core::markdown::RunStyle::Strike => {
+                        style.color = Some(palette.text_muted);
+                        style.strikethrough = Some(StrikethroughStyle {
+                            thickness: px(1.0),
+                            color: Some(palette.text_muted),
+                        });
+                        any = true;
+                    }
+                    tn_core::markdown::RunStyle::Code => {
+                        style.color = Some(palette.mark);
+                        style.background_color = Some(palette.panel);
+                        any = true;
+                    }
+                    tn_core::markdown::RunStyle::Link => {
+                        style.color = Some(palette.info);
+                        any = true;
+                    }
+                }
+            }
+            if let Some(mark) = marks.iter().find(|m| s >= m.start && e <= m.end) {
+                style.background_color = Some(mark.color);
+                any = true;
+            }
+            if selection.is_some_and(|(ss, se)| s >= ss && e <= se) {
+                style.background_color = Some(selection_bg(&palette));
+                style.color = Some(palette.text);
+                any = true;
+            }
+            if wrap_caret_char == Some(s) && e == s + 1 {
+                style.background_color = Some(palette.accent);
+                any = true;
+            }
+            if any {
+                highlights.push((byte_offsets[s]..byte_offsets[e], style));
+            }
         }
-        let mut cell = div()
-            .when(wrap, |this| this.min_w(px(0.)))
-            .when(!wrap, |this| this.flex_none())
-            .child(chunk);
-        // Мягкая подсветка — под выделением и кареткой: они всегда главнее.
-        if let Some(mark) = mark_at(index) {
-            cell = cell.bg(marks[mark].color);
-        }
-        if selected_at(index) {
-            cell = cell
-                .bg(fade(palette.accent, SELECTION_ALPHA))
-                .text_color(palette.text);
-        }
-        if caret == Some(index) {
-            // Каретка — **яркая черта слева от знака** шириной 2px цветом акцента: на любом фоне
-            // видна, не сливается с текстом (раньше была цветом текста и терялась на выделении).
-            cell = cell.relative().child(
-                div()
-                    .absolute()
-                    .top(px(0.))
-                    .bottom(px(0.))
-                    .left(px(0.))
-                    .w(px(CARET_WIDTH))
-                    .bg(palette.accent),
-            );
-        }
-        line = line.child(cell);
-        index = end;
+        StyledText::new(SharedString::from(display_text)).with_highlights(highlights)
+    } else {
+        StyledText::new(SharedString::from(display_text))
+    };
+
+    let mut container = div().relative().w_full().child(styled);
+    if !wrap && let Some(col) = caret {
+        container = container.child(
+            div()
+                .absolute()
+                .top(px(0.))
+                .bottom(px(0.))
+                .left(px(col as f32 * char_width))
+                .w(px(CARET_WIDTH))
+                .bg(palette.accent),
+        );
     }
-    line
+    container
 }
 
 /// Плотность акцента под выделением: каретка — тот же цвет в полную силу, поэтому
 /// выделение видно как «фон», а каретка как «точка» (одна палитра, два оттенка).
 const SELECTION_ALPHA: f32 = 0.45;
+
+/// Выделение — непрозрачный композит акцента над фоном окна. Полупрозрачная
+/// плашка проигрывала фонам спанов (инлайн-код в разметке): непрозрачный
+/// кусок `panel` перекрывал выделение, а поверх кода цвет смешивался.
+pub(crate) fn selection_bg(palette: &Palette) -> Hsla {
+    let fg = Rgba::from(fade(palette.accent, SELECTION_ALPHA));
+    let bg = Rgba::from(palette.window);
+    Hsla::from(Rgba {
+        r: fg.r * fg.a + bg.r * (1.0 - fg.a),
+        g: fg.g * fg.a + bg.g * (1.0 - fg.a),
+        b: fg.b * fg.a + bg.b * (1.0 - fg.a),
+        a: 1.0,
+    })
+}
 /// Толщина каретки в окнах `F3`/`F4`: тонкая черта, а не плашка на знаке.
 const CARET_WIDTH: f32 = 2.0;
 /// Вхождения слова из двойного клика: мягче выделения, чтобы не спорить с ним.
@@ -162,7 +250,7 @@ const BRACKET_ALPHA: f32 = 0.35;
 const GUIDE_ALPHA: f32 = 0.45;
 
 /// Кусок строки, который красится не выделением и не кареткой: вхождение слова из
-/// двойного клика или скобка из пары под кареткой (`FM-49`). Границы приходят из модели
+/// двойного клика или скобка из пары под кареткой. Границы приходят из модели
 /// (`word.matches`, `editor_bracket_pair`), окно только красит — своей арифметики нет.
 #[derive(Clone, Copy)]
 struct LineMark {
@@ -272,41 +360,16 @@ fn ansi_line(palette: Palette, text: &str, wrap: bool) -> gpui_kit::Div {
     line
 }
 
-/// Разметка Markdown уже разобрана моделью: сохраняем границы run-ов и отличаем
-/// акцентированные фрагменты без повторного разбора маркеров в UI.
+/// Разметка Markdown уже разобрана моделью: используем единый `text_line` на `StyledText`,
+/// чтобы стили, выделение и каретка не сдвигали строку.
 fn markdown_line(
     palette: Palette,
     runs: &[tn_core::markdown::Run],
+    char_width: f32,
     wrap: bool,
 ) -> gpui_kit::Div {
-    let mut line = div().flex().flex_row().when(wrap, |this| this.flex_wrap());
-    for run in runs {
-        let mut part = div()
-            .when(wrap, |this| this.min_w(px(0.)))
-            .when(!wrap, |this| this.flex_shrink_0())
-            .child(run.text.clone());
-        match run.style {
-            tn_core::markdown::RunStyle::Text => {}
-            tn_core::markdown::RunStyle::Strong => {
-                part = part.text_color(palette.accent);
-            }
-            tn_core::markdown::RunStyle::Emphasis => {
-                part = part.text_color(palette.folder);
-            }
-            tn_core::markdown::RunStyle::Code => {
-                part = part
-                    .px_1()
-                    .rounded(px(RADIUS_CONTROL))
-                    .bg(palette.panel)
-                    .text_color(palette.mark);
-            }
-            tn_core::markdown::RunStyle::Link => {
-                part = part.text_color(palette.accent);
-            }
-        }
-        line = line.child(part);
-    }
-    line
+    let text: String = runs.iter().map(|run| run.text.as_str()).collect();
+    text_line(palette, &text, None, None, &[], runs, char_width, wrap)
 }
 
 /// Геометрия трека приходит после раскладки, а место захвата живёт между кадрами.
@@ -454,7 +517,7 @@ fn scroll_bar<V: ScrollHost>(
         )
 }
 
-/// Ширина колонки оглавления (`FM-49`, п. 9): 180 = 45 шагов сетки 4 px.
+/// Ширина колонки оглавления 180 = 45 шагов сетки 4 px.
 /// Ширина одна: колонка не тянется мышью, потому что своей ручки у неё нет.
 const OUTLINE_WIDTH: f32 = 180.0;
 /// Шапка и тулбар — ровно высота иконочной кнопки темы: полоса не может быть ниже контрола.
@@ -464,7 +527,7 @@ const CHROME_BAR_REMS: Rems = TOOLBAR_CONTROL;
 ///
 /// Раньше она бралась от системного кегля и от зума не зависела: при 200 % текст
 /// вырастал вдвое, а шапка, футер и тулбар оставались прежней высоты — окно теряло
-/// до трети места под текст, и «видно N строк» не совпадало с глазами (`FM-59`, дыра 6).
+/// До трети места под текст, и «видно N строк» не совпадало с глазами.
 fn chrome_bar_px(window: &Window, zoom: Zoom) -> f32 {
     f32::from(CHROME_BAR_REMS.to_pixels(window.rem_size())) * zoom.scale()
 }
@@ -475,7 +538,7 @@ fn row_px(window: &Window) -> f32 {
 /// Высота строки текста при зуме 100 %.
 const LINE_HEIGHT: f32 = 18.0;
 
-/// Режим чтения (`FM-50`): строки выше в 1.25 раза, текст — в колонке `READING_WIDTH` px.
+/// Режим чтения: строки выше в 1.25 раза, текст — в колонке `READING_WIDTH` px.
 /// 760 px моноширинного текста — это ~80 знаков, та самая «книжная» мера.
 const READING_LINE_FACTOR: f32 = 1.25;
 const READING_WIDTH: f32 = 760.0;
@@ -530,14 +593,14 @@ fn mono_font(cx: &gpui_kit::App) -> (SharedString, f32) {
 /// Высота строки растёт вместе с зумом: иначе при 125–150 % соседние строки
 /// наезжают друг на друга, хотя сама буква уже выросла. В режиме чтения строки выше в
 /// `READING_LINE_FACTOR` раза — и **та же** функция считает видимые строки модели, иначе
-/// прокрутка и число строк в окне разъехались бы на эту четверть (`FM-50`).
+/// прокрутка и число строк в окне разъехались бы на эту четверть.
 fn line_height(zoom: Zoom, reading: bool) -> f32 {
     let factor = if reading { READING_LINE_FACTOR } else { 1.0 };
     LINE_HEIGHT * zoom.scale() * factor
 }
 
 /// Бумага окна текста: `System` — общая палитра программы (тема ОС), `Dark`/`Light` — семейные
-/// документы темы, разрешённые в палитру один раз (`FM-50`). Разбор документа в каждом кадре
+/// документы темы, разрешённые в палитру один раз. Разбор документа в каждом кадре
 /// был бы разбором TOML шестьдесят раз в секунду, поэтому результат помнится.
 fn window_palette(paper: tn_core::textwin::TextPaper, cx: &gpui_kit::App) -> Palette {
     use std::sync::OnceLock;
@@ -581,7 +644,7 @@ fn text_rows(window: &Window, zoom: Zoom, banner: bool, has_toolbar: bool, readi
     // Меню окон `F3`/`F4` живёт в заголовке, отдельной строки у него нет.
     // В чтении тулбар скрыт; вертикальный `py_4` у колонки тоже отнимает место.
     // Шапка, футер и тулбар растут вместе с текстом: масштаб окна — один на всё
-    // (`FM-59`, дыра 6). Высота строк панелей — своя, она от зума не зависит.
+    // Высота строк панелей — своя, она от зума не зависит.
     let bar_h = chrome_bar_px(window, zoom);
     let r_h = row_px(window);
     let mut chrome = f32::from(TITLE_BAR_HEIGHT) + bar_h + r_h;
@@ -916,7 +979,7 @@ fn open_options(
     }
 }
 
-// ---- Контекстное меню окон `F3`/`F4` --------------------------------------
+// Контекстное меню окон `F3`/`F4`
 
 /// Где открыто меню по правой кнопке в окне `F3`/`F4` и какой пункт выбран.
 ///
@@ -1047,7 +1110,7 @@ pub(crate) fn text_menu_layer<V: 'static>(
     dropdown_layer(0.0, bar_height, content, cx, on_close)
 }
 
-// ---- Просмотр -----------------------------------------------------------
+// Просмотр
 
 /// Окно просмотра. Живёт, пока в модели открыт просмотр.
 

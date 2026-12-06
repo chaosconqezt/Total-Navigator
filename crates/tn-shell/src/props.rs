@@ -8,7 +8,7 @@ use super::*;
 ///
 /// Текст собирает движок (`OpReport::summary`), состояние считает он же (`OpReport::state`): здесь
 /// только перевод в `Outcome`. Второй сборки строки в оболочке больше нет — иначе правила расходились
-/// бы молча (`FM-84`, №4).
+/// бы молча.
 pub(crate) fn report_outcome(kind: &str, report: &OpReport, planned: usize) -> Outcome {
     let _ = (kind, planned);
     if report.state() == tn_fs::OpState::Done {
@@ -34,7 +34,7 @@ pub(crate) fn journal_result_state(result: &Result<OpReport, FsError>) -> &'stat
 }
 
 /// Слово состояния для протокола и строки статуса: одно и то же во всех дверях.
-/// Итог операции словом — одно место на `state`, отчёт и протокол (`FM-84`).
+/// Итог операции словом — одно место на `state`, отчёт и протокол.
 pub fn state_word(state: tn_fs::OpState) -> &'static str {
     match state {
         tn_fs::OpState::Done => "done",

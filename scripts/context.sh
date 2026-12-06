@@ -9,14 +9,14 @@
 # Usage:
 #   scripts/context.sh                  # цена старта: обязательное, карточки, справочники
 #   scripts/context.sh --card tasks/<слаг>.md   # только разделы, нужные для работы
-#   scripts/context.sh --why            # порядок чтения по INDEX.md
+#   scripts/context.sh --why            # порядок чтения по AGENTS.md §8
 #
 # Оценка токенов — chars/3 для русского текста; это порядок величины, а не счёт.
 
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 2
 
-PROCESS_LIMIT=150   # строк: процессный документ (AGENTS.md §5.7)
+PROCESS_LIMIT=150   # строк: процессный документ (AGENTS.md §5.7); сам AGENTS.md — без лимита (метод собран в нём)
 CARD_LIMIT=150      # строк: карточка в tasks/ (сторож в tn-tui/tests/docs.rs)
 ROW_LIMIT=1200      # символов: строка захода в docs/JOURNAL.md
 
@@ -61,21 +61,21 @@ if [ "${1:-}" = "--card" ]; then
   done
   echo "----"
   echo "Этих разделов: ~${toks} токенов. Целиком карточка: $(metrics "$card" | cut -f3) токенов."
-  echo "Порядок: AGENTS.md §5 (правила) → docs/START.md (ходы) → эти разделы."
+  echo "Порядок: AGENTS.md (Вход, §5) → эти разделы."
   exit 0
 fi
 
 if [ "${1:-}" = "--why" ]; then
-  echo "Порядок чтения (docs/INDEX.md, «Порядок (три шага)»):"
+  echo "Порядок чтения (AGENTS.md §8, «Порядок (три шага)»)"
   echo "  1. карточка в tasks/ — адреса, чего не трогать, приёмка:  scripts/context.sh --card <файл>"
   echo "  2. ОДИН раздел справочника по вопросу — не файл целиком"
-  echo "  3. проверка:  scripts/check.sh   (шаги под таймером, docs/SANDBOX.md)"
+  echo "  3. проверка:  scripts/check.sh   (шаги под таймером, AGENTS.md §9)"
   exit 0
 fi
 
 printf 'Обязательный старт (читается всегда):\n'
 start=0
-for f in AGENTS.md docs/START.md docs/SANDBOX.md; do
+for f in AGENTS.md; do
   row "$f" "$f"
   start=$(( start + $(metrics "$f" | cut -f3) ))
 done
@@ -112,7 +112,7 @@ while IFS= read -r f; do
     bad=$((bad + 1))
   fi
 done < <(ls tasks/*.md 2>/dev/null)
-for f in AGENTS.md docs/START.md docs/INDEX.md docs/PLAN.md docs/SKILLS.md docs/UNDO.md docs/PORT.md docs/REFERENCES.md docs/SANDBOX.md; do
+for f in docs/PLAN.md docs/UNDO.md docs/PORT.md docs/REFERENCES.md; do
   [ -f "$f" ] || continue
   lines=$(wc -l <"$f" | tr -d ' ')
   if [ "$lines" -gt "$PROCESS_LIMIT" ]; then

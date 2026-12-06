@@ -1,4 +1,4 @@
-//! Поиск одинаковых файлов по содержимому (`FM-61`) — **отчёт**, а не удаление.
+//! Поиск одинаковых файлов по содержимому — **отчёт**, а не удаление.
 //!
 //! Движок один и тот же на всё приложение: снимок элемента идёт из `ops`, свёртка — из `digest`
 //! (тот же SHA-256 потоком, что проверяет копии после записи), побайтовое подтверждение — из
@@ -18,7 +18,7 @@ use crate::error::FsError;
 use crate::ops::{self, Control, FileId, OpState, Snapshot};
 
 /// Предел кандидатов: дальше — остановка с честной строкой, а не «искали-искали».
-/// То же число, что у поиска по содержимому (`FM-05`), — один предел на все обходы.
+/// То же число, что у поиска по содержимому, — один предел на все обходы.
 pub const LIMIT: usize = 10_000;
 
 /// Один элемент группы.
@@ -77,7 +77,7 @@ impl DupeGroup {
     }
 }
 
-/// Почему файл не попал в отчёт. Причина называется, а не замалчивается (`FM-55` №10).
+/// Почему файл не попал в отчёт. Причина называется, а не замалчивается.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SkipWhy {
     /// Файл менялся, пока мы его читали: снимок до и после разошёлся. Считать его «уникальным»
@@ -85,7 +85,7 @@ pub enum SkipWhy {
     Changing,
     /// Не прочитался: нет прав, том отвалился, файл исчез.
     Unreadable,
-    /// Символическая ссылка: она — запись, а не цель (`FM-54`), и разворачивать её молча нельзя.
+    /// Символическая ссылка: она — запись, а не цель, и разворачивать её молча нельзя.
     Link,
     /// Не обычный файл: FIFO, сокет, устройство.
     Special,
@@ -143,7 +143,7 @@ pub struct DupeReport {
 }
 
 impl DupeReport {
-    /// Итог одним словом — по общим правилам (`FM-84`).
+    /// Итог одним словом — по общим правилам.
     pub fn state(&self) -> OpState {
         if self.canceled {
             return if self.groups.is_empty() {
@@ -222,7 +222,7 @@ impl Imprint {
 }
 
 /// Кэш свёрток в памяти сессии: `(путь, размер, слепок) → SHA-256`. На диск не пишется — индекс
-/// это отдельная история (`FM-06`). Живёт, пока живёт оболочка.
+/// это отдельная история. Живёт, пока живёт оболочка.
 #[derive(Clone, Debug, Default)]
 pub struct HashCache {
     entries: HashMap<PathBuf, (Imprint, String)>,
@@ -299,7 +299,7 @@ pub fn find(
             report.canceled = true;
             return report;
         }
-        // `symlink_metadata`: ссылка остаётся ссылкой, а не превращается в цель (`FM-54`).
+        // `symlink_metadata`: ссылка остаётся ссылкой, а не превращается в цель.
         let meta = match std::fs::symlink_metadata(path) {
             Ok(meta) => meta,
             Err(error) => {
@@ -345,7 +345,7 @@ pub fn find(
         }
     }
 
-    // ---- сито по размеру: единственное, что не читает файл ----
+    // сито по размеру: единственное, что не читает файл
     let mut by_size: HashMap<u64, Vec<usize>> = HashMap::new();
     for (index, (_, shot)) in candidates.iter().enumerate() {
         by_size.entry(shot.size).or_default().push(index);
@@ -353,7 +353,7 @@ pub fn find(
     let mut sized: Vec<(u64, Vec<usize>)> = by_size.into_iter().collect();
     sized.sort_by_key(|(size, _)| *size);
 
-    // ---- SHA-256 по группам одного размера ----
+    // SHA-256 по группам одного размера
     // Одна запись — одна свёртка, даже если имён у неё два (жёсткие ссылки).
     let mut by_hash: HashMap<(u64, String), Vec<usize>> = HashMap::new();
     for (size, members) in sized {
@@ -431,7 +431,7 @@ pub fn find(
         return report;
     }
 
-    // ---- группы: одинаковый размер и одна свёртка ----
+    // группы: одинаковый размер и одна свёртка
     let mut groups: Vec<(u64, String, Vec<usize>)> = by_hash
         .into_iter()
         .filter(|(_, members)| members.len() > 1)

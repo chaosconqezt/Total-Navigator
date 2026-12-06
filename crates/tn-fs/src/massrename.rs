@@ -200,7 +200,7 @@ pub fn plan_for(
         .enumerate()
         .map(|(index, source)| {
             // Имя, которое не читается как UTF-8, обрабатывается байтами: правило применяется к
-            // `OsStr`, и ни один байт имени не заменяется на `U+FFFD` (`FM-75`).
+            // `OsStr`, и ни один байт имени не заменяется на `U+FFFD`.
             if let Some(raw) = source.raw.as_ref().filter(|raw| raw.to_str().is_none()) {
                 return byte_item(source, raw, rule, index);
             }
@@ -521,7 +521,7 @@ mod tests {
         assert!(!plan.is_blocked());
     }
 
-    /// Контракт **Windows**: регистр не считается изменением имени (`FM-55`, №9). На Linux то же
+    /// Контракт **Windows**: регистр не считается изменением имени. На Linux то же
     /// правило даёт `Change` — это проверяет `a_case_change_is_a_rename_on_unix_and_a_no_op_on_windows`.
     #[test]
     fn case_only_change_is_not_a_change_where_case_is_ignored() {
@@ -640,7 +640,7 @@ mod tests {
         assert_eq!(pairs[0].1, PathBuf::from("C:/files/n_a.txt"));
     }
 
-    /// `FM-75`: правило применяется к байтам, а не к строке с заменителем.
+    /// правило применяется к байтам, а не к строке с заменителем.
     #[cfg(unix)]
     #[test]
     fn a_rule_on_bytes_keeps_the_byte_of_the_name() {
@@ -710,7 +710,7 @@ mod tests {
         assert!(by_text.pairs().is_empty());
     }
 
-    /// `FM-55`, №9: регистр — правило места назначения. На Linux `a.txt → A.txt` — законное
+    /// регистр — правило места назначения. На Linux `a.txt → A.txt` — законное
     /// переименование; на Windows это то же имя, и строка «не меняется».
     #[test]
     fn a_case_change_is_a_rename_on_unix_and_a_no_op_on_windows() {
@@ -766,7 +766,7 @@ mod tests {
         assert_eq!(known_insensitive.items[0].status, RenameStatus::Taken);
     }
 
-    /// `FM-55`, №9: занятость имени тоже решается правилами тома.
+    /// занятость имени тоже решается правилами тома.
     #[test]
     fn a_taken_name_is_judged_by_the_case_rules_of_the_volume() {
         let source = source("notes.txt");
@@ -799,7 +799,7 @@ mod tests {
         );
     }
 
-    /// `FM-55`, №9: «дубликаты» — тоже по правилам тома. Два имени, различающиеся регистром, на
+    /// «дубликаты» — тоже по правилам тома. Два имени, различающиеся регистром, на
     /// Linux живут рядом и не мешают друг другу.
     #[test]
     fn case_only_twins_are_duplicates_only_where_case_is_ignored() {

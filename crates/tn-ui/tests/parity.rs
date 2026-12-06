@@ -1,12 +1,9 @@
 //! **Прямое направление I16: действие окна воспроизводится в `tn-tui`.**
 //!
-//! I16: «Поведение — в `tn-shell`; `tn-ui` и `tn-tui` — рендеры одного состояния. Фича сначала
-//! наблюдаема через протокол, потом рисуется. **Действие, которое работает в окне и не
-//! воспроизводится в `tn-tui`, — дефект.**»
+//! I16: поведение — в `tn-shell`, рендеры — `tn-ui`/`tn-tui`; действие окна без пути из
+//! протокола — дефект.
 //!
 //! Обратное направление (дверь протокола без входа из окна) держит `crates/tn-tui/tests/reach.rs`.
-//! Прямое не держал никто: окно рисуется, фича «есть», а протокол про неё молчит — и проверить
-//! нечем, потому что окно в песочнице не собирается.
 //!
 //! ## Почему проверка по тексту, а не прогоном окна
 //!
@@ -134,7 +131,7 @@ const SAME_STATE_VIA_KEY: &[(&str, &str)] = &[
 
 #[test]
 fn every_mutating_shell_call_in_the_window_has_a_way_from_the_protocol() {
-    // --- что зовёт окно ---
+    // что зовёт окно
     let mut window_calls: BTreeSet<String> = BTreeSet::new();
     for path in rust_files("crates/tn-ui/src") {
         let text = fs::read_to_string(&path).unwrap_or_default();
@@ -163,7 +160,7 @@ fn every_mutating_shell_call_in_the_window_has_a_way_from_the_protocol() {
         window_calls.len()
     );
 
-    // --- тела методов `tn-shell`: для сигнатур и для графа вызовов ---
+    // тела методов `tn-shell`: для сигнатур и для графа вызовов
     let mut mutating: BTreeSet<String> = BTreeSet::new();
     let mut shell_text = String::new();
     for path in rust_files("crates/tn-shell/src") {
@@ -185,7 +182,7 @@ fn every_mutating_shell_call_in_the_window_has_a_way_from_the_protocol() {
         seen.insert(call.clone());
     }
 
-    // --- граф: дверь протокола → метод → self.<метод> ---
+    // граф: дверь протокола → метод → self.<метод>
     let mut reach: BTreeSet<String> = BTreeSet::new();
     for path in rust_files("crates/tn-tui/src") {
         let text = fs::read_to_string(&path).unwrap_or_default();

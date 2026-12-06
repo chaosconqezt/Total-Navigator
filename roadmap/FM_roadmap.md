@@ -76,8 +76,9 @@
 ### диалоги
 
 - [ ] **FM-17** Экран «старт невозможен» вместо диалога поверх пустого окна — `tasks/fm-017-ekran-start-nevozmozhen-vmesto-dialoga-p.md`
-- [ ] **FM-18** Меню по правой кнопке (ПКМ) — там, где мышь, и для того, на чём она стоит — `tasks/fm-018-menu-po-pravoy-knopke.md`
+- [~] **FM-18** Меню по правой кнопке (ПКМ) — там, где мышь, и для того, на чём она стоит — `tasks/fm-018-menu-po-pravoy-knopke.md`
 - [~] **FM-52** диалоги, история ввода и нижняя панель — `tasks/fm-052-dialogi-istoriya-i-nizhnyaya-panel.md`
+- [ ] **FM-95** диалоги — слоты и окна инструментов — `tasks/fm-095-dialogi-slots-i-okna-instrumentov.md`
 
 ### платформа
 

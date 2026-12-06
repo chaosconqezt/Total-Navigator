@@ -209,10 +209,9 @@ fn the_offscreen_window_keeps_the_monospaced_family() {
 }
 
 #[test]
-fn a_mark_is_the_name_colour_and_a_strip_in_its_slot() {
-    // Отметка — цвет имени (`RowLook::name_foreground`) и полоска `MARK_BAR` в постоянном
-    // слоте `MARK_SLOT`: заливки строки у неё нет, поэтому список отметок не превращается
-    // в стену теней, а слот не сдвигает имя и колонки.
+fn a_mark_is_only_the_name_colour_without_a_strip() {
+    // Отметка — только цвет имени (`RowLook::name_foreground`), без левой полоски: по требованию
+    // владельца — никакого маркера слева (раньше была полоска `MARK_BAR` в слоте `MARK_SLOT`).
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("gui/mod.rs");
     let source = fs::read_to_string(&path).expect("gui.rs читается");
     assert!(
@@ -224,10 +223,8 @@ fn a_mark_is_the_name_colour_and_a_strip_in_its_slot() {
         "у отметки снова появилась рамка слева вместо полоски в слоте"
     );
     assert!(
-        source.contains("look.mark_bar(&palette)")
-            && source.contains("MARK_SLOT")
-            && source.contains("MARK_BAR"),
-        "отметка должна рисоваться полоской `MARK_BAR` в слоте `MARK_SLOT`"
+        !source.contains("MARK_BAR") && !source.contains("MARK_SLOT"),
+        "маркер слева убран по требованию владельца — никаких MARK_BAR/MARK_SLOT"
     );
     assert!(
         source.contains("look.name_foreground(&palette)"),
@@ -1053,5 +1050,120 @@ fn the_chrome_of_a_text_window_grows_with_the_zoom() {
     assert!(
         rows.contains("chrome_bar_px(window, zoom)"),
         "считалка строк зовёт полосу с зумом: {rows}"
+    );
+}
+
+/// **`FM-18`: меню пустого места панели — про каталог, а не про строку под курсором.**
+///
+/// Правая кнопка мимо строки не имеет права вести себя как правая кнопка по строке: там, где
+/// строки нет, «Открыть» и «Удалить» врут — они снесли бы файл, на котором стоял курсор до
+/// щелчка. Поэтому зона `PanelEmpty` — свой, короткий состав: создать каталог, создать файл,
+/// вставить, обновить. Тест читает исходник: окно в песочнице не собирается, а сторож нужен
+/// уже сейчас.
+#[test]
+fn the_empty_panel_menu_acts_on_the_catalogue_not_on_a_row() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("gui/mod.rs");
+    let source = fs::read_to_string(&path).expect("gui.rs читается");
+
+    let arm = slice(&source, "ContextMenuKind::PanelEmpty => vec![", "],");
+    for command in ["CreateDir", "CreateFile", "Paste", "Refresh"] {
+        assert!(
+            arm.contains(&format!("Command::{command}")),
+            "меню каталога без `{command}`: {arm}"
+        );
+    }
+    for command in ["Delete", "Rename", "Copy", "Move"] {
+        assert!(
+            !arm.contains(&format!("Command::{command}")),
+            "меню пустого места не трогает строку под курсором: {arm}"
+        );
+    }
+
+    // Щелчок мимо строки открывает именно это меню, а строку не двигает.
+    let fallback = slice(&source, "if !on_row {", "selected: 0,");
+    assert!(
+        fallback.contains("ContextMenuKind::PanelEmpty"),
+        "ПКМ мимо строки не открывает меню каталога: {fallback}"
+    );
+    let on_row = slice(&source, "let mut on_row = false;", "if !on_row {");
+    assert!(
+        on_row.contains("ContextMenuKind::Row") && !on_row.contains("ContextMenuKind::PanelEmpty"),
+        "щелчок по строке обязан остаться меню строки: {on_row}"
+    );
+}
+
+/// **Меню у мыши не растягивается до низа окна.**
+///
+/// Человек увидел это первым кадром: меню из четырёх пунктов занимало пол-окна, потому что
+/// попап всегда оборачивался в `overflow_y_scrollbar()` — обёртка прокрутки тянется на всё
+/// доступное место. Прокрутка нужна только тогда, когда строки правда не влезают.
+#[test]
+fn the_context_menu_scrolls_only_when_it_does_not_fit() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("gui/mod.rs");
+    let source = fs::read_to_string(&path).expect("gui.rs читается");
+
+    let panel = slice(&source, "fn context_menu_panel(", "dropdown_layer(0.0, 0.0");
+    assert!(
+        panel.contains("dropdown_height("),
+        "высота попапа считается по строкам (`dropdown_height`): {panel}"
+    );
+    assert!(
+        panel.contains("if height > max_height"),
+        "прокрутка включается только когда меню не влезает в окно: {panel}"
+    );
+    assert!(
+        !panel.contains(")\n        .max_h(px(max_height))\n        .overflow_y_scrollbar();"),
+        "безусловная прокрутка растягивает меню до низа окна: {panel}"
+    );
+}
+
+/// **ПКМ в `F3`/`F4` — меню, и оно не спорит с меню окна.**
+///
+/// Человек просил то же меню, что по правой кнопке в TC: у нас в окнах его не было вовсе. Сторож
+/// держит две вещи: правая кнопка открывает попап, а строки попапа собираются из модели
+/// (`tn_core::winmenu`), а не пишутся заново в окне — иначе подпись в попапе и клавиша, которую
+/// он нажимает, разойдутся.
+#[test]
+fn the_text_windows_open_a_context_menu_from_the_model() {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/windows");
+    for file in ["viewer.rs", "editor.rs"] {
+        let source = fs::read_to_string(base.join(file)).expect("windows/*.rs читается");
+        assert!(
+            source.contains("MouseButton::Right"),
+            "{file}: в окне нет меню по правой кнопке"
+        );
+        assert!(
+            source.contains("text_menu_layer("),
+            "{file}: попап рисуется общей дверью `text_menu_layer`, а не своей вёрсткой"
+        );
+        assert!(
+            source.contains("text_menu_lines("),
+            "{file}: строки попапа берутся у модели (`text_menu_lines`)"
+        );
+    }
+
+    let source = fs::read_to_string(base.join("mod.rs")).expect("windows/mod.rs читается");
+    let lines = slice(&source, "pub(crate) fn text_menu_lines(", "/// Один шаг по контекстному меню");
+    assert!(
+        lines.contains("tn_core::winmenu::menus("),
+        "попап перечисляет пункты сам, а не берёт их у модели: {lines}"
+    );
+    assert!(
+        lines.contains("WindowEntry::Key"),
+        "в попап едут только пункты, которые умеют нажимать клавишу: {lines}"
+    );
+    assert!(
+        lines.contains("Chord::parse("),
+        "подпись клавиши — из записи модели, а не литералом: {lines}"
+    );
+
+    let layer = slice(&source, "pub(crate) fn text_menu_layer", "dropdown_layer(0.0, bar_height");
+    assert!(
+        layer.contains("dropdown_height(&lines, row_px(window))"),
+        "высота попапа считается по строкам, как у меню панелей: {layer}"
+    );
+    assert!(
+        layer.contains("if height > max_h"),
+        "прокрутка включается только когда меню не влезает в окно: {layer}"
     );
 }

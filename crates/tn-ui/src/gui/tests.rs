@@ -103,7 +103,11 @@ use super::*;
         let large = visible_rows_for(1000.0, row, bar);
         assert!(small >= 19, "{small}");
         assert!(large > small, "высокое окно вмещает больше: {large} > {small}");
-        let chrome = row * 5.0 + bar * 3.0 + 8.0;
+        // Хром формулы — семь строк (заголовок, вкладки, шапка панели, колонки, строка
+        // сводки и две служебные полосы), одна панель инструментов и 8 px воздуха:
+        // `visible_rows_for_reserved` считает именно так, и тест обязан считать так же —
+        // иначе он сторожит не код, а свою копию.
+        let chrome = row * 7.0 + bar + 8.0;
         assert_eq!(
             large,
             ((1000.0 - chrome) / row).floor() as usize,

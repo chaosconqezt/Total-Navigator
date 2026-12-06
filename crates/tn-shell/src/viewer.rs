@@ -4256,6 +4256,17 @@ mod tests {
         assert_eq!(shell.viewer_cursor(), None);
         assert!(shell.viewer().is_some(), "окно ещё открыто");
 
+        // Окно `F3` открывается с кареткой через эту дверь (`apply_windows`), и это не
+        // нажатие `F6` за человека: повторный вызов ничего не гасит.
+        assert_eq!(shell.viewer_set_cursor(true), Outcome::Done);
+        assert_eq!(shell.viewer_cursor(), Some((0, 0)), "дверь включает каретку");
+        assert_eq!(shell.viewer_set_cursor(true), Outcome::Done);
+        assert_eq!(
+            shell.viewer_cursor(),
+            Some((0, 0)),
+            "повторная просьба — не выключение"
+        );
+
         // `Ctrl+A` — весь текст, числа те же, что у правки.
         assert_eq!(shell.press("ctrl-a"), Outcome::Done);
         let all = shell

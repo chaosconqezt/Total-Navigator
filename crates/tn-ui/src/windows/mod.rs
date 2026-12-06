@@ -29,15 +29,6 @@ use crate::gui::{
 use crate::input::{Press, chord_text, editor_key_text_with_char, layout_char};
 use tn_core::command::Command;
 
-/// Сдвиг по горизонтали: начало строки срезается, когда перенос выключен. Знаки, а не байты: в UTF-8
-/// сдвиг по байтам разрезал бы букву — окно показывало бы мусор вместо кириллицы.
-fn shifted(text: &str, offset: usize, wrap: bool) -> String {
-    if wrap || offset == 0 {
-        return text.to_string();
-    }
-    text.chars().skip(offset).collect()
-}
-
 /// Колонка знака под мышью: левый край текста — за полем номеров. Сдвиг окна
 /// (`h_offset`) прибавляется последним, уже после отсечения отрицательных пикселей:
 /// иначе `max(0)` применялось бы к `usize` и клик слева от текста давал бы гигантский столбец.
@@ -140,7 +131,17 @@ fn text_line(
                 .text_color(palette.text);
         }
         if caret == Some(index) {
-            cell = cell.bg(palette.accent).text_color(palette.content);
+            // Каретка — **яркая черта слева от знака** шириной 2px цветом акцента: на любом фоне
+            // видна, не сливается с текстом (раньше была цветом текста и терялась на выделении).
+            cell = cell.relative().child(
+                div()
+                    .absolute()
+                    .top(px(0.))
+                    .bottom(px(0.))
+                    .left(px(0.))
+                    .w(px(CARET_WIDTH))
+                    .bg(palette.accent),
+            );
         }
         line = line.child(cell);
         index = end;
@@ -151,6 +152,8 @@ fn text_line(
 /// Плотность акцента под выделением: каретка — тот же цвет в полную силу, поэтому
 /// выделение видно как «фон», а каретка как «точка» (одна палитра, два оттенка).
 const SELECTION_ALPHA: f32 = 0.45;
+/// Толщина каретки в окнах `F3`/`F4`: тонкая черта, а не плашка на знаке.
+const CARET_WIDTH: f32 = 2.0;
 /// Вхождения слова из двойного клика: мягче выделения, чтобы не спорить с ним.
 const WORD_ALPHA: f32 = 0.25;
 /// Пара скобок под кареткой: заметнее вхождений, но не выделение.
@@ -911,6 +914,137 @@ fn open_options(
         display_id: parent.display_id,
         ..TitleBar::window_options()
     }
+}
+
+// ---- Контекстное меню окон `F3`/`F4` --------------------------------------
+
+/// Где открыто меню по правой кнопке в окне `F3`/`F4` и какой пункт выбран.
+///
+/// Одно состояние на оба окна: строки — те же `tn_core::menu::MenuLine`, что у меню окна и
+/// панелей (одна сетка, один компонент `dropdown`), поэтому попап не заводит своей вёрстки.
+#[derive(Clone, Copy)]
+pub(crate) struct TextMenu {
+    /// Точка щелчка в координатах окна.
+    pub at: (f32, f32),
+    /// Выбранный пункт: мышь и стрелки правят одно и то же число, как в меню панелей.
+    pub selected: usize,
+}
+
+impl TextMenu {
+    pub(crate) fn at(x: f32, y: f32) -> Self {
+        Self {
+            at: (x, y),
+            selected: 0,
+        }
+    }
+}
+
+/// Строки контекстного меню окна из раздела меню окна (`tn_core::winmenu`).
+///
+/// Подписи и клавиши берутся **у модели**, а не пишутся в окне: попап, меню окна и подсказки
+/// обязаны говорить одно и то же (правило `ui_rules` про литералы клавиш). Работают только
+/// пункты `WindowEntry::Key` — те, что и так нажимают клавишу; остальные (состояния,
+/// переключатели, `✗`) в попап не едут, чтобы не обещать того, чего окно не сделает.
+///
+/// Возвращает и строки, и клавиши: `dropdown` берёт строки себе, а нажатие уходит той же
+/// дверью, что и клавиша (`NavigatorRoot::send_key_in`).
+pub(crate) fn text_menu_lines(
+    kind: tn_core::winmenu::WindowKind,
+    section: &str,
+    selected: usize,
+) -> (Vec<tn_core::menu::MenuLine>, Vec<&'static str>) {
+    let mut lines: Vec<tn_core::menu::MenuLine> = Vec::new();
+    let mut chords: Vec<&'static str> = Vec::new();
+    for menu in tn_core::winmenu::menus(kind).iter().filter(|menu| menu.id == section) {
+        for entry in menu.entries {
+            if let tn_core::winmenu::WindowEntry::Key { label, chord } = entry {
+                let index = lines.len();
+                lines.push(tn_core::menu::MenuLine {
+                    text: (*label).to_string(),
+                    title: (*label).to_string(),
+                    // Подпись клавиши — из той же записи модели, что нажимается.
+                    key: tn_core::keys::Chord::parse(*chord).map(|chord| chord.label()),
+                    missing: false,
+                    selected: index == selected,
+                    header: false,
+                    selectable: true,
+                    item: Some(index),
+                });
+                chords.push(*chord);
+            }
+        }
+    }
+    (lines, chords)
+}
+
+/// Один шаг по контекстному меню окна: `true` — клавишу забрал попап, в текст она не идёт.
+pub(crate) fn text_menu_key(menu: &mut Option<TextMenu>, key: &str, items: usize) -> bool {
+    let Some(current) = *menu else {
+        return false;
+    };
+    match key {
+        "escape" => {
+            *menu = None;
+            true
+        }
+        "up" | "arrowup" => {
+            *menu = Some(TextMenu {
+                selected: current.selected.saturating_sub(1),
+                ..current
+            });
+            true
+        }
+        "down" | "arrowdown" => {
+            *menu = Some(TextMenu {
+                selected: (current.selected + 1).min(items.saturating_sub(1)),
+                ..current
+            });
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Попап у мыши внутри окна `F3`/`F4`: тот же `dropdown`, что у меню окна и панелей, плюс
+/// подложка, которая закрывает меню щелчком мимо.
+///
+/// Высота — по строкам, прокрутка — только если меню не влезает в окно, а у нижнего края окно
+/// раскрывает меню вверх: одно правило с меню панелей (`gui::context_menu_panel`).
+pub(crate) fn text_menu_layer<V: 'static>(
+    lines: Vec<tn_core::menu::MenuLine>,
+    at: (f32, f32),
+    palette: Palette,
+    // Высота полосы меню в заголовке: подложка не закрывает саму полосу, чтобы её пункты
+    // оставались нажимаемыми, как у меню окна. Нет полосы (режим чтения) — `0.0`.
+    bar_height: f32,
+    window: &Window,
+    cx: &mut Context<V>,
+    on_hover: impl Fn(&mut V, usize, &mut Context<V>) + 'static,
+    on_run: impl Fn(&mut V, usize, &mut Window, &mut Context<V>) + 'static,
+    on_close: impl Fn(&mut V, &mut Context<V>) + 'static,
+) -> gpui_kit::Div {
+    let viewport = window.viewport_size();
+    let viewport_width = f32::from(viewport.width);
+    let viewport_height = f32::from(viewport.height);
+    let height = dropdown_height(&lines, row_px(window));
+    let max_h = (viewport_height - 16.0).max(0.0);
+    let anchor_x = at.0.min((viewport_width - MENU_MIN_WIDTH).max(0.0));
+    let anchor_y = if at.1 + height <= viewport_height - 8.0 {
+        at.1
+    } else if at.1 - height >= 8.0 {
+        at.1 - height
+    } else {
+        (viewport_height - height.min(max_h) - 8.0).max(0.0)
+    };
+    let menu = dropdown(lines, anchor_x, anchor_y, palette, cx, on_hover, on_run);
+    let content: gpui_kit::AnyElement = if height > max_h {
+        menu.max_h(px(max_h))
+            .overflow_y_scrollbar()
+            .into_any_element()
+    } else {
+        menu.into_any_element()
+    };
+    dropdown_layer(0.0, bar_height, content, cx, on_close)
 }
 
 // ---- Просмотр -----------------------------------------------------------

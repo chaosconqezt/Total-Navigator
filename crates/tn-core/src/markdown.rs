@@ -267,6 +267,12 @@ fn push_table(block: &[String], parsed: &mut Vec<MarkdownLine>) {
             widths[index] = widths[index].max(cell.chars().count());
         }
     }
+    // Ширина 45 знаков из README (cargo run …) делала таблицу 116 знаков — окно 900px резало её.
+    // Ограничиваем колонку 32 знаками: `render_table_row` обрежет ячейку под эту ширину
+    // с «…» (полный текст — в исходном виде по `F6`), иначе строка не совпадёт с линией.
+    for w in &mut widths {
+        *w = (*w).min(32);
+    }
     let table_rule = MarkdownLine {
         kind: MarkdownKind::TableRule {
             widths: widths.clone(),
@@ -673,8 +679,22 @@ fn render_table_row(cells: &[String], widths: &[usize], header: bool) -> Rendere
     }];
     for (index, width) in widths.iter().enumerate() {
         let cell = cells.get(index).map(String::as_str).unwrap_or("");
-        let mut text = cell.to_string();
-        let length = text.chars().count();
+        let length = cell.chars().count();
+        // Ячейка длиннее ширины (потолок 32 в `push_table`) обрезается с «…»:
+        // раньше она печаталась целиком, и строка таблицы была шире своей линии.
+        let mut text = if length > *width {
+            if *width == 0 {
+                String::new()
+            } else if *width == 1 {
+                "…".to_string()
+            } else {
+                let mut cut: String = cell.chars().take(width - 1).collect();
+                cut.push('…');
+                cut
+            }
+        } else {
+            cell.to_string()
+        };
         if length < *width {
             text.push_str(&" ".repeat(width - length));
         }
@@ -992,6 +1012,35 @@ mod tests {
         assert_eq!(render(&parsed[0]).text, "│ Name   │ Value │");
         assert_eq!(render(&parsed[1]).text, "├────────┼───────┤");
         assert_eq!(render(&parsed[3]).text, "│ longer │ 22    │");
+    }
+
+    #[test]
+    fn a_cell_longer_than_the_width_cap_is_truncated_to_the_line() {
+        use super::{MarkdownKind, render};
+
+        // Потолок ширины колонки (32) режет только `widths`: ячейка длиннее
+        // обязана обрезаться в показе, иначе строка шире своей линии-разделителя.
+        let long = "a".repeat(45);
+        let lines: Vec<String> = vec![
+            "| Name | Value |".to_string(),
+            "| --- | ---: |".to_string(),
+            format!("| {long} | 1 |"),
+        ];
+        let parsed = parse(&lines);
+        assert!(matches!(
+            parsed[2].kind,
+            MarkdownKind::TableRow { header: false, .. }
+        ));
+
+        let row = render(&parsed[2]).text;
+        let rule = render(&parsed[1]).text;
+        assert_eq!(
+            row.chars().count(),
+            rule.chars().count(),
+            "строка и линия одной ширины: {row:?} / {rule:?}"
+        );
+        assert!(row.contains('…'), "обрезка названа многоточием: {row}");
+        assert!(!row.contains(&long), "длинная ячейка обрезана: {row}");
     }
 
     fn lines(text: &str) -> Vec<String> {

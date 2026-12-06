@@ -60,6 +60,30 @@ fn init(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
 }
 
+/// Окно теста — как в `tn-app`: семейная тема ставится **в замыкании создания
+/// окна, до `NavigatorRoot::new`**.
+///
+/// `gpui_kit_theme::install` заводит **состояние компонентов окна** (`Root`, меню, диалоги).
+/// Без него первое же второе окно (`F3`/`F4`) падает с «component window state is missing»,
+/// а меню-бар не раскрывает разделы — на живой машине этого не видно, потому что `tn-app`
+/// ставит тему всегда, а тесты забывали. Ставить тему отдельным `update` *после*
+/// создания окна поздно: первый кадр и отложенный `apply_windows` уже могли открыть
+/// второе окно без неё.
+fn window(cx: &mut TestAppContext, dir: &Path) -> (Root, VisualTestContext) {
+    window_with(cx, settled_shell(dir))
+}
+
+/// То же окно, но с уже собранной оболочкой (тесты, которым нужен свой режим).
+fn window_with(cx: &mut TestAppContext, shell: Shell) -> (Root, VisualTestContext) {
+    let (root, cx) = cx.add_window_view(move |window, cx| {
+        gpui_kit_theme::install(window, cx, &gpui_kit_theme::Overrides::default())
+            .expect("семейная тема установлена");
+        NavigatorRoot::new(shell, cx)
+    });
+    cx.run_until_parked();
+    (root, cx)
+}
+
 fn size(cx: &mut VisualTestContext) -> Size<Pixels> {
     cx.update(|window, _| window.viewport_size())
 }
@@ -115,7 +139,7 @@ fn scroll_of(cx: &mut VisualTestContext, root: &Root, side: Side) -> usize {
 fn a_click_in_the_panel_moves_the_cursor_and_lower_means_a_lower_row(cx: &mut TestAppContext) {
     let dir = fixture("click", 30);
     init(cx);
-    let (root, cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    let (root, cx) = window(cx, &dir);
     cx.run_until_parked();
 
     let size = size(cx);
@@ -153,7 +177,7 @@ fn a_click_in_the_panel_moves_the_cursor_and_lower_means_a_lower_row(cx: &mut Te
 fn a_click_on_the_inactive_panel_activates_it_and_moves_its_cursor(cx: &mut TestAppContext) {
     let dir = fixture("click-right", 20);
     init(cx);
-    let (root, cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    let (root, cx) = window(cx, &dir);
     cx.run_until_parked();
 
     assert_eq!(active(cx, &root), Side::Left);
@@ -177,7 +201,7 @@ fn the_model_learns_the_window_size_before_it_draws(cx: &mut TestAppContext) {
     // число строк приходит из размера окна, и оно явно больше протокольных 12.
     let dir = fixture("rows", 60);
     init(cx);
-    let (root, cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    let (root, cx) = window(cx, &dir);
     cx.run_until_parked();
     let rows = cx.read(|app| root.read(app).shell().window_rows());
     assert!(
@@ -208,7 +232,7 @@ fn tab_switches_the_active_panel(cx: &mut TestAppContext) {
     // перехватом до привязок — и этот тест держит то, что видит человек.
     let dir = fixture("tab", 3);
     init(cx);
-    let (root, cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    let (root, cx) = window(cx, &dir);
     cx.run_until_parked();
 
     assert_eq!(active(cx, &root), Side::Left);
@@ -231,7 +255,7 @@ fn the_wheel_moves_the_list_the_way_it_is_turned(cx: &mut TestAppContext) {
     // Строк больше, чем помещается: иначе прокручивать нечего.
     let dir = fixture("wheel", 200);
     init(cx);
-    let (root, cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    let (root, cx) = window(cx, &dir);
     cx.run_until_parked();
     assert_eq!(scroll_of(cx, &root, Side::Left), 0);
 
@@ -266,7 +290,7 @@ fn a_double_click_opens_the_folder_under_the_mouse(cx: &mut TestAppContext) {
     let dir = fixture("dbl", 5);
     std::fs::create_dir_all(dir.join("sub")).expect("подкаталог");
     init(cx);
-    let (root, cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    let (root, cx) = window(cx, &dir);
     cx.run_until_parked();
 
     let size = size(cx);
@@ -310,7 +334,7 @@ fn a_single_click_does_not_enter_the_folder(cx: &mut TestAppContext) {
     let dir = fixture("single", 5);
     std::fs::create_dir_all(dir.join("sub")).expect("подкаталог");
     init(cx);
-    let (root, cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    let (root, cx) = window(cx, &dir);
     cx.run_until_parked();
 
     let size = size(cx);
@@ -344,7 +368,7 @@ fn the_menu_bar_answers_a_click(cx: &mut TestAppContext) {
     // правка панелей не сломала меню.
     let dir = fixture("menu", 3);
     init(cx);
-    let (root, cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    let (root, cx) = window(cx, &dir);
     cx.run_until_parked();
     assert!(cx.read(|app| root.read(app).shell().menu().is_none()));
 
@@ -363,7 +387,7 @@ fn the_help_menu_stands_at_the_right_edge(cx: &mut TestAppContext) {
     // а не пустоту общего ряда.
     let dir = fixture("menu-right", 2);
     init(cx);
-    let (root, mut cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    let (root, mut cx) = window(cx, &dir);
     cx.run_until_parked();
     let width = f32::from(size(&mut cx).width);
 
@@ -385,7 +409,7 @@ fn the_mouse_moves_the_menu_selection(cx: &mut TestAppContext) {
     // ставить выбор на пункт, иначе мышью нечего выбрать, а клик кажется мёртвым.
     let dir = fixture("menu-hover", 2);
     init(cx);
-    let (root, mut cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    let (root, mut cx) = window(cx, &dir);
     cx.run_until_parked();
 
     // Меню открывается клавишей, как в жизни; дальше — только мышь.
@@ -419,7 +443,7 @@ fn hovering_the_menu_bar_switches_the_open_section(cx: &mut TestAppContext) {
     // То же требование с другой стороны: открытое меню ходит за мышью по разделам.
     let dir = fixture("menu-bar-hover", 2);
     init(cx);
-    let (root, mut cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    let (root, mut cx) = window(cx, &dir);
     cx.run_until_parked();
 
     click_at(&mut cx, 20.0, 10.0);
@@ -461,7 +485,7 @@ fn f3_opens_the_viewer_and_escape_returns_to_the_panels(cx: &mut TestAppContext)
     let text: String = (1..=600).map(|n| format!("line {n}\n")).collect();
     std::fs::write(dir.join("file-000.txt"), text.as_bytes()).expect("файл");
     init(cx);
-    let (root, cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    let (root, cx) = window(cx, &dir);
     cx.run_until_parked();
 
     // Курсор на первом файле: `..` — строка 0, `file-000.txt` — строка 1.
@@ -512,7 +536,7 @@ fn a_markdown_viewer_renders_and_switches_to_the_source(cx: &mut TestAppContext)
         "просмотр открыт моделью"
     );
     assert!(shell.viewer_has_markup(), "`.md` размечен");
-    let (root, cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(shell, cx));
+    let (root, cx) = window_with(cx, shell);
     cx.run_until_parked();
     assert_eq!(cx.windows().len(), 2, "просмотр — отдельное окно");
 
@@ -539,7 +563,7 @@ fn f4_opens_the_editor_and_f2_writes_the_file_back(cx: &mut TestAppContext) {
     let file = dir.join("file-000.txt");
     std::fs::write(&file, b"one two\nthree\n").expect("файл");
     init(cx);
-    let (root, cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    let (root, cx) = window(cx, &dir);
     cx.run_until_parked();
 
     cx.simulate_keystrokes("down");
@@ -606,7 +630,7 @@ fn the_editor_wheel_scrolls_the_window_and_ctrl_wheel_changes_the_zoom(cx: &mut 
         .join("\n");
     std::fs::write(&file, text).expect("файл");
     init(cx);
-    let (root, cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    let (root, cx) = window(cx, &dir);
     cx.run_until_parked();
     let main_window = cx.window_handle();
 
@@ -678,7 +702,7 @@ fn ctrl_b_reaches_the_window_and_the_summary_follows_the_branch(cx: &mut TestApp
     std::fs::create_dir_all(dir.join("sub")).expect("подкаталог");
     std::fs::write(dir.join("sub/inner.txt"), b"x").expect("файл");
     init(cx);
-    let (root, mut cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    let (root, mut cx) = window(cx, &dir);
     cx.run_until_parked();
 
     let before = cx.read(|app| root.read(app).shell().pane_summary(Side::Left));
@@ -706,7 +730,7 @@ fn ctrl_f1_makes_the_panel_brief_and_the_rows_lose_their_columns(cx: &mut TestAp
     // что колонок размера и даты нет.
     let dir = fixture("brief", 2);
     init(cx);
-    let (root, mut cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    let (root, mut cx) = window(cx, &dir);
     cx.run_until_parked();
 
     let before = cx.read(|app| {
@@ -744,7 +768,7 @@ fn the_editor_palette_opens_the_color_dialog_on_click(cx: &mut TestAppContext) {
     .expect("файл");
 
     init(cx);
-    let (root, cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    let (root, cx) = window(cx, &dir);
     cx.run_until_parked();
 
     let main_window = cx.window_handle();
@@ -794,7 +818,7 @@ fn the_viewer_menu_is_a_dropdown_with_hover_and_help_on_the_right(cx: &mut TestA
     // меню, оставляя сам просмотр открытым.
     let dir = fixture("viewer-dropdown", 2);
     init(cx);
-    let (root, cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    let (root, cx) = window(cx, &dir);
     cx.run_until_parked();
 
     let main_window = cx.window_handle();
@@ -910,7 +934,7 @@ fn ctrl_shift_f1_toggles_thumbnails_from_the_window(cx: &mut TestAppContext) {
     // Клавиша должна дойти до оболочки тем же путём, что в протоколе.
     let dir = fixture("thumbs-key", 2);
     init(cx);
-    let (root, mut cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    let (root, mut cx) = window(cx, &dir);
     cx.run_until_parked();
 
     let before = cx.read(|app| root.read(app).shell().pane(Side::Left).view().id());
@@ -948,7 +972,7 @@ fn ctrl_shift_f1_loads_a_thumbnail_in_the_window(cx: &mut TestAppContext) {
     let dir = fixture("thumbs-picture", 0);
     std::fs::write(dir.join("picture.png"), PNG).expect("картинка");
     init(cx);
-    let (root, mut cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    let (root, mut cx) = window(cx, &dir);
     cx.run_until_parked();
 
     cx.simulate_keystrokes("down");
@@ -973,7 +997,7 @@ fn ctrl_shift_f1_loads_a_thumbnail_in_the_window(cx: &mut TestAppContext) {
 fn ctrl_q_opens_quick_view_in_the_inactive_pane(cx: &mut TestAppContext) {
     let dir = fixture("quick-pane", 2);
     init(cx);
-    let (root, mut cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    let (root, mut cx) = window(cx, &dir);
     cx.run_until_parked();
 
     cx.simulate_keystrokes("down");
@@ -1004,7 +1028,7 @@ fn ctrl_z_in_the_window_takes_the_typing_back_and_ctrl_y_returns_it(cx: &mut Tes
     let file = dir.join("file-000.txt");
     std::fs::write(&file, b"abc\n").expect("файл");
     init(cx);
-    let (root, cx) = cx.add_window_view(|_, cx| NavigatorRoot::new(settled_shell(&dir), cx));
+    let (root, cx) = window(cx, &dir);
     cx.run_until_parked();
 
     cx.simulate_keystrokes("down");

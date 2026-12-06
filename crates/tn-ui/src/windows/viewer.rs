@@ -2,6 +2,10 @@ use super::*;
 use crate::gui::wheel_rows_accumulated;
 use crate::titlebar::title_bar;
 
+/// Раздел меню окна, из которого собирается меню правой кнопки (`FM-18`, зона `Viewer`).
+/// Подписи и клавиши берутся из модели — окно своих строк не пишет.
+const VIEWER_CONTEXT_SECTION: &str = "edit";
+
 pub struct ViewerWindow {
     pub(super) root: gpui_kit::Entity<NavigatorRoot>,
     focus: FocusHandle,
@@ -18,6 +22,8 @@ pub struct ViewerWindow {
     /// `Some` — полоса видна и забирает буквы себе, иначе они уходили бы в
     /// привязки (`n` листало бы совпадения вместо того, чтобы печататься).
     pub(super) search: Option<String>,
+    /// Меню по правой кнопке (`FM-18`, зона `Viewer`): строки — из «Правки» меню окна.
+    context_menu: Option<TextMenu>,
     /// Где отрисованы названия разделов меню (`x` в координатах окна): по ним раскрывашка
     /// встаёт под своим названием — так же, как меню панелей (`NavigatorRoot::section_x`).
     section_x: std::rc::Rc<std::cell::RefCell<Vec<(usize, f32)>>>,
@@ -60,6 +66,7 @@ impl ViewerWindow {
             body: ScrollPointer::default(),
             _root_changes: root_changes,
             search: None,
+            context_menu: None,
             section_x: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
             title: String::new(),
             _activation: activation,
@@ -115,6 +122,34 @@ impl ViewerWindow {
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let modifiers = event.keystroke.modifiers;
         let kind = tn_core::winmenu::WindowKind::Viewer;
+        // Попап по правой кнопке — верхний слой окна: пока он открыт, `Esc` и стрелки ведут
+        // его, а не текст (`I20`, как у меню окна).
+        if self.context_menu.is_some() {
+            let (lines, chords) = text_menu_lines(kind, VIEWER_CONTEXT_SECTION, 0);
+            let key = event.keystroke.key.to_lowercase();
+            let handled = text_menu_key(&mut self.context_menu, &key, lines.len());
+            // `Enter` — выбранный пункт: та же дверь, что у клавиши пункта.
+            if key == "enter" {
+                if let Some(menu) = self.context_menu.take() {
+                    if let Some(chord) = chords.get(menu.selected).copied() {
+                        self.root.update(cx, |root, cx| {
+                            root.send_key_in(kind, chord);
+                            cx.notify();
+                        });
+                    }
+                    cx.notify();
+                    return;
+                }
+            }
+            if handled {
+                cx.notify();
+                return;
+            }
+            // Остальные клавиши попап забирает себе: `n` и прочие не должны
+            // действовать за открытым меню.
+            cx.notify();
+            return;
+        }
         let (overlay_open, text_entry) = {
             let root = self.root.read(cx);
             let shell = root.shell();
@@ -378,10 +413,13 @@ impl Render for ViewerWindow {
         } else {
             None
         };
+        // Заголовок окна — **имя файла**, а не путь со сведениями: путь целиком живёт в
+        // шапке окна, а в заголовке он занимал всю правую часть и выдавливал кнопки окна
+        // за край (человек увидел это первым кадром на живой машине).
         let window_name = {
             let root = self.root.read(cx);
             root.shell()
-                .viewer_title()
+                .text_window_title(tn_core::winmenu::WindowKind::Viewer)
                 .unwrap_or_else(|| "просмотр".to_string())
         };
         let menu_bar_visible = !reading
@@ -404,6 +442,47 @@ impl Render for ViewerWindow {
                 cx,
             )
         };
+        // Меню по правой кнопке (`FM-18`, зона `Viewer`) — тем же компонентом, что меню
+        // окна и панелей, поэтому сетка строк и рамка у них одна.
+        let context_layer: Option<gpui_kit::Div> = self.context_menu.map(|menu| {
+            let (lines, chords) = text_menu_lines(
+                tn_core::winmenu::WindowKind::Viewer,
+                VIEWER_CONTEXT_SECTION,
+                menu.selected,
+            );
+            text_menu_layer(
+                lines,
+                menu.at,
+                palette,
+                if menu_bar_visible {
+                    f32::from(TITLE_BAR_HEIGHT)
+                } else {
+                    0.0
+                },
+                window,
+                cx,
+                |this: &mut Self, item, cx| {
+                    if let Some(menu) = this.context_menu.as_mut() {
+                        menu.selected = item;
+                    }
+                    cx.notify();
+                },
+                move |this: &mut Self, item, _window, cx| {
+                    this.context_menu = None;
+                    if let Some(chord) = chords.get(item).copied() {
+                        this.root.update(cx, |root, cx| {
+                            root.send_key_in(tn_core::winmenu::WindowKind::Viewer, chord);
+                            cx.notify();
+                        });
+                    }
+                    cx.notify();
+                },
+                |this: &mut Self, cx| {
+                    this.context_menu = None;
+                    cx.notify();
+                },
+            )
+        });
         let closing = self.root.clone();
         // Меню окна — в полосе заголовка темы, как у главного окна; в режиме чтения его
         // нет, остаётся только имя.
@@ -601,6 +680,20 @@ impl Render for ViewerWindow {
             .text_body()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
+            // Правая кнопка в окне — меню у мыши (`FM-18`): то же содержимое, что у раздела
+            // «Правка» в меню окна, только открывается там, где щёлкнули.
+            .on_mouse_down(
+                gpui_kit::MouseButton::Right,
+                cx.listener(
+                    |this, event: &gpui_kit::MouseDownEvent, _window, cx| {
+                        this.context_menu = Some(TextMenu::at(
+                            f32::from(event.position.x),
+                            f32::from(event.position.y),
+                        ));
+                        cx.notify();
+                    },
+                ),
+            )
             .on_mouse_move(cx.listener(move |this, event: &gpui_kit::MouseMoveEvent, _window, cx| {
                 scroll_pointer_move(this, event, line_count, rows_visible, scroll, cx);
             }))
@@ -900,6 +993,32 @@ impl Render for ViewerWindow {
                                     },
                                 ),
                             )
+                            // Правая кнопка по строке — каретка туда, где щёлкнули (как
+                            // выделение строки в панелях), и меню у мыши. Разряд — знак:
+                            // щелчок правой не бывает двойным.
+                            .on_mouse_down(
+                                gpui_kit::MouseButton::Right,
+                                cx.listener(
+                                    move |this,
+                                          event: &gpui_kit::MouseDownEvent,
+                                          _window,
+                                          cx| {
+                                        this.click_text(
+                                            row_abs,
+                                            f32::from(event.position.x),
+                                            width_shift,
+                                            char_width,
+                                            1,
+                                            cx,
+                                        );
+                                        this.context_menu = Some(TextMenu::at(
+                                            f32::from(event.position.x),
+                                            f32::from(event.position.y),
+                                        ));
+                                        cx.notify();
+                                    },
+                                ),
+                            )
                             .on_mouse_move(cx.listener(
                                 move |this,
                                       event: &gpui_kit::MouseMoveEvent,
@@ -997,6 +1116,10 @@ impl Render for ViewerWindow {
                             // и оттенки раскладывает окно. Без этого
                             // `Ctrl+Shift+A` показывал бы сырые `\x1b[31m`.
                             // Каретка и выделение перебивают цвета файла: их видно всегда.
+                            // Но они — в координатах **исходной** строки, а `runs`
+                            // уже без маркеров (таблица — с паддингом и `│`): в разметке они
+                            // встали бы не на те знаки. Поэтому строка с кареткой/выделением
+                            // рисуется сырым текстом, как до `dea6f32`.
                             .child(if caret.is_some() || selected.is_some() || !marks.is_empty() {
                                 text_line(palette, &visible_text, caret, selected, &marks, wrap)
                             } else if markdown_mode && !row.runs.is_empty() && width_shift == 0 {
@@ -1143,6 +1266,7 @@ impl Render for ViewerWindow {
             )
             // Раскрывашка меню и модальный диалог — поверх файла и футера.
             .children(menu_open)
+            .children(context_layer)
             .children(dialog_open)
     }
 }

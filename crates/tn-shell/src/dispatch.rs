@@ -804,24 +804,28 @@ impl Shell {
             Err(error) => return Outcome::Error(error.wire()),
         };
         if action == ConfirmAction::TrashDelete {
-            // Так делают все файловые менеджеры: в корзину — сразу, вопрос задаётся только там,
-            // где корзины нет. Безвозвратное удаление — проектное правило, а не следствие отказа.
+            // `F8` спрашивает **всегда** (решение человека 06.12): отправка в корзину — операция
+            // над данными, и до «да» человек должен видеть, **что** уносит. Корзина проверяется
+            // до вопроса: её отказ — это второй вопрос (окончательное удаление), а не молчание
+            // и не удаление без спроса.
             let available = match self.trash_roots() {
                 Ok(roots) => tn_fs::trashbin::availability_in(&roots, &paths),
                 Err(error) => Err(error),
             };
-            return match available {
-                Ok(()) => self.delete_exact(targets, DeleteMode::Trash),
+            let names = selection_names(&paths);
+            let outcome = match available {
+                // Корзина есть — обычный вопрос об удалении; файл уходит только по «да».
+                Ok(()) => self.dialog_open(Dialog::confirm(action, &names)),
+                // Корзины нет — вопрос объясняет причину и предлагает окончательное удаление
+                // (`FS-SAFETY.md`): молча стирать нельзя.
                 Err(error) => {
-                    let names = selection_names(&paths);
-                    let outcome =
-                        self.dialog_open(Dialog::delete_without_trash(&names, &error.to_string()));
-                    if self.dialog.is_some() {
-                        self.pending_delete = Some(targets);
-                    }
-                    outcome
+                    self.dialog_open(Dialog::delete_without_trash(&names, &error.to_string()))
                 }
             };
+            if self.dialog.is_some() {
+                self.pending_delete = Some(targets);
+            }
+            return outcome;
         }
         let names = selection_names(&paths);
         let outcome = self.dialog_open(Dialog::confirm(action, &names));

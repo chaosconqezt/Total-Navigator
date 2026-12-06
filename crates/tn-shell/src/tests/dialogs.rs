@@ -1071,10 +1071,10 @@ fn a_canceled_delete_question_forgets_the_snapshots() {
 }
 
 #[cfg(unix)]
-/// F8 отправляет в корзину **сразу**: вопрос перед обратимым действием — лишний шаг,
-/// которого нет ни в Nautilus, ни в Dolphin, ни в Проводнике.
+/// `F8` спрашивает **всегда** (решение человека 06.12): до «да» файл на месте,
+/// уходит в корзину только по ответу — как у безвозвратного удаления, только обратимого.
 #[test]
-fn f8_sends_the_selection_to_the_trash_without_a_question() {
+fn f8_asks_before_sending_the_selection_to_the_trash() {
     let dir = work_dir("trash-f8");
     let path = dir.join("keep.txt");
     std::fs::write(&path, b"keep").unwrap();
@@ -1084,12 +1084,27 @@ fn f8_sends_the_selection_to_the_trash_without_a_question() {
 
     assert!(matches!(
         shell.dispatch(Command::Delete),
-        Outcome::Queued(_)
+        Outcome::Question(_)
     ));
+    let dialog = shell.dialog().cloned().expect("вопрос об удалении открыт");
+    assert_eq!(dialog.title, "Удалить");
     assert!(
-        shell.dialog().is_none(),
-        "вопрос не открывается: действие обратимо"
+        dialog.prompt.contains("Отправить в корзину"),
+        "{}",
+        dialog.prompt
     );
+    assert!(
+        dialog.choices.contains(&Choice::Cancel),
+        "у вопроса об удалении нет «Отмены»: {:?}",
+        dialog.choices
+    );
+    assert!(path.exists(), "до «да» файл на месте");
+    let answered = shell.dialog_accept();
+    assert!(
+        !matches!(answered, Outcome::Error(_)),
+        "«да» на вопросе об удалении не должно отказывать: {answered:?}"
+    );
+    assert!(shell.dialog().is_none(), "вопрос закрыт ответом");
     assert_eq!(
         shell.wait_jobs(std::time::Duration::from_secs(30)),
         Outcome::Done

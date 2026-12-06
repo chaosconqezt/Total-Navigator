@@ -2,6 +2,9 @@ use super::*;
 use crate::gui::wheel_rows_accumulated;
 use crate::titlebar::title_bar;
 
+/// Раздел меню окна, из которого собирается меню правой кнопки (`FM-18`, зона `Editor`).
+const EDITOR_CONTEXT_SECTION: &str = "edit";
+
 impl EditorWindow {
     /// «Поиск…» (`Ctrl+F`) в меню правки открывает полосу в самом окне — как у просмотра.
     /// Модальный диалог остаётся для «Заменить по всему файлу» (`Ctrl+Shift+F`).
@@ -65,6 +68,8 @@ pub struct EditorWindow {
     /// `Ctrl+F` открывает её в окне, модальный диалог остаётся для замены по всему файлу.
     /// `Some` — полоса видна и забирает буквы себе, иначе они уходили бы в текст.
     search: Option<String>,
+    /// Меню по правой кнопке (`FM-18`, зона `Editor`): строки — из «Правки» меню окна.
+    context_menu: Option<TextMenu>,
     title: String,
     /// Активность окна: полоса заголовка различает фокус, а кадр при его смене
     /// сам не приходит.
@@ -161,6 +166,7 @@ impl EditorWindow {
             _tab_interceptor: tab_interceptor,
             section_x: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
             search: None,
+            context_menu: None,
             title: String::new(),
             _activation: activation,
         }
@@ -246,6 +252,34 @@ impl EditorWindow {
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let modifiers = event.keystroke.modifiers;
         let kind = tn_core::winmenu::WindowKind::Editor;
+        // Попап по правой кнопке — верхний слой окна: пока он открыт, `Esc` и стрелки ведут
+        // его, а не текст (`I20`, как у меню окна).
+        if self.context_menu.is_some() {
+            let (lines, chords) = text_menu_lines(kind, EDITOR_CONTEXT_SECTION, 0);
+            let key = event.keystroke.key.to_lowercase();
+            let handled = text_menu_key(&mut self.context_menu, &key, lines.len());
+            // `Enter` — выбранный пункт: та же дверь, что у клавиши пункта.
+            if key == "enter" {
+                if let Some(menu) = self.context_menu.take() {
+                    if let Some(chord) = chords.get(menu.selected).copied() {
+                        self.root.update(cx, |root, cx| {
+                            root.send_key_in(kind, chord);
+                            cx.notify();
+                        });
+                    }
+                    cx.notify();
+                    return;
+                }
+            }
+            if handled {
+                cx.notify();
+                return;
+            }
+            // Остальные клавиши попап забирает себе: буквы и `Ctrl+Z` не должны
+            // править текст за открытым меню.
+            cx.notify();
+            return;
+        }
         let (overlay_open, text_entry, foreign_modal_open) = {
             let root = self.root.read(cx);
             let shell = root.shell();
@@ -592,6 +626,47 @@ impl Render for EditorWindow {
                 });
             });
         });
+        // Меню по правой кнопке (`FM-18`, зона `Editor`) — тем же компонентом, что меню
+        // окна и панелей.
+        let context_layer: Option<gpui_kit::Div> = self.context_menu.map(|menu| {
+            let (lines, chords) = text_menu_lines(
+                tn_core::winmenu::WindowKind::Editor,
+                EDITOR_CONTEXT_SECTION,
+                menu.selected,
+            );
+            text_menu_layer(
+                lines,
+                menu.at,
+                palette,
+                if menu_bar_visible {
+                    f32::from(TITLE_BAR_HEIGHT)
+                } else {
+                    0.0
+                },
+                window,
+                cx,
+                |this: &mut Self, item, cx| {
+                    if let Some(menu) = this.context_menu.as_mut() {
+                        menu.selected = item;
+                    }
+                    cx.notify();
+                },
+                move |this: &mut Self, item, _window, cx| {
+                    this.context_menu = None;
+                    if let Some(chord) = chords.get(item).copied() {
+                        this.root.update(cx, |root, cx| {
+                            root.send_key_in(tn_core::winmenu::WindowKind::Editor, chord);
+                            cx.notify();
+                        });
+                    }
+                    cx.notify();
+                },
+                |this: &mut Self, cx| {
+                    this.context_menu = None;
+                    cx.notify();
+                },
+            )
+        });
         // Палитру собираем до чтения модели: её элементы держат слушателей, а
         // `root.read` ниже занимает `cx` до конца кадра.
         let colors = color_strip(&self.root, palette, cx);
@@ -707,6 +782,20 @@ impl Render for EditorWindow {
             .text_body()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
+            // Правая кнопка в окне — меню у мыши (`FM-18`): то же содержимое, что у раздела
+            // «Правка» в меню окна, только открывается там, где щёлкнули.
+            .on_mouse_down(
+                gpui_kit::MouseButton::Right,
+                cx.listener(
+                    |this, event: &gpui_kit::MouseDownEvent, _window, cx| {
+                        this.context_menu = Some(TextMenu::at(
+                            f32::from(event.position.x),
+                            f32::from(event.position.y),
+                        ));
+                        cx.notify();
+                    },
+                ),
+            )
             .on_mouse_move(cx.listener(move |this, event: &gpui_kit::MouseMoveEvent, _window, cx| {
                 scroll_pointer_move(this, event, total, rows_visible, top, cx);
             }))
@@ -1083,6 +1172,31 @@ impl Render for EditorWindow {
                                             },
                                         ),
                                     )
+                                    // Правая кнопка по строке — каретка туда, где щёлкнули,
+                                    // и меню у мыши (`FM-18`).
+                                    .on_mouse_down(
+                                        gpui_kit::MouseButton::Right,
+                                        cx.listener(
+                                            move |this,
+                                                  event: &gpui_kit::MouseDownEvent,
+                                                  _window,
+                                                  cx| {
+                                                this.click_text(
+                                                    number,
+                                                    f32::from(event.position.x),
+                                                    h_offset,
+                                                    char_width,
+                                                    1,
+                                                    cx,
+                                                );
+                                                this.context_menu = Some(TextMenu::at(
+                                                    f32::from(event.position.x),
+                                                    f32::from(event.position.y),
+                                                ));
+                                                cx.notify();
+                                            },
+                                        ),
+                                    )
                                     // Протяжка с нажатой левой: выделение от якоря до точки
                                     // под мышью. Без кнопки движение мыши ничего не делает.
                                     .on_mouse_move(cx.listener(
@@ -1256,6 +1370,7 @@ impl Render for EditorWindow {
             )
             // Раскрывашка меню и модальный диалог — поверх текста и футера.
             .children(menu_open)
+            .children(context_layer)
             .children(dialog_open)
     }
 }

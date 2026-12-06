@@ -3392,14 +3392,26 @@ mod tests {
             "отмена ничего не удалила"
         );
 
-        // F8 отправляет файл в корзину сразу на Unix. На Windows настоящий вызов попал бы в
-        // Recycle Bin текущего пользователя; его изолированно проверяет Windows-тест tn-fs,
-        // поэтому здесь ограничиваемся проверкой preflight и не оставляем тестовый мусор.
+        // `F8` спрашивает и для корзины (решение 06.12): до «да» файл на месте, после — в
+        // корзине. На Windows настоящий вызов попал бы в Recycle Bin текущего пользователя;
+        // его изолированно проверяет Windows-тест tn-fs, поэтому здесь — только preflight.
         #[cfg(unix)]
         {
             let outcome = shell.dispatch(Command::Delete);
-            assert!(matches!(outcome, Outcome::Queued(_)), "{outcome:?}");
-            assert!(shell.dialog().is_none());
+            assert!(matches!(outcome, Outcome::Question(_)), "{outcome:?}");
+            let dialog = shell.dialog().cloned().expect("вопрос об удалении открыт");
+            assert!(
+                dialog.choices.contains(&Choice::Cancel),
+                "у вопроса об удалении нет «Отмены»: {:?}",
+                dialog.choices
+            );
+            assert!(dir.join("gone.txt").exists(), "до «да» файл на месте");
+            let answered = shell.dialog_accept();
+            assert!(
+                !matches!(answered, Outcome::Error(_)),
+                "«да» на вопросе об удалении не должно отказывать: {answered:?}"
+            );
+            assert!(shell.dialog().is_none(), "вопрос закрыт ответом");
             assert_eq!(shell.wait_jobs(Duration::from_secs(30)), Outcome::Done);
             assert!(!dir.join("gone.txt").exists(), "файл уехал в корзину");
         }

@@ -3437,26 +3437,35 @@ fn trash_restore_brings_a_trashed_file_back_through_the_door() {
     std::fs::write(&file, b"x").expect("файл корзины");
     // Два запуска: сначала файл уезжает, потом приложение закрывается и открывается снова.
     // Возврат обязан работать для корзины, а не для памяти прошлого процесса.
+    // `F8` с 06.12 спрашивает всегда — и по протокольной клавише тоже: сначала
+    // вопрос, потом `answer yes` ставит отправку в очередь. (Дверь `delete trash`
+    // идёт мимо вопроса, но этот тест проверяет именно путь клавиши.)
     let trashed = run_with_xdg(
         &[
             "mark a10.txt".to_string(),
             "key f8".to_string(),
+            "answer yes".to_string(),
             "wait".to_string(),
             "trash-list".to_string(),
             "quit".to_string(),
         ],
         &panel,
     );
-    assert_eq!(trashed[1], "queued: 1", "F8 ставит отправку в очередь");
-    assert_eq!(trashed[2], "ok", "рабочий поток завершил отправку");
     assert!(
-        trashed[3].contains(&file.display().to_string()),
+        trashed[1].starts_with("question:"),
+        "F8 сначала спрашивает: {}",
+        trashed[1]
+    );
+    assert_eq!(trashed[2], "queued: 1", "ответ «да» ставит отправку в очередь");
+    assert_eq!(trashed[3], "ok", "рабочий поток завершил отправку");
+    assert!(
+        trashed[4].contains(&file.display().to_string()),
         "корзина показывает уехавший файл: {}",
-        trashed[2]
+        trashed[3]
     );
     assert!(!file.exists(), "файл уехал из каталога: {trashed:?}");
 
-    let trash_row = trashed[3]
+    let trash_row = trashed[4]
         .lines()
         .find(|line| line.starts_with("trash\t"))
         .expect("строка корзины включает запись");

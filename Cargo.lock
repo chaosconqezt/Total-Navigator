@@ -7296,6 +7296,7 @@ name = "tn-gui-tests"
 version = "0.1.0"
 dependencies = [
  "gpui-kit",
+ "gpui-kit-theme",
  "tn-core",
  "tn-shell",
  "tn-ui",

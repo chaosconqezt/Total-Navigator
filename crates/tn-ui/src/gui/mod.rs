@@ -31,8 +31,7 @@ use crate::titlebar::title_bar;
 use crate::view::{Pane, Row, pane_of};
 use gpui_kit_theme::roles::{RowLook, hover_background, pane_header_underline, title_bar_look};
 use gpui_kit_theme::{
-    MARK_BAR, MARK_SLOT, PANE_UNDERLINE, ROW_HEIGHT, TITLE_BAR_HEIGHT, TOOLBAR_CONTROL,
-    TextToken as _,
+    PANE_UNDERLINE, ROW_HEIGHT, TITLE_BAR_HEIGHT, TOOLBAR_CONTROL, TextToken as _,
 };
 
 /// Ширина полосы прокрутки панели: та же, что у полос окон `F3`/`F4` (`SCROLLBAR_WIDTH`
@@ -70,7 +69,9 @@ fn visible_rows(window: &Window, reserved_px: f32) -> usize {
 }
 
 /// Чистая арифметика видимых строк: тест проверяет её без окна, отрисовка зовёт с
-/// настоящими `rem`, высотой окна и условной высотой дополнительных полос.
+/// настоящими `rem`, высотой окна и условной высотой дополнительных полос. Живёт только в
+/// тестовой сборке — иначе это мёртвый код рядом с единственной рабочей дверью.
+#[cfg(test)]
 fn visible_rows_for(viewport_height: f32, row: f32, bar: f32) -> usize {
     visible_rows_for_reserved(viewport_height, row, bar, 0.0)
 }
@@ -174,16 +175,6 @@ fn click_row_with_modifiers(
     }
 }
 
-fn entry_icon(kind: tn_core::entry::EntryKind, palette: Palette, dim: bool) -> (IconName, Hsla) {
-    let (icon, base) = match kind {
-        tn_core::entry::EntryKind::Parent => (IconName::ArrowUp, palette.text_muted),
-        tn_core::entry::EntryKind::Dir => (IconName::Folder, palette.folder),
-        tn_core::entry::EntryKind::File => (IconName::File, palette.text_muted),
-    };
-    let color = if dim { fade(base, DIM_OPACITY) } else { base };
-    (icon, color)
-}
-
 fn row_element(
     palette: Palette,
     row: &Row,
@@ -229,34 +220,16 @@ fn row_element(
         .px_1()
         .items_center();
     if look.cursor {
-        let bg = if active {
-            look.background(&palette)
-        } else {
-            fade(look.background(&palette), 0.35)
-        };
+        // Активная панель — полный акцент, неактивная — еле заметная заливка (твоё требование: курсо
+        // неактивной должен быть виден, но не спорить с активным).
+        let bg = look.background(&palette);
+        let bg = if active { bg } else { fade(bg, 0.35) };
         row_div = row_div.bg(bg);
     } else {
         // Ховер — нейтраль темы; у строки под курсором своя заливка, на неё он не накладывается.
         let hover = hover_background(&palette);
         row_div = row_div.hover(move |this| this.bg(hover));
     }
-    // Слот отметки постоянной ширины: полоска `MARK_BAR` не сдвигает ни имя, ни колонки.
-    row_div = row_div.child(
-        div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .w(MARK_SLOT)
-            .h_full()
-            .children(look.mark_bar(&palette).map(|color| {
-                div()
-                    .w(MARK_BAR)
-                    .h(px(row_height))
-                    .flex_none()
-                    .bg(color)
-            })),
-    );
     // Эскизы: миниатюра слева от имени. Рисуем только там, где модель уже
     // посчитала эскиз (`row.thumb`), — значит, файл точно картинка, и строка
     // не ждёт ни декодера, ни отказа. Уменьшает картинку GPU (`ScaleDown`).
@@ -273,7 +246,23 @@ fn row_element(
                 .object_fit(ObjectFit::ScaleDown),
         );
     } else {
-        let (icon, icon_color) = entry_icon(row.kind, palette, row.style.dim);
+        let (icon, base) = match row.kind {
+            tn_core::entry::EntryKind::Parent => (IconName::ArrowUp, palette.text_muted),
+            tn_core::entry::EntryKind::Dir => (IconName::Folder, palette.folder),
+            tn_core::entry::EntryKind::File => (IconName::File, palette.text_muted),
+        };
+        let icon_color = if look.cursor {
+            let c = look.name_foreground(&palette);
+            if row.style.dim {
+                fade(c, DIM_OPACITY)
+            } else {
+                c
+            }
+        } else if row.style.dim {
+            fade(base, DIM_OPACITY)
+        } else {
+            base
+        };
         row_div = row_div.child(
             div()
                 .flex_none()
@@ -360,7 +349,7 @@ fn pane_columns(
         .w_full()
         .h(px(row_height))
         .px_1()
-        .bg(palette.panel)
+        .bg(palette.chrome)
         .text_color(palette.text_muted)
         .on_children_prepainted(move |bounds, _window, _cx| {
             if bounds.len() >= 3 {
@@ -413,11 +402,7 @@ fn pane_columns(
                 column = column.pl_1();
             }
         } else {
-            // Слот отметки в строке постоянный: заголовок «Имя» начинается там же, где имя.
-            column = column
-                .flex_1()
-                .min_w(px(0.))
-                .pl(px(row_height + 2.0 + f32::from(MARK_SLOT)));
+            column = column.flex_1().min_w(px(0.)).pl(px(row_height + 2.0));
         }
         let edges_for_click = std::rc::Rc::clone(&col_edges);
         header = header.child(column.on_mouse_down(
@@ -722,7 +707,7 @@ fn pane_header(
         .gap_2()
         .h(ROW_HEIGHT)
         .when(!editing_here, |this| this.pr_2())
-        .bg(if pane.active { palette.panel } else { palette.chrome })
+        .bg(palette.chrome)
         .text_color(title_color)
         // Фокус панели — подчёркивание шапки (`PANE_UNDERLINE`), а не заливка: высота
         // одинакова у обеих панелей, и `Tab` не двигает строки.
@@ -844,6 +829,10 @@ enum ColResizeKind {
 #[derive(Clone, Copy)]
 enum ContextMenuKind {
     Row,
+    /// Пустое место панели: меню про каталог, а не про строку под мышью (`FM-18`, зона
+    /// `PanelEmpty`). Состав — только действия над текущим каталогом, поэтому курсор панели
+    /// этот щелчок не двигает.
+    PanelEmpty,
     Tab { side: Side },
 }
 
@@ -1336,9 +1325,13 @@ fn menu_panel(
             // Высоту полоса берёт у ряда (`align-items: stretch`) — своей `h_full()` не
             // просит: иначе она тянула бы раскладку и спорила с правилом полосы меню.
             .self_stretch()
-            // Место под полосу занято всегда: иначе панели прыгали бы на её ширину, как только
-            // в каталоге становится больше файлов, чем строк в окне.
-            .bg(if needed { fade(palette.border, 0.5) } else { fade(palette.border, 0.25) })
+            // Полоса видна только когда список длиннее окна; иначе она сливается с фоном списка,
+            // но место остаётся — панели не прыгают на её ширину.
+            .bg(if needed {
+                fade(palette.border, 0.5)
+            } else {
+                palette.content
+            })
             .on_children_prepainted(move |bounds, _window, cx| {
                 let next = bounds
                     .first()
@@ -1371,7 +1364,9 @@ fn menu_panel(
                     .bg(palette.text_muted)
             }));
         if !needed {
-            return bar.child(track_inner);
+            // Ширину не сбрасываем: место под полосу зарезервировано всегда (см. выше),
+            // иначе список прыгал бы на её ширину при пересечении порога `needed`.
+            return bar.child(track_inner).opacity(0.0);
         }
         bar = bar
             .on_mouse_down(
@@ -1626,7 +1621,7 @@ fn menu_panel(
                     .gap_1()
                     .h(px(row_height))
                     .px_1()
-                    .bg(palette.panel)
+                    .bg(palette.chrome)
                     .text_color(palette.text_muted)
                     .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(label))
                     .child(
@@ -1654,42 +1649,56 @@ fn menu_panel(
             .min_w(px(0.))
             .self_stretch()
             .overflow_hidden()
+            // Фон списка — всегда `content`, как у таблицы: активная и неактивная панели
+            // одинаковые, фокус показывает только подчёркивание шапки.
+            .bg(palette.content)
             .on_mouse_up(
                 gpui_kit::MouseButton::Right,
                 cx.listener(move |this: &mut Self, event: &gpui_kit::MouseUpEvent, _w, cx| {
                     if this.shell.active() != side {
                         this.shell.dispatch_switch(side);
                     }
-                    if !quick_here {
-                        if let Some(list_top) = top_right.get() {
-                            let y = f32::from(event.position.y - list_top);
-                            if y >= 0.0
-                                && let Some(row) = crate::input::click_row(
-                                    y,
-                                    row_height,
-                                    first_visible,
-                                    rows_visible,
-                                    total,
-                                )
-                            {
-                                if tree_mode {
-                                    if let Some(tree_row) = tree_rows_right.get(row) {
-                                        let outcome = this.shell.tree_select(side, &tree_row.path);
-                                        this.status = status_text(&outcome);
-                                    }
-                                } else {
-                                    let _ = this.shell.click_at(side, row + 1);
+                    // Щелчок по строке — меню этой строки (курсор ставится на неё). Щелчок мимо
+                    // строки (ниже последней, по пустому месту) и щелчок в быстром просмотре —
+                    // меню каталога: строки под мышью нет, и двигать курсор нечем и незачем.
+                    let mut on_row = false;
+                    if !quick_here && let Some(list_top) = top_right.get() {
+                        let y = f32::from(event.position.y - list_top);
+                        if y >= 0.0
+                            && let Some(row) = crate::input::click_row(
+                                y,
+                                row_height,
+                                first_visible,
+                                rows_visible,
+                                total,
+                            )
+                        {
+                            on_row = true;
+                            if tree_mode {
+                                if let Some(tree_row) = tree_rows_right.get(row) {
+                                    let outcome = this.shell.tree_select(side, &tree_row.path);
+                                    this.status = status_text(&outcome);
                                 }
-                                this.context_menu = Some(ContextMenu {
-                                    kind: ContextMenuKind::Row,
-                                    x: f32::from(event.position.x),
-                                    y: f32::from(event.position.y),
-                                    selected: 0,
-                                });
-                                cx.notify();
+                            } else {
+                                let _ = this.shell.click_at(side, row + 1);
                             }
+                            this.context_menu = Some(ContextMenu {
+                                kind: ContextMenuKind::Row,
+                                x: f32::from(event.position.x),
+                                y: f32::from(event.position.y),
+                                selected: 0,
+                            });
                         }
                     }
+                    if !on_row {
+                        this.context_menu = Some(ContextMenu {
+                            kind: ContextMenuKind::PanelEmpty,
+                            x: f32::from(event.position.x),
+                            y: f32::from(event.position.y),
+                            selected: 0,
+                        });
+                    }
+                    cx.notify();
                 }),
             )
             .on_mouse_down(
@@ -1816,7 +1825,7 @@ fn menu_panel(
             .self_stretch()
             .min_w(px(0.))
             .overflow_hidden()
-            .when(model.active, |this| this.bg(palette.content))
+            .bg(palette.content)
             .child(pane_tabs(side, &self.shell, palette, cx))
             .child(pane_header(self, &model, side, palette, &header_summary(&self.shell, side), window, cx))
             .when(!tree_mode, |this| {
@@ -2058,6 +2067,14 @@ fn menu_panel(
                 tn_core::command::Command::ClipboardNames,
                 tn_core::command::Command::Attributes,
             ],
+            // Пустое место панели (`FM-18`, зона `PanelEmpty`): что делает каталог, а не файл.
+            // Новых команд не заводим — все четыре уже есть в карте клавиш и меню-баре.
+            ContextMenuKind::PanelEmpty => vec![
+                tn_core::command::Command::CreateDir,
+                tn_core::command::Command::CreateFile,
+                tn_core::command::Command::Paste,
+                tn_core::command::Command::Refresh,
+            ],
             ContextMenuKind::Tab { side } => {
                 let mut list = vec![
                     tn_core::command::Command::NewTab,
@@ -2109,14 +2126,22 @@ fn menu_panel(
             })
             .collect();
         let anchor_x = menu.x.min((viewport_width - MENU_MIN_WIDTH).max(0.0));
-        let est_height = lines.len() as f32 * row_px(window) + 12.0;
+        // Высота попапа — по его строкам (`dropdown_height` считает разделитель ниже строки),
+        // а не прикидкой «строки × ROW_HEIGHT + 12»: прикидка занижала высоту, и низ меню
+        // уезжал под нижнюю полосу окна.
+        let row_height = row_px(window);
+        let height = crate::dropdown::dropdown_height(&lines, row_height);
         let max_height = (viewport_height - 16.0).max(0.0);
-        let anchor_y = menu
-            .y
-            .min((viewport_height - est_height.min(max_height) - 8.0).max(0.0));
-        let cmds_hover = commands.clone();
-        let _ = cmds_hover;
-        let content = dropdown(
+        // Место под мышью есть — меню идёт вниз, как в Windows; нет — вверх от щелчка, чтобы
+        // сводки и полоса клавиш не резали последний пункт.
+        let anchor_y = if menu.y + height <= viewport_height - 8.0 {
+            menu.y
+        } else if menu.y - height >= 8.0 {
+            menu.y - height
+        } else {
+            (viewport_height - height.min(max_height) - 8.0).max(0.0)
+        };
+        let menu_el = dropdown(
             lines,
             anchor_x,
             anchor_y,
@@ -2138,9 +2163,18 @@ fn menu_panel(
                 }
                 cx.notify();
             },
-        )
-        .max_h(px(max_height))
-        .overflow_y_scrollbar();
+        );
+        // Прокрутка — только когда меню правда не влезает в окно. Раньше `.overflow_y_scrollbar()`
+        // стоял всегда, а обёртка прокрутки растягивала попап до низа окна: человек увидел
+        // «меню тянутся до низа» на меню из четырёх пунктов.
+        let content: gpui_kit::AnyElement = if height > max_height {
+            menu_el
+                .max_h(px(max_height))
+                .overflow_y_scrollbar()
+                .into_any_element()
+        } else {
+            menu_el.into_any_element()
+        };
         Some(dropdown_layer(0.0, 0.0, content, cx, |this, cx| {
             this.context_menu = None;
             cx.notify();
@@ -2589,6 +2623,15 @@ fn apply_windows(
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
     } else if viewer_window.is_none() && !viewer_failed {
+        // Окно просмотра открывается с кареткой: человек ждал в `F3` курсор, а не только
+        // колесо. Дверь модели `viewer_set_cursor(true)` ставит состояние, а не переключает
+        // его (нажатие `F6` могло быть съедено верхним слоем, и человек оставался без
+        // курсора, ничего об этом не зная); картинке каретка не положена — дверь ответит
+        // отказом, и это не ошибка открытия, поэтому ответ не пишется в строку состояния.
+        root.update(cx, |this, cx| {
+            let _ = this.shell.viewer_set_cursor(true);
+            cx.notify();
+        });
         viewer_window = crate::windows::open_viewer(cx, root.clone(), parent);
         eprintln!("tn: apply_windows viewer opened = {:?}", viewer_window.is_some());
         if viewer_window.is_none() {

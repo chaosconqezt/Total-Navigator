@@ -15,6 +15,9 @@ workspace = true
 
 [dev-dependencies]
 gpui-kit = { version = "0.12", features = ["test-support"] }
+# Семейная тема ставится в окно теста так же, как в `tn-app`: её `install` заводит
+# состояние компонентов окна, без которого второе окно (`F3`/`F4`) не открывается.
+gpui-kit-theme = { path = "../../../gpui-kit-theme" }
 tn-core = { path = "../tn-core" }
 tn-shell = { path = "../tn-shell" }
 tn-ui = { path = "../tn-ui", features = ["gui"] }

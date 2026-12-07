@@ -62,62 +62,6 @@ pub struct Perms {
     pub mode: u32,
 }
 
-impl Perms {
-    /// Строка `rwxr-xr-x` для диалога и свойств.
-    pub fn label(self) -> String {
-        let mut out = String::with_capacity(9);
-        for shift in [6, 3, 0] {
-            let bits = (self.mode >> shift) & 0b111;
-            out.push(if bits & 0b100 != 0 { 'r' } else { '-' });
-            out.push(if bits & 0b010 != 0 { 'w' } else { '-' });
-            out.push(if bits & 0b001 != 0 { 'x' } else { '-' });
-        }
-        out
-    }
-
-    /// Восьмеричная запись `644`, как в `chmod`.
-    pub fn octal(self) -> String {
-        format!("{:03o}", self.mode & 0o777)
-    }
-
-    /// Разобрать `rwxr-xr-x` или `755`. `None` — запись не наша.
-    pub fn parse(text: &str) -> Option<Self> {
-        let text = text.trim();
-        if text.is_empty() {
-            return None;
-        }
-        if text.chars().all(|c| matches!(c, '0'..='7')) && text.len() <= 4 {
-            let mode = u32::from_str_radix(text, 8).ok()? & 0o777;
-            return Some(Self { mode });
-        }
-        let chars: Vec<char> = text.chars().collect();
-        if chars.len() != 9 {
-            return None;
-        }
-        let mut mode = 0u32;
-        for (index, group) in chars.chunks(3).enumerate() {
-            let mut bits = 0u32;
-            if group[0] == 'r' {
-                bits |= 0b100;
-            } else if group[0] != '-' {
-                return None;
-            }
-            if group[1] == 'w' {
-                bits |= 0b010;
-            } else if group[1] != '-' {
-                return None;
-            }
-            if group[2] == 'x' {
-                bits |= 0b001;
-            } else if group[2] != '-' {
-                return None;
-            }
-            mode |= bits << (6 - 3 * index as u32);
-        }
-        Some(Self { mode })
-    }
-}
-
 /// Владелец файла: `uid` на *nix. На Windows владелец — из ACL (`GetSecurityInfo`), а это свой
 /// `unsafe` в файловом слое; пока его не заводим, строка не показывается вовсе (`UI.md` §6: чего
 /// слой не умеет, того в списке нет).
@@ -264,12 +208,7 @@ fn change_permissions_linux_checked(
         });
     }
     before_open();
-    let err = |error: rustix::io::Errno| {
-        FsError::from_io(
-            &std::io::Error::from_raw_os_error(error.raw_os_error()),
-            path,
-        )
-    };
+    let err = |error: rustix::io::Errno| crate::ops::errno_error(error, path);
     let handle = std::fs::File::from(
         fs::open(
             path,
@@ -366,20 +305,6 @@ mod tests {
         assert_eq!(shortcut_name(Path::new("/tmp/README")), "README - ярлык");
     }
 
-    #[test]
-    fn permission_labels_round_trip() {
-        let perms = Perms::parse("rwxr-xr-x").expect("права");
-        assert_eq!(perms.mode, 0o755);
-        assert_eq!(perms.octal(), "755");
-        assert_eq!(perms.label(), "rwxr-xr-x");
-        assert_eq!(
-            Perms::parse("644").map(|p| p.label()),
-            Some("rw-r--r--".into())
-        );
-        assert!(Perms::parse("rwx").is_none());
-        assert!(Perms::parse("888").is_none());
-    }
-
     #[cfg(unix)]
     #[test]
     fn a_shortcut_points_at_the_file_and_permissions_change() {
@@ -397,9 +322,8 @@ mod tests {
             Err(FsError::AlreadyExists { .. })
         ));
 
-        let perms = Perms::parse("600").expect("права");
-        set_permissions(&target, perms).expect("сменили");
-        assert_eq!(permissions(&target).map(Perms::octal), Some("600".into()));
+        set_permissions(&target, Perms { mode: 0o600 }).expect("сменили");
+        assert_eq!(permissions(&target).map(|p| p.mode & 0o777), Some(0o600));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

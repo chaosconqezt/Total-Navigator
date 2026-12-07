@@ -1,5 +1,4 @@
-//! Меню, палитра, настройка клавиш, массовое переименование — методы `Shell` по темам:
-//! правила видимости и поля те же, что в `lib.rs`, меняется только адрес.
+//! Меню, палитра, настройка клавиш, массовое переименование.
 
 use super::*;
 
@@ -516,27 +515,16 @@ impl Shell {
         // отдаёт семейный кит, и оболочка добавляет их строки здесь.
         if is_theme_section(section) && !self.theme_options.is_empty() {
             let parent = menu_items(section).len();
-            lines.push(menu::MenuLine {
-                text: String::new(),
-                title: String::new(),
-                key: None,
-                missing: false,
-                marked: false,
-                selected: false,
-                header: false,
-                selectable: false,
-                item: None,
-            });
+            lines.push(menu::MenuLine::default());
             lines.push(menu::MenuLine {
                 text: "  Тема ▸".to_string(),
-                title: "Тема ▸".to_string(),
-                key: None,
-                missing: false,
-                marked: false,
+                title: "Тема".to_string(),
+                // Стрелка — в правой колонке клавиш, чтобы стояла у края меню.
+                key: Some("▸".to_string()),
                 selected: item == parent,
-                header: false,
                 selectable: true,
                 item: Some(parent),
+                ..menu::MenuLine::default()
             });
         }
         lines
@@ -560,13 +548,11 @@ impl Shell {
                 menu::MenuLine {
                     text: format!("{} {}", if marked { "✓" } else { " " }, title),
                     title: title.clone(),
-                    key: None,
-                    missing: false,
                     marked,
                     selected: state.item == parent + 1 + index,
-                    header: false,
                     selectable: true,
                     item: Some(parent + 1 + index),
+                    ..menu::MenuLine::default()
                 }
             })
             .collect()
@@ -911,7 +897,7 @@ impl Shell {
             }
         }
         report.error = failure;
-        let outcome = report_outcome("mass-rename", &report, report.files);
+        let outcome = report_outcome(&report);
         self.remember_op("mass-rename", report.clone());
         self.refresh_both();
         outcome

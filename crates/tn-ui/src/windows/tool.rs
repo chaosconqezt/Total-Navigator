@@ -63,6 +63,7 @@ pub struct ToolWindow {
     slot_id: u64,
     focus: FocusHandle,
     focus_initialized: bool,
+    modal_was_open: bool,
     /// Смена модели обязана дойти до этого окна (как у окон текста).
     _root_changes: gpui_kit::Subscription,
     /// Активность окна: кадр при смене фокуса сам не приходит.
@@ -139,6 +140,7 @@ impl ToolWindow {
             slot_id,
             focus,
             focus_initialized: false,
+            modal_was_open: false,
             _root_changes: root_changes,
             _activation: activation,
             _tab_interceptor: tab_interceptor,
@@ -165,17 +167,28 @@ impl ToolWindow {
 
 impl Render for ToolWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.focus_initialized {
-            self.focus_initialized = true;
-            window.focus(&self.focus, cx);
-        }
-        let palette = gpui_kit_theme::active_palette(cx);
         let dialog = self
             .root
             .read(cx)
             .shell()
             .dialog_by_id(self.slot_id)
             .cloned();
+        // Как у F3/F4: когда диалог закрылся, фокус обязан вернуться корню,
+        // иначе поле ввода диалога унесло фокус с собой, и клавиши некому ловить.
+        let modal_open = dialog.is_some();
+        let dialog_closed = self.modal_was_open && !modal_open;
+        self.modal_was_open = modal_open;
+        if dialog_closed
+            || crate::input::should_focus_root(
+                self.focus.is_focused(window),
+                self.focus_initialized,
+                modal_open,
+            )
+        {
+            window.focus(&self.focus, cx);
+        }
+        self.focus_initialized |= self.focus.is_focused(window);
+        let palette = gpui_kit_theme::active_palette(cx);
         let slot_id = self.slot_id;
         // Полоса заголовка окна — семейная тема, как у главного окна и `F3`/`F4`:
         // имя из модели, кнопки окна и перетаскивание ведёт компонент темы.

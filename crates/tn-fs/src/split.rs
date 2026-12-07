@@ -1005,8 +1005,7 @@ mod tests {
         let parts = split_file(&source, 200).expect("разбили");
         std::fs::remove_file(&parts[1]).expect("убрали середину");
         std::fs::remove_file(&source).expect("убрали исходный");
-        // Раньше здесь собирались первые 200 байт и тест это сторожил: файл с дыркой
-        // посередине выглядел собранным. Теперь — отказ до записи, с номером дыры.
+        // Дыра посередине — отказ до записи, с номером дыры, а не сборка первых байт.
         let error = join_parts(&parts[0]).expect_err("дыра — отказ, а не половина");
         match error {
             FsError::MissingPart { path, index } => {

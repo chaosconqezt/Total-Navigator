@@ -171,6 +171,25 @@ fn has_descendants(map: &BTreeMap<PathBuf, &SnapshotEntry>, rel: &Path) -> bool 
     }
 }
 
+/// Строка «есть только в назначении»: источника нет, размер/время — только у файла.
+fn dest_only_row(
+    rel: PathBuf,
+    target: PathBuf,
+    size: Option<u64>,
+    modified_ms: Option<u64>,
+) -> CompareRow {
+    CompareRow {
+        rel,
+        status: CompareStatus::DestOnly,
+        why: String::new(),
+        source: None,
+        target: Some(target),
+        source_size: None,
+        target_size: size,
+        target_modified_ms: modified_ms,
+    }
+}
+
 fn failed_row(rel: PathBuf, why: String) -> CompareRow {
     CompareRow {
         rel,
@@ -510,42 +529,19 @@ fn classify_dir(
             }
             (None, Some(dst)) => {
                 if dst.is_file {
-                    report.rows.push(CompareRow {
-                        rel,
-                        status: CompareStatus::DestOnly,
-                        why: String::new(),
-                        source: None,
-                        target: Some(dst_path),
-                        source_size: None,
-                        target_size: Some(dst.size),
-                        target_modified_ms: dst.modified_ms,
-                    });
+                    report
+                        .rows
+                        .push(dest_only_row(rel, dst_path, Some(dst.size), dst.modified_ms));
                     continue;
                 }
                 match kind_of(&dst_path) {
                     Ok(Some(Kind::Dir)) if !has_descendants(&dst_map_owned, &rel_in_root) => {
-                        report.rows.push(CompareRow {
-                            rel,
-                            status: CompareStatus::DestOnly,
-                            why: String::new(),
-                            source: None,
-                            target: Some(dst_path),
-                            source_size: None,
-                            target_size: None,
-                            target_modified_ms: None,
-                        });
+                        report
+                            .rows
+                            .push(dest_only_row(rel, dst_path, None, None));
                     }
                     Ok(Some(Kind::Dir)) => {}
-                    Ok(Some(_)) => report.rows.push(CompareRow {
-                        rel,
-                        status: CompareStatus::DestOnly,
-                        why: String::new(),
-                        source: None,
-                        target: Some(dst_path),
-                        source_size: None,
-                        target_size: None,
-                        target_modified_ms: None,
-                    }),
+                    Ok(Some(_)) => report.rows.push(dest_only_row(rel, dst_path, None, None)),
                     Ok(None) | Err(_) => {}
                 }
             }

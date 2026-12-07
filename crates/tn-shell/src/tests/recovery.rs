@@ -21,6 +21,15 @@ fn lines(path: &Path) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// Разрезание через форму (`ask_split` → поле → принятие): постановка в очередь и запись
+/// в журнале те же, что у любой двери разрезания.
+fn split_via_dialog(shell: &mut Shell, size: &str) -> Outcome {
+    assert!(matches!(shell.ask_split(), Outcome::Question(_)));
+    shell.dialog_select_all();
+    shell.dialog_type(size);
+    shell.dialog_choose(Choice::Ok)
+}
+
 #[test]
 fn an_unreadable_journal_is_not_reported_as_empty() {
     let dir = work_dir("recovery-unreadable");
@@ -222,7 +231,7 @@ fn queued_split_does_not_use_a_replacement() {
     shell.settle_scans();
     shell.pane_mut(Side::Left).set_cursor_to_path(&source);
     shell.pause_jobs();
-    assert!(matches!(shell.apply_split("2"), Outcome::Queued(_)));
+    assert!(matches!(split_via_dialog(&mut shell, "2"), Outcome::Queued(_)));
     std::fs::rename(&source, dir.join("saved")).unwrap();
     std::fs::write(&source, b"foreign replacement").unwrap();
     shell.resume_jobs();
@@ -246,7 +255,7 @@ fn split_and_join_journal_the_actual_outcome() {
     // Занятая часть заставляет движок отказать до записи: журнал не должен назвать это done.
     let first = tn_fs::split::part_path(&source, 1);
     std::fs::write(&first, b"foreign").unwrap();
-    assert!(matches!(shell.apply_split("2"), Outcome::Queued(_)));
+    assert!(matches!(split_via_dialog(&mut shell, "2"), Outcome::Queued(_)));
     shell.wait_jobs(std::time::Duration::from_secs(30));
     let entries = lines(&journal_path);
     assert_eq!(entries[0]["op"], "split");
@@ -255,7 +264,7 @@ fn split_and_join_journal_the_actual_outcome() {
     std::fs::remove_file(&first).unwrap();
     shell.settle_scans();
     shell.pane_mut(Side::Left).set_cursor_to_path(&source);
-    assert!(matches!(shell.apply_split("2"), Outcome::Queued(_)));
+    assert!(matches!(split_via_dialog(&mut shell, "2"), Outcome::Queued(_)));
     shell.wait_jobs(std::time::Duration::from_secs(30));
     let entries = lines(&journal_path);
     assert_eq!(entries[2]["op"], "split");
@@ -344,7 +353,7 @@ fn uncertain_delete_is_visible_in_state_even_with_zero_completed_items() {
         possibly_changed: vec![path.clone()],
         ..OpReport::default()
     };
-    let outcome = shell.finish_planned("delete", 1, |_| Ok(report));
+    let outcome = shell.finish_operation("delete", |_| Ok(report));
     assert!(
         matches!(outcome, Outcome::Error(ref message) if message.contains("результат изменения неизвестен"))
     );

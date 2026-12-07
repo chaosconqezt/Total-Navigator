@@ -361,6 +361,8 @@ pub const NOT_IN_MENU: &[(&str, &str)] = &[
     ("cycle_text_paper", "Ctrl+Shift+D в окнах F3/F4: пункт — в разделе «Вид» меню окна, в TC такой функции нет"),
     ("mark_up_extend", "Shift+Up: диапазон стрелками, в меню TC такого пункта нет"),
     ("mark_down_extend", "Shift+Down: диапазон стрелками, в меню TC такого пункта нет"),
+    ("mark_first_extend", "Shift+Left/Home: диапазон до начала списка, в меню TC такого пункта нет"),
+    ("mark_last_extend", "Shift+Right/End: диапазон до конца списка, в меню TC такого пункта нет"),
     // Отстойник: пункты, которых на скриншоте меню TC нет, но команды
     // живут. Меню — карта TC, а не список всего, что умеет программа.
     ("copy", "файловая операция: в TC она на F5 и в контекстном меню, в меню «Файлы» её нет"),
@@ -628,6 +630,8 @@ pub fn title(command: Command) -> &'static str {
         Command::SearchQueries => "Сохранённые запросы…",
         Command::MarkUpExtend => "Отметить вверх",
         Command::MarkDownExtend => "Отметить вниз",
+        Command::MarkFirstExtend => "Отметить до начала",
+        Command::MarkLastExtend => "Отметить до конца",
         Command::MenuOpen => "Меню",
         // Alt-мнемоники: подпись — раздел, который они открывают.
         Command::MenuFiles => "Меню «Файлы»",
@@ -713,7 +717,7 @@ pub fn palette(keymap: &KeyMap, query: &str) -> Vec<PaletteItem> {
 /// Три колонки: `marker` — `✗` фиксированной ширины, чтобы названия стояли на одной вертикали;
 /// `title` — влево; `key` — вправо по общей границе. `text` — те же три колонки одной строкой:
 /// им пользуется текстовый экран, по нему же проверяется выравнивание в тестах.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MenuLine {
     pub text: String,
     pub title: String,
@@ -776,13 +780,8 @@ pub fn render_view(keymap: &KeyMap, section: usize, selected_item: usize) -> Vec
     lines.push(MenuLine {
         text: format!("== {} ==", section_ref.title),
         title: section_ref.title.to_string(),
-        key: None,
-        missing: false,
-        marked: false,
-        selected: false,
         header: true,
-        selectable: false,
-        item: None,
+        ..MenuLine::default()
     });
     let (title_width, key_width) = widths(keymap, section_ref);
     let mut item = 0;
@@ -808,14 +807,7 @@ pub fn render_view(keymap: &KeyMap, section: usize, selected_item: usize) -> Vec
             }
             MenuEntry::Separator => MenuLine {
                 text: format!("  {}", "─".repeat(title_width + key_width + 2)),
-                title: String::new(),
-                key: None,
-                missing: false,
-                marked: false,
-                selected: false,
-                header: false,
-                selectable: false,
-                item: None,
+                ..MenuLine::default()
             },
         };
         lines.push(line);
@@ -848,11 +840,9 @@ fn row(
         title: title.to_string(),
         key,
         missing: marker.is_some(),
-        marked: false,
         selected,
-        header: false,
         selectable: marker.is_none(),
-        item: None,
+        ..MenuLine::default()
     }
 }
 

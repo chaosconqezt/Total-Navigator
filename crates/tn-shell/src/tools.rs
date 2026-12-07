@@ -1,5 +1,4 @@
-//! Контрольные суммы, части, атрибуты, свойства, файловые операции. — методы `Shell` по темам:
-//! правила видимости и поля те же, что в `lib.rs`, меняется только адрес.
+//! Контрольные суммы, части, атрибуты, свойства, файловые операции..
 
 use super::*;
 
@@ -159,22 +158,6 @@ impl Shell {
         ))
     }
 
-    /// Прямая команда: выбор фиксируется при постановке в очередь.
-    pub fn apply_split(&mut self, size: &str) -> Outcome {
-        if self.dialog_blocks() {
-            return Outcome::Error("dialog-open".to_string());
-        }
-        let Some(entry) = self.pane(self.active).cursor_entry().cloned() else {
-            return Outcome::Error("empty-pane".to_string());
-        };
-        let shot = match ops::snapshot(entry.path()) {
-            Ok(shot) if !shot.is_symlink && !shot.is_dir => shot,
-            Ok(_) => return Outcome::Error("not-a-file".to_string()),
-            Err(error) => return Outcome::Error(error.wire()),
-        };
-        self.enqueue_split(shot, size, false)
-    }
-
     pub(crate) fn split_from_dialog(
         &mut self,
         size: &str,
@@ -272,108 +255,6 @@ impl Shell {
         Outcome::Queued(id)
     }
 
-    /// «Изменить атрибуты…»: показать текущие права в поле.
-    pub fn ask_attributes(&mut self) -> Outcome {
-        if self.dialog_blocks() {
-            return Outcome::Error("dialog-open".to_string());
-        }
-        let Some(entry) = self.pane(self.active).cursor_entry().cloned() else {
-            return Outcome::Error("empty-pane".to_string());
-        };
-        // У ссылки своих прав нет: `chmod` идёт по ссылке и меняет чужой файл. Отказ — до диалога,
-        // С объяснением, а не «применил как понял» (`FS-SAFETY.md` §7).
-        if tn_fs::link::is_symlink(entry.path()) {
-            return Outcome::Error(
-                tn_fs::FsError::SymlinkAttributes {
-                    path: entry.path().to_path_buf(),
-                }
-                .wire(),
-            );
-        }
-        let shot = match ops::snapshot(entry.path()) {
-            Ok(shot) if !shot.is_symlink => shot,
-            Ok(_) => {
-                return Outcome::Error(
-                    tn_fs::FsError::SymlinkAttributes {
-                        path: entry.path().to_path_buf(),
-                    }
-                    .wire(),
-                );
-            }
-            Err(error) => return Outcome::Error(error.wire()),
-        };
-        // Связать показанные права с выбранным снимком и не показывать подменённую запись.
-        let current = match tn_fs::attributes::current_text(entry.path()) {
-            Ok(text) => text,
-            Err(error) => return Outcome::Error(error.wire()),
-        };
-        if !shot.still_same() {
-            return Outcome::Error(
-                tn_fs::FsError::ElementChanged {
-                    path: entry.path().to_path_buf(),
-                }
-                .wire(),
-            );
-        }
-        self.attributes_target = Some(shot);
-        self.dialog_open(Dialog::attributes(
-            &entry.path().display().to_string(),
-            &current,
-        ))
-    }
-
-    /// Применить строку диалога к элементу под курсором: права (`rwxr-xr-x` / `755`)
-    /// на Unix, атрибуты (`r-sa`) на Windows.
-    pub fn apply_attributes(&mut self, text: &str) -> Outcome {
-        if self.dialog_blocks() {
-            return Outcome::Error("dialog-open".to_string());
-        }
-        let Some(entry) = self.pane(self.active).cursor_entry().cloned() else {
-            return Outcome::Error("empty-pane".to_string());
-        };
-        match tn_fs::attributes::apply_text(entry.path(), text) {
-            Ok(()) => {
-                self.refresh_both();
-                self.last_op = Some(LastOp {
-                    kind: "attributes",
-                    report: OpReport {
-                        files: 1,
-                        ..OpReport::default()
-                    },
-                });
-                Outcome::Done
-            }
-            Err(error) => Outcome::Error(error.wire()),
-        }
-    }
-
-    pub(crate) fn attributes_from_dialog(
-        &mut self,
-        text: &str,
-        shot: Option<tn_fs::ops::Snapshot>,
-    ) -> Outcome {
-        let Some(shot) = shot else {
-            return Outcome::Error("attributes-selection-unavailable".to_string());
-        };
-        match tn_fs::attributes::apply_text_confirmed(&shot, text) {
-            Ok(()) => {
-                self.refresh_both();
-                self.last_op = Some(LastOp {
-                    kind: "attributes",
-                    report: OpReport {
-                        files: 1,
-                        ..OpReport::default()
-                    },
-                });
-                Outcome::Done
-            }
-            Err(error) => {
-                self.refresh_both();
-                Outcome::Error(error.wire())
-            }
-        }
-    }
-
     /// Вопрос о создании ярлыка: будущий ярлык и цель названы до записи.
     /// Протокольная дверь `create_shortcut_here` остаётся без вопроса.
     pub fn ask_shortcut(&mut self) -> Outcome {
@@ -444,7 +325,7 @@ impl Shell {
         let other = self.active.other();
         let destination = self.pane(other).location().to_path_buf();
         match tn_fs::create_shortcut(entry.path(), &destination) {
-            Ok(link) => {
+            Ok(_) => {
                 self.refresh_both();
                 self.last_op = Some(LastOp {
                     kind: "shortcut",
@@ -453,7 +334,6 @@ impl Shell {
                         ..OpReport::default()
                     },
                 });
-                let _ = link;
                 Outcome::Done
             }
             Err(error) => Outcome::Error(error.wire()),
@@ -806,17 +686,18 @@ impl Shell {
         Outcome::Done
     }
 
-    /// `Ctrl+V`: вставка в текущий каталог активной панели.
-    pub fn paste(&mut self, policy: ConflictPolicy) -> Outcome {
+    /// Буфер и его подтверждённые снимки — одна проверка на обе двери вставки:
+    /// прямая (`paste`) и вопрос окна (`ask_paste`) расходятся только после неё.
+    fn paste_source(&self) -> Result<(Clipboard, Vec<tn_fs::Confirmed>, PathBuf), Outcome> {
         if self.dialog_blocks() {
-            return Outcome::Error("dialog-open".to_string());
+            return Err(Outcome::Error("dialog-open".to_string()));
         }
         let side = self.active;
         let Some(clipboard) = self.clipboard.clone() else {
-            return Outcome::Error("clipboard-empty".to_string());
+            return Err(Outcome::Error("clipboard-empty".to_string()));
         };
         let Some(confirmed) = self.clipboard_confirmed.clone() else {
-            return Outcome::Error("clipboard-selection-unavailable".to_string());
+            return Err(Outcome::Error("clipboard-selection-unavailable".to_string()));
         };
         if confirmed.len() != clipboard.paths.len()
             || confirmed
@@ -824,9 +705,18 @@ impl Shell {
                 .zip(&clipboard.paths)
                 .any(|(item, path)| item.path.as_path() != path.as_path())
         {
-            return Outcome::Error("clipboard-selection-unavailable".to_string());
+            return Err(Outcome::Error("clipboard-selection-unavailable".to_string()));
         }
         let destination = self.pane(side).location().to_path_buf();
+        Ok((clipboard, confirmed, destination))
+    }
+
+    /// `Ctrl+V`: вставка в текущий каталог активной панели.
+    pub fn paste(&mut self, policy: ConflictPolicy) -> Outcome {
+        let (clipboard, confirmed, destination) = match self.paste_source() {
+            Ok(parts) => parts,
+            Err(outcome) => return outcome,
+        };
         let outcome = self.run_transfer_confirmed(
             if clipboard.cut {
                 "cut-paste"
@@ -849,25 +739,10 @@ impl Shell {
     /// `Ctrl+V` из окна: сначала вопрос — что вставляем и куда; задача — по «да».
     /// Протокольная дверь `paste` остаётся без вопроса (подтверждение — сама команда).
     pub fn ask_paste(&mut self) -> Outcome {
-        if self.dialog_blocks() {
-            return Outcome::Error("dialog-open".to_string());
-        }
-        let side = self.active;
-        let Some(clipboard) = self.clipboard.clone() else {
-            return Outcome::Error("clipboard-empty".to_string());
+        let (clipboard, confirmed, destination) = match self.paste_source() {
+            Ok(parts) => parts,
+            Err(outcome) => return outcome,
         };
-        let Some(confirmed) = self.clipboard_confirmed.clone() else {
-            return Outcome::Error("clipboard-selection-unavailable".to_string());
-        };
-        if confirmed.len() != clipboard.paths.len()
-            || confirmed
-                .iter()
-                .zip(&clipboard.paths)
-                .any(|(item, path)| item.path.as_path() != path.as_path())
-        {
-            return Outcome::Error("clipboard-selection-unavailable".to_string());
-        }
-        let destination = self.pane(side).location().to_path_buf();
         let names: Vec<String> = clipboard
             .paths
             .iter()

@@ -60,7 +60,7 @@ impl SearchQuery {
         }
     }
 
-    /// То же, но с поиском по содержимому — подстрокой, как было раньше.
+    /// То же, но с поиском по содержимому (подстрока).
     pub fn with_content(mut self, text: &str) -> Self {
         let text = text.trim().to_string();
         self.content = (!text.is_empty()).then_some(text);

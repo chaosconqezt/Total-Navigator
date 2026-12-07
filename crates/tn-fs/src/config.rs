@@ -230,14 +230,7 @@ fn create_spare(initial: &Path) -> Result<(PathBuf, std::fs::File), FsError> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut candidate = initial.to_path_buf();
     for _ in 0..64 {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        match options.open(&candidate) {
+        match crate::ops::create_new_private(&candidate, false) {
             Ok(file) => return Ok((candidate, file)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 let mut name = initial.as_os_str().to_os_string();

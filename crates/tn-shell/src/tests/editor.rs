@@ -1,7 +1,4 @@
-//! Правка `F4` со стороны оболочки — тесты оболочки, вынесенные из `lib.rs`.
-//!
-//! Проверяют поведение через двери `Shell` (то же, чем ходит окно и протокол), а не
-//! устройство кода: красный тест здесь — факт о поведении.
+//! Правка `F4` со стороны оболочки.
 
 use super::*;
 
@@ -404,7 +401,7 @@ fn a_plain_move_drops_the_selection_while_the_mouse_drag_keeps_it() {
     );
 
     // Мышь: нажатие ставит якорь, протяжка тянет выделение до новой точки.
-    assert!(matches!(shell.editor_pointer_down(0, 2), Outcome::Done));
+    assert!(matches!(shell.editor_pointer_click(0, 2, 1), Outcome::Done));
     assert!(
         shell.editor_selection().is_none(),
         "одно нажатие без протяжки — каретка без выделения"
@@ -425,7 +422,7 @@ fn a_plain_move_drops_the_selection_while_the_mouse_drag_keeps_it() {
     );
 
     // Второе нажатие без протяжки — новый якорь: старое выделение заменено, а не продлено.
-    assert!(matches!(shell.editor_pointer_down(1, 0), Outcome::Done));
+    assert!(matches!(shell.editor_pointer_click(1, 0, 1), Outcome::Done));
     assert!(
         shell.editor_selection().is_none(),
         "клик начинает выделение заново"

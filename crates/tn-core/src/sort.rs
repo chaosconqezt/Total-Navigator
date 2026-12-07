@@ -80,11 +80,6 @@ impl Default for SortSpec {
 }
 
 impl SortSpec {
-    pub fn with_key(mut self, key: SortKey) -> Self {
-        self.key = key;
-        self
-    }
-
     pub fn reversed(mut self) -> Self {
         self.ascending = !self.ascending;
         self

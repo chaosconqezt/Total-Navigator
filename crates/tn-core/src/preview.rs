@@ -9,11 +9,6 @@ pub enum PreviewMode {
     Hex,
 }
 
-impl PreviewMode {
-    pub fn is_hex(self) -> bool {
-        matches!(self, Self::Hex)
-    }
-}
 
 /// Сколько байт в одной строке HEX-режима.
 pub const HEX_BYTES_PER_ROW: usize = 16;
@@ -30,6 +25,29 @@ pub struct HexRow {
 }
 
 impl HexRow {
+    /// Одна строка дампа по куску байтов (не длиннее строки): `offset` — начало куска.
+    /// Построчному чтению не нужен Vec на строку ради единственной строки.
+    pub fn from_chunk(offset: u64, chunk: &[u8]) -> Self {
+        let mut hex = String::with_capacity(HEX_BYTES_PER_ROW * 3);
+        let mut ascii = String::with_capacity(HEX_BYTES_PER_ROW);
+        for (byte_index, byte) in chunk.iter().enumerate() {
+            if byte_index > 0 {
+                hex.push(' ');
+            }
+            hex.push_str(&format!("{byte:02X}"));
+            ascii.push(if (0x20..=0x7E).contains(byte) {
+                char::from(*byte)
+            } else {
+                '.'
+            });
+        }
+        Self {
+            offset,
+            hex,
+            ascii,
+        }
+    }
+
     pub fn label(&self) -> String {
         format!("{:08X}  {:<47}  |{}|", self.offset, self.hex, self.ascii)
     }
@@ -56,24 +74,7 @@ pub fn format_hex_window(offset: u64, bytes: &[u8]) -> Vec<HexRow> {
         .chunks(HEX_BYTES_PER_ROW)
         .enumerate()
         .map(|(index, chunk)| {
-            let mut hex = String::with_capacity(HEX_BYTES_PER_ROW * 3);
-            let mut ascii = String::with_capacity(HEX_BYTES_PER_ROW);
-            for (byte_index, byte) in chunk.iter().enumerate() {
-                if byte_index > 0 {
-                    hex.push(' ');
-                }
-                hex.push_str(&format!("{byte:02X}"));
-                ascii.push(if (0x20..=0x7E).contains(byte) {
-                    char::from(*byte)
-                } else {
-                    '.'
-                });
-            }
-            HexRow {
-                offset: offset + (index * HEX_BYTES_PER_ROW) as u64,
-                hex,
-                ascii,
-            }
+            HexRow::from_chunk(offset + (index * HEX_BYTES_PER_ROW) as u64, chunk)
         })
         .collect()
 }

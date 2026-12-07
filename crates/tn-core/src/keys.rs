@@ -582,6 +582,10 @@ pub fn default_bindings() -> Vec<(Chord, Command)> {
     bind("space", Command::ToggleMarkStay);
     bind("shift-up", Command::MarkUpExtend);
     bind("shift-down", Command::MarkDownExtend);
+    bind("shift-left", Command::MarkFirstExtend);
+    bind("shift-home", Command::MarkFirstExtend);
+    bind("shift-right", Command::MarkLastExtend);
+    bind("shift-end", Command::MarkLastExtend);
     bind("ctrl-a", Command::MarkAll);
     bind("ctrl-shift-a", Command::ClearMarks);
     bind("num*", Command::InvertMarks);

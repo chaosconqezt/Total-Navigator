@@ -1,7 +1,4 @@
-//! Меню, палитра, клавиши, формы и переименование — тесты оболочки, вынесенные из `lib.rs`.
-//!
-//! Проверяют поведение через двери `Shell` (то же, чем ходит окно и протокол), а не
-//! устройство кода: красный тест здесь — факт о поведении.
+//! Меню, палитра, клавиши, формы и переименование.
 
 use super::*;
 #[cfg(unix)]
@@ -498,32 +495,6 @@ fn split_dialog_refuses_a_replacement_before_enqueue() {
     );
     assert!(!tn_fs::split::part_path(&source, 1).exists());
     assert_eq!(std::fs::read(&source).unwrap(), b"foreign replacement");
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn attributes_dialog_refuses_a_replacement() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = work_dir("attributes-dialog-replaced");
-    let source = dir.join("file.txt");
-    std::fs::write(&source, b"chosen").unwrap();
-    let mut shell = Shell::new(&dir).unwrap();
-    shell.settle_scans();
-    shell.pane_mut(Side::Left).set_cursor_to_path(&source);
-    assert!(matches!(shell.ask_attributes(), Outcome::Question(_)));
-    shell.dialog_select_all();
-    shell.dialog_type("777");
-    std::fs::rename(&source, dir.join("saved")).unwrap();
-    std::fs::write(&source, b"replacement").unwrap();
-    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600)).unwrap();
-    assert!(
-        matches!(shell.dialog_choose(Choice::Ok), Outcome::Error(ref text) if text.contains("element-changed"))
-    );
-    assert_eq!(
-        std::fs::metadata(&source).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -1833,7 +1804,7 @@ fn theme_parent_hidden_until_the_kit_list_arrives() {
     shell.settle_scans();
     assert_eq!(shell.menu_open_section("tools"), Outcome::Done);
     assert!(
-        shell.menu_view().iter().all(|line| line.title != "Тема ▸"),
+        shell.menu_view().iter().all(|line| line.title != "Тема"),
         "без списка кита родителя темы быть не должно: {:?}",
         shell.menu_view()
     );
@@ -1853,7 +1824,7 @@ fn theme_submenu_opens_marks_current_and_chooses() {
     let parent = shell
         .menu_view()
         .into_iter()
-        .find(|line| line.title == "Тема ▸")
+        .find(|line| line.title == "Тема")
         .expect("родитель «Тема» в меню «Конфигурация»");
     assert!(parent.selectable);
     assert!(parent.selected, "выбор сразу стоит на «Тема»: родитель — первый пункт");
@@ -1887,7 +1858,7 @@ fn theme_submenu_opens_marks_current_and_chooses() {
     let view = shell.menu_view();
     let parent = view
         .iter()
-        .find(|line| line.title == "Тема ▸")
+        .find(|line| line.title == "Тема")
         .expect("родитель «Тема»");
     assert!(parent.selected, "курсор вернулся на родителя: {view:?}");
     assert_eq!(shell.menu_escape(), Outcome::Done);
@@ -1928,5 +1899,39 @@ fn theme_choice_round_trips_through_theme_conf() {
     shell.settle_scans();
     shell.set_theme_options(kit_theme_options());
     assert_eq!(shell.theme_id(), "system");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn left_right_arrows_jump_to_list_ends_and_shift_extends_back() {
+    // ←/→ в панели — начало/конец списка (как Home/End); Shift+→ тянет диапазон
+    // до конца, обратный Shift+↑ до якоря снимает его целиком — обратно, как
+    // при выделении, без насильно отмеченной якорной строки.
+    let dir = work_dir("arrows-ends");
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        std::fs::write(dir.join(name), b"x").expect("файл");
+    }
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    shell.settle_scans();
+    // Строки: 0 — `..`, дальше файлы по имени.
+    shell.dispatch(Command::CursorRight);
+    assert_eq!(shell.pane(Side::Left).cursor(), 3, "→ — последняя строка списка");
+    shell.dispatch(Command::CursorLeft);
+    assert_eq!(shell.pane(Side::Left).cursor(), 0, "← — первая строка списка");
+
+    shell.dispatch(Command::CursorDown); // a.txt под курсором — будущий якорь
+    assert_eq!(shell.dispatch(Command::MarkLastExtend), Outcome::Done);
+    assert_eq!(
+        shell.pane(Side::Left).marked_count(),
+        3,
+        "a, b, c отмечены диапазоном до конца"
+    );
+    assert_eq!(shell.dispatch(Command::MarkUpExtend), Outcome::Done);
+    assert_eq!(shell.dispatch(Command::MarkUpExtend), Outcome::Done);
+    assert_eq!(
+        shell.pane(Side::Left).marked_count(),
+        0,
+        "обратный ход до якоря снял диапазон целиком"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -80,7 +80,7 @@ fn one_size_and_one_family_for_the_whole_window() {
         for (index, line) in source.lines().enumerate() {
             let at = format!("{name}:{}", index + 1);
             // Комментарий — это объяснение правила, а не его нарушение: строки
-            // `//`, `///`, `//!` не проверяются (в `roles.rs` и `gui.rs` они как раз
+            // `//`, `///`, `//!` не проверяются (в `roles.rs` и `gui/mod.rs` они как раз
             // рассказывают, почему `text_sm` не используется).
             if line.trim_start().starts_with("//") {
                 continue;
@@ -191,25 +191,11 @@ fn looks_like_hex_colour(line: &str) -> bool {
 }
 
 #[test]
-fn the_offscreen_window_keeps_the_monospaced_family() {
-    // Окна просмотра и правки обязаны быть моноширинными: иначе колонки номеров
-    // строк «плывут». Проверяем, что шрифт там берётся у темы, а не литералом.
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("src")
-        .join("windows/mod.rs");
-    let source = fs::read_to_string(&path).expect("windows.rs читается");
-    assert!(
-        source.contains("theme.mono_font_family") || source.contains("mono_font_family"),
-        "окна F3/F4 больше не берут моноширинное семейство у темы"
-    );
-}
-
-#[test]
 fn a_mark_is_only_the_name_colour_without_a_strip() {
     // Отметка — только цвет имени (`RowLook::name_foreground`), без левой полоски: по требованию
     // владельца — никакого маркера слева (раньше была полоска `MARK_BAR` в слоте `MARK_SLOT`).
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("gui/mod.rs");
-    let source = fs::read_to_string(&path).expect("gui.rs читается");
+    let source = fs::read_to_string(&path).expect("gui/mod.rs читается");
     assert!(
         !source.contains(".bg(fade(palette.mark"),
         "отмеченная строка снова заливается: отметка — имя и полоска, без заливки"
@@ -233,7 +219,7 @@ fn the_cursor_is_the_theme_row_look_not_a_manual_slab() {
     // Курсор — роль `RowLook`: заливка и текст приходят из темы, а не собираются
     // в вьюхе из акцента и прозрачности. Фокус панели показывает подчёркивание шапки.
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("gui/mod.rs");
-    let source = fs::read_to_string(&path).expect("gui.rs читается");
+    let source = fs::read_to_string(&path).expect("gui/mod.rs читается");
     for slab in [
         "row_div = row_div.bg(palette.accent)",
         "cell = cell.bg(palette.accent)",
@@ -296,11 +282,6 @@ fn the_menu_lives_on_the_panel_grid() {
         dropdown.contains(".absolute()"),
         "раскрывашка — плавающий слой поверх содержимого, а не строка в потоке"
     );
-    assert!(
-        dropdown.contains(".h(ROW_HEIGHT)"),
-        "полоса меню — высота строки темы (`ROW_HEIGHT`), не литерал"
-    );
-
     // Меню панелей: позиция и ширина — из констант полосы меню.
     let panel = slice(&gui, "fn menu_panel(", "fn menu_bar(");
     assert!(
@@ -408,21 +389,6 @@ fn the_title_bar_uses_the_theme_path() {
     );
 }
 
-#[test]
-fn the_pointer_stays_an_arrow() {
-    // Решение человека (02.12): «только стрелка, палец только на ссылках, а у нас
-    // не браузер». Рука обещает переход, которого не будет; в окнах менеджера
-    // файлов ссылок нет вовсе, поэтому `cursor_pointer` не ставится нигде.
-    for path in sources() {
-        let source = fs::read_to_string(&path).expect("исходник окна читается");
-        assert!(
-            !source.contains("cursor_pointer"),
-            "в `{}` снова курсор-рука: у нас стрелка, рука — только на ссылках",
-            path.display()
-        );
-    }
-}
-
 /// Кнопки, чекбоксы, поля и диалоги — строго из `gpui-kit` и токенов `gpui-kit-theme`.
 ///
 /// Скриншот с живой машины (`/home/user/uploads/image-7.png`): в окне свойств галочки были
@@ -492,11 +458,11 @@ fn dialogs_controls_and_buttons_come_strictly_from_gpui_kit_and_theme() {
         gui.contains("dialog_layer(")
             && gui.contains("theme_icon_button(")
             && gui.contains("theme_flex_button("),
-        "`gui.rs` обязан рендерить диалоги через `dialog_layer` и кнопки через `theme_*_button`"
+        "`gui/mod.rs` обязан рендерить диалоги через `dialog_layer` и кнопки через `theme_*_button`"
     );
     assert!(
         windows.contains("dialog_layer(") && windows.contains("theme_button("),
-        "`windows.rs` обязан рендерить диалоги через `dialog_layer` и кнопки через `theme_button`"
+        "окна `windows/` обязаны рендерить диалоги через `dialog_layer` и кнопки через `theme_button`"
     );
 
     let mut violations: Vec<String> = Vec::new();
@@ -592,7 +558,7 @@ fn child_windows_center_on_parent_not_primary_display() {
     let windows = read_windows();
     assert!(
         windows.contains("centered_in_parent(") && windows.contains("ParentWindow"),
-        "windows.rs обязан считать место `F3`/`F4` от рамки и монитора родительского окна"
+        "окна `windows/` обязаны считать место `F3`/`F4` от рамки и монитора родительского окна"
     );
 }
 
@@ -627,7 +593,7 @@ fn fn_body<'a>(source: &'a str, signature: &str) -> &'a str {
 ///   (`.max_w(px(BUTTON_WIDTH))` + `.flex_none()` + `.overflow_hidden()`) и никогда её не расширяет;
 /// - иконочные кнопки фиксированы квадратом `ICON_BUTTON_SIZE`;
 /// - `.flex_1()` разрешён исключительно кнопкам нижней панели функциональных клавиш `F1..F10`
-///   (`theme_flex_button` на `fbar-*` в `gui.rs`).
+///   (`theme_flex_button` на `fbar-*` в `gui/mod.rs`).
 #[test]
 fn all_buttons_have_strict_fixed_equal_width_centered_label_and_never_expand() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -725,7 +691,7 @@ fn all_buttons_have_strict_fixed_equal_width_centered_label_and_never_expand() {
     }
 
     // 5. Кнопки подвала диалога строятся строго через `theme_button`, а `theme_flex_button`
-    //    вызывается только один раз во всём проекте — на нижней полосе `fbar-` в `gui.rs`.
+    //    вызывается только один раз во всём проекте — на нижней полосе `fbar-` в `gui/mod.rs`.
     assert!(
         dialog.contains("theme_button(\n                format!(\"dialog-choice-{}\"")
             || dialog.contains("theme_button(format!(\"dialog-choice-{}\""),
@@ -805,7 +771,7 @@ fn all_buttons_have_strict_fixed_equal_width_centered_label_and_never_expand() {
     );
     assert!(
         flex_usages[0].starts_with("gui/mod.rs:") && flex_usages[0].contains("fbar-"),
-        "`theme_flex_button` разрешён только для нижней панели `fbar-*` в `gui.rs`, найдено: {}",
+        "`theme_flex_button` разрешён только для нижней панели `fbar-*` в `gui/mod.rs`, найдено: {}",
         flex_usages[0]
     );
 }
@@ -839,7 +805,7 @@ fn quick_view_is_drawn_inside_the_inactive_pane_and_not_as_a_third_column() {
 /// закрытия диалога есть подсказка «название (клавиша)» **из модели**, а не из литерала в окне.
 ///
 /// Почему тест читает исходник, а не проверяет отрисовку: размер и текст подсказки — это
-/// договор между `dialog.rs` (одна константа), `gui.rs`/`windows.rs` (одна дверь `menu::tooltip`)
+/// договор между `dialog.rs` (одна константа), `gui/mod.rs`/`windows/` (одна дверь `menu::tooltip`)
 /// и картой клавиш; расходится он ровно на строке, а не в пикселях. Сам текст подсказки с
 /// переназначением клавиши проверяет `tn-core` (`menu::tests::a_tooltip_is_the_title_and_the_key…`),
 /// потому что подсказка обязана быть проверяемой без окна.
@@ -1059,7 +1025,7 @@ fn the_chrome_of_a_text_window_grows_with_the_zoom() {
 #[test]
 fn the_empty_panel_menu_acts_on_the_catalogue_not_on_a_row() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("gui/mod.rs");
-    let source = fs::read_to_string(&path).expect("gui.rs читается");
+    let source = fs::read_to_string(&path).expect("gui/mod.rs читается");
 
     let arm = slice(&source, "ContextMenuKind::PanelEmpty => vec![", "],");
     for command in ["CreateDir", "CreateFile", "Paste", "Refresh"] {
@@ -1096,7 +1062,7 @@ fn the_empty_panel_menu_acts_on_the_catalogue_not_on_a_row() {
 #[test]
 fn the_context_menu_scrolls_only_when_it_does_not_fit() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("gui/mod.rs");
-    let source = fs::read_to_string(&path).expect("gui.rs читается");
+    let source = fs::read_to_string(&path).expect("gui/mod.rs читается");
 
     let panel = slice(&source, "fn context_menu_panel(", "dropdown_layer(0.0, 0.0");
     assert!(

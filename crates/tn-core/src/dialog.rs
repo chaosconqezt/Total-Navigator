@@ -97,8 +97,6 @@ pub enum DialogKind {
     EditorSaveWarning,
     /// Разбиение файла: одно поле — размер части.
     Split,
-    /// Права доступа: одно поле — `rwxr-xr-x` или `755`.
-    Attributes,
     /// Поиск файлов (`Alt+F7`): форма из трёх полей — маска, текст в содержимом,
     /// «с подкаталогами». Итог приходит отдельным списком (`Pick`).
     Search,
@@ -468,14 +466,6 @@ impl CheckRow {
         }
     }
 
-    pub fn text_value(&self) -> Option<&str> {
-        match &self.value {
-            RowValue::Text(text) => Some(text),
-            // Дата — не сведение: её текст отдаёт `date_text`.
-            RowValue::Check { .. } | RowValue::Date { .. } => None,
-        }
-    }
-
     /// Тронута ли строка человеком: галочка отличается от той, что была при открытии.
     pub fn touched(&self) -> bool {
         match &self.value {
@@ -608,7 +598,6 @@ impl Dialog {
                 DialogKind::Name(_) | DialogKind::Mask(_) => {}
                 DialogKind::Filter
                 | DialogKind::ColorReplace
-                | DialogKind::Attributes
                 | DialogKind::Split
                 | DialogKind::Path
                 | DialogKind::FindText
@@ -828,15 +817,6 @@ impl Dialog {
     /// Есть ли что показывать списком сравнения.
     pub fn has_compare_lines(&self) -> bool {
         matches!(self.kind, DialogKind::CompareTransfer) && !self.compare_lines.is_empty()
-    }
-
-    /// Относительные пути отмеченных строк — то, что уйдёт в копирование.
-    pub fn compare_checked_ids(&self) -> Vec<String> {
-        self.compare_lines
-            .iter()
-            .filter(|line| line.selectable && line.checked)
-            .map(|line| line.id.clone())
-            .collect()
     }
 
     /// Переключить отметку строки под курсором. Неотмечаемая строка не меняется.
@@ -1345,29 +1325,6 @@ impl Dialog {
         )
     }
 
-    /// Права доступа: одно поле с текущими правами.
-    pub fn attributes(name: &str, current: &str) -> Self {
-        // Один диалог — два алфавита: на Unix это права (`rwxr-xr-x` / `755`), на
-        // Windows — четыре атрибута TC (`r`, `h`, `s`, `a`). Подсказка обязана
-        // говорить про то, что человек видит в поле, иначе он впишет не то.
-        let prompt = if cfg!(windows) {
-            format!(
-                "Атрибуты ({current}) — впишите r (только чтение), h (скрытый), \
-                 s (системный), a (архивный), например r--a:"
-            )
-        } else {
-            format!("Права ({current}) — впишите rwxr-xr-x или 755:")
-        };
-        Self::build(
-            DialogKind::Attributes,
-            &format!("Атрибуты: {name}"),
-            prompt,
-            current.to_string(),
-            vec![Choice::Ok, Choice::Cancel],
-            Some(name.to_string()),
-        )
-    }
-
     /// Отчёт-окно: заголовок, тело, одна кнопка «Ок».
     pub fn report(title: &str, body: String, context: Option<String>) -> Self {
         Self::build(
@@ -1711,7 +1668,6 @@ impl Dialog {
                 | DialogKind::ColorReplace
                 | DialogKind::Path
                 | DialogKind::Split
-                | DialogKind::Attributes
                 | DialogKind::Search
                 | DialogKind::FindText
                 | DialogKind::GotoLine
@@ -1867,22 +1823,6 @@ impl Dialog {
                 Ok(())
             }
             _ => Err("not-a-date"),
-        }
-    }
-
-    /// Вписать дату в строку под курсором: `true`, если строка — дата.
-    /// Текст не проверяется: разбор календаря — дело того, кто знает формат окна
-    /// (`format_time`/`parse_time` в `tn-shell`), а модель показывает ровно то, что вписали.
-    pub fn set_row_text(&mut self, text: &str) -> bool {
-        let Some(row) = self.rows.get_mut(self.row_cursor) else {
-            return false;
-        };
-        match &mut row.value {
-            RowValue::Date { text: value, .. } => {
-                *value = text.to_string();
-                true
-            }
-            _ => false,
         }
     }
 

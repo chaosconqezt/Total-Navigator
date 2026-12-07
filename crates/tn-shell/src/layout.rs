@@ -1,5 +1,4 @@
-//! Раскладка, история, диски, списки, поиск, ветка. — методы `Shell` по темам:
-//! правила видимости и поля те же, что в `lib.rs`, меняется только адрес.
+//! Раскладка, история, диски, списки, поиск, ветка..
 
 use super::*;
 
@@ -220,15 +219,6 @@ impl Shell {
         }
     }
 
-    /// Состояние поиска строкой: `найдено N · просмотрено M · …`.
-    pub fn search_summary(&self) -> String {
-        self.search
-            .report
-            .as_ref()
-            .map(SearchReport::summary)
-            .unwrap_or_default()
-    }
-
     /// `Alt+F7`: форма поиска. Маска помнится с прошлого раза — как в TC.
     pub fn search_open(&mut self) -> Outcome {
         let root = self.pane(self.active).location().display().to_string();
@@ -375,13 +365,6 @@ impl Shell {
                 .collect(),
             None => Vec::new(),
         }
-    }
-
-    /// Подписи для списка в избранном (первая строка всегда «добавить»).
-    pub fn favorites_items(&self) -> Vec<String> {
-        let mut items = vec!["＋ добавить текущий каталог".to_string()];
-        items.extend(self.favorites.iter().map(|path| path.display().to_string()));
-        items
     }
 
     /// Корни, по которым ходят «следующий/предыдущий диск»: точки монтирования.

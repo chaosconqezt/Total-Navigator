@@ -1238,14 +1238,7 @@ where
             NEXT.fetch_add(1, Ordering::Relaxed)
         );
         let candidate = parent.join(name);
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        match options.open(&candidate) {
+        match crate::ops::create_new_private(&candidate, false) {
             Ok(file) => {
                 spare = Some((candidate, file));
                 break;
@@ -1372,14 +1365,7 @@ fn create_temporary(parent: &Path, context: &Path) -> Result<(PathBuf, std::fs::
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        match options.open(&temporary) {
+        match crate::ops::create_new_private(&temporary, false) {
             Ok(file) => return Ok((temporary, file)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(FsError::from_io(&e, context)),

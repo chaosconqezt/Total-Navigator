@@ -1,5 +1,4 @@
-//! `dispatch_command`: одна дверь для команд окна и протокола. — методы `Shell` по темам:
-//! правила видимости и поля те же, что в `lib.rs`, меняется только адрес.
+//! `dispatch_command`: одна дверь для команд окна и протокола..
 
 use super::*;
 
@@ -117,23 +116,21 @@ impl Shell {
         }
         let outcome = match command {
             // Сетка эскизов: стрелки идут по ячейкам, а не по строкам списка
-            Command::CursorUp => self.cursor_step(side, 0, -1),
-            Command::CursorDown => self.cursor_step(side, 0, 1),
+            Command::CursorUp => self.cursor_step(side, -1),
+            Command::CursorDown => self.cursor_step(side, 1),
             Command::PageUp => self.cursor_page(side, -1),
             Command::PageDown => self.cursor_page(side, 1),
-            Command::CursorFirst => {
+            // Горизонтальные стрелки в списке — начало/конец списка, как Home/End.
+            // В сетке эскизов это первая/последняя ячейка: индекс строки тот же.
+            Command::CursorFirst | Command::CursorLeft => {
                 self.pane_mut(side).set_cursor(0);
                 Outcome::Done
             }
-            Command::CursorLast => {
+            Command::CursorLast | Command::CursorRight => {
                 let last = self.pane(side).rows().len().saturating_sub(1);
                 self.pane_mut(side).set_cursor(last);
                 Outcome::Done
             }
-            // В режиме списка горизонтальные стрелки курсор не двигают, в сетке —
-            // двигают на ячейку: иначе в сетке нельзя было бы пройти вправо.
-            Command::CursorLeft => self.cursor_step(side, -1, 0),
-            Command::CursorRight => self.cursor_step(side, 1, 0),
             Command::Activate => {
                 // Панель показывает список поиска: `Enter` уводит к файлу в настоящий каталог.
                 if self.search_panel[side.index()].is_some() {
@@ -481,6 +478,8 @@ impl Shell {
             },
             Command::MarkUpExtend => self.mark_extend(-1),
             Command::MarkDownExtend => self.mark_extend(1),
+            Command::MarkFirstExtend => self.mark_extend_to(0),
+            Command::MarkLastExtend => self.mark_extend_to_last(),
             Command::MarkMask => self.dialog_open(Dialog::mask(MaskAction::Mark)),
             Command::UnmarkMask => self.dialog_open(Dialog::mask(MaskAction::Unmark)),
             _ => return None,
@@ -718,18 +717,27 @@ impl Shell {
     }
 
     /// `Shift+↑/↓`: отметить диапазон от прошлой отметки до новой строки.
+    /// Обратный ход с `Shift` снимает обратно до снимка на якоре, поэтому
+    /// пустой итог — не ошибка: человек просто вернулся, откуда начал.
     pub(crate) fn mark_extend(&mut self, delta: isize) -> Outcome {
         let side = self.active;
-        let added = self.pane_mut(side).extend_marks(delta);
-        let pane = self.pane(side);
-        if pane.marked_count() == 0 {
-            Outcome::Error("nothing-marked".to_string())
-        } else if added == 0 {
-            // Диапазон уже был отмечен целиком: это не ошибка, но и не новость.
-            Outcome::Done
-        } else {
-            Outcome::Done
-        }
+        self.pane_mut(side).extend_marks(delta);
+        Outcome::Done
+    }
+
+    /// `Shift+←`/`Shift+Home`: диапазон от якоря до первой строки.
+    pub(crate) fn mark_extend_to(&mut self, row: usize) -> Outcome {
+        let side = self.active;
+        self.pane_mut(side).extend_marks_to(row);
+        Outcome::Done
+    }
+
+    /// `Shift+→`/`Shift+End`: диапазон от якоря до последней строки.
+    pub(crate) fn mark_extend_to_last(&mut self) -> Outcome {
+        let side = self.active;
+        let last = self.pane(side).rows().len().saturating_sub(1);
+        self.pane_mut(side).extend_marks_to(last);
+        Outcome::Done
     }
 
     /// `space`: сколько весит каталог под курсором. Считает поток задач (`I24`), а не интерфейс: обход

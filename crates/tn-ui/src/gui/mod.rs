@@ -819,9 +819,6 @@ fn status_text(outcome: &Outcome) -> String {
         Outcome::Done => String::new(),
         Outcome::Queued(id) => format!("в очередь: задача {id}"),
         Outcome::Question(question) => format!("вопрос: {question}"),
-        Outcome::NotImplemented(command) => {
-            format!("не реализовано: {}", command.id())
-        }
         Outcome::Error(message) => format!("ошибка: {message}"),
         Outcome::Quit => "выход".to_string(),
     }
@@ -866,6 +863,9 @@ pub struct NavigatorRoot {
     shell: Shell,
     focus: gpui_kit::FocusHandle,
     focus_initialized: bool,
+    /// Модальный слой был открыт в прошлом кадре: переход «открыт → закрыт» —
+    /// явный повод вернуть фокус корню, а не надеяться только на защёлку выше.
+    modal_was_open: bool,
     status: String,
     /// Последний выставленный заголовок: `set_window_title` зовётся только при
     /// изменении, чтобы не дёргать окно каждый кадр.
@@ -957,16 +957,15 @@ impl NavigatorRoot {
         let tab_interceptor = cx.intercept_keystrokes(move |event, window, cx| {
             let modifiers = event.keystroke.modifiers;
             let key_lower = event.keystroke.key.trim().to_lowercase();
-            let (in_main_window, root_focused, context_menu_open) = weak
+            let (in_main_window, context_menu_open) = weak
                 .update(cx, |this: &mut Self, cx| {
                     let in_main = this.focus.contains_focused(window, cx);
-                    let root = this.focus.is_focused(window);
                     if in_main {
-                        this.shell.set_dialog_focused(!root);
+                        this.shell.set_dialog_focused(!this.focus.is_focused(window));
                     }
-                    (in_main, root, this.context_menu.is_some())
+                    (in_main, this.context_menu.is_some())
                 })
-                .unwrap_or((false, false, false));
+                .unwrap_or((false, false));
             if !in_main_window {
                 return;
             }
@@ -975,7 +974,6 @@ impl NavigatorRoot {
             if context_menu_open {
                 return;
             }
-            let _ = root_focused;
             let path_nav = !modifiers.control && !modifiers.alt && !modifiers.platform
                 && matches!(key_lower.as_str(), "tab" | "up" | "arrowup" | "down" | "arrowdown" | "enter");
             if path_nav {
@@ -1122,6 +1120,7 @@ impl NavigatorRoot {
             shell,
             focus: cx.focus_handle(),
             focus_initialized: false,
+            modal_was_open: false,
             status: String::new(),
             title: String::new(),
             list_top: [
@@ -1893,10 +1892,10 @@ impl NavigatorRoot {
 
     /// Наведение на строку выпадающего меню главного окна: выбор ставит модель.
     pub(crate) fn menu_hover_main(&mut self, item: usize) {
-        let current = self.shell.menu().map(|state| state.item);
-        if current != Some(item) {
-            let _ = self.shell.menu_select(item);
-        }
+        // Всегда передаём наведение в модель: меню открывается с курсором на «Тема»,
+        // и проверка «строка уже выбрана» глушила бы открытие подменю по наведению.
+        // `menu_select` сам идемпотентен.
+        let _ = self.shell.menu_select(item);
     }
 
     /// Запуск строки выпадающего меню главного окна.
@@ -2154,6 +2153,17 @@ impl NavigatorRoot {
         let top = f32::from(TITLE_BAR_HEIGHT) - 5.0;
         let max_h = (viewport_height - top - 8.0).max(0.0);
         let row_height = dropdown_row_px(f32::from(window.rem_size()));
+        // Подменю садится по реальной высоте строк выше «Тема», а не по их числу:
+        // разделитель занимает 5 px, и при сдвиге курсор на пути к подменю задевает
+        // соседний пункт, а тот закрывает подменю.
+        let parent_offset = parent_row.map(|row| {
+            lines
+                .iter()
+                .filter(|line| !line.header)
+                .take(row)
+                .map(|line| crate::dropdown::line_height(line, row_height))
+                .sum::<f32>()
+        });
         let need_scroll = dropdown_height(&lines, row_height) > max_h;
         let menu_el = dropdown(
             lines,
@@ -2199,7 +2209,7 @@ impl NavigatorRoot {
         // Вложенный список темы: рядом со строкой «Тема», чуть внахлёст на рамку
         // главного списка, чтобы мышь не теряла меню на щели между ними. Ширина
         // главного списка — по самой длинной строке, как рисует `dropdown`.
-        let fly_top = top + 3.0 + parent_row.unwrap_or(0) as f32 * row_height;
+        let fly_top = top + 3.0 + parent_offset.unwrap_or(0.0);
         let fly_widest = submenu_lines
             .iter()
             .map(|line| line.title.chars().count())
@@ -2994,7 +3004,10 @@ impl Render for NavigatorRoot {
                     )
             })
             && window.has_focused_input(cx);
-        if properties_on_non_date
+        let dialog_closed = self.modal_was_open && !modal_open;
+        self.modal_was_open = modal_open;
+        if dialog_closed
+            || properties_on_non_date
             || crate::input::should_focus_root(
                 self.focus.is_focused(window),
                 self.focus_initialized,
@@ -3075,7 +3088,7 @@ impl Render for NavigatorRoot {
         let viewport = f32::from(window.viewport_size().width);
         // Доля панелей принадлежит модели; место учитывает обе полосы и 6 px разделителя.
         let split_width = (viewport - 6.0 - 2.0 * PANEL_SCROLLBAR_WIDTH).max(0.0);
-        let split = self.shell.layout().split.clamp(0.2, 0.8) as f32;
+        let split = layout.split.clamp(0.2, 0.8) as f32;
         let left_width = split_width * split;
         let right_width = split_width - left_width;
         let palette = gpui_kit_theme::active_palette(cx);

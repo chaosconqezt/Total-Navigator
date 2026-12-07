@@ -6,6 +6,70 @@
 
 use super::*;
 
+/// Разбор `scroll`: направление и число строк (по умолчанию три, минимум одна).
+fn scroll_parts(arg: &str) -> (&str, isize) {
+    let mut parts = arg.split_whitespace();
+    let direction = parts.next().unwrap_or("");
+    let count = parts
+        .next()
+        .and_then(|count| count.parse::<isize>().ok())
+        .map_or(3, |count| count.abs().max(1));
+    (direction, count)
+}
+
+/// Разбор мышиной двери: строка с единицы и колонка (по умолчанию ноль).
+fn row_col(arg: &str) -> (Option<usize>, usize) {
+    let mut parts = arg.split_whitespace();
+    let row = parts.next().and_then(|row| row.parse::<usize>().ok());
+    let col = parts
+        .next()
+        .and_then(|col| col.parse::<usize>().ok())
+        .unwrap_or(0);
+    (row, col)
+}
+
+/// То же с числом кликов (по умолчанию один).
+fn row_col_clicks(arg: &str) -> (Option<usize>, usize, usize) {
+    let mut parts = arg.split_whitespace();
+    let row = parts.next().and_then(|row| row.parse::<usize>().ok());
+    let col = parts
+        .next()
+        .and_then(|col| col.parse::<usize>().ok())
+        .unwrap_or(0);
+    let clicks = parts
+        .next()
+        .and_then(|clicks| clicks.parse::<usize>().ok())
+        .unwrap_or(1);
+    (row, col, clicks)
+}
+
+/// Меню окна текста: пустой аргумент печатает всё меню, иначе — раздел/пункт
+/// по номеру. `command` — имя двери для строки usage (`editor`/`view`).
+fn window_menu_outcome(
+    shell: &mut Shell,
+    out: &mut impl Write,
+    kind: tn_core::winmenu::WindowKind,
+    arg: &str,
+    command: &str,
+) -> Outcome {
+    let mut parts = arg.split_whitespace();
+    let section = parts.next().unwrap_or("");
+    let index = parts.next().and_then(|index| index.parse::<usize>().ok());
+    match (section, index) {
+        ("", _) => {
+            let _ = write!(out, "{}", shell.window_menu_text(kind));
+            Outcome::Done
+        }
+        ("open", Some(number)) => shell.window_menu_open_section(kind, number),
+        ("open", None) => Outcome::Error(format!("usage: {command} menu open <номер>")),
+        ("close", _) => shell.window_menu_close(kind),
+        (section, Some(index)) => shell.window_menu_choose(kind, section, index),
+        _ => Outcome::Error(format!(
+            "usage: {command} menu [open <номер>|close|«раздел» <номер>]"
+        )),
+    }
+}
+
 /// Двери семьи «Окна текста».
 pub(super) fn handle(
     shell: &mut Shell,
@@ -187,12 +251,7 @@ pub(super) fn handle(
                 // Колесо в окне правки: окно едет, каретка стоит. Число
                 // строк — как у `wheel`: по умолчанию три.
                 "scroll" => {
-                    let mut parts = arg.split_whitespace();
-                    let direction = parts.next().unwrap_or("");
-                    let count = parts
-                        .next()
-                        .and_then(|count| count.parse::<isize>().ok())
-                        .map_or(3, |count| count.abs().max(1));
+                    let (direction, count) = scroll_parts(arg);
                     match direction {
                         "up" => shell.editor_scroll(-count),
                         "down" => shell.editor_scroll(count),
@@ -240,41 +299,13 @@ pub(super) fn handle(
                     Some(mark) => shell.editor_md(mark),
                     None => Outcome::Error(format!("bad-mark: {arg}")),
                 },
-                "menu" => {
-                    let mut parts = arg.split_whitespace();
-                    let section = parts.next().unwrap_or("");
-                    let index = parts.next().and_then(|index| index.parse::<usize>().ok());
-                    match (section, index) {
-                        // Без аргументов — всё меню текстом: разделы, пункты, `✗`.
-                        ("", _) => {
-                            let _ = write!(
-                                out,
-                                "{}",
-                                shell.window_menu_text(tn_core::winmenu::WindowKind::Editor)
-                            );
-                            Outcome::Done
-                        }
-                        // `menu open <номер>` — открыть раздел, как клик по названию.
-                        ("open", Some(number)) => shell
-                            .window_menu_open_section(
-                                tn_core::winmenu::WindowKind::Editor,
-                                number,
-                            ),
-                        ("open", None) => {
-                            Outcome::Error("usage: editor menu open <номер>".to_string())
-                        }
-                        // Свернуть раскрывашку окна: то же, что `Esc` или `F10` в окне правки.
-                        ("close", _) => shell.window_menu_close(tn_core::winmenu::WindowKind::Editor),
-                        (section, Some(index)) => shell.window_menu_choose(
-                            tn_core::winmenu::WindowKind::Editor,
-                            section,
-                            index,
-                        ),
-                        _ => Outcome::Error(
-                            "usage: editor menu [open <номер>|close|«раздел» <номер>]".to_string(),
-                        ),
-                    }
-                }
+                "menu" => window_menu_outcome(
+                    shell,
+                    &mut out,
+                    tn_core::winmenu::WindowKind::Editor,
+                    arg,
+                    "editor",
+                ),
                 // Явный опрос отпечатка: тест и агент не ждут `WATCH_EVERY`.
                 "watch" => {
                     shell.watch_editor_now();
@@ -318,18 +349,9 @@ pub(super) fn handle(
                 // `1` клик — каретка, `2` — слово, `3` — строка; номер строки окна
                 // один к одному с `editor rows`.
                 "click" => {
-                    let mut parts = arg.split_whitespace();
                     // Строка — с единицы, как у `click left|right <строка>` панелей
                     // и у номеров в `view rows`/`editor rows`; модель ждёт с нуля.
-                    let row = parts.next().and_then(|row| row.parse::<usize>().ok());
-                    let col = parts
-                        .next()
-                        .and_then(|col| col.parse::<usize>().ok())
-                        .unwrap_or(0);
-                    let clicks = parts
-                        .next()
-                        .and_then(|clicks| clicks.parse::<usize>().ok())
-                        .unwrap_or(1);
+                    let (row, col, clicks) = row_col_clicks(arg);
                     match row {
                         Some(row) if row >= 1 => {
                             shell.editor_pointer_click(row - 1, col, clicks)
@@ -341,12 +363,7 @@ pub(super) fn handle(
                 }
                 // Протяжка мышью: каретка за точкой, якорь на месте нажатия.
                 "drag" => {
-                    let mut parts = arg.split_whitespace();
-                    let row = parts.next().and_then(|row| row.parse::<usize>().ok());
-                    let col = parts
-                        .next()
-                        .and_then(|col| col.parse::<usize>().ok())
-                        .unwrap_or(0);
+                    let (row, col) = row_col(arg);
                     match row {
                         Some(row) if row >= 1 => shell.editor_pointer_drag(row - 1, col),
                         _ => Outcome::Error(
@@ -599,37 +616,13 @@ pub(super) fn handle(
                 },
                 // Пункт меню окна: раздел по имени и номер пункта в разделе.
                 "menu" => {
-                    let mut parts = arg.split_whitespace();
-                    let section = parts.next().unwrap_or("");
-                    let index = parts.next().and_then(|index| index.parse::<usize>().ok());
-                    let outcome = match (section, index) {
-                        ("", _) => {
-                            let _ = write!(
-                                out,
-                                "{}",
-                                shell.window_menu_text(tn_core::winmenu::WindowKind::Viewer)
-                            );
-                            Outcome::Done
-                        }
-                        ("open", Some(number)) => shell
-                            .window_menu_open_section(
-                                tn_core::winmenu::WindowKind::Viewer,
-                                number,
-                            ),
-                        ("open", None) => {
-                            Outcome::Error("usage: view menu open <номер>".to_string())
-                        }
-                        // Свернуть раскрывашку окна: то же, что `Esc` или `F10` в окне просмотра.
-                        ("close", _) => shell.window_menu_close(tn_core::winmenu::WindowKind::Viewer),
-                        (section, Some(index)) => shell.window_menu_choose(
-                            tn_core::winmenu::WindowKind::Viewer,
-                            section,
-                            index,
-                        ),
-                        _ => Outcome::Error(
-                            "usage: view menu [open <номер>|close|«раздел» <номер>]".to_string(),
-                        ),
-                    };
+                    let outcome = window_menu_outcome(
+                        shell,
+                        &mut out,
+                        tn_core::winmenu::WindowKind::Viewer,
+                        arg,
+                        "view",
+                    );
                     report(&mut out, outcome);
                 }
                 "ansi" => match arg {
@@ -764,17 +757,8 @@ pub(super) fn handle(
                 // `1` клик — каретка, `2` — слово (его вхождения видны в `state.viewer.word`),
                 // `3` — логическая строка. При включённом переносе отказ `wrap-on`, как у окна.
                 "click" => {
-                    let mut parts = arg.split_whitespace();
                     // Строка — с единицы, как у `click left|right <строка>` и `view rows`.
-                    let row = parts.next().and_then(|row| row.parse::<usize>().ok());
-                    let col = parts
-                        .next()
-                        .and_then(|col| col.parse::<usize>().ok())
-                        .unwrap_or(0);
-                    let clicks = parts
-                        .next()
-                        .and_then(|clicks| clicks.parse::<usize>().ok())
-                        .unwrap_or(1);
+                    let (row, col, clicks) = row_col_clicks(arg);
                     report(
                         &mut out,
                         match row {
@@ -788,12 +772,7 @@ pub(super) fn handle(
                     );
                 }
                 "drag" => {
-                    let mut parts = arg.split_whitespace();
-                    let row = parts.next().and_then(|row| row.parse::<usize>().ok());
-                    let col = parts
-                        .next()
-                        .and_then(|col| col.parse::<usize>().ok())
-                        .unwrap_or(0);
+                    let (row, col) = row_col(arg);
                     report(
                         &mut out,
                         match row {
@@ -819,12 +798,7 @@ pub(super) fn handle(
                 // доля 0…1 — как у полосы; без этого мышью и `key` достигалось,
                 // а текстом проверить было нельзя.
                 "scroll" => {
-                    let mut parts = arg.split_whitespace();
-                    let direction = parts.next().unwrap_or("");
-                    let count = parts
-                        .next()
-                        .and_then(|count| count.parse::<isize>().ok())
-                        .map_or(3, |count| count.abs().max(1));
+                    let (direction, count) = scroll_parts(arg);
                     report(
                         &mut out,
                         match direction {

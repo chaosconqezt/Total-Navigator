@@ -46,10 +46,6 @@ pub enum FsError {
     Unsupported {
         what: &'static str,
     },
-    /// Строка диалога не разобралась: лучше отказ, чем «применил как понял».
-    BadAttributes {
-        text: String,
-    },
     Canceled,
     /// Файл изменился снаружи между чтением и записью: молча перезаписывать
     /// чужую правку нельзя, человек должен решить сам (`F5`/«Перезаписать»).
@@ -140,7 +136,6 @@ impl FsError {
             FsError::SpecialFile { .. } => "special-file",
             FsError::BadName { .. } => "bad-name",
             FsError::Unsupported { .. } => "unsupported",
-            FsError::BadAttributes { .. } => "bad-attributes",
             FsError::Canceled => "canceled",
             FsError::ChangedOnDisk { .. } => "changed-on-disk",
             FsError::ElementChanged { .. } => "element-changed",
@@ -171,7 +166,6 @@ impl FsError {
             FsError::Io { path, .. } => path.as_deref(),
             FsError::BadName { .. }
             | FsError::Unsupported { .. }
-            | FsError::BadAttributes { .. }
             | FsError::TrashUnavailable { .. }
             | FsError::Canceled => None,
         }
@@ -204,9 +198,6 @@ impl fmt::Display for FsError {
             }
             FsError::Unsupported { what } => {
                 write!(f, "на этой платформе нет: {what}")
-            }
-            FsError::BadAttributes { text } => {
-                write!(f, "атрибуты «{text}» не разобрались")
             }
             FsError::TrashUnavailable { message } => {
                 write!(f, "корзина недоступна: {message}")

@@ -1,7 +1,4 @@
-//! Операции, свойства, атрибуты, даты, части, сравнение, контрольные суммы — тесты оболочки, вынесенные из `lib.rs`.
-//!
-//! Проверяют поведение через двери `Shell` (то же, чем ходит окно и протокол), а не
-//! устройство кода: красный тест здесь — факт о поведении.
+//! Операции, свойства, атрибуты, даты, части, сравнение, контрольные суммы.
 
 use super::*;
 
@@ -326,8 +323,8 @@ fn attributes_are_edited_in_the_properties_window() {
         matches!(shell.dialog_accept(), Outcome::Question(_)),
         "окно перечиталось, а не закрылось"
     );
-    let mode = tn_fs::permissions(&path).expect("права").octal();
-    assert_eq!(mode, "646", "бит дошёл до файла: {mode}");
+    let mode = tn_fs::permissions(&path).expect("права").mode & 0o777;
+    assert_eq!(mode, 0o646, "бит дошёл до файла: {mode:o}");
     assert!(
         !shell.dialog().expect("окно свойств").dirty(),
         "после записи окно перечитано"

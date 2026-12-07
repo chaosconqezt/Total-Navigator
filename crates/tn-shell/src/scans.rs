@@ -69,25 +69,6 @@ impl Answer {
         }
     }
 
-    /// Партия с непрочитанными каталогами — ветка, где часть дерева закрыта.
-    pub fn batch_with_failed(
-        path: PathBuf,
-        epoch: u64,
-        entries: Vec<FileEntry>,
-        failed: Vec<(PathBuf, String)>,
-    ) -> Self {
-        Self {
-            path,
-            epoch,
-            tree: false,
-            result: Ok(Batch {
-                entries,
-                last: true,
-                failed,
-                directories: None,
-            }),
-        }
-    }
 }
 
 pub struct ScanPool {

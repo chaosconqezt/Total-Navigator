@@ -296,6 +296,10 @@ pub enum Command {
     DirSnapshot,
     MarkUpExtend,
     MarkDownExtend,
+    /// `Shift+←`/`Shift+Home`: диапазон от якоря до первой строки.
+    MarkFirstExtend,
+    /// `Shift+→`/`Shift+End`: диапазон от якоря до последней строки.
+    MarkLastExtend,
     MenuOpen,
     /// Alt-мнемоники меню-бара: `Alt+Ф`… — клавиши открывают раздел по имени,
     /// а не по номеру (номер зависит от состава меню, имя — нет).
@@ -428,6 +432,8 @@ impl Command {
         Command::SearchQueries,
         Command::MarkUpExtend,
         Command::MarkDownExtend,
+        Command::MarkFirstExtend,
+        Command::MarkLastExtend,
         Command::MenuOpen,
         Command::MenuFiles,
         Command::MenuMark,
@@ -624,6 +630,8 @@ impl Command {
             Command::SearchQueries => "search_queries",
             Command::MarkUpExtend => "mark_up_extend",
             Command::MarkDownExtend => "mark_down_extend",
+            Command::MarkFirstExtend => "mark_first_extend",
+            Command::MarkLastExtend => "mark_last_extend",
             Command::MenuOpen => "menu_open",
             Command::MenuFiles => "menu_files",
             Command::MenuMark => "menu_mark",

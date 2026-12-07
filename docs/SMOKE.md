@@ -69,7 +69,7 @@ cargo test -p tn-fs    --release --test measure -- --ignored --nocapture
 cargo test -p tn-shell --release --lib measure -- --ignored --nocapture
 ```
 
-Обычный `cargo test` их не видит: прогон не стал медленнее ни на шаг, и «итог: N ок» в `smoke.sh`
+Обычный `cargo test` их не видит: прогон не стал медленнее ни на шаг, и его итог
 остаётся про поведение, а не про скорость машины.
 
 ## 1а. Windows — инвентарь и пробы

@@ -56,7 +56,7 @@ Copirust, 7ruzt). Он на английском, потому что живёт
 (`viewer_scroll`, `viewer_shift_horizontal`), правки — `Editor` (`editor_scroll`).
 
 Выпадающее меню — **один компонент на весь проект** (`tn-ui/src/dropdown.rs`): им рисуются и меню
-панелей (`gui.rs::menu_panel`), и меню окон `F3`/`F4` (`windows.rs::window_menu`). Строки —
+панелей (`gui/mod.rs::menu_panel`), и меню окон `F3`/`F4` (`windows/mod.rs::window_menu`). Строки —
 `MenuLine` из модели (`menu_view` / `window_menu_lines`): подпись, клавиша, `✗`, выбор; окно
 меню не собирает — иначе подписи снова превращаются в «полосу подписей одной строкой» (скриншот
 с живой машины). Полоса разделов окна при раскрытом меню ходит за мышью, `F10` раскрывает и
@@ -208,7 +208,7 @@ touched_rows}`; дверь `answer apply` отвечает `error: nothing-to-ap
 отсутствия подсказки.
 
 **У нас:** `text_line` в `tn-ui/src/windows/mod.rs` (выделение и каретка, одна на просмотр и правку),
-`close_editor` в `gui.rs` (вопрос при закрытии изменённого файла); `Ctrl+C` копирует выделение в
+`close_editor` в `gui/mod.rs` (вопрос при закрытии изменённого файла); `Ctrl+C` копирует выделение в
 обоих окнах — то же, что подсвечено.
 
 **Проверка:** `tn-core` — `a_double_click_takes_the_word_under_the_pointer`,
@@ -239,7 +239,7 @@ touched_rows}`; дверь `answer apply` отвечает `error: nothing-to-ap
 совпадает с краем, и подсветка остаётся посимвольной.
 
 **Проверка:** `tn-shell` — `the_panel_scrollbar_fraction_moves_the_window_and_pulls_the_cursor_inside`;
-`tn-tui` — `the_panel_scrollbar_door_takes_a_fraction_and_refuses_words`; `tn-ui::ui_rules` — 16/16
+`tn-tui` — `the_panel_scrollbar_door_takes_a_fraction_and_refuses_words`; `tn-ui::ui_rules` — 21/21
 (полоса не завела самодельную кнопку). Вид — за человеком.
 
 ### 7в. Разметка находок в тексте: вхождения, скобки, отступы
@@ -275,7 +275,7 @@ touched_rows}`; дверь `answer apply` отвечает `error: nothing-to-ap
 **Проверка:** `tn-shell` — `the_outline_column_is_model_state_with_the_same_headings` (плюс явная
 дверь `viewer_outline_column_set`), `dragging_past_the_edge_scrolls_the_viewer_and_keeps_the_selection`,
 `dragging_past_the_edge_scrolls_the_editor`; `tn-tui` — `the_outline_column_door_sets_the_flag_the_window_draws`;
-`tn-ui::ui_rules` — 16/16 (предел `.on_mouse_down` в `windows.rs` поднят до 5 осознанно: строка
+`tn-ui::ui_rules` — 21/21 (предел `.on_mouse_down` в `windows/` поднят до 5 осознанно: строка
 колонки оглавления — список, а не кнопка). Вид — за человеком.
 
 ## 8. Кнопки не в форме

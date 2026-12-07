@@ -89,12 +89,6 @@ impl Roots {
     }
 }
 
-/// Проверить, куда уйдёт каждый путь, ничего не создавая и не перенося. Оболочка спрашивает
-/// заранее: если корзины нет, вопрос должен быть про безвозвратное удаление, а не про корзину.
-pub fn availability(paths: &[PathBuf]) -> Result<(), FsError> {
-    availability_in(&Roots::from_env()?, paths)
-}
-
 pub fn availability_in(roots: &Roots, paths: &[PathBuf]) -> Result<(), FsError> {
     #[cfg(unix)]
     {
@@ -104,10 +98,9 @@ pub fn availability_in(roots: &Roots, paths: &[PathBuf]) -> Result<(), FsError> 
     }
     #[cfg(windows)]
     {
-        // Windows chooses the actual Recycle Bin through the Shell for each volume; there is
-        // no stable per-user directory to probe here. Confirm that each source is addressable.
-        // Shell failures during `put_exact` are reported as `trash-unavailable`; there is no
-        // fallback to permanent deletion.
+        // Корзину на Windows выбирает Shell по каждому тому; стабильного каталога на
+        // пользователя здесь нет — проверяем только, что источник адресуем. Отказ Shell
+        // в `put_exact` станет `trash-unavailable`, запасного окончательного удаления нет.
         let _ = roots;
         for path in paths {
             ops::snapshot(path)?;
@@ -1095,11 +1088,6 @@ fn record_path(text: &str) -> Option<PathBuf> {
     }
     use std::os::unix::ffi::OsStringExt;
     Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
-}
-
-/// Путь корзины домашнего тома (для протокола и отчёта). `None` — домашней корзины не найти.
-pub fn home_dir() -> Option<PathBuf> {
-    Roots::from_env().ok().map(|roots| roots.home)
 }
 
 #[cfg(all(test, unix))]

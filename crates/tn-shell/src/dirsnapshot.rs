@@ -225,24 +225,9 @@ impl Shell {
         }
     }
 
-    /// Путь файла снимка — для отчёта «где он лежит».
-    pub fn dirsnapshot_file(&self, name: &str) -> Result<PathBuf, tn_fs::error::FsError> {
-        dirsnapshot::snapshot_path(name)
-    }
-
     /// Есть ли снимок с таким именем.
     pub fn dirsnapshot_exists(&self, name: &str) -> Result<bool, tn_fs::error::FsError> {
         Ok(dirsnapshot::snapshot_path(name)?.exists())
-    }
-
-    /// Что сравнивать: каталог активной панели (для подписи окна).
-    pub fn dirsnapshot_root_text(&self) -> String {
-        self.dirsnapshot_root().display().to_string()
-    }
-
-    /// Путь снимка для подписи — без привязки к панели.
-    pub fn dirsnapshot_path_of(name: &str) -> Result<PathBuf, tn_fs::error::FsError> {
-        dirsnapshot::snapshot_path(name)
     }
 
     /// Сравнить **названный** каталог с названным снимком — дверь для агента.

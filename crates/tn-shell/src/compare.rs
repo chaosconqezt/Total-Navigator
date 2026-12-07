@@ -1,5 +1,4 @@
-//! Сравнение, эскизы, быстрый просмотр, буфер, командная строка — методы `Shell` по темам:
-//! правила видимости и поля те же, что в `lib.rs`, меняется только адрес.
+//! Сравнение, эскизы, быстрый просмотр, буфер, командная строка.
 
 use super::*;
 
@@ -145,11 +144,6 @@ impl Shell {
             self.thumbs_pending.insert(path.clone());
         }
         self.jobs.enqueue_thumbs(wanted);
-    }
-
-    /// Сколько эскизов посчитано и сколько в работе — для `state`.
-    pub fn thumbs_len(&self) -> usize {
-        self.thumbs.len()
     }
 
     /// Подписи готовых миниатюр: путь и `PNG 640×480 → 96×72`.
@@ -474,12 +468,6 @@ impl Shell {
     /// Последний вывод команды.
     pub fn command_output(&self) -> Option<&str> {
         self.command_output.as_deref()
-    }
-
-    /// Ввод в командную строку: буквы дописываются в конец.
-    pub fn command_line_type(&mut self, text: &str) -> Outcome {
-        self.command_line.push_str(text);
-        Outcome::Done
     }
 
     /// Строка целиком (для протокола и тестов).

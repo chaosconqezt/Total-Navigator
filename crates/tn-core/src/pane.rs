@@ -123,10 +123,6 @@ impl Pane {
         self.rebuild(true);
     }
 
-    pub fn shows_parent(&self) -> bool {
-        self.show_parent
-    }
-
     pub fn location(&self) -> &Path {
         &self.location
     }
@@ -308,37 +304,14 @@ impl Pane {
         self.scroll
     }
 
-    /// Прокрутка колесом (правило TC): окно едет, курсор остаётся на своём файле,
-    /// пока тот виден, и подтягивается за окном, когда иначе уехал бы с экрана.
-    pub fn scroll_by(&mut self, delta: isize, visible: usize) {
+    /// Размер окна в строках с клампом: `(всего строк, видимых)`, пустой список — `None`.
+    fn clamped_window(&self, visible: usize) -> Option<(usize, usize)> {
         let rows = self.rows.len();
-        if rows == 0 {
-            self.scroll = 0;
-            return;
-        }
-        let visible = visible.max(1).min(rows);
-        let last_top = rows - visible;
-        let top = (self.scroll as isize + delta).clamp(0, last_top as isize) as usize;
-        self.scroll = top;
-        if self.cursor < top {
-            self.cursor = top;
-        } else if self.cursor >= top + visible {
-            self.cursor = top + visible - 1;
-        }
+        (rows > 0).then(|| (rows, visible.max(1).min(rows)))
     }
 
-    /// Поставить окно на строку `top` — то, что делает ползунок полосы панели.
-    /// Правило то же, что у колеса: окно не выходит за список, а курсор остаётся внутри окна,
-    /// иначе он оказался бы за экраном и стрелки вели бы «в невидимое».
-    pub fn scroll_to(&mut self, top: usize, visible: usize) {
-        let rows = self.rows.len();
-        if rows == 0 {
-            self.scroll = 0;
-            return;
-        }
-        let visible = visible.max(1).min(rows);
-        let last_top = rows - visible;
-        self.scroll = top.min(last_top);
+    /// Курсор остаётся внутри окна: подтянуть за край, когда окно уехало.
+    fn keep_cursor_in_window(&mut self, visible: usize) {
         if self.cursor < self.scroll {
             self.cursor = self.scroll;
         } else if self.cursor >= self.scroll + visible {
@@ -346,21 +319,42 @@ impl Pane {
         }
     }
 
-    /// Привести окно в порядок: курсор виден, окно не выходит за список.
-    pub fn ensure_visible(&mut self, visible: usize) {
-        let rows = self.rows.len();
-        if rows == 0 {
+    /// Прокрутка колесом (правило TC): окно едет, курсор остаётся на своём файле,
+    /// пока тот виден, и подтягивается за окном, когда иначе уехал бы с экрана.
+    pub fn scroll_by(&mut self, delta: isize, visible: usize) {
+        let Some((rows, visible)) = self.clamped_window(visible) else {
             self.scroll = 0;
             return;
-        }
-        let visible = visible.max(1).min(rows);
+        };
+        let last_top = rows - visible;
+        self.scroll = (self.scroll as isize + delta).clamp(0, last_top as isize) as usize;
+        self.keep_cursor_in_window(visible);
+    }
+
+    /// Поставить окно на строку `top` — то, что делает ползунок полосы панели.
+    /// Правило то же, что у колеса: окно не выходит за список, а курсор остаётся внутри окна,
+    /// иначе он оказался бы за экраном и стрелки вели бы «в невидимое».
+    pub fn scroll_to(&mut self, top: usize, visible: usize) {
+        let Some((rows, visible)) = self.clamped_window(visible) else {
+            self.scroll = 0;
+            return;
+        };
+        self.scroll = top.min(rows - visible);
+        self.keep_cursor_in_window(visible);
+    }
+
+    /// Привести окно в порядок: курсор виден, окно не выходит за список.
+    pub fn ensure_visible(&mut self, visible: usize) {
+        let Some((rows, visible)) = self.clamped_window(visible) else {
+            self.scroll = 0;
+            return;
+        };
         if self.cursor < self.scroll {
             self.scroll = self.cursor;
         } else if self.cursor >= self.scroll + visible {
             self.scroll = self.cursor + 1 - visible;
         }
-        let last_top = rows - visible;
-        self.scroll = self.scroll.min(last_top);
+        self.scroll = self.scroll.min(rows - visible);
     }
 
     /// Сбросить диапазон `Shift+↑/↓`: якорь и снимок отметок.
@@ -475,10 +469,6 @@ impl Pane {
         self.tree_mode
     }
 
-    pub fn set_tree_mode(&mut self, enabled: bool) {
-        self.tree_mode = enabled;
-    }
-
     pub fn toggle_tree_mode(&mut self) -> bool {
         self.tree_mode = !self.tree_mode;
         self.tree_mode
@@ -525,7 +515,8 @@ impl Pane {
     /// Отметить диапазон от прежней отметки (или курсора) до новой строки и сдвинуть курсор.
     /// Диапазон считается от **снимка** отметок на момент его начала: обратный ход (`Shift+↑`
     /// после `Shift+↓`) сужает выбор, а не оставляет пройденное, и снимает поставленное им.
-    /// Это поведение TC, и раньше его не было.
+    /// Возврат курсора на якорь восстанавливает снимок целиком: якорная строка не остаётся
+    /// отмеченной насильно (была отмечена до диапазона — снимок её держит, не была — снята).
     pub fn extend_marks(&mut self, delta: isize) -> usize {
         if self.rows.is_empty() {
             return 0;
@@ -552,6 +543,12 @@ impl Pane {
         };
         let last = self.rows.len() - 1;
         self.cursor = target.min(last);
+        if self.cursor == anchor {
+            // Полный обратный ход: диапазон пуст, отметки — ровно снимок начала.
+            self.marks = base;
+            self.mark_anchor = Some(anchor);
+            return 0;
+        }
         let (low, high) = if anchor <= self.cursor {
             (anchor, self.cursor)
         } else {
@@ -638,44 +635,54 @@ impl Pane {
             .unwrap_or(false)
     }
 
-    /// Маска применяется к тому, что видно: скрытые и отфильтрованные строки не задеваются.
-    pub fn mark_mask(&mut self, mask: &str) -> usize {
+    /// Общий цикл отметок: строки по предикату получают или теряют отметку;
+    /// счётчик — только реально изменившиеся. Диапазон сбрасывается всегда.
+    fn change_marks(&mut self, marked: bool, keep: impl Fn(&FileEntry) -> bool) -> usize {
         self.clear_range();
-        let set = MaskSet::parse(mask);
         let mut count = 0;
         for entry in &self.rows {
-            if entry.kind() != EntryKind::Parent
-                && set.matches(entry.display())
-                && self.marks.insert(entry.path().to_path_buf())
-            {
+            if !keep(entry) {
+                continue;
+            }
+            let changed = if marked {
+                self.marks.insert(entry.path().to_path_buf())
+            } else {
+                self.marks.remove(entry.path())
+            };
+            if changed {
                 count += 1;
             }
         }
         count
     }
 
-    pub fn unmark_mask(&mut self, mask: &str) -> usize {
-        self.clear_range();
+    /// Расширение строки под курсором в нижнем регистре: база для «то же расширение».
+    fn cursor_extension(&self) -> Option<String> {
+        self.rows
+            .get(self.cursor)
+            .and_then(|entry| extension_of(entry.display()).map(str::to_lowercase))
+    }
+
+    fn same_extension(entry: &FileEntry, extension: &str) -> bool {
+        extension_of(entry.display()).map(str::to_lowercase).as_deref() == Some(extension)
+    }
+
+    /// Маска применяется к тому, что видно: скрытые и отфильтрованные строки не задеваются.
+    pub fn mark_mask(&mut self, mask: &str) -> usize {
         let set = MaskSet::parse(mask);
-        let mut count = 0;
-        for entry in &self.rows {
-            if set.matches(entry.display()) && self.marks.remove(entry.path()) {
-                count += 1;
-            }
-        }
-        count
+        self.change_marks(true, |entry| {
+            entry.kind() != EntryKind::Parent && set.matches(entry.display())
+        })
+    }
+
+    pub fn unmark_mask(&mut self, mask: &str) -> usize {
+        let set = MaskSet::parse(mask);
+        self.change_marks(false, |entry| set.matches(entry.display()))
     }
 
     /// Отметить всё видимое.
     pub fn mark_all(&mut self) -> usize {
-        self.clear_range();
-        let mut count = 0;
-        for entry in &self.rows {
-            if entry.kind() != EntryKind::Parent && self.marks.insert(entry.path().to_path_buf()) {
-                count += 1;
-            }
-        }
-        count
+        self.change_marks(true, |entry| entry.kind() != EntryKind::Parent)
     }
 
     pub fn clear_marks(&mut self) -> usize {
@@ -708,95 +715,37 @@ impl Pane {
 
     /// Отметить всё с тем же расширением, что у строки под курсором (Alt+Num +).
     pub fn mark_same_extension_as_cursor(&mut self) -> usize {
-        self.clear_range();
-        let Some(extension) = self
-            .rows
-            .get(self.cursor)
-            .and_then(|entry| extension_of(entry.display()).map(str::to_lowercase))
-        else {
-            return 0;
-        };
-        let mut count = 0;
-        for entry in &self.rows {
-            if entry.kind() == EntryKind::Parent {
-                continue;
-            }
-            let same = extension_of(entry.display())
-                .map(str::to_lowercase)
-                .as_deref()
-                == Some(extension.as_str());
-            if same && self.marks.insert(entry.path().to_path_buf()) {
-                count += 1;
+        match self.cursor_extension() {
+            Some(extension) => self.change_marks(true, |entry| {
+                entry.kind() != EntryKind::Parent && Self::same_extension(entry, &extension)
+            }),
+            None => {
+                self.clear_range();
+                0
             }
         }
-        count
     }
 
     pub fn unmark_same_extension_as_cursor(&mut self) -> usize {
-        self.clear_range();
-        let Some(extension) = self
-            .rows
-            .get(self.cursor)
-            .and_then(|entry| extension_of(entry.display()).map(str::to_lowercase))
-        else {
-            return 0;
-        };
-        let mut count = 0;
-        for entry in &self.rows {
-            let same = extension_of(entry.display())
-                .map(str::to_lowercase)
-                .as_deref()
-                == Some(extension.as_str());
-            if same && self.marks.remove(entry.path()) {
-                count += 1;
+        match self.cursor_extension() {
+            Some(extension) => {
+                self.change_marks(false, |entry| Self::same_extension(entry, &extension))
+            }
+            None => {
+                self.clear_range();
+                0
             }
         }
-        count
-    }
-
-    /// «Выделить всё (файлы/папки)»: всё, кроме `..`.
-    pub fn mark_all_rows(&mut self) -> usize {
-        self.clear_range();
-        let mut count = 0;
-        for entry in &self.rows {
-            if entry.kind() == EntryKind::Parent {
-                continue;
-            }
-            if self.marks.insert(entry.path().to_path_buf()) {
-                count += 1;
-            }
-        }
-        count
     }
 
     /// «Выделить всё (файлы/папки)» — только файлы: каталоги не трогаем.
     pub fn mark_files(&mut self) -> usize {
-        self.clear_range();
-        let mut count = 0;
-        for entry in &self.rows {
-            if entry.kind() != EntryKind::File {
-                continue;
-            }
-            if self.marks.insert(entry.path().to_path_buf()) {
-                count += 1;
-            }
-        }
-        count
+        self.change_marks(true, |entry| entry.kind() == EntryKind::File)
     }
 
     /// «Снять всё выделение (файлы/папки)» — только у файлов.
     pub fn unmark_files(&mut self) -> usize {
-        self.clear_range();
-        let mut count = 0;
-        for entry in &self.rows {
-            if entry.kind() != EntryKind::File {
-                continue;
-            }
-            if self.marks.remove(entry.path()) {
-                count += 1;
-            }
-        }
-        count
+        self.change_marks(false, |entry| entry.kind() == EntryKind::File)
     }
 
     /// «Инвертировать выделение (файлы/папки)» — только у файлов.
@@ -1141,7 +1090,7 @@ impl Pane {
 }
 
 /// Короткий размер для сводки: `243 Кб`, `1.2 Мб`, `512 Б` — правило одно на всё приложение
-/// (`tn_core::units::size_text`): раньше копий было три, одна говорила `1.5 KiB` рядом с `1.5 Мб`.
+/// (`tn_core::units::size_text`), иначе рядом живут `1.5 KiB` и `1.5 Мб`.
 fn size_label(bytes: u64) -> String {
     crate::units::size_text(bytes)
 }
@@ -1612,7 +1561,7 @@ mod tests {
         pane.extend_marks(-1);
         assert_eq!(pane.marked_count(), 2, "вернулись — c снят");
         pane.extend_marks(-1);
-        assert_eq!(pane.marked_count(), 1, "и b тоже");
+        assert_eq!(pane.marked_count(), 0, "и a снята обратно: на якоре — снимок (пустой)");
         pane.extend_marks(1);
         assert_eq!(pane.marked_count(), 2, "снова вниз — b вернулся");
     }

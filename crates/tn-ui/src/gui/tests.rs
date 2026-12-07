@@ -145,11 +145,6 @@ use super::*;
 
     #[test]
     fn status_text_names_the_blocker_instead_of_silence() {
-        // Пометку «не реализовано» строка состояния ещё умеет — но команд без
-        // реализации в оболочке больше нет, поэтому этот путь и есть заглушка
-        // на будущее, а не ответ для `F4` или `Alt+Enter`.
-        let outcome = Outcome::NotImplemented(tn_core::command::Command::View);
-        assert!(status_text(&outcome).contains("не реализовано"), "{}", status_text(&outcome));
         let question = Outcome::Question("Новый каталог".to_string());
         assert!(status_text(&question).contains("Новый каталог"));
         let error = Outcome::Error("bad-name".to_string());

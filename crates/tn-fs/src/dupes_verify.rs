@@ -352,12 +352,7 @@ fn open_snapshot_with(
         return Err(changed(path));
     }
     before_open();
-    let err = |error: rustix::io::Errno| {
-        FsError::from_io(
-            &std::io::Error::from_raw_os_error(error.raw_os_error()),
-            path,
-        )
-    };
+    let err = |error: rustix::io::Errno| crate::ops::errno_error(error, path);
     // O_PATH не открывает устройство и не ждёт FIFO. NOFOLLOW не разворачивает последнюю ссылку.
     let fd = fs::open(
         path,
@@ -468,11 +463,24 @@ mod tests {
         })
     }
 
-    #[test]
-    fn plan_refuses_aliases_and_selecting_all_physical_copies() {
+    /// Каталог с двумя одинаковыми файлами `a`/`b` — стенд большинства планов ниже.
+    fn ab() -> (Temp, Snapshot, Snapshot) {
         let dir = Temp::new();
         let a = dir.file("a", b"abc");
         let b = dir.file("b", b"abc");
+        (dir, a, b)
+    }
+
+    /// То же с третьим файлом `c` — для планов «удалить два, один остаётся».
+    fn abc() -> (Temp, Snapshot, Snapshot, Snapshot) {
+        let (dir, a, b) = ab();
+        let c = dir.file("c", b"abc");
+        (dir, a, b, c)
+    }
+
+    #[test]
+    fn plan_refuses_aliases_and_selecting_all_physical_copies() {
+        let (dir, a, b) = ab();
         let hard = dir.0.join("hard");
         fs::hard_link(&a.path, &hard).unwrap();
         let hard = ops::snapshot(&hard).unwrap();
@@ -498,10 +506,7 @@ mod tests {
 
     #[test]
     fn plan_excludes_selected_inode_even_if_it_appears_in_another_group() {
-        let dir = Temp::new();
-        let a = dir.file("a", b"abc");
-        let b = dir.file("b", b"abc");
-        let c = dir.file("c", b"abc");
+        let (dir, a, b, c) = abc();
         let alias = dir.0.join("alias");
         fs::hard_link(&b.path, &alias).unwrap();
         let alias = ops::snapshot(&alias).unwrap();
@@ -514,9 +519,7 @@ mod tests {
 
     #[test]
     fn real_plan_refuses_before_deleting_while_trash_is_disabled() {
-        let dir = Temp::new();
-        let a = dir.file("a", b"abc");
-        let b = dir.file("b", b"abc");
+        let (dir, a, b) = ab();
         let plan = RemovalPlan::new(&report(&[a.clone(), b.clone()]), &[a.path.clone()]).unwrap();
         assert_eq!(
             plan.execute(&ops::CancelToken::new()).unwrap_err().code(),
@@ -528,10 +531,7 @@ mod tests {
 
     #[test]
     fn plan_verifies_every_pair_and_reports_successful_steps() {
-        let dir = Temp::new();
-        let a = dir.file("a", b"abc");
-        let b = dir.file("b", b"abc");
-        let c = dir.file("c", b"abc");
+        let (dir, a, b, c) = abc();
         let plan = RemovalPlan::new(
             &report(&[a.clone(), b.clone(), c.clone()]),
             &[a.path.clone(), b.path.clone()],
@@ -567,10 +567,7 @@ mod tests {
 
     #[test]
     fn keeper_change_after_first_step_reports_partial_and_stops() {
-        let dir = Temp::new();
-        let a = dir.file("a", b"abc");
-        let b = dir.file("b", b"abc");
-        let c = dir.file("c", b"abc");
+        let (dir, a, b, c) = abc();
         let plan = RemovalPlan::new(
             &report(&[a.clone(), b.clone(), c.clone()]),
             &[a.path.clone(), b.path.clone()],
@@ -591,9 +588,7 @@ mod tests {
 
     #[test]
     fn uncertain_removal_path_is_not_lost_by_plan_aggregation() {
-        let dir = Temp::new();
-        let a = dir.file("a", b"abc");
-        let b = dir.file("b", b"abc");
+        let (dir, a, b) = ab();
         let plan = RemovalPlan::new(&report(&[a.clone(), b.clone()]), &[a.path.clone()]).unwrap();
         let result = plan
             .execute_with(&ops::CancelToken::new(), |target, _| {
@@ -615,10 +610,7 @@ mod tests {
 
     #[test]
     fn cancellation_after_first_step_preserves_partial_removal_list() {
-        let dir = Temp::new();
-        let a = dir.file("a", b"abc");
-        let b = dir.file("b", b"abc");
-        let c = dir.file("c", b"abc");
+        let (dir, a, b, c) = abc();
         let plan = RemovalPlan::new(
             &report(&[a.clone(), b.clone(), c.clone()]),
             &[a.path.clone(), b.path.clone()],
@@ -639,9 +631,7 @@ mod tests {
 
     #[test]
     fn concurrent_plans_in_the_same_process_are_serialized() {
-        let dir = Temp::new();
-        let a = dir.file("a", b"abc");
-        let b = dir.file("b", b"abc");
+        let (dir, a, b) = ab();
         let report = report(&[a.clone(), b.clone()]);
         let first = RemovalPlan::new(&report, &[a.path.clone()]).unwrap();
         let second = RemovalPlan::new(&report, &[b.path.clone()]).unwrap();
@@ -680,9 +670,7 @@ mod tests {
 
     #[test]
     fn waiting_for_another_plan_can_be_canceled() {
-        let dir = Temp::new();
-        let a = dir.file("a", b"abc");
-        let b = dir.file("b", b"abc");
+        let (dir, a, b) = ab();
         let report = report(&[a.clone(), b.clone()]);
         let first = RemovalPlan::new(&report, &[a.path.clone()]).unwrap();
         let second = RemovalPlan::new(&report, &[b.path.clone()]).unwrap();
@@ -714,10 +702,7 @@ mod tests {
 
     #[test]
     fn trash_failure_after_success_reports_partial() {
-        let dir = Temp::new();
-        let a = dir.file("a", b"abc");
-        let b = dir.file("b", b"abc");
-        let c = dir.file("c", b"abc");
+        let (dir, a, b, c) = abc();
         let plan = RemovalPlan::new(
             &report(&[a.clone(), b.clone(), c.clone()]),
             &[a.path.clone(), b.path.clone()],
@@ -747,9 +732,7 @@ mod tests {
 
     #[test]
     fn queued_plans_cannot_both_remove_the_last_copies() {
-        let dir = Temp::new();
-        let a = dir.file("a", b"abc");
-        let b = dir.file("b", b"abc");
+        let (dir, a, b) = ab();
         let report = report(&[a.clone(), b.clone()]);
         let first = RemovalPlan::new(&report, &[a.path.clone()]).unwrap();
         let second = RemovalPlan::new(&report, &[b.path.clone()]).unwrap();
@@ -766,9 +749,7 @@ mod tests {
 
     #[test]
     fn bytes_and_distinct_identities_are_required() {
-        let dir = Temp::new();
-        let a = dir.file("a", b"abc");
-        let b = dir.file("b", b"abc");
+        let (dir, a, b) = ab();
         let c = dir.file("c", b"abd");
         let token = ops::CancelToken::new();
         assert_eq!(verify_pair(&a, &b, &token), Ok(true));
@@ -781,9 +762,7 @@ mod tests {
 
     #[test]
     fn stale_or_missing_entries_are_refused() {
-        let dir = Temp::new();
-        let a = dir.file("a", b"abc");
-        let b = dir.file("b", b"abc");
+        let (dir, a, b) = ab();
         fs::write(&b.path, b"changed").unwrap();
         assert!(verify_pair(&a, &b, &ops::CancelToken::new()).is_err());
         fs::remove_file(&a.path).unwrap();
@@ -872,9 +851,7 @@ mod tests {
 
     #[test]
     fn cancellation_is_propagated() {
-        let dir = Temp::new();
-        let a = dir.file("a", b"abc");
-        let b = dir.file("b", b"abc");
+        let (dir, a, b) = ab();
         let token = ops::CancelToken::new();
         token.cancel();
         assert_eq!(verify_pair(&a, &b, &token), Err(FsError::Canceled));

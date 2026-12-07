@@ -248,7 +248,7 @@ impl Shell {
         }
         // Уборка не доказывает, что прерванная операция завершилась: её запись в журнале остаётся.
         // Само удаление сверяет снимки из вопроса и сохраняет частичный отчёт при ошибке.
-        self.finish_planned("recovery-clean", parts.len(), |cancel| {
+        self.finish_operation("recovery-clean", |cancel| {
             tn_fs::ops::remove_exact(&parts, DeleteMode::Permanent, cancel)
         })
     }

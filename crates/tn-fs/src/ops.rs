@@ -723,6 +723,16 @@ pub(crate) fn open_regular_snapshot_write(expected: &Snapshot) -> Result<std::fs
     open_regular_snapshot_access(expected, &expected.path, || {}, rustix::fs::OFlags::WRONLY)
 }
 
+/// Перевод errno rustix в `FsError` с путём: одно место вместо замыкания
+/// в каждом open-by-snapshot (link/attributes/ops/dupes_verify).
+#[cfg(target_os = "linux")]
+pub(crate) fn errno_error(error: rustix::io::Errno, path: &Path) -> FsError {
+    FsError::from_io(
+        &std::io::Error::from_raw_os_error(error.raw_os_error()),
+        path,
+    )
+}
+
 #[cfg(target_os = "linux")]
 fn open_regular_snapshot_access(
     expected: &Snapshot,
@@ -735,12 +745,7 @@ fn open_regular_snapshot_access(
     let path = display;
     let resolved = &expected.path;
     before_open();
-    let err = |error: rustix::io::Errno| {
-        FsError::from_io(
-            &std::io::Error::from_raw_os_error(error.raw_os_error()),
-            path,
-        )
-    };
+    let err = |error: rustix::io::Errno| errno_error(error, path);
     let handle = std::fs::File::from(
         fs::open(
             resolved,
@@ -972,16 +977,17 @@ pub fn copy_seen(
     )
 }
 
-/// То же с проверкой после записи.
-pub fn copy_seen_with(
+/// Копия или перенос путей с проверкой после записи: режим задаёт `moving`.
+pub fn transfer_seen_with(
     sources: &[PathBuf],
     destination: &Path,
     policy: ConflictPolicy,
     control: &dyn Control,
+    moving: bool,
     seen: Option<&Snapshot>,
     verify: VerifyMode,
 ) -> Result<OpReport, FsError> {
-    run_copy(sources, destination, policy, control, false, seen, verify)
+    run_copy(sources, destination, policy, control, moving, seen, verify)
 }
 
 /// Одна пара копирования по сравнению источника с назначением: явное
@@ -1146,27 +1152,17 @@ pub fn move_confirmed(
     )
 }
 
-/// Перенос подтверждённых элементов с проверкой после записи.
-pub fn move_confirmed_with(
+/// Копия или перенос подтверждённых снимков с проверкой после записи: режим задаёт `moving`.
+pub fn transfer_confirmed_with(
     confirmed: &[Confirmed],
     destination: &Path,
     policy: ConflictPolicy,
     control: &dyn Control,
-    verify: VerifyMode,
-) -> Result<OpReport, FsError> {
-    run_copy_confirmed(confirmed, destination, policy, control, true, None, verify)
-}
-
-/// Перенос с подтверждением и источника, и назначения после вопроса о конфликте.
-pub fn move_confirmed_seen_with(
-    confirmed: &[Confirmed],
-    destination: &Path,
-    policy: ConflictPolicy,
-    control: &dyn Control,
+    moving: bool,
     seen: Option<&Snapshot>,
     verify: VerifyMode,
 ) -> Result<OpReport, FsError> {
-    run_copy_confirmed(confirmed, destination, policy, control, true, seen, verify)
+    run_copy_confirmed(confirmed, destination, policy, control, moving, seen, verify)
 }
 
 /// Копия подтверждённых элементов: тот же договор, что у `move_confirmed`.
@@ -1186,18 +1182,6 @@ pub fn copy_confirmed(
         seen,
         VerifyMode::Off,
     )
-}
-
-/// Копия подтверждённых элементов с проверкой после записи.
-pub fn copy_confirmed_with(
-    confirmed: &[Confirmed],
-    destination: &Path,
-    policy: ConflictPolicy,
-    control: &dyn Control,
-    seen: Option<&Snapshot>,
-    verify: VerifyMode,
-) -> Result<OpReport, FsError> {
-    run_copy_confirmed(confirmed, destination, policy, control, false, seen, verify)
 }
 
 fn run_copy_confirmed(
@@ -1271,18 +1255,6 @@ pub fn move_seen(
         seen,
         VerifyMode::Off,
     )
-}
-
-/// То же с проверкой после записи.
-pub fn move_seen_with(
-    sources: &[PathBuf],
-    destination: &Path,
-    policy: ConflictPolicy,
-    control: &dyn Control,
-    seen: Option<&Snapshot>,
-    verify: VerifyMode,
-) -> Result<OpReport, FsError> {
-    run_copy(sources, destination, policy, control, true, seen, verify)
 }
 
 fn run_copy(
@@ -1509,16 +1481,7 @@ fn one_entry_hooked(
 
     // Если увиденное назначение осталось по пути, сверяем его перед быстрым переносом.
     // Исчезнувшее до старта переведено выше в режим без перезаписи.
-    if policy == ConflictPolicy::Overwrite
-        && let Some(seen) = seen
-        && seen.path == target
-        && !seen.still_same()
-    {
-        return Err(FsError::Io {
-            path: Some(target),
-            message: "назначение изменилось после подтверждения; ничего не заменено".to_string(),
-        });
-    }
+    ensure_seen_target_current(&target, seen, policy == ConflictPolicy::Overwrite)?;
 
     // 3–5. Перенос внутри тома — это rename, копия только на EXDEV.
     if moving && !target.exists() {
@@ -1596,16 +1559,7 @@ fn one_entry_hooked(
     // Ответ «заменить» относится к тому элементу, который человек видел в диалоге. Если по пути
     // уже другое — не заменяем: иначе подмена между ответом и публикацией уносила бы чужой файл
     // в резерв и удаляла его.
-    if policy == ConflictPolicy::Overwrite
-        && let Some(seen) = seen
-        && seen.path == target
-        && !seen.still_same()
-    {
-        return Err(FsError::Io {
-            path: Some(target),
-            message: "назначение изменилось после подтверждения; ничего не заменено".to_string(),
-        });
-    }
+    ensure_seen_target_current(&target, seen, policy == ConflictPolicy::Overwrite)?;
     let allow_overwrite = policy == ConflictPolicy::Overwrite;
     // Корень считается **нашим** только тогда, когда его создал наш `create_dir`, а не «имени не
     // было, когда мы смотрели»: между сверкой и созданием каталог мог появиться, и внутри уже
@@ -1861,6 +1815,27 @@ fn claim_root(target: &Path) -> Result<RootClaim, FsError> {
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(RootClaim::Foreign),
         Err(error) => Err(FsError::from_io(&error, target)),
     }
+}
+
+/// Ответ «заменить» относится к тому элементу, который человек видел в диалоге: если по пути
+/// назначения уже другой элемент — ничего не заменяем (иначе подмена между ответом и публикацией
+/// уносила бы чужой файл в резерв и удаляла его). Общий гард перемещения и копирования.
+fn ensure_seen_target_current(
+    target: &Path,
+    seen: Option<&Snapshot>,
+    allowed: bool,
+) -> Result<(), FsError> {
+    if allowed
+        && let Some(seen) = seen
+        && seen.path == target
+        && !seen.still_same()
+    {
+        return Err(FsError::Io {
+            path: Some(target.to_path_buf()),
+            message: "назначение изменилось после подтверждения; ничего не заменено".to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// «Объединить» — только для **непересекающихся** деревьев (`FS-SAFETY.md` §4): совпавшее имя
@@ -2934,18 +2909,24 @@ fn write_part_checked(
     Ok((part, true, Some(written_shot)))
 }
 
+/// Эксклюзивное создание файла: `create_new`, на Unix — 0600 (содержимое не читает никто).
+/// `read` — нужен ли дескриптору доступ на чтение (временные части копии).
+pub(crate) fn create_new_private(path: &Path, read: bool) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(read).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
 /// Эксклюзивное создание временного файла: 0600 на Unix, без следования ссылкам.
 fn create_part(part: &Path) -> Result<(PathBuf, std::fs::File), FsError> {
     let mut candidate = part.to_path_buf();
     for _ in 0..64 {
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true).write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        match options.open(&candidate) {
+        match create_new_private(&candidate, true) {
             Ok(file) => return Ok((candidate, file)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 let parent = candidate.parent().unwrap_or(Path::new(".")).to_path_buf();
@@ -3849,17 +3830,14 @@ fn remove_one_checked_linux_with(
     }
 
     let (stage_path, stage_name, stage_fd) = create_linux_delete_stage(&parent_fd, parent)?;
+    let cleanup_stage = |failure: RemoveFailure| {
+        cleanup_empty_delete_stage(failure, &parent_fd, &stage_name, &stage_fd, &stage_path)
+    };
     if !parent_matches() {
         let failure = FsError::ElementChanged {
             path: parent.to_path_buf(),
         };
-        return Err(cleanup_empty_delete_stage(
-            failure.into(),
-            &parent_fd,
-            &stage_name,
-            &stage_fd,
-            &stage_path,
-        ));
+        return Err(cleanup_stage(failure.into()));
     }
 
     // Тестовый seam теперь стоит непосредственно перед атомарным карантинным rename.
@@ -3868,17 +3846,11 @@ fn remove_one_checked_linux_with(
         let failure = FsError::ElementChanged {
             path: parent.to_path_buf(),
         };
-        return Err(cleanup_empty_delete_stage(
-            failure.into(),
-            &parent_fd,
-            &stage_name,
-            &stage_fd,
-            &stage_path,
-        ));
+        return Err(cleanup_stage(failure.into()));
     }
 
-    // Keep the original basename inside the quarantine: if the process crashes mid-delete,
-    // the leftover tree remains recognizable and can be restored from the hidden stage directory.
+    // В карантине сохраняем исходное имя: после сбоя посреди удаления остаток узнаваем
+    // и восстанавливается из скрытого служебного каталога.
     let staged_name = name;
     if let Err(error) = fs::renameat_with(
         &parent_fd,
@@ -3891,13 +3863,7 @@ fn remove_one_checked_linux_with(
             let failure = FsError::ElementChanged {
                 path: path.to_path_buf(),
             };
-            return Err(cleanup_empty_delete_stage(
-                failure.into(),
-                &parent_fd,
-                &stage_name,
-                &stage_fd,
-                &stage_path,
-            ));
+            return Err(cleanup_stage(failure.into()));
         }
         let io = io_error(error);
         let failure = RemoveFailure::uncertain(FsError::Io {
@@ -3908,16 +3874,22 @@ fn remove_one_checked_linux_with(
                 stage_path.display()
             ),
         });
-        return Err(cleanup_empty_delete_stage(
-            failure,
-            &parent_fd,
-            &stage_name,
-            &stage_fd,
-            &stage_path,
-        ));
+        return Err(cleanup_stage(failure));
     }
 
     let staged_path = stage_path.join(Path::new(staged_name));
+    let restore_staged = || {
+        restore_linux_staged_entry(
+            &stage_fd,
+            staged_name,
+            &parent_fd,
+            name,
+            &stage_name,
+            &stage_path,
+            path,
+            &staged_path,
+        )
+    };
     let staged_handle = match fs::openat(
         &stage_fd,
         staged_name,
@@ -3926,16 +3898,7 @@ fn remove_one_checked_linux_with(
     ) {
         Ok(fd) => std::fs::File::from(fd),
         Err(error) => {
-            let restore = restore_linux_staged_entry(
-                &stage_fd,
-                staged_name,
-                &parent_fd,
-                name,
-                &stage_name,
-                &stage_path,
-                path,
-                &staged_path,
-            );
+            let restore = restore_staged();
             return match restore {
                 Ok(()) => Err(FsError::from_io(&io_error(error), path).into()),
                 Err(failure) => Err(failure),
@@ -3945,16 +3908,7 @@ fn remove_one_checked_linux_with(
     let staged_meta = match staged_handle.metadata() {
         Ok(metadata) => metadata,
         Err(error) => {
-            let restore = restore_linux_staged_entry(
-                &stage_fd,
-                staged_name,
-                &parent_fd,
-                name,
-                &stage_name,
-                &stage_path,
-                path,
-                &staged_path,
-            );
+            let restore = restore_staged();
             return match restore {
                 Ok(()) => Err(FsError::from_io(&error, path).into()),
                 Err(failure) => Err(failure),
@@ -3962,32 +3916,14 @@ fn remove_one_checked_linux_with(
         }
     };
     if !shot.same_element(&snapshot_from_metadata(path, &staged_meta)) {
-        restore_linux_staged_entry(
-            &stage_fd,
-            staged_name,
-            &parent_fd,
-            name,
-            &stage_name,
-            &stage_path,
-            path,
-            &staged_path,
-        )?;
+        restore_staged()?;
         return Err(FsError::ElementChanged {
             path: path.to_path_buf(),
         }
         .into());
     }
     if !parent_matches() {
-        restore_linux_staged_entry(
-            &stage_fd,
-            staged_name,
-            &parent_fd,
-            name,
-            &stage_name,
-            &stage_path,
-            path,
-            &staged_path,
-        )?;
+        restore_staged()?;
         return Err(FsError::ElementChanged {
             path: parent.to_path_buf(),
         }
@@ -4000,47 +3936,20 @@ fn remove_one_checked_linux_with(
         match tree_matches_after_move(before_tree, path, &staged_path, control) {
             Ok(true) => {}
             Ok(false) => {
-                restore_linux_staged_entry(
-                    &stage_fd,
-                    staged_name,
-                    &parent_fd,
-                    name,
-                    &stage_name,
-                    &stage_path,
-                    path,
-                    &staged_path,
-                )?;
+                restore_staged()?;
                 return Err(FsError::ElementChanged {
                     path: path.to_path_buf(),
                 }
                 .into());
             }
             Err(error) => {
-                restore_linux_staged_entry(
-                    &stage_fd,
-                    staged_name,
-                    &parent_fd,
-                    name,
-                    &stage_name,
-                    &stage_path,
-                    path,
-                    &staged_path,
-                )?;
+                restore_staged()?;
                 return Err(error.into());
             }
         }
     }
     if !parent_matches() {
-        restore_linux_staged_entry(
-            &stage_fd,
-            staged_name,
-            &parent_fd,
-            name,
-            &stage_name,
-            &stage_path,
-            path,
-            &staged_path,
-        )?;
+        restore_staged()?;
         return Err(FsError::ElementChanged {
             path: parent.to_path_buf(),
         }
@@ -4064,13 +3973,7 @@ fn remove_one_checked_linux_with(
                         if still_staged {
                             return Err(note_staged_leftover(failure, &staged_path));
                         }
-                        return Err(cleanup_empty_delete_stage(
-                            failure,
-                            &parent_fd,
-                            &stage_name,
-                            &stage_fd,
-                            &stage_path,
-                        ));
+                        return Err(cleanup_stage(failure));
                     }
                 }
             }
@@ -4104,26 +4007,14 @@ fn remove_one_checked_linux_with(
             path: Some(path.to_path_buf()),
             message: "выбранный объект удалён из закреплённого родителя, но путь родителя изменился; проверьте служебное место".to_string(),
         });
-        return Err(cleanup_empty_delete_stage(
-            failure,
-            &parent_fd,
-            &stage_name,
-            &stage_fd,
-            &stage_path,
-        ));
+        return Err(cleanup_stage(failure));
     }
     if std::fs::symlink_metadata(path).is_ok() {
         let failure = RemoveFailure::uncertain(FsError::Io {
             path: Some(path.to_path_buf()),
             message: "выбранный объект удалён, но исходное имя занято новой записью; новая запись не тронута".to_string(),
         });
-        return Err(cleanup_empty_delete_stage(
-            failure,
-            &parent_fd,
-            &stage_name,
-            &stage_fd,
-            &stage_path,
-        ));
+        return Err(cleanup_stage(failure));
     }
 
     // Изменение числа ссылок может обнаружить подмену имени после проверки, но не доказывает,
@@ -4137,13 +4028,7 @@ fn remove_one_checked_linux_with(
                     "удаление выполнено, но выбранный объект не удалось перепроверить ({error}); проверьте результат вручную"
                 ),
             });
-            return Err(cleanup_empty_delete_stage(
-                failure,
-                &parent_fd,
-                &stage_name,
-                &stage_fd,
-                &stage_path,
-            ));
+            return Err(cleanup_stage(failure));
         }
     };
     let links_match = if is_dir {
@@ -4156,13 +4041,7 @@ fn remove_one_checked_linux_with(
             path: Some(path.to_path_buf()),
             message: "удаление выполнено, но число ссылок выбранного объекта изменилось неожиданно; проверьте результат вручную".to_string(),
         });
-        return Err(cleanup_empty_delete_stage(
-            failure,
-            &parent_fd,
-            &stage_name,
-            &stage_fd,
-            &stage_path,
-        ));
+        return Err(cleanup_stage(failure));
     }
     if let Err(error) = remove_linux_delete_stage(&parent_fd, &stage_name, &stage_fd, &stage_path) {
         let mut failure = staged_delete_failure(

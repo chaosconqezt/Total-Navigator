@@ -1,7 +1,6 @@
 //! Total Navigator, ядро: модели и правила без ввода-вывода и без GPUI.
 
-// Паниковать в продакшене нельзя (I26). Тесты — можно: падение теста и есть его
-// способ сказать «нет». Поэтому запрет снимается только для тестов.
+// Тестам `unwrap`/`expect` разрешены (I26, `docs/INVARIANTS.md`).
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod brackets;

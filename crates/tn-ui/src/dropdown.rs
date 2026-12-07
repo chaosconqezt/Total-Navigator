@@ -1,5 +1,5 @@
-//! Меню — **один компонент на весь проект**: и меню панелей (`gui.rs`), и меню окон `F3`/`F4`
-//! (`windows.rs`) рисуют полосу разделов через [`menu_bar`] и выпадающий список через [`dropdown`].
+//! Меню — **один компонент на весь проект**: и меню панелей (`gui/mod.rs`), и меню окон `F3`/`F4`
+//! (`windows/`) рисуют полосу разделов через [`menu_bar`] и выпадающий список через [`dropdown`].
 //! Строки — `tn_core::menu::MenuLine` (подпись, клавиша, `✗`, выбор), разделы — `(id, title)`, где
 //! `RIGHT_SECTIONS` («Справка») прижаты к правому краю. Сетка одна: полоса `MENU_BAR_HEIGHT`, строка
 //! `ROW_HEIGHT`, `✗` в своей колонке, клавиша справа.
@@ -201,13 +201,18 @@ pub(crate) fn dropdown_layer<V: 'static>(
 pub(crate) fn dropdown_height(lines: &[MenuLine], row_height: f32) -> f32 {
     let mut height = 6.0; // p_0p5() сверху/снизу + нижняя рамка
     for line in lines.iter().filter(|line| !line.header) {
-        if line.title.is_empty() && line.key.is_none() && !line.missing {
-            height += 5.0;
-        } else {
-            height += row_height;
-        }
+        height += line_height(line, row_height);
     }
     height
+}
+
+/// Высота одной строки выпадашки: разделитель — тонкая линия, остальные — строка сетки.
+pub(crate) fn line_height(line: &MenuLine, row_height: f32) -> f32 {
+    if line.title.is_empty() && line.key.is_none() && !line.missing {
+        5.0
+    } else {
+        row_height
+    }
 }
 
 pub(crate) fn dropdown<V: 'static>(

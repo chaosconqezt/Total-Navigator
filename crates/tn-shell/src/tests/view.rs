@@ -1,7 +1,4 @@
-//! Вид панели: сортировка, фильтр, режимы, подсказка, рама — тесты оболочки, вынесенные из `lib.rs`.
-//!
-//! Проверяют поведение через двери `Shell` (то же, чем ходит окно и протокол), а не
-//! устройство кода: красный тест здесь — факт о поведении.
+//! Вид панели: сортировка, фильтр, режимы, подсказка, рама.
 
 use super::*;
 
@@ -405,13 +402,13 @@ fn a_marked_pair_shows_mixed_bits_and_writes_only_the_touched_one() {
     assert_eq!(shell.dialog_toggle_row(), Outcome::Done);
     assert!(matches!(shell.dialog_accept(), Outcome::Question(_)));
     assert_eq!(
-        tn_fs::permissions(&one).expect("права").octal(),
-        "666",
+        tn_fs::permissions(&one).expect("права").mode & 0o777,
+        0o666,
         "тронутый бит применён первому"
     );
     assert_eq!(
-        tn_fs::permissions(&two).expect("права").octal(),
-        "664",
+        tn_fs::permissions(&two).expect("права").mode & 0o777,
+        0o664,
         "нетронутый `o-w` остался как был"
     );
     let _ = std::fs::remove_dir_all(&dir);

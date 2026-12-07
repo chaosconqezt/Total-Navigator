@@ -367,14 +367,6 @@ impl Shell {
         Some(self.saved_queries[index].name.clone())
     }
 
-    /// Имена сохранённых запросов — для дверей и `state`.
-    pub fn saved_query_names(&self) -> Vec<String> {
-        self.saved_queries
-            .iter()
-            .map(|query| query.name.clone())
-            .collect()
-    }
-
     /// Запуск строкой списка (так зовёт окно).
     pub fn saved_query_run(&mut self, line: &str) -> Outcome {
         match self.name_of_line(line) {

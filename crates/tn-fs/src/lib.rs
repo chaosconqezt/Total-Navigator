@@ -3,8 +3,7 @@
 // Тесту настройки нужен `std::env::set_var` — в edition 2024 он `unsafe`
 // (переменные окружения не потокобезопасны), и это единственное исключение.
 #![cfg_attr(test, allow(unsafe_code))]
-// Паниковать в продакшене нельзя (I26). Тесты — можно: падение теста и есть его
-// способ сказать «нет». Поэтому запрет снимается только для тестов.
+// Тестам `unwrap`/`expect` разрешены (I26, `docs/INVARIANTS.md`).
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod busy;
@@ -57,7 +56,7 @@ pub use ops::{
     Measured, NameRules, OpReport, OpState, PairExpect, Snapshot, confirm, copy_file_as,
     copy_pairs, measure, measure_with, regular_file, remove_exact, snapshot,
 };
-pub use paged::{PREVIEW_PAGE_LINES, PagedFile};
+pub use paged::PagedFile;
 pub use scan::{
     BATCH, BranchScan, FIRST_BATCH, MAX_BRANCH_DEPTH, MAX_BRANCH_ENTRIES, MAX_BRANCH_FAILURES,
     MAX_BRANCH_ROOTS, scan_branch, scan_branch_with_control, scan_child_directories, scan_dir,

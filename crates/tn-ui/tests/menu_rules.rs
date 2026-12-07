@@ -14,16 +14,16 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Файлы окна, где подпись клавиши обязана приходить из карты.
-/// `input.rs` строит строку привязки сам, `windows.rs` обрабатывает клавиши своих
+/// Файлы окна (пути от `src/`), где подпись клавиши обязана приходить из карты.
+/// `input.rs` строит строку привязки сам, окна `windows/` обрабатывают клавиши своих
 /// окон (там нет карты команд) — они вне правила, и это записано, а не забыто.
-const KEYMAP_ONLY: &[&str] = &["gui.rs", "view.rs", "roles.rs"];
+const KEYMAP_ONLY: &[&str] = &["gui/mod.rs", "view.rs", "roles.rs"];
 
-/// Как выглядит литерал клавиши в этих файлах.
+/// Литерал *отображаемой* подписи клавиши. Внутренние имена клавиш (`"ctrl-s"`,
+/// `"shift-tab"` — то, что уходит в `press`), этим правилом не ловятся: они не подпись.
 const LITERAL_KEY: &[&str] = &[
     "\"F1\"", "\"F2\"", "\"F3\"", "\"F4\"", "\"F5\"", "\"F6\"", "\"F7\"", "\"F8\"", "\"F9\"",
-    "\"F10\"", "\"F11\"", "\"F12\"", "\"Ctrl+", "\"ctrl-", "\"Alt+", "\"alt-", "\"Shift+",
-    "\"shift-",
+    "\"F10\"", "\"F11\"", "\"F12\"", "\"Ctrl+", "\"Alt+", "\"Shift+",
 ];
 
 fn ui_sources() -> Vec<PathBuf> {
@@ -34,19 +34,36 @@ fn ui_sources() -> Vec<PathBuf> {
 }
 
 fn ui_sources_in(root: &Path) -> Vec<PathBuf> {
-    fs::read_dir(root)
-        .expect("каталог src")
-        .map(|entry| entry.expect("запись каталога").path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
-        .collect()
+    // Рекурсивно: главное окно живёт в `gui/mod.rs`, а не отдельным `gui.rs` —
+    // нерекурсивный список правило по нему молча не проверял.
+    let mut files = Vec::new();
+    collect_rs(root, &mut files);
+    files
+}
+
+fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).expect("каталог src") {
+        let path = entry.expect("запись каталога").path();
+        if path.is_dir() {
+            collect_rs(&path, out);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            out.push(path);
+        }
+    }
 }
 
 #[test]
 fn window_takes_key_labels_from_the_effective_keymap() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut violations = Vec::new();
     for path in ui_sources() {
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("?");
-        if !KEYMAP_ONLY.contains(&name) {
+        let name = path
+            .strip_prefix(&root)
+            .unwrap_or(&path)
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        if !KEYMAP_ONLY.contains(&name.as_str()) {
             continue;
         }
         let source = fs::read_to_string(&path).expect("исходник читается");

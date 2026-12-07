@@ -188,7 +188,7 @@ fn svg_size(bytes: &[u8]) -> Option<(u32, u32)> {
 fn attr_px(tag: &str, name: &str) -> Option<u32> {
     for (at, _) in tag.match_indices(name) {
         let bytes = tag.as_bytes();
-        // Attribute names are tokens: `width` in `stroke-width` is not the width attribute.
+        // Имя атрибута — отдельный токен: `width` внутри `stroke-width` не атрибут.
         if at > 0 && !bytes[at - 1].is_ascii_whitespace() {
             continue;
         }

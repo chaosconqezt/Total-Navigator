@@ -10,6 +10,8 @@ pub struct ViewerWindow {
     pub(super) root: gpui_kit::Entity<NavigatorRoot>,
     focus: FocusHandle,
     focus_initialized: bool,
+    /// Закрытие диалога прошлого кадра: фокус возвращается корню явно.
+    modal_was_open: bool,
     scroll_pointer: ScrollPointer,
     wheel_remainder: f32,
     /// Границы видимого поля текста: по ним решается, вышла ли протяжка за край
@@ -61,6 +63,7 @@ impl ViewerWindow {
             root,
             focus,
             focus_initialized: false,
+            modal_was_open: false,
             scroll_pointer: ScrollPointer::default(),
             wheel_remainder: 0.0,
             body: ScrollPointer::default(),
@@ -192,7 +195,11 @@ impl Render for ViewerWindow {
                 && shell.dialog_owner()
                     == tn_shell::DialogOwner::Window(tn_core::winmenu::WindowKind::Viewer)
         };
-        if crate::input::should_focus_root(self.focus.is_focused(window), self.focus_initialized, modal_open) {
+        let dialog_closed = self.modal_was_open && !modal_open;
+        self.modal_was_open = modal_open;
+        if dialog_closed
+            || crate::input::should_focus_root(self.focus.is_focused(window), self.focus_initialized, modal_open)
+        {
             window.focus(&self.focus, cx);
         }
         self.focus_initialized |= self.focus.is_focused(window);

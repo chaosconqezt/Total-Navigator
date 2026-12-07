@@ -2,7 +2,7 @@
 //! ответы на stdout, каждый ответ закрывается строкой `.`.
 //!
 //! Тест сторожит ровно то, обо что спотыкается агент: разделитель ответов,
-//! порядок строк, номер курсора и честный `not-implemented`.
+//! порядок строк, номер курсора и честный `unknown-command` на опечатку.
 
 // Тест имеет право на `unwrap`: так он и говорит «нет».
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -50,34 +50,14 @@ fn run(script: &[&str], dir: &std::path::Path) -> Vec<String> {
     run_with_config(script, dir, dir, &dir.join(".config"))
 }
 
-/// Тот же прогон, но с явным каталогом настроек: тест не имеет права писать
-/// в настоящий конфиг человека и не должен зависеть от чужих привязок.
-fn run_with_config(
-    script: &[&str],
-    left: &std::path::Path,
-    right: &std::path::Path,
-    config: &std::path::Path,
-) -> Vec<String> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tn-tui"))
-        .arg("--left")
-        .arg(left)
-        .arg("--right")
-        .arg(right)
-        .env("TN_CONFIG_DIR", config)
-        // Своя корзина на прогон: иначе удаление в тесте уходит в настоящую (`TN_TRASH_DIR`).
-        .env("TN_TRASH_DIR", config.join("trash"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("tn-tui запускается");
-
+/// Запущенный ребёнок: скрипт в stdin, ответы — разрезанные по строке `.`.
+fn finish_run(mut child: std::process::Child, script: &[&str]) -> Vec<String> {
     {
         let stdin = child.stdin.as_mut().expect("stdin");
         for line in script {
             writeln!(stdin, "{line}").unwrap();
         }
     }
-
     let output = child.wait_with_output().expect("tn-tui завершается");
     let text = String::from_utf8(output.stdout).expect("utf-8");
     let mut answers = Vec::new();
@@ -98,13 +78,36 @@ fn run_with_config(
     answers
 }
 
+/// Тот же прогон, но с явным каталогом настроек: тест не имеет права писать
+/// в настоящий конфиг человека и не должен зависеть от чужих привязок.
+fn run_with_config(
+    script: &[&str],
+    left: &std::path::Path,
+    right: &std::path::Path,
+    config: &std::path::Path,
+) -> Vec<String> {
+    let child = Command::new(env!("CARGO_BIN_EXE_tn-tui"))
+        .arg("--left")
+        .arg(left)
+        .arg("--right")
+        .arg(right)
+        .env("TN_CONFIG_DIR", config)
+        // Своя корзина на прогон: иначе удаление в тесте уходит в настоящую (`TN_TRASH_DIR`).
+        .env("TN_TRASH_DIR", config.join("trash"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("tn-tui запускается");
+    finish_run(child, script)
+}
+
 /// Тот же прогон, но корзина — настоящая для `trash`-библиотеки, только своя: `XDG_DATA_HOME`
 /// и `HOME` смотрят в фикстуру. Так проверяется весь путь «отправить F8 → увидеть в `trash-list`
 /// → вернуть `trash-restore`», а не одна его половина.
 #[cfg(unix)]
 fn run_with_xdg(script: &[String], dir: &std::path::Path) -> Vec<String> {
     let joined: Vec<&str> = script.iter().map(String::as_str).collect();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tn-tui"))
+    let child = Command::new(env!("CARGO_BIN_EXE_tn-tui"))
         .arg("--left")
         .arg(dir)
         .arg("--right")
@@ -117,30 +120,7 @@ fn run_with_xdg(script: &[String], dir: &std::path::Path) -> Vec<String> {
         .stdout(Stdio::piped())
         .spawn()
         .expect("tn-tui запускается");
-    {
-        let stdin = child.stdin.as_mut().expect("stdin");
-        for line in &joined {
-            writeln!(stdin, "{line}").unwrap();
-        }
-    }
-    let output = child.wait_with_output().expect("tn-tui завершается");
-    let text = String::from_utf8(output.stdout).expect("utf-8");
-    let mut answers = Vec::new();
-    let mut current = String::new();
-    for line in text.lines() {
-        if line == "." {
-            answers.push(std::mem::take(&mut current).trim_end().to_string());
-        } else {
-            current.push_str(line);
-            current.push('\n');
-        }
-    }
-    assert_eq!(
-        answers.len(),
-        joined.len(),
-        "на каждую команду ровно один ответ: {text}"
-    );
-    answers
+    finish_run(child, &joined)
 }
 
 #[test]
@@ -1000,7 +980,7 @@ fn split_fixture() -> (std::path::PathBuf, std::path::PathBuf) {
 
 fn run_split(script: &[String], left: &std::path::Path, right: &std::path::Path) -> Vec<String> {
     let joined: Vec<&str> = script.iter().map(String::as_str).collect();
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_tn-tui"))
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_tn-tui"))
         .arg("--left")
         .arg(left)
         .arg("--right")
@@ -1011,30 +991,7 @@ fn run_split(script: &[String], left: &std::path::Path, right: &std::path::Path)
         .stdout(Stdio::piped())
         .spawn()
         .expect("tn-tui запускается");
-    {
-        let stdin = child.stdin.as_mut().expect("stdin");
-        for line in &joined {
-            writeln!(stdin, "{line}").unwrap();
-        }
-    }
-    let output = child.wait_with_output().expect("tn-tui завершается");
-    let text = String::from_utf8(output.stdout).expect("utf-8");
-    let mut answers = Vec::new();
-    let mut current = String::new();
-    for line in text.lines() {
-        if line == "." {
-            answers.push(std::mem::take(&mut current).trim_end().to_string());
-        } else {
-            current.push_str(line);
-            current.push('\n');
-        }
-    }
-    assert_eq!(
-        answers.len(),
-        joined.len(),
-        "на команду ровно один ответ: {text}"
-    );
-    answers
+    finish_run(child, &joined)
 }
 
 #[test]

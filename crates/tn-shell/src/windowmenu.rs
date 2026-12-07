@@ -311,30 +311,6 @@ impl Shell {
         }
     }
 
-    /// Меню окна, открытым разделом и его пунктами — для окна и протокола.
-    pub fn window_menu_open_json(&self, kind: WindowKind) -> serde_json::Value {
-        let menus = self.window_menus(kind);
-        let open = self.window_menu_section(kind);
-        let Some(menu) = menus.get(open) else {
-            return serde_json::Value::Null;
-        };
-        serde_json::json!({
-            "open": open,
-            "shown": self.window_menu_is_open(kind),
-            "item": self.window_menu_item(kind),
-            "sections": menus.iter().map(|menu| menu.title).collect::<Vec<_>>(),
-            "id": menu.id,
-            "title": menu.title,
-            "items": menu.items.iter().map(|item| serde_json::json!({
-                "label": item.label,
-                "chord": item.chord,
-                "missing": item.missing,
-                "separator": item.separator,
-                "state": item.state,
-            })).collect::<Vec<_>>(),
-        })
-    }
-
     /// Нажать пункт меню окна: раздел по имени, пункт по номеру в разделе. Номер считается по всем
     /// строкам раздела, включая разделители — ровно так, как их видит человек в меню.
     pub fn window_menu_choose(&mut self, kind: WindowKind, section: &str, index: usize) -> Outcome {
@@ -524,36 +500,6 @@ impl Shell {
                 .unwrap_or_else(|| "нет".to_string()),
             _ => "—".to_string(),
         }
-    }
-
-    /// Меню окна для `state`: разделы и пункты, включая `✗`. Пункты идут по порядку и с номерами:
-    /// окно и протокол зовут `window_menu_choose(kind, section, index)` одним и тем же номером.
-    pub fn window_menu_json(&self, kind: WindowKind) -> serde_json::Value {
-        let sections: Vec<serde_json::Value> = self
-            .window_menus(kind)
-            .into_iter()
-            .map(|menu| {
-                let items: Vec<serde_json::Value> = menu
-                    .items
-                    .iter()
-                    .map(|item| {
-                        serde_json::json!({
-                            "label": item.label,
-                            "chord": item.chord,
-                            "missing": item.missing,
-                            "separator": item.separator,
-                            "state": item.state,
-                        })
-                    })
-                    .collect();
-                serde_json::json!({
-                    "id": menu.id,
-                    "title": menu.title,
-                    "items": items,
-                })
-            })
-            .collect();
-        serde_json::Value::Array(sections)
     }
 
     /// Строка меню под заголовком: названия разделов через два пробела.

@@ -219,6 +219,23 @@ pub(super) fn dump_row_bytes(mode: ViewerMode) -> usize {
 /// шестнадцатеричных колонок — только печатные знаки на фиксированной длине.
 pub const BINARY_ROW_BYTES: usize = 64;
 
+/// Байты строки «двоичного» вида в показанный текст: печатные как есть, пробельные — пробелом,
+/// прочие — точкой. Одна дверь для строки, экрана и выделения.
+fn binary_text(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|byte| {
+            if (0x20..=0x7E).contains(byte) {
+                char::from(*byte)
+            } else if byte.is_ascii_whitespace() {
+                ' '
+            } else {
+                '.'
+            }
+        })
+        .collect()
+}
+
 /// Готовое содержимое файла для просмотра — то, что переживает закрытие окна.
 /// Читает один раз `Shell::load_view_data`; повторный показ берёт копию отсюда, а не
 /// перечитывает. Ключ — `PreviewKey` (путь, длина, время изменения), счётчики — в `state.preview`.
@@ -536,7 +553,47 @@ impl Viewer {
 
     /// Строки для выделения: от `start` до `end` включительно, в координатах окна.
     fn shown_lines(&self, start: usize, end: usize) -> Option<Vec<String>> {
+        if self.binary {
+            return self.shown_dump_lines(start, end);
+        }
         (start..=end).map(|row| self.shown_line(row)).collect()
+    }
+
+    /// Те же строки дампа, но диапазон читается блоками, а не открытием файла на строку:
+    /// выделение и поиск слова ходят сюда по всему диапазону. Блок ограничен, чтобы
+    /// `shown_lines(0, весь файл)` не держал файл в памяти целиком.
+    fn shown_dump_lines(&self, start: usize, end: usize) -> Option<Vec<String>> {
+        if start > end {
+            return Some(Vec::new());
+        }
+        let paged = self.paged.as_ref()?;
+        let width = dump_row_bytes(self.mode);
+        const BLOCK_ROWS: usize = 256;
+        let mut lines = Vec::with_capacity(end - start + 1);
+        let mut row = start;
+        while row <= end {
+            let block_end = (row + BLOCK_ROWS - 1).min(end);
+            let offset = (row as u64) * width as u64;
+            let bytes = paged
+                .read_bytes(offset, (block_end - row + 1) * width)
+                .ok()?;
+            for block_row in row..=block_end {
+                let rel = (block_row - row) * width;
+                if rel >= bytes.len() {
+                    return None;
+                }
+                let chunk = &bytes[rel..(rel + width).min(bytes.len())];
+                let text = if self.mode == ViewerMode::Binary {
+                    binary_text(chunk)
+                } else {
+                    let row_offset = (block_row as u64) * width as u64;
+                    tn_core::preview::HexRow::from_chunk(row_offset, chunk).label()
+                };
+                lines.push(text);
+            }
+            row = block_end + 1;
+        }
+        Some(lines)
     }
 
     /// Включить/выключить каретку. Выключение снимает и выделение: без курсора
@@ -991,29 +1048,14 @@ impl Viewer {
         let end = (self.window.scroll() + visible.min(self.lines.len())).min(self.lines.len());
         let mut rows: Vec<ViewerRow> = (self.window.scroll()..end)
             .map(|index| {
-                // `.md` показывается разметкой: маркеры скрыты, куски (жирный, курсив, код, ссылка)
-                // раскладывает окно. Исходник остаётся в `lines` — по нему идут поиск и номера строк, а
-                // переключатель «Исходник» берёт его без разбора.
-                let (text, runs) = match self.markup.as_ref().filter(|_| !self.raw) {
-                    Some(markup) => markup
-                        .get(index)
-                        .map(tn_core::markdown::render)
-                        .map_or((String::new(), Vec::new()), |line| (line.text, line.runs)),
-                    None => (
-                        if self.ansi {
-                            self.lines[index].clone()
-                        } else {
-                            tn_core::highlight::strip_ansi(&self.lines[index])
-                        },
-                        Vec::new(),
-                    ),
-                };
                 let class = self.classes.get(index).copied().unwrap_or_default();
                 // Таблица перерисовывается под ширину окна целиком (`cols` известно
                 // и без переноса): колонки ужимаются под бюджет, текст ячеек
                 // переносится внутри своих колонок. Резать готовую строку поперёк
                 // (`fold`) или листать её горизонтальным сдвигом — значит показать
                 // таблицу битой: правый край уезжает за окно, колонки «пляшут».
+                // Проверка — до обычного рендера: табличную строку обычный путь
+                // всё равно выбросил бы, целиком заменив её fitted-вариантом.
                 if let Some(markup) = self.markup.as_ref().filter(|_| !self.raw)
                     && let Some(line) = markup.get(index)
                 {
@@ -1050,6 +1092,23 @@ impl Viewer {
                             .collect();
                     }
                 }
+                // `.md` показывается разметкой: маркеры скрыты, куски (жирный, курсив, код, ссылка)
+                // раскладывает окно. Исходник остаётся в `lines` — по нему идут поиск и номера строк, а
+                // переключатель «Исходник» берёт его без разбора.
+                let (text, runs) = match self.markup.as_ref().filter(|_| !self.raw) {
+                    Some(markup) => markup
+                        .get(index)
+                        .map(tn_core::markdown::render)
+                        .map_or((String::new(), Vec::new()), |line| (line.text, line.runs)),
+                    None => (
+                        if self.ansi {
+                            self.lines[index].clone()
+                        } else {
+                            tn_core::highlight::strip_ansi(&self.lines[index])
+                        },
+                        Vec::new(),
+                    ),
+                };
                 // Один источник строк для окна и протокола: перенос ломает строку по
                 // ширине окна, сдвиг срезает начало. Номер строки — только у первого куска:
                 // продолжение принадлежит той же строке файла.
@@ -1114,18 +1173,7 @@ impl Viewer {
             .filter(|bytes| !bytes.is_empty())?;
         Some(ViewerRow {
             number: String::new(),
-            text: bytes
-                .iter()
-                .map(|byte| {
-                    if (0x20..=0x7E).contains(byte) {
-                        char::from(*byte)
-                    } else if byte.is_ascii_whitespace() {
-                        ' '
-                    } else {
-                        '.'
-                    }
-                })
-                .collect(),
+            text: binary_text(&bytes),
             class: tn_core::highlight::LineClass::Plain,
             runs: Vec::new(),
         })
@@ -1137,9 +1185,10 @@ impl Viewer {
         let offset = (index as u64) * width as u64;
         let paged = self.paged.as_ref()?;
         let bytes = paged.read_bytes(offset, width).ok()?;
-        let row = tn_core::preview::format_hex_window(offset, &bytes)
-            .into_iter()
-            .next()?;
+        if bytes.is_empty() {
+            return None;
+        }
+        let row = tn_core::preview::HexRow::from_chunk(offset, &bytes);
         Some(ViewerRow {
             number: String::new(),
             text: row.label(),
@@ -1151,16 +1200,45 @@ impl Viewer {
     /// «Двоичный (фиксированная длина строки)»: те же окна байт, что у hex, но строка — 64
     /// печатных знака (`.` на месте непечатаемых), без смещений и колонок.
     fn binary_rows(&self, visible: usize) -> Vec<ViewerRow> {
-        let scroll = self.window.scroll();
-        (scroll..scroll + visible)
-            .filter_map(|index| self.binary_row(index))
+        // Видимый экран читается одним диапазоном: построчное чтение открывало
+        // файл заново на каждую строку кадра.
+        let Some(paged) = self.paged.as_ref() else {
+            return Vec::new();
+        };
+        let offset = (self.window.scroll() as u64) * BINARY_ROW_BYTES as u64;
+        let bytes = paged
+            .read_bytes(offset, visible * BINARY_ROW_BYTES)
+            .unwrap_or_default();
+        bytes
+            .chunks(BINARY_ROW_BYTES)
+            .map(|chunk| ViewerRow {
+                number: String::new(),
+                text: binary_text(chunk),
+                class: tn_core::highlight::LineClass::Plain,
+                runs: Vec::new(),
+            })
             .collect()
     }
 
     fn hex_rows(&self, visible: usize) -> Vec<ViewerRow> {
-        let scroll = self.window.scroll();
-        (scroll..scroll + visible)
-            .filter_map(|index| self.hex_row(index))
+        // Видимый экран читается одним диапазоном: построчное чтение открывало
+        // файл заново на каждую строку кадра.
+        let Some(paged) = self.paged.as_ref() else {
+            return Vec::new();
+        };
+        let width = tn_core::preview::HEX_BYTES_PER_ROW;
+        let offset = (self.window.scroll() as u64) * width as u64;
+        let bytes = paged
+            .read_bytes(offset, visible * width)
+            .unwrap_or_default();
+        tn_core::preview::format_hex_window(offset, &bytes)
+            .into_iter()
+            .map(|row| ViewerRow {
+                number: String::new(),
+                text: row.label(),
+                class: tn_core::highlight::LineClass::Plain,
+                runs: Vec::new(),
+            })
             .collect()
     }
 
@@ -3132,6 +3210,88 @@ mod tests {
             "строк {} при видимых {visible}",
             shell.viewer_rows().len()
         );
+    }
+
+    #[test]
+    fn hex_and_binary_screens_read_one_range_and_keep_offsets() {
+        // Экран дампа читается одним диапазоном, а не строкой за открытием файла:
+        // смещения и последняя неполная строка при этом те же, что у построчного чтения.
+        let dir = work_dir("viewer-dump-range");
+        let path = dir.join("dump.bin");
+        let bytes: Vec<u8> = (0u8..200).collect();
+        std::fs::write(&path, &bytes).expect("файл");
+        let mut shell = Shell::new(&dir).expect("оболочка");
+        assert_eq!(shell.open_view_path(&path), Outcome::Done);
+        shell.set_text_rows(tn_core::winmenu::WindowKind::Viewer, Some(20));
+
+        assert_eq!(shell.viewer_set_mode("hex"), Outcome::Done);
+        let rows = shell.viewer_rows();
+        assert!(rows.len() > 1, "дамп не пуст: {}", rows.len());
+        assert!(
+            rows[0].text.starts_with("00000000"),
+            "первая строка с начала файла: {}",
+            rows[0].text
+        );
+        assert!(rows[0].text.contains("00 01 02"), "{}", rows[0].text);
+        let last = rows.last().expect("последняя строка");
+        assert!(
+            last.text.starts_with("000000C0"),
+            "последняя строка — смещение 192: {}",
+            last.text
+        );
+
+        shell.set_text_rows(tn_core::winmenu::WindowKind::Viewer, Some(5));
+        assert_eq!(shell.viewer_scroll(2), Outcome::Done);
+        let rows = shell.viewer_rows();
+        assert!(
+            rows[0].text.starts_with("00000020"),
+            "после прокрутки экран начинается со строки 2: {}",
+            rows[0].text
+        );
+
+        assert_eq!(shell.viewer_scroll(-100), Outcome::Done);
+        assert_eq!(shell.viewer_set_mode("binary"), Outcome::Done);
+        let rows = shell.viewer_rows();
+        assert_eq!(rows.len(), 4, "200 байт — три полные строки и хвост");
+        assert_eq!(rows[0].text.chars().count(), 64);
+        assert_eq!(rows[3].text.chars().count(), 8);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dump_selection_spans_the_range_including_the_last_partial_row() {
+        // Выделение дампа читает диапазон блоками, а не строкой за открытием файла;
+        // последняя неполная строка при этом не теряется и не дополняется.
+        let dir = work_dir("viewer-dump-selection");
+        let path = dir.join("dump.bin");
+        std::fs::write(&path, (0u8..200).collect::<Vec<_>>()).expect("файл");
+        let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default())
+            .expect("оболочка")
+            .with_clipboard(Box::new(tn_core::clipboard::MemoryClipboard::new()));
+        shell.settle_scans();
+        assert!(matches!(shell.open_view_path(&path), Outcome::Done));
+
+        assert_eq!(shell.viewer_set_mode("hex"), Outcome::Done);
+        assert_eq!(shell.press("f6"), Outcome::Done);
+        assert_eq!(shell.press("shift-end"), Outcome::Done);
+        assert_eq!(shell.press("ctrl-c"), Outcome::Done);
+        let text = shell.last_clipboard().expect("буфер после копии");
+        assert!(text.contains("00000000"), "первая строка дампа: {text}");
+        assert!(
+            text.contains("000000C0"),
+            "последняя неполная строка на месте: {text}"
+        );
+
+        assert_eq!(shell.viewer_set_mode("binary"), Outcome::Done);
+        assert_eq!(shell.press("f6"), Outcome::Done);
+        assert_eq!(shell.press("shift-end"), Outcome::Done);
+        assert_eq!(shell.press("ctrl-c"), Outcome::Done);
+        let text = shell.last_clipboard().expect("буфер после копии");
+        let last = text.lines().last().expect("последняя строка");
+        assert_eq!(last, "........", "хвост файла — восемь точек: {text}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

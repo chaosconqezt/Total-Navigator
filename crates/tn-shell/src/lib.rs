@@ -2,8 +2,7 @@
 //! Здесь всё поведение (I16): GPUI и TUI — только рендеры; ни `gpui-kit`, ни `std::fs`
 //! напрямую — только `tn-fs`.
 
-// Паниковать в продакшене нельзя (I26). Тесты — можно: падение теста и есть его
-// способ сказать «нет». Поэтому запрет снимается только для тестов.
+// Тестам `unwrap`/`expect` разрешены (I26, `docs/INVARIANTS.md`).
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 use std::collections::{HashMap, HashSet};
@@ -79,7 +78,6 @@ enum PendingAction {
     TrashRestore(Option<Vec<tn_fs::trashcan::RestoreTarget>>),
     Paste(Option<(Vec<tn_fs::Confirmed>, bool)>),
     Shortcut(Option<tn_fs::ops::Snapshot>),
-    Attributes(Option<tn_fs::ops::Snapshot>),
     Properties {
         targets: Vec<PathBuf>,
         snapshots: Vec<tn_fs::ops::Snapshot>,
@@ -767,8 +765,8 @@ pub struct LastOp {
     pub report: OpReport,
 }
 
-/// Что произошло от команды. `NotImplemented` — честный ответ для команд,
-/// которые зарегистрированы, но появятся позже: молча «ничего не произошло» хуже.
+/// Что произошло от команды: молча «ничего не произошло» хуже, поэтому каждый
+/// исход назван отдельно (работа в очереди, вопрос человеку, отказ с кодом).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Done,
@@ -777,7 +775,6 @@ pub enum Outcome {
     Queued(u64),
     /// Открыт диалог: работа ждёт ответа, а не завершилась.
     Question(String),
-    NotImplemented(Command),
     Error(String),
 }
 
@@ -902,8 +899,6 @@ pub struct Shell {
     shortcut_target: Option<tn_fs::ops::Snapshot>,
     /// Записи корзины, для которых открыт вопрос о возврате (`TrashRestore`).
     pending_trash_restore: Option<Vec<tn_fs::trashcan::RestoreTarget>>,
-    /// Исходник, показанный в форме атрибутов.
-    attributes_target: Option<tn_fs::ops::Snapshot>,
     /// Начало прерванной конфликтом операции: её отчёт ещё не полон, но план
     /// отмены уже копится, чтобы отмена не потеряла первую половину.
     /// Операция, которую отменить нельзя, и причина — чтобы `Ctrl+Z` не молчал.
@@ -1126,13 +1121,6 @@ impl Shell {
             .last()
             .map(|slot| slot.owner)
             .unwrap_or(DialogOwner::Main)
-    }
-
-    pub fn set_dialog_owner(&mut self, owner: DialogOwner) {
-        match self.dialogs.last_mut() {
-            Some(slot) => slot.owner = owner,
-            None => self.dialog_owner_hint = owner,
-        }
     }
 
     pub(crate) fn with_dialog_owner<R>(
@@ -1459,7 +1447,6 @@ fn dialog_kind_id(kind: DialogKind) -> &'static str {
         DialogKind::Split => "split",
         DialogKind::Pick => "pick",
         DialogKind::Path => "path",
-        DialogKind::Attributes => "attributes",
         DialogKind::Search => "search",
         DialogKind::MassRename => "mass-rename",
         DialogKind::FindText => "find-text",

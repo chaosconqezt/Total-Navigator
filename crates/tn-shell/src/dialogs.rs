@@ -1,5 +1,4 @@
-//! Диалоги: поля, выбор, `dialog_choose`. — методы `Shell` по темам:
-//! правила видимости и поля те же, что в `lib.rs`, меняется только адрес.
+//! Диалоги: поля, выбор, `dialog_choose`..
 
 use super::*;
 
@@ -125,13 +124,6 @@ impl Shell {
         Outcome::Done
     }
 
-    /// Снять фокус со слота по id.
-    pub fn dialog_unfocus_slot(&mut self, id: u64) {
-        if let Some(slot) = self.dialogs.iter_mut().find(|slot| slot.id == id) {
-            slot.focused = false;
-        }
-    }
-
     /// Закрыть слот по id (крестик окна инструмента): тот же отказ, что `Esc`,
     /// но только для этого слота; остальные открытые не трогаются.
     pub fn dialog_cancel_slot(&mut self, id: u64) -> Outcome {
@@ -163,9 +155,6 @@ impl Shell {
         }
         if !matches!(dialog.kind, DialogKind::Confirm(ConfirmAction::Shortcut)) {
             self.shortcut_target = None;
-        }
-        if !matches!(dialog.kind, DialogKind::Attributes) {
-            self.attributes_target = None;
         }
         if !matches!(dialog.kind, DialogKind::Properties) {
             self.properties_targets.clear();
@@ -223,7 +212,6 @@ impl Shell {
             DialogKind::Confirm(ConfirmAction::Shortcut) => {
                 PendingAction::Shortcut(self.shortcut_target.take())
             }
-            DialogKind::Attributes => PendingAction::Attributes(self.attributes_target.take()),
             DialogKind::Properties => PendingAction::Properties {
                 targets: std::mem::take(&mut self.properties_targets),
                 snapshots: std::mem::take(&mut self.properties_snapshots),
@@ -706,7 +694,6 @@ impl Shell {
         self.query_edit = None;
         self.rename_target = None;
         self.split_target = None;
-        self.attributes_target = None;
         self.properties_targets.clear();
         self.properties_snapshots.clear();
         self.recovery_pending_parts.clear();
@@ -774,7 +761,6 @@ impl Shell {
             self.join_target = None;
             self.shortcut_target = None;
             self.pending_trash_restore = None;
-            self.attributes_target = None;
             if matches!(dialog.kind, DialogKind::Properties) {
                 self.properties_targets.clear();
                 self.properties_snapshots.clear();
@@ -1145,13 +1131,6 @@ impl Shell {
                     _ => None,
                 };
                 self.split_from_dialog(&dialog.text, shot, dialog.split_delete_source())
-            }
-            DialogKind::Attributes => {
-                let shot = match take_pending(&mut pending) {
-                    PendingAction::Attributes(shot) => shot,
-                    _ => None,
-                };
-                self.attributes_from_dialog(&dialog.text, shot)
             }
             // Поиск: три поля формы. Поля читаются до начала обхода — форма
             // закрывается сразу, дальше идёт задача в очереди.

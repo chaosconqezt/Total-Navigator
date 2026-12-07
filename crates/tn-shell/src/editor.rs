@@ -882,10 +882,6 @@ impl Shell {
         self.editor.as_ref()
     }
 
-    pub fn editor_mut(&mut self) -> Option<&mut Editor> {
-        self.editor.as_mut()
-    }
-
     /// Заголовок редактора: путь, кодировка, концы строк, курсор, «изменён».
     pub fn editor_title(&self) -> Option<String> {
         // Шапка — из общего снимка обоих окон, а не из своей арифметики (`F4-19`).
@@ -1143,12 +1139,6 @@ impl Shell {
         editor.buffer.set_cursor(row, col);
         editor.follow_cursor(visible);
         Outcome::Done
-    }
-
-    /// Нажатие мышью в тексте: каретка под курсором и якорь там же. Протяжка тянет
-    /// выделение от этой точки, поэтому `set_cursor` (без якоря) для клика мало.
-    pub fn editor_pointer_down(&mut self, row: usize, col: usize) -> Outcome {
-        self.editor_pointer_click(row, col, 1)
     }
 
     /// Клик мышью с числом кликов из события окна: `1` — каретка и якорь под курсором,
@@ -2588,7 +2578,9 @@ impl Shell {
             tn_core::toolbar::ButtonKind::Toggle { id: other } => {
                 Outcome::Error(format!("unknown-toolbar-toggle: {other}"))
             }
-            tn_core::toolbar::ButtonKind::Missing { .. } => unreachable!(),
+            tn_core::toolbar::ButtonKind::Missing { why } => {
+                Outcome::Error(format!("not-implemented: {why}"))
+            }
         }
     }
 

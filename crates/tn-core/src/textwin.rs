@@ -577,11 +577,9 @@ fn byte_at(line: &str, col: usize) -> usize {
         .unwrap_or(line.len())
 }
 
-/// Снимок шапки и футера окна текста: то, что окно и протокол обязаны называть одинаково.
-///
-/// Раньше «сколько строк, какой размер, кодировка, концы строк, изменён» считалось в четырёх
-/// местах (`viewer_title`, `editor_title`, два футера и окно), и ответы расходились. Теперь
-/// считает модель — `Shell::text_header(kind)`, — а окно и `state` только печатают снимок.
+/// Снимок шапки и футера окна текста: то, что окно и протокол обязаны называть одинаково —
+/// иначе ответы расходятся. Считает модель (`Shell::text_header(kind)`), а окно и `state`
+/// только печатают снимок.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TextHeader {
     /// Путь, а у справки — её название: то, что человек видит первым.
@@ -641,13 +639,12 @@ impl TextHeader {
 
     /// Шапка окна: имя, размер, кодировка, концы строк, вид и режимы — одним порядком у обоих окон.
     pub fn title(&self) -> String {
-        if let Some(sheet) = self.builtin {
+        if self.builtin.is_some() {
             let mut title = self.name.clone();
             if let Some(stats) = self.stats.as_ref() {
                 title.push_str(&format!(" · {stats}"));
             }
             // Справка — не файл: кодировки и концов строк у неё нет.
-            let _ = sheet;
             return title;
         }
         if let Some(image) = self.image.as_ref() {

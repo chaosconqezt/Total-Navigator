@@ -491,6 +491,53 @@ fn is_primary_choice(kind: DialogKind, choice: Choice) -> bool {
         || (kind == DialogKind::Conflict && choice == Choice::Overwrite)
 }
 
+/// Строка-выбор диалога передачи и разрезания: подпись слева, текущее значение
+/// с шевроном справа, клик циклит значение (`ToggleRow(row)` в модели).
+fn choice_row<V: 'static>(
+    palette: Palette,
+    radius_control: gpui_kit::Pixels,
+    cx: &mut Context<V>,
+    act: &ActionCallback<V>,
+    id: &'static str,
+    title: &'static str,
+    value: &'static str,
+    row: usize,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let act = Rc::clone(act);
+    let hover = hover_background(&palette);
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .min_h(ROW_HEIGHT)
+        .px_2()
+        .rounded(radius_control)
+        .border_1()
+        .border_color(palette.border)
+        .hover(move |this| this.bg(hover))
+        .on_click(cx.listener(move |this, _, _w, cx| {
+            act(this, DialogAction::ToggleRow(row), cx);
+        }))
+        .child(div().text_color(palette.text_muted).child(title))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .text_color(palette.text)
+                .child(value)
+                .child(
+                    Icon::new(gpui_kit::assets::IconName::ChevronsUpDown)
+                        .size(TEXT)
+                        .text_color(palette.text_muted),
+                ),
+        )
+}
+
 /// Модальный диалог модели (`Dialog`) — общий для главного окна и окон `F3`/`F4`.
 pub(crate) fn dialog_layer<V: 'static>(
     dialog: &Dialog,
@@ -655,166 +702,50 @@ pub(crate) fn dialog_layer<V: 'static>(
             true,
         ));
         if matches!(dialog.kind, DialogKind::Transfer { .. }) {
-            let toggle_act = Rc::clone(&act);
-            let hover = hover_background(&palette);
-            body = body.child(
-                div()
-                    .id("transfer-policy-row")
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .min_h(ROW_HEIGHT)
-                    .px_2()
-                    .rounded(radius_control)
-                    .border_1()
-                    .border_color(palette.border)
-                    .hover(move |this| this.bg(hover))
-                    .on_click(cx.listener(move |this, _, _w, cx| {
-                        toggle_act(this, DialogAction::ToggleRow(0), cx);
-                    }))
-                    .child(
-                        div()
-                            .text_color(palette.text_muted)
-                            .child("При совпадении имён:"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .text_color(palette.text)
-                            .child(dialog.transfer_policy_label())
-                            .child(
-                                Icon::new(gpui_kit::assets::IconName::ChevronsUpDown)
-                                    .size(TEXT)
-                                    .text_color(palette.text_muted),
-                            ),
-                    ),
-            );
-            let verify_act = Rc::clone(&act);
-            let verify_hover = hover_background(&palette);
-            body = body.child(
-                div()
-                    .id("transfer-verify-row")
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .min_h(ROW_HEIGHT)
-                    .px_2()
-                    .rounded(radius_control)
-                    .border_1()
-                    .border_color(palette.border)
-                    .hover(move |this| this.bg(verify_hover))
-                    .on_click(cx.listener(move |this, _, _w, cx| {
-                        verify_act(this, DialogAction::ToggleRow(1), cx);
-                    }))
-                    .child(
-                        div()
-                            .text_color(palette.text_muted)
-                            .child("Проверка копии:"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .text_color(palette.text)
-                            .child(dialog.transfer_verify_label())
-                            .child(
-                                Icon::new(gpui_kit::assets::IconName::ChevronsUpDown)
-                                    .size(TEXT)
-                                    .text_color(palette.text_muted),
-                            ),
-                    ),
-            );
+            body = body.child(choice_row(
+                palette,
+                radius_control,
+                cx,
+                &act,
+                "transfer-policy-row",
+                "При совпадении имён:",
+                dialog.transfer_policy_label(),
+                0,
+            ));
+            body = body.child(choice_row(
+                palette,
+                radius_control,
+                cx,
+                &act,
+                "transfer-verify-row",
+                "Проверка копии:",
+                dialog.transfer_verify_label(),
+                1,
+            ));
             if matches!(dialog.kind, DialogKind::Transfer { moving: false }) {
-                let compare_act = Rc::clone(&act);
-                let compare_hover = hover_background(&palette);
-                body = body.child(
-                    div()
-                        .id("transfer-compare-row")
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .min_h(ROW_HEIGHT)
-                        .px_2()
-                        .rounded(radius_control)
-                        .border_1()
-                        .border_color(palette.border)
-                        .hover(move |this| this.bg(compare_hover))
-                        .on_click(cx.listener(move |this, _, _w, cx| {
-                            compare_act(this, DialogAction::ToggleRow(2), cx);
-                        }))
-                        .child(
-                            div()
-                                .text_color(palette.text_muted)
-                                .child("Сравнение:"),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_1p5()
-                                .text_color(palette.text)
-                                .child(dialog.transfer_compare_mode_label())
-                                .child(
-                                    Icon::new(gpui_kit::assets::IconName::ChevronsUpDown)
-                                        .size(TEXT)
-                                        .text_color(palette.text_muted),
-                                ),
-                        ),
-                );
+                body = body.child(choice_row(
+                    palette,
+                    radius_control,
+                    cx,
+                    &act,
+                    "transfer-compare-row",
+                    "Сравнение:",
+                    dialog.transfer_compare_mode_label(),
+                    2,
+                ));
             }
         }
         if matches!(dialog.kind, DialogKind::Split) {
-            let split_act = Rc::clone(&act);
-            let split_hover = hover_background(&palette);
-            body = body.child(
-                div()
-                    .id("split-source-row")
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .min_h(ROW_HEIGHT)
-                    .px_2()
-                    .rounded(radius_control)
-                    .border_1()
-                    .border_color(palette.border)
-                    .hover(move |this| this.bg(split_hover))
-                    .on_click(cx.listener(move |this, _, _w, cx| {
-                        split_act(this, DialogAction::ToggleRow(0), cx);
-                    }))
-                    .child(
-                        div()
-                            .text_color(palette.text_muted)
-                            .child("Исходник после разрезания:"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .text_color(palette.text)
-                            .child(dialog.split_delete_source_label())
-                            .child(
-                                Icon::new(gpui_kit::assets::IconName::ChevronsUpDown)
-                                    .size(TEXT)
-                                    .text_color(palette.text_muted),
-                            ),
-                    ),
-            );
+            body = body.child(choice_row(
+                palette,
+                radius_control,
+                cx,
+                &act,
+                "split-source-row",
+                "Исходник после разрезания:",
+                dialog.split_delete_source_label(),
+                0,
+            ));
         }
     }
 

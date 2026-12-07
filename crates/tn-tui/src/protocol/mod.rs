@@ -96,9 +96,6 @@ pub(super) fn report(out: &mut impl Write, outcome: Outcome) {
             // Не «ок»: работа ждёт ответа, и агент обязан это увидеть.
             let _ = writeln!(out, "question: {}", frame(&title));
         }
-        Outcome::NotImplemented(command) => {
-            let _ = writeln!(out, "error: not-implemented: {}", command.id());
-        }
         Outcome::Error(message) => {
             let _ = writeln!(out, "error: {}", frame(&message));
         }
@@ -153,7 +150,6 @@ pub(super) fn dialog_title_id(dialog: &tn_core::dialog::Dialog) -> &'static str 
         DialogKind::Pick => "pick",
         DialogKind::Outline => "outline",
         DialogKind::Path => "path",
-        DialogKind::Attributes => "attributes",
         DialogKind::Search => "search",
         DialogKind::FindText => "find-text",
         DialogKind::GotoLine => "goto-line",

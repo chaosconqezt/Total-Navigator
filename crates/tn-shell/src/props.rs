@@ -9,8 +9,7 @@ use super::*;
 /// Текст собирает движок (`OpReport::summary`), состояние считает он же (`OpReport::state`): здесь
 /// только перевод в `Outcome`. Второй сборки строки в оболочке больше нет — иначе правила расходились
 /// бы молча.
-pub(crate) fn report_outcome(kind: &str, report: &OpReport, planned: usize) -> Outcome {
-    let _ = (kind, planned);
+pub(crate) fn report_outcome(report: &OpReport) -> Outcome {
     if report.state() == tn_fs::OpState::Done {
         return Outcome::Done;
     }

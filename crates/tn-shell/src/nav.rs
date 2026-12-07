@@ -1,5 +1,4 @@
-//! Панель: окно, курсор, отметки, клики, сортировка. — методы `Shell` по темам:
-//! правила видимости и поля те же, что в `lib.rs`, меняется только адрес.
+//! Панель: окно, курсор, отметки, клики, сортировка..
 
 use super::*;
 
@@ -17,8 +16,9 @@ impl Shell {
         }
     }
 
-    /// Один шаг курсора в списке (`dx` в списке не двигает курсор — правило TC).
-    pub(crate) fn cursor_step(&mut self, side: Side, _dx: isize, dy: isize) -> Outcome {
+    /// Один шаг курсора в списке. Горизонталь здесь не живёт: `←`/`→` — начало/конец
+    /// списка, их ведёт диспетчер наравне с `Home`/`End`.
+    pub(crate) fn cursor_step(&mut self, side: Side, dy: isize) -> Outcome {
         if self.pane(side).tree_mode() {
             if dy != 0 {
                 self.pane_mut(side).directory_tree_mut().move_selection(dy);
@@ -314,27 +314,6 @@ impl Shell {
         }
         self.pane_mut(side).extend_marks_to(row - 1);
         Outcome::Done
-    }
-
-    /// Клик по кнопке диалога: то же, что `answer <id>`, но с проверкой id.
-    pub fn click_choice(&mut self, id: &str) -> Outcome {
-        if self.dialog().is_none() {
-            return Outcome::Error("no-dialog".to_string());
-        }
-        match Choice::from_id(id) {
-            Some(choice) => {
-                if self
-                    .dialog()
-                    .map(|dialog| dialog.choices.contains(&choice))
-                    .unwrap_or(false)
-                {
-                    self.dialog_choose(choice)
-                } else {
-                    Outcome::Error(format!("no-such-choice: {id}"))
-                }
-            }
-            None => Outcome::Error(format!("unknown-choice: {id}")),
-        }
     }
 
     /// Колесо: прокрутить активную панель на `delta` строк (`wheel down 3`).

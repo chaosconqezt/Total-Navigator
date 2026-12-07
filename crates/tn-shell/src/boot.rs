@@ -1,5 +1,4 @@
-//! Создание оболочки, каталоги панелей и порции скана. — методы `Shell` по темам:
-//! правила видимости и поля те же, что в `lib.rs`, меняется только адрес.
+//! Создание оболочки, каталоги панелей и порции скана..
 
 use super::*;
 
@@ -163,7 +162,6 @@ impl Shell {
             join_target: None,
             shortcut_target: None,
             pending_trash_restore: None,
-            attributes_target: None,
             window_rows: RENDER_WINDOW,
             text_rows: [None, None],
             text_cols: [None, None],

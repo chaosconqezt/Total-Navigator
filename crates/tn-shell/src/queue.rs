@@ -1,5 +1,4 @@
-//! Очередь задач, слежение, отмена, журнал отмены — методы `Shell` по темам: правила
-//! видимости и поля те же, что в `lib.rs`, меняется только адрес.
+//! Очередь задач, слежение, отмена, журнал отмены.
 
 use super::*;
 
@@ -160,7 +159,6 @@ impl Shell {
             verify,
         );
         self.link_journal(id, entry);
-        self.stats.scans += 0;
         Outcome::Queued(id)
     }
 
@@ -653,7 +651,7 @@ impl Shell {
                             match (done.last_op, done.report) {
                                 (Some((kind, _)), Some(report)) => {
                                     self.remember_op(kind, report.clone());
-                                    report_outcome(kind, &report, report.items())
+                                    report_outcome(&report)
                                 }
                                 (Some((kind, files)), None) => {
                                     self.remember_op(
@@ -760,11 +758,7 @@ impl Shell {
                             );
                             return Some(self.dialog_open(dialog));
                         }
-                        Some(report_outcome(
-                            finished.kind,
-                            &report,
-                            finished.sources.len(),
-                        ))
+                        Some(report_outcome(&report))
                     }
                     Err(error) => {
                         self.stats.errors += 1;
@@ -1061,19 +1055,14 @@ impl Shell {
     }
 
     /// Общий хвост операции: прогон, отчёт, перечитывание панелей.
-    pub(crate) fn finish_planned<F>(
-        &mut self,
-        kind: &'static str,
-        planned: usize,
-        run: F,
-    ) -> Outcome
+    pub(crate) fn finish_operation<F>(&mut self, kind: &'static str, run: F) -> Outcome
     where
         F: FnOnce(&CancelToken) -> Result<OpReport, FsError>,
     {
         let cancel = CancelToken::new();
         match run(&cancel) {
             Ok(report) => {
-                let outcome = report_outcome(kind, &report, planned);
+                let outcome = report_outcome(&report);
                 self.remember_op(kind, report.clone());
                 self.refresh_both();
                 outcome
@@ -1093,7 +1082,7 @@ impl Shell {
     ) -> Outcome {
         match result {
             Ok((_path, report)) => {
-                let outcome = report_outcome(kind, &report, 1);
+                let outcome = report_outcome(&report);
                 self.remember_op(kind, report.clone());
                 self.refresh_both();
                 outcome

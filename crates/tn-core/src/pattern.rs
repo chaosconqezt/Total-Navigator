@@ -85,7 +85,7 @@ impl Pattern {
                     return false;
                 }
                 // Подстрока сверяется без учёта регистра — как `match_positions` в окне
-                // и как искал `search` до этой карточки. Поведение по умолчанию не меняется.
+                // и как искал `search` раньше. Поведение по умолчанию не меняется.
                 line.to_lowercase().contains(&text.to_lowercase())
             }
             Pattern::Regex(compiled) => compiled.is_match(line),

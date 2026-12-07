@@ -81,7 +81,7 @@ impl Shell {
                 )
             })
             .unwrap_or(false);
-        // Список сравнения (FM-107): строки с отметками, как свойства, но без дат.
+        // Список сравнения: строки с отметками, как свойства, но без дат.
         let is_compare = self.dialog()
             .map(|dialog| {
                 dialog.kind == tn_core::dialog::DialogKind::CompareTransfer
@@ -289,11 +289,12 @@ impl Shell {
         match text {
             "up" => Some(self.menu_move(-1)),
             "down" => Some(self.menu_move(1)),
-            "left" => Some(self.menu_section(-1)),
-            "right" => Some(self.menu_section(1)),
+            "left" => Some(self.menu_left()),
+            "right" => Some(self.menu_right()),
             "enter" if main => Some(self.menu_run_main()),
             "enter" => Some(self.menu_run()),
-            "escape" | "f10" => Some(self.menu_close()),
+            "escape" => Some(self.menu_escape()),
+            "f10" => Some(self.menu_close()),
             _ => None,
         }
     }

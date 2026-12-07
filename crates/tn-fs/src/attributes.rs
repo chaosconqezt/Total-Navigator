@@ -1051,7 +1051,7 @@ mod patch_tests {
         let dir = scratch("mode");
         let file = dir.join("a.txt");
         std::fs::write(&file, b"x").expect("файл");
-        // Три тройки из карточки: `rw-r-----`.
+        // Права `rw-r-----` (0o640).
         let mode = 0o640;
         apply_patch(
             &file,

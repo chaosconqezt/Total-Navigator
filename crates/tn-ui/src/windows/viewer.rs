@@ -530,6 +530,8 @@ impl Render for ViewerWindow {
         let refresh_key = shell.text_window_key(Command::ReloadViewer, "f5");
 
         let window_border = cx.theme().window_border;
+        // Радиусы углов окна — как у главного окна: ОС округляет углы, рамка идёт по дуге.
+        let radii = gpui_kit::component::window_corner_radii(window, cx);
         div()
             .id("viewer-window-body")
             .relative()
@@ -539,6 +541,10 @@ impl Render for ViewerWindow {
             .bg(palette.content)
             .border_1()
             .border_color(window_border)
+            .rounded_tl(radii.top_left)
+            .rounded_tr(radii.top_right)
+            .rounded_bl(radii.bottom_left)
+            .rounded_br(radii.bottom_right)
             .text_color(palette.text)
             .text_body()
             .track_focus(&self.focus)
@@ -1151,7 +1157,7 @@ impl Render for ViewerWindow {
             // и кегль справа. Обрезка у левой группы — поэтому `LFCtrl+F…` больше не
             // случается: подсказки стоят своей группой и не сжимаются.
             .child(
-                status_bar(palette)
+                status_bar(palette, radii)
                     .child(
                         status_facts()
                             .children(fact_parts.into_iter().map(status_fact))

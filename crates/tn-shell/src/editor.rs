@@ -2837,7 +2837,7 @@ mod tests {
     }
 
     /// `F5` на грязном буфере спрашивает, а не отказывает кодом в пустоту; по умолчанию выбран
-    /// отказ — `Enter` не должен терять правку случайно (`EDITOR_roadmap.md`).
+    /// отказ — `Enter` не должен терять правку случайно.
     #[test]
     fn reload_asks_before_dropping_a_dirty_buffer() {
         let (mut shell, path) = shell_with_editor("reload", b"old\n");

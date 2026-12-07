@@ -53,7 +53,19 @@ fn main() {
     // в буфер» отвечает `no-clipboard`, а не молчит. `arboard` не паникует,
     // если графической сессии нет: отказ придёт на первой записи.
     let shell = match Shell::new_at(&start, &start) {
-        Ok(shell) => shell.with_clipboard(Box::new(tn_platform::ArboardClipboard::default())),
+        Ok(shell) => {
+            let mut shell = shell
+                .with_clipboard(Box::new(tn_platform::ArboardClipboard::default()));
+            // Список тем отдаёт семейный кит: оболочка строит меню «Тема» из него
+            // и сверяет с ним сохранённый выбор (`theme.conf`).
+            shell.set_theme_options(
+                gpui_kit_theme::ThemePreference::options()
+                    .iter()
+                    .map(|(preference, title)| (preference.id().to_string(), (*title).to_string()))
+                    .collect(),
+            );
+            shell
+        }
         Err(error) => {
             eprintln!("tn: {}: {error}", start.display());
             std::process::exit(2);
@@ -80,27 +92,49 @@ fn main() {
         let opened = gpui_kit::open_window(options, cx, move |window, cx| {
             // Семейная тема ставится до первого кадра. `install` требует окно, поэтому это первое действие
             // замыкания, а не строка до `open_window`; `Overrides::default()` оставляет системный акцент и
-            // поверхности, а `watch` ведёт тему за ОС без перезапуска.
+            // поверхности, а `watch` ведёт тему за ОС без перезапуска. Выбор берётся из модели —
+            // оболочка прочитала его из `theme.conf` и сверила со списком кита; неизвестный id
+            // откатывается на `System`.
+            let preference = gpui_kit_theme::ThemePreference::from_id(shell.theme_id())
+                .unwrap_or_default();
             let overrides = gpui_kit_theme::Overrides::default();
-            if let Err(error) = gpui_kit_theme::install(window, cx, &overrides) {
-                eprintln!("tn: семейная тема не установлена: {error}");
+            match family_documents(shell.theme_path()) {
+                Ok(documents) => {
+                    if let Err(error) = gpui_kit_theme::apply(
+                        preference,
+                        &documents,
+                        &overrides,
+                        Some(window),
+                        cx,
+                    ) {
+                        eprintln!("tn: семейная тема не установлена: {error}");
+                    }
+                    // Подписка должна жить столько же, сколько окно: выроненная, она
+                    // молча перестаёт следовать за сменой светлой/тёмной темы ОС. Дальше
+                    // подпиской владеет корень окна: смена выбора в меню перекрывает её
+                    // (`apply_theme` в `tn-ui`), а не держит забытой, как здесь.
+                    let watch_subscription = gpui_kit_theme::watch(
+                        preference,
+                        documents,
+                        overrides,
+                        window,
+                        cx,
+                    );
+                    let root = cx.new(|cx| NavigatorRoot::new(shell, cx));
+                    root.update(cx, |root, cx| {
+                        root.watch_window_activation(window, cx);
+                        root.set_theme_watch(watch_subscription);
+                        root.set_main_window_handle(window.window_handle());
+                    });
+                    root
+                }
+                Err(error) => {
+                    eprintln!("tn: семейная тема не установлена: {error}");
+                    let root = cx.new(|cx| NavigatorRoot::new(shell, cx));
+                    root.update(cx, |root, cx| root.watch_window_activation(window, cx));
+                    root
+                }
             }
-            if let Ok(documents) = gpui_kit_theme::embedded_documents() {
-                // Подписка должна жить столько же, сколько окно: выроненная, она
-                // молча перестаёт следовать за сменой светлой/тёмной темы ОС.
-                std::mem::forget(gpui_kit_theme::watch(
-                    gpui_kit_theme::ThemePreference::System,
-                    documents,
-                    overrides,
-                    window,
-                    cx,
-                ));
-            }
-            let root = cx.new(|cx| NavigatorRoot::new(shell, cx));
-            // Активность окна красит полосу заголовка: подписка ставится здесь,
-            // потому что `NavigatorRoot::new` не получает окно (его зовут и тесты).
-            root.update(cx, |root, cx| root.watch_window_activation(window, cx));
-            root
         });
         if let Ok((_, content)) = &opened
             && let Some(keys) = std::env::var_os("TN_AUTOKEY")
@@ -145,4 +179,15 @@ fn main() {
             cx.quit();
         }
     });
+}
+
+/// Family documents plus the user's optional `custom-theme.json` next to `theme.conf`.
+fn family_documents(
+    theme_path: &std::path::Path,
+) -> Result<gpui_kit_theme::ThemeDocuments, String> {
+    let documents = gpui_kit_theme::embedded_documents()?;
+    match gpui_kit_theme::ThemeOverlay::load(&theme_path.with_file_name("custom-theme.json"))? {
+        Some(overlay) => documents.with_overlay(&overlay),
+        None => Ok(documents),
+    }
 }

@@ -223,6 +223,7 @@ pub(crate) fn dropdown<V: 'static>(
     let on_hover = Rc::new(on_hover);
     let on_run = Rc::new(on_run);
     let has_missing = lines.iter().any(|line| !line.header && line.missing);
+    let has_marked = lines.iter().any(|line| !line.header && line.marked);
     let mut menu_div = div()
         .absolute()
         .top(px(top))
@@ -285,12 +286,24 @@ pub(crate) fn dropdown<V: 'static>(
                         .w_full()
                         .text_color(text_color)
                         // Крестик в своей колонке, только если в меню есть заглушки.
-                        .children(has_missing.then(|| {
+                        .children((has_missing || has_marked).then(|| {
                             div()
                                 .w(px(14.))
                                 .flex_shrink_0()
-                                .text_color(fade(palette.mark, 0.9))
-                                .child(if menu_line.missing { "✗" } else { "" })
+                                .text_color(if menu_line.marked && !menu_line.missing {
+                                    palette.accent
+                                } else {
+                                    fade(palette.mark, 0.9)
+                                })
+                                .child(
+                                    if menu_line.missing {
+                                        "✗"
+                                    } else if menu_line.marked {
+                                        "✓"
+                                    } else {
+                                        ""
+                                    },
+                                )
                         }))
                         .child(
                             div()

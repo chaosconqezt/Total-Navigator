@@ -1114,7 +1114,10 @@ fn external_banner(palette: Palette) -> gpui_kit::Div {
 ///
 /// Две группы, а не одна строка: у левой `flex_1` и обрезка, у правой своя ширина —
 /// поэтому подсказки не наезжают на позицию и не уезжают за край окна.
-fn status_bar(palette: Palette) -> gpui_kit::Div {
+fn status_bar(
+    palette: Palette,
+    radii: gpui_kit::Corners<gpui_kit::Pixels>,
+) -> gpui_kit::Div {
     div()
         .flex()
         .flex_row()
@@ -1127,6 +1130,9 @@ fn status_bar(palette: Palette) -> gpui_kit::Div {
         .bg(palette.chrome)
         .border_t_1()
         .border_color(palette.border)
+        // Полоса касается нижних углов окна: свои радиусы, иначе фон закроет дугу рамки.
+        .rounded_bl(radii.bottom_left)
+        .rounded_br(radii.bottom_right)
         .text_color(palette.text_muted)
 }
 
@@ -1377,6 +1383,7 @@ pub(crate) fn text_menu_lines(
                     // Подпись клавиши — из той же записи модели, что нажимается.
                     key: tn_core::keys::Chord::parse(*chord).map(|chord| chord.label()),
                     missing: false,
+                    marked: false,
                     selected: index == selected,
                     header: false,
                     selectable: true,

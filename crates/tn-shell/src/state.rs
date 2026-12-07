@@ -92,6 +92,7 @@ impl Shell {
                 "search": tn_fs::search::LIMIT,
                 "search_content": tn_fs::search::CONTENT_LIMIT,
             }),
+            "theme": self.theme_json(),
             "keys_config": self.keys_path.display().to_string(),
             "keys_note": self.keys_note,
             "layout": {
@@ -179,7 +180,7 @@ impl Shell {
                     .then(|| dialog.transfer_verify_id()),
                 "compare_mode": matches!(dialog.kind, tn_core::dialog::DialogKind::Transfer { .. })
                     .then(|| dialog.transfer_compare_mode_id()),
-                // Список сравнения FM-107: строки с отметками целиком; пусто у остальных.
+                // Список сравнения: строки с отметками целиком; пусто у остальных.
                 "compare": dialog
                     .compare_lines()
                     .iter()
@@ -251,6 +252,19 @@ impl Shell {
     }
 
     /// Блок `keys` контракта `state`.
+    /// Выбор темы: текущий id кита, его список и что случилось с файлом.
+    fn theme_json(&self) -> Value {
+        json!({
+            "current": self.theme_id,
+            "options": self.theme_options
+                .iter()
+                .map(|(id, title)| json!({"id": id, "title": title}))
+                .collect::<Vec<_>>(),
+            "note": self.theme_note,
+            "path": self.theme_path.display().to_string(),
+        })
+    }
+
     fn keys_state_json(&self) -> Value {
         match &self.keys {
             Some(screen) => {

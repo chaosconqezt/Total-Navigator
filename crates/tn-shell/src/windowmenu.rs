@@ -277,6 +277,7 @@ impl Shell {
                             title: item.label.clone(),
                             key: (!key.is_empty()).then_some(key),
                             missing: item.missing,
+                            marked: false,
                             selected: current == Some(index),
                             header: false,
                             selectable,

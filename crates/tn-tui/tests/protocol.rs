@@ -238,7 +238,7 @@ fn unknown_commands_and_keys_answer_honestly_instead_of_silence() {
 
 #[test]
 fn the_removed_undo_door_is_named_instead_of_silently_doing_nothing() {
-    // Файловая отмена снесена (`UNDO.md`). Дверь не должна притворяться живой:
+    // Файловая отмена снесена. Дверь не должна притворяться живой:
     // ответ — обычный отказ с подсказкой, а `state` не обещает блока `undo`.
     let dir = fixture();
     let answers = run(&["undo", "state", "quit"], &dir);
@@ -1834,7 +1834,7 @@ fn menu_opens_with_f9_navigates_and_runs_or_names_the_blocker() {
         answers[2]
     );
     assert!(!answers[2].contains("Копировать"), "{}", answers[2]);
-    // Клавиши — из карты, а не литералами: `F2` переименовывает (round 50).
+    // Клавиши — из карты, а не литералами: `F2` переименовывает.
     let rename = answers[2]
         .lines()
         .find(|line| line.contains("Переименовать…"))
@@ -1878,7 +1878,7 @@ fn palette_searches_the_same_registry_and_runs_the_first_match() {
     let script = [
         "key end".to_string(), // курсор на файл: копировать «..» нельзя
         "palette копир".to_string(),
-        "key enter".to_string(), // палитра выполнила F5 — открылся диалог передачи (`FM-43`)
+        "key enter".to_string(), // палитра выполнила F5 — открылся диалог передачи
         "key enter".to_string(), // Enter в диалоге подтверждает назначение по умолчанию
         "wait".to_string(),
         "state".to_string(),
@@ -1979,7 +1979,7 @@ fn bottom_bar_is_data_with_keys_from_the_map() {
     let answers = run(&["bottombar", "quit"], &dir);
     assert_eq!(
         answers[0],
-        // Состав и подписи — по скриншоту TC (round 57): семь ячеек, последняя —
+        // Состав и подписи — по скриншоту TC: семь ячеек, последняя —
         // выход. В нижней строке TC говорит «Копирование», меню — «Копировать».
         "F3 Просмотр · F4 Правка · F5 Копирование · F6 Перемещение · F7 Каталог · F8 Удаление · Alt+F4 Выход"
     );

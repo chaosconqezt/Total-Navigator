@@ -31,7 +31,7 @@ pub const SECTIONS: &[MenuSection] = &[
     MenuSection {
         id: "files",
         title: "Файлы",
-        // Состав — по референсному скриншоту TC (round 50), строка в строку.
+        // Состав — по референсному скриншоту TC, строка в строку.
         // Пунктов, которых на скрине нет, здесь не бывает: файловые операции
         // (`F5`–`F8`), буфер и отмена живут в отстойнике (`NOT_IN_MENU`).
         entries: &[
@@ -75,7 +75,7 @@ pub const SECTIONS: &[MenuSection] = &[
     MenuSection {
         id: "mark",
         title: "Выделение",
-        // Состав — по скриншоту TC (round 51), строка в строку. Наши семь
+        // Состав — по скриншоту TC, строка в строку. Наши семь
         // рабочих пунктов стоят там же, где их родня в TC; остальное — `✗`.
         entries: &[
             MenuEntry::Item(Command::MarkMask),
@@ -116,7 +116,7 @@ pub const SECTIONS: &[MenuSection] = &[
     MenuSection {
         id: "go",
         title: "Навигация",
-        // Состав — по скриншоту TC (round 52), строка в строку.
+        // Состав — по скриншоту TC, строка в строку.
         entries: &[
             MenuEntry::Item(Command::ActivateLeft),
             MenuEntry::Item(Command::ActivateRight),
@@ -162,7 +162,7 @@ pub const SECTIONS: &[MenuSection] = &[
     MenuSection {
         id: "show",
         title: "Вид",
-        // Состав — по скриншоту TC (round 53), строка в строку. Рабочих пунктов
+        // Состав — по скриншоту TC, строка в строку. Рабочих пунктов
         // пять: сортировки; всё остальное — режимы и фильтры, которых у нас нет.
         entries: &[
             MenuEntry::Missing("Расширенные настройки", ""),
@@ -205,7 +205,7 @@ pub const SECTIONS: &[MenuSection] = &[
     MenuSection {
         id: "tabs",
         title: "Вкладки",
-        // Состав — по скриншоту TC (round 54), строка в строку.
+        // Состав — по скриншоту TC, строка в строку.
         entries: &[
             MenuEntry::Item(Command::NewTab),
             MenuEntry::Item(Command::NewTabBackground),
@@ -226,7 +226,7 @@ pub const SECTIONS: &[MenuSection] = &[
     MenuSection {
         id: "tools",
         title: "Конфигурация",
-        // На скриншоте TC (round 54) в этом разделе один пункт — «Настройка...».
+        // На скриншоте TC в этом разделе один пункт — «Настройка...».
         // Наши экраны (палитра, настройка клавиш) в меню не выдумываются.
         entries: &[MenuEntry::Missing("Настройка…", "")],
     },
@@ -278,7 +278,7 @@ pub const SECTIONS: &[MenuSection] = &[
     MenuSection {
         id: "own",
         title: "Навигатор",
-        // Раздел для команд Total Navigator, которых нет в TC (round 56): общая
+        // Раздел для команд Total Navigator, которых нет в TC: общая
         // группа отделяет наши действия от пунктов, повторяющих меню TC.
         entries: &[
             MenuEntry::Item(Command::CommandPalette),
@@ -309,7 +309,7 @@ pub const SECTIONS: &[MenuSection] = &[
     MenuSection {
         id: "help",
         title: "Справка",
-        // Состав — по скриншоту TC (round 56). Пункты пока подписи: справки у нас
+        // Состав — по скриншоту TC. Пункты пока подписи: справки у нас
         // нет. Раздел стоит у правого края меню-бара, как в TC.
         entries: &[
             MenuEntry::Missing("Содержание", "F1"),
@@ -320,6 +320,8 @@ pub const SECTIONS: &[MenuSection] = &[
 
 /// Разделы, где рабочих пунктов пока нет: только подписи плана. Список закрыт — новый раздел
 /// без единого работающего пункта обязан быть здесь назван, иначе тест I14 краснеет.
+/// «Конфигурация» (`tools`) названа здесь по статике: её рабочие пункты — подменю темы,
+/// которое оболочка добавляет из списка семейного кита; в самих данных раздела только подпись.
 pub const PLAN_SECTIONS: &[&str] = &["tools", "help"];
 
 /// Разделы, которые в меню-баре стоят у правого края, а не в общем левом ряду.
@@ -359,7 +361,7 @@ pub const NOT_IN_MENU: &[(&str, &str)] = &[
     ("cycle_text_paper", "Ctrl+Shift+D в окнах F3/F4: пункт — в разделе «Вид» меню окна, в TC такой функции нет"),
     ("mark_up_extend", "Shift+Up: диапазон стрелками, в меню TC такого пункта нет"),
     ("mark_down_extend", "Shift+Down: диапазон стрелками, в меню TC такого пункта нет"),
-    // Отстойник (round 50): пункты, которых на скриншоте меню TC нет, но команды
+    // Отстойник: пункты, которых на скриншоте меню TC нет, но команды
     // живут. Меню — карта TC, а не список всего, что умеет программа.
     ("copy", "файловая операция: в TC она на F5 и в контекстном меню, в меню «Файлы» её нет"),
     ("move", "файловая операция: F6, в меню «Файлы» TC её нет"),
@@ -718,6 +720,8 @@ pub struct MenuLine {
     pub key: Option<String>,
     /// Пункт без функции: рисуется с `✗` и не выбирается.
     pub missing: bool,
+    /// Пункт отмечен как текущий выбор (например текущая тема): рисуется с `✓`.
+    pub marked: bool,
     /// Пункт под выбором: сюда придёт `Enter`.
     pub selected: bool,
     /// Заголовок раздела (`== Файлы ==`): в выпадающем меню окна он не нужен.
@@ -774,6 +778,7 @@ pub fn render_view(keymap: &KeyMap, section: usize, selected_item: usize) -> Vec
         title: section_ref.title.to_string(),
         key: None,
         missing: false,
+        marked: false,
         selected: false,
         header: true,
         selectable: false,
@@ -806,6 +811,7 @@ pub fn render_view(keymap: &KeyMap, section: usize, selected_item: usize) -> Vec
                 title: String::new(),
                 key: None,
                 missing: false,
+                marked: false,
                 selected: false,
                 header: false,
                 selectable: false,
@@ -842,6 +848,7 @@ fn row(
         title: title.to_string(),
         key,
         missing: marker.is_some(),
+        marked: false,
         selected,
         header: false,
         selectable: marker.is_none(),
@@ -1096,7 +1103,7 @@ mod tests {
         assert_eq!(selected.len(), 1, "выбран ровно один пункт: {view:?}");
         assert!(selected[0].contains("Запуск файла под курсором"), "{selected:?}");
 
-        // Второй пункт — «Изменить атрибуты…» (round 58: был подписью плана),
+        // Второй пункт — «Изменить атрибуты…» (был подписью плана),
         // третий — «Показать диалог свойств»: разделитель и подписи плана
         // пунктами не считаются, `Enter` до них не доходит.
         let view = render_view(&map, 0, 1);
@@ -1183,7 +1190,7 @@ mod tests {
         let bar = bottom_bar(&map);
         assert_eq!(bar.len(), BOTTOM_BAR.len(), "все подсказки рабочие");
         // Клавиша — из карты, подпись — из `bottom_title` (в TC нижняя строка
-        // говорит «Копирование», а меню — «Копировать», round 57).
+        // говорит «Копирование», а меню — «Копировать»).
         assert_eq!(bar[0], "F3 Просмотр", "подпись берётся из карты");
         assert_eq!(bar[2], "F5 Копирование", "подпись берётся из карты");
         assert_eq!(bar[1], "F4 Правка");

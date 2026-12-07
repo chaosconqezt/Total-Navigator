@@ -262,7 +262,7 @@ fn properties_on_the_parent_row_describe_the_current_directory() {
     // Курсор после входа в панель стоит на `..`, и «Свойства» отвечали
     // `empty-pane` — то есть отказом на ровном месте: человек ничего не
     // выбирал, он и так стоит в каталоге. TC и Far показывают свойства
-    // каталога, где стоишь. Ловил это `scripts/smoke.sh`.
+    // каталога, где стоишь. Случай охраняет этот тест.
     let dir = work_dir("props-parent");
     std::fs::write(dir.join("one.txt"), b"x").expect("файл");
     let mut shell = Shell::new(&dir).expect("оболочка");

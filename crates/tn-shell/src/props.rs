@@ -142,7 +142,7 @@ pub(crate) fn properties_rows(
     ));
     // Даты: на Windows их три, на *nix одна — «изменён» (создание и открытие POSIX
     // не хранит, и прочерк вместо даты обещал бы лишнее). Правится только
-    // «изменён»: `std::fs::File::set_times`, дата создания — показ (см. карточку).
+    // «изменён»: `std::fs::File::set_times`, дата создания — показ.
     let modified: Vec<String> = objects.iter().map(|props| time(props.modified)).collect();
     rows.push(CheckRow::date(
         "modified",

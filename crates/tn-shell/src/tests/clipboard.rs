@@ -7,7 +7,7 @@ use super::*;
 
 #[test]
 fn clipboard_without_implementation_refuses_instead_of_staying_silent() {
-    // Приёмка карточки: без системного буфера — `no-clipboard`, а не тишина.
+    // Приёмка: без системного буфера — `no-clipboard`, а не тишина.
     let dir = work_dir("clipboard-null");
     std::fs::write(dir.join("a.txt"), "a").expect("файл");
     let mut shell = Shell::new(&dir).expect("оболочка");
@@ -62,7 +62,7 @@ fn clipboard_names_paths_and_unc_copy_selected_rows() {
 
 #[test]
 fn clipboard_target_path_is_the_second_pane() {
-    // Приёмка карточки: «путь получателя» — каталог **второй** панели.
+    // Приёмка: «путь получателя» — каталог **второй** панели.
     let (mut shell, dir) = clipboard_shell("clipboard-target");
     assert!(matches!(
         shell.dispatch(Command::ClipboardTargetPath),
@@ -110,7 +110,7 @@ fn columns_copy_has_name_size_and_date_separated_by_tabs() {
 
 #[test]
 fn columns_save_ansi_writes_crlf_and_ascii_only() {
-    // Приёмка карточки: ANSI-файл — `\r\n` и байтов >127 нет.
+    // Приёмка: ANSI-файл — `\r\n` и байтов >127 нет.
     let (mut shell, dir) = clipboard_shell("columns-ansi");
     std::fs::write(dir.join("файл.txt"), "x").expect("файл с не-ASCII именем");
     // Перечитать панель: новый файл появился уже после первого чтения.

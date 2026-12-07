@@ -421,7 +421,7 @@ impl Shell {
             });
         }
         if finished.kind == "compare-transfer" {
-            // FM-107: итог сравнения нужен только если задача всё ещё та самая,
+            // Итог сравнения нужен только если задача всё ещё та самая,
             // которую ждали; устаревший или потерявший намерение итог молча уходит.
             let pending = self.pending_compare.take();
             let Some(pc) = pending.filter(|pc| pc.job_id == finished.id) else {

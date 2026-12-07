@@ -527,7 +527,7 @@ fn running_as_root() -> bool {
 /// маленький `tmpfs` — в этой песочнице не монтируется: нет прав суперпользователя. Тест остаётся
 /// `#[ignore]` с причиной, чтобы его мог запустить человек на своей машине, а не «зелёным».
 #[test]
-#[ignore = "нужен tmpfs: `mount -t tmpfs -o size=1M` требует root, а песочница не root (дыра 5 к FM-56)"]
+#[ignore = "нужен tmpfs: `mount -t tmpfs -o size=1M` требует root, а песочница не root (дыра 5)"]
 fn filling_a_tiny_volume_reports_no_space_instead_of_half_a_file() {
     let target = std::env::var("TN_TINY_VOLUME")
         .expect("TN_TINY_VOLUME=/точка/маленького/tmpfs — куда писать до заполнения");
@@ -694,7 +694,7 @@ fn a_damaged_byte_of_the_same_size_is_caught_by_the_checksum() {
 
 #[test]
 fn a_size_only_check_lets_a_same_size_damage_through() {
-    // Граница обещания, названная в карточке: `Size` сверяет только размер. Тот же испорченный
+    // Граница обещания: `Size` сверяет только размер. Тот же испорченный
     // байт при `Size` проходит — это не баг, а цена дешёвой проверки, и она здесь зафиксирована,
     // чтобы никто не считал `Size` доказательством «байты те».
     let temp = TempDir::new("verify-size-only");

@@ -85,6 +85,12 @@ fn keys_path_from(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Result<Pa
     Ok(dir_from(env)?.join("keys.conf"))
 }
 
+/// Путь файла выбора темы (`light`/`dark`/`system` одной строкой).
+/// Файл может отсутствовать: тогда действует умолчание оболочки.
+pub fn theme_path() -> Result<PathBuf, FsError> {
+    Ok(dir()?.join("theme.conf"))
+}
+
 /// Прочитать файл, если он есть. Отсутствие файла — не ошибка: это умолчания.
 pub fn read(path: &Path) -> Result<Option<String>, FsError> {
     match crate::ops::read_regular_text_bounded(path, CONFIG_READ_LIMIT) {

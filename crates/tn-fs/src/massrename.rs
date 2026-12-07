@@ -182,7 +182,7 @@ pub fn plan(sources: &[RenameSource], existing: &HashSet<String>, rule: &RenameR
     plan_for(sources, existing, CaseSensitivity::Unknown, rule)
 }
 
-/// Чувствительность регистра каталога `dir` по API места назначения (`FM-105`):
+/// Чувствительность регистра каталога `dir` по API места назначения:
 /// Windows — `FileCaseSensitiveInfo`, Linux — флаг casefold у ext4/f2fs; где API
 /// не отвечает — `Unknown`. Спрашивать при открытии формы переименования, а не на
 /// каждое нажатие: ответ не меняется, пока каталог тот же.

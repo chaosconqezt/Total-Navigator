@@ -30,9 +30,10 @@ fn a_menu_item_without_a_function_cannot_be_chosen() {
         );
         for line in lines.iter().filter(|line| line.missing) {
             assert!(
-                !menu_items(index)
-                    .iter()
-                    .any(|item| menu::title(item.command()) == line.title.as_str()),
+                !menu_items(index).iter().any(|item| {
+                    item.command()
+                        .is_some_and(|command| menu::title(command) == line.title.as_str())
+                }),
                 "пункт с крестиком попал в выбор: {}",
                 line.title
             );
@@ -829,7 +830,8 @@ fn the_menu_highlight_follows_the_item_that_enter_runs() {
         let command = shell
             .menu_selected_command()
             .expect("пункт под выбором")
-            .command();
+            .command()
+            .expect("пункт — команда");
         assert!(
             selected[0].text.contains(menu::title(command)),
             "подсвечено {:?}, а Enter выполнит {}",
@@ -849,7 +851,7 @@ fn exit_from_files_menu_produces_a_consumable_quit_request() {
     for _ in 0..count {
         if shell
             .menu_selected_command()
-            .is_some_and(|item| item.command() == Command::Quit)
+            .is_some_and(|item| item.command() == Some(Command::Quit))
         {
             break;
         }
@@ -858,7 +860,7 @@ fn exit_from_files_menu_produces_a_consumable_quit_request() {
     assert!(
         shell
             .menu_selected_command()
-            .is_some_and(|item| item.command() == Command::Quit)
+            .is_some_and(|item| item.command() == Some(Command::Quit))
     );
     assert_eq!(shell.menu_run(), Outcome::Quit);
     assert!(shell.has_quit());
@@ -1068,7 +1070,7 @@ fn a_split_in_the_queue_answers_with_the_same_report_as_a_copy() {
 
 #[test]
 fn alt_mnemonics_open_the_named_section_not_the_numbered_one() {
-    // Мнемоника — про имя раздела: разделы переставлялись (round 53–56), и
+    // Мнемоника — про имя раздела: разделы переставлялись, и
     // клавиша не должна открывать «то, что теперь на этом месте».
     let dir = work_dir("mnemonics");
     std::fs::write(dir.join("a.txt"), b"x").expect("файл");
@@ -1718,7 +1720,7 @@ fn enter_takes_the_default_button_and_a_dangerous_question_defaults_to_cancel() 
     }
 }
 
-/// FM-107: «Сравнить» в диалоге F5 показывает новые и изменённые файлы,
+/// «Сравнить» в диалоге F5 показывает новые и изменённые файлы,
 /// отметка изменённого — согласие на перезапись, `Esc` из списка — назад в F5.
 #[test]
 fn compare_in_copy_dialog_copies_only_checked() {
@@ -1808,5 +1810,123 @@ fn compare_in_copy_dialog_copies_only_checked() {
     assert_eq!(shell.press("escape"), Outcome::Done);
     assert!(shell.dialog().is_none());
     assert!(shell.pending_transfer.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Тема в меню «Конфигурация»: список отдаёт семейный кит, оболочка его только
+// показывает, помечает текущую и запоминает выбор в `theme.conf`.
+
+fn kit_theme_options() -> Vec<(String, String)> {
+    vec![
+        ("light".to_string(), "Светлая".to_string()),
+        ("dark".to_string(), "Тёмная".to_string()),
+        ("system".to_string(), "Система".to_string()),
+    ]
+}
+
+#[test]
+fn theme_parent_hidden_until_the_kit_list_arrives() {
+    // Протокол без окна список кита не передаёт: пункта «Тема» в меню нет,
+    // а не висит мертвая строка.
+    let dir = work_dir("theme-hidden");
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    shell.settle_scans();
+    assert_eq!(shell.menu_open_section("tools"), Outcome::Done);
+    assert!(
+        shell.menu_view().iter().all(|line| line.title != "Тема ▸"),
+        "без списка кита родителя темы быть не должно: {:?}",
+        shell.menu_view()
+    );
+    assert!(shell.menu_submenu_view().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn theme_submenu_opens_marks_current_and_chooses() {
+    let dir = work_dir("theme-menu");
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    shell.settle_scans();
+    shell.set_theme_options(kit_theme_options());
+    assert_eq!(shell.theme_id(), "system");
+
+    assert_eq!(shell.menu_open_section("tools"), Outcome::Done);
+    let parent = shell
+        .menu_view()
+        .into_iter()
+        .find(|line| line.title == "Тема ▸")
+        .expect("родитель «Тема» в меню «Конфигурация»");
+    assert!(parent.selectable);
+    assert!(parent.selected, "выбор сразу стоит на «Тема»: родитель — первый пункт");
+    assert!(shell.menu_submenu_view().is_empty(), "подменю ещё закрыто");
+
+    // Стрелка вправо раскрывает подменю и ставит выбор на первый вариант.
+    assert_eq!(shell.menu_right(), Outcome::Done);
+    let sub = shell.menu_submenu_view();
+    assert_eq!(sub.len(), 3, "варианты кита: {sub:?}");
+    let marked: Vec<&str> = sub
+        .iter()
+        .filter(|line| line.marked)
+        .map(|line| line.title.as_str())
+        .collect();
+    assert_eq!(marked, ["Система"], "отмечена текущая тема: {sub:?}");
+    assert!(sub[0].selected, "выбор на первом варианте: {sub:?}");
+    assert_eq!(shell.theme_submenu_parent(), parent.item);
+
+    // Вниз — «Тёмная», Enter выбирает её и закрывает меню.
+    shell.menu_move(1);
+    assert_eq!(shell.menu_run(), Outcome::Done);
+    assert_eq!(shell.theme_id(), "dark");
+    assert!(shell.menu().is_none(), "меню закрылось после выбора темы");
+
+    // Esc сначала закрывает подменю (курсор — на родителя), потом меню.
+    assert_eq!(shell.menu_open_section("tools"), Outcome::Done);
+    shell.menu_right();
+    assert_eq!(shell.menu_escape(), Outcome::Done);
+    assert!(shell.menu().is_some(), "первый Esc закрыл только подменю");
+    assert!(shell.menu_submenu_view().is_empty());
+    let view = shell.menu_view();
+    let parent = view
+        .iter()
+        .find(|line| line.title == "Тема ▸")
+        .expect("родитель «Тема»");
+    assert!(parent.selected, "курсор вернулся на родителя: {view:?}");
+    assert_eq!(shell.menu_escape(), Outcome::Done);
+    assert!(shell.menu().is_none(), "второй Esc закрыл меню");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn theme_choice_round_trips_through_theme_conf() {
+    let dir = work_dir("theme-conf");
+    let config = dir.join("config");
+    std::fs::create_dir_all(&config).expect("каталог настроек");
+    std::fs::write(config.join("theme.conf"), "dark\n").expect("файл темы");
+    let keys = config.join("keys.conf");
+    let mut shell =
+        Shell::new_at_with_keys(&dir, &dir, keys.clone()).expect("оболочка");
+    shell.settle_scans();
+    assert_eq!(shell.theme_id(), "dark", "выбор прочитан из theme.conf");
+    shell.set_theme_options(kit_theme_options());
+    assert_eq!(shell.theme_id(), "dark", "сохранённый выбор из списка не сбрасывается");
+
+    assert_eq!(shell.set_theme("light"), Outcome::Done);
+    assert_eq!(
+        std::fs::read_to_string(config.join("theme.conf")).expect("файл темы"),
+        "light\n",
+        "выбор записан обратно в theme.conf"
+    );
+    assert!(
+        matches!(shell.set_theme("gone"), Outcome::Error(_)),
+        "неизвестный id при заданном списке кита отклоняется"
+    );
+    assert_eq!(shell.theme_id(), "light");
+
+    // Тема, которую кит больше не отдаёт, при приходе списка откатывается на system.
+    std::fs::write(config.join("theme.conf"), "gone\n").expect("файл темы");
+    let mut shell =
+        Shell::new_at_with_keys(&dir, &dir, keys).expect("оболочка");
+    shell.settle_scans();
+    shell.set_theme_options(kit_theme_options());
+    assert_eq!(shell.theme_id(), "system");
     let _ = std::fs::remove_dir_all(&dir);
 }

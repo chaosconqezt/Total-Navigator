@@ -399,7 +399,7 @@ fn the_help_menu_stands_at_the_right_edge(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn the_mouse_moves_the_menu_selection(cx: &mut TestAppContext) {
-    // Живая машина, round 57: «меню не двигается с ховером». Наведение обязано
+    // Живая машина: «меню не двигается с ховером». Наведение обязано
     // ставить выбор на пункт, иначе мышью нечего выбрать, а клик кажется мёртвым.
     let dir = fixture("menu-hover", 2);
     init(cx);

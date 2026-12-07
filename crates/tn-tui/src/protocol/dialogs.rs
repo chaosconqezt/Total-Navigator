@@ -158,7 +158,7 @@ pub(super) fn handle(
                         }
                     }
                 }
-                // Список сравнения (FM-107): строки с отметками и курсором строк.
+                // Список сравнения: строки с отметками и курсором строк.
                 if matches!(dialog.kind, tn_core::dialog::DialogKind::CompareTransfer) {
                     for (index, line) in dialog.compare_lines().iter().enumerate() {
                         let mark = if index == dialog.row_cursor() {

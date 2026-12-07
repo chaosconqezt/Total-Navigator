@@ -93,6 +93,89 @@ impl Shell {
         self.keys_note.as_deref()
     }
 
+    /// Выбранная тема по id кита (`light`/`dark`/`system`).
+    pub fn theme_id(&self) -> &str {
+        &self.theme_id
+    }
+
+    /// Варианты темы, отданные семейным китом: `(id, подпись)` в порядке меню.
+    pub fn theme_options(&self) -> &[(String, String)] {
+        &self.theme_options
+    }
+
+    /// Где лежит выбор темы: путь виден в `state.theme`.
+    pub fn theme_path(&self) -> &Path {
+        &self.theme_path
+    }
+
+    /// Принять список тем от семейного кита (`gpui-kit-theme`): приложение
+    /// передаёт его при старте, меню «Тема» строится из него, а не из строк
+    /// в оболочке. Сохранённый выбор, которого в списке нет (тема убрана из
+    /// кита), сбрасывается на `system`, а если и его нет — на первый вариант.
+    pub fn set_theme_options(&mut self, options: Vec<(String, String)>) {
+        self.theme_options = options;
+        if !self.theme_options.is_empty()
+            && !self
+                .theme_options
+                .iter()
+                .any(|(id, _)| id == &self.theme_id)
+        {
+            self.theme_id = self
+                .theme_options
+                .iter()
+                .find(|(id, _)| id == "system")
+                .map(|(id, _)| id.clone())
+                .unwrap_or_else(|| self.theme_options[0].0.clone());
+        }
+    }
+
+    /// Прочитать выбор темы из файла настроек. Значение — id кита одной
+    /// строкой; сверка со списком — в `set_theme_options`, когда список придёт.
+    pub(crate) fn load_theme(&mut self) {
+        match tn_fs::config::read(&self.theme_path) {
+            Ok(Some(text)) => {
+                let id = text.trim();
+                if !id.is_empty() {
+                    self.theme_id = id.to_string();
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                self.theme_note = Some(format!("тема не прочитана: {}", error.code()));
+            }
+        }
+    }
+
+    /// Записать выбор темы рядом с настройками клавиш.
+    fn save_theme(&mut self) {
+        match tn_fs::config::write(&self.theme_path, &format!("{}\n", self.theme_id)) {
+            Ok(warnings) => {
+                self.theme_note = (!warnings.is_empty()).then(|| warnings.join("; "));
+            }
+            Err(error) => {
+                self.theme_note = Some(format!("тема не сохранена: {}", error.wire()));
+            }
+        }
+    }
+
+    /// Поставить тему по id кита и запомнить выбор. Список пуст (протокол без
+    /// окна): любой непустой id принимается — сверит стартовое приложение,
+    /// когда передаст список.
+    pub fn set_theme(&mut self, id: &str) -> Outcome {
+        let id = id.trim();
+        if id.is_empty() {
+            return Outcome::Error("theme-empty".to_string());
+        }
+        if !self.theme_options.is_empty()
+            && !self.theme_options.iter().any(|(known, _)| known == id)
+        {
+            return Outcome::Error(format!("unknown-theme: {id}"));
+        }
+        self.theme_id = id.to_string();
+        self.save_theme();
+        Outcome::Done
+    }
+
     pub fn keys_bind(&mut self, text: &str) -> Outcome {
         if self.keys.is_none() {
             return Outcome::Error("keys-closed".to_string());
@@ -176,6 +259,7 @@ impl Shell {
         self.menu = Some(MenuState {
             section: 0,
             item: 0,
+            submenu: false,
             context: false,
         });
         Outcome::Done
@@ -198,6 +282,7 @@ impl Shell {
         self.menu = Some(MenuState {
             section: section.min(last),
             item: 0,
+            submenu: false,
             context: false,
         });
         Outcome::Done
@@ -214,6 +299,7 @@ impl Shell {
         self.menu = Some(MenuState {
             section: first,
             item: 0,
+            submenu: false,
             context: true,
         });
         Outcome::Done
@@ -243,30 +329,108 @@ impl Shell {
         let next = wrap(position + delta, nav.len() as isize) as usize;
         state.section = nav[next];
         state.item = 0;
+        state.submenu = false;
         Outcome::Done
     }
 
     /// Поставить выбор на пункт по номеру — так мышь ведёт подсветку в меню. Номер вне списка
     /// (или строка без пункта) выбора не трогает: мышь на разделителе ничего не сбрасывает.
     pub fn menu_select(&mut self, item: usize) -> Outcome {
-        let Some(state) = self.menu.as_mut() else {
+        let Some(state) = self.menu else {
             return Outcome::Error("menu-closed".to_string());
         };
-        if item >= menu_items(state.section).len() {
+        if item >= self.menu_items_for(state.section).len() {
             return Outcome::Done;
         }
-        state.item = item;
+        let parent = menu_items(state.section).len();
+        if let Some(state) = self.menu.as_mut() {
+            state.item = item;
+            // Мышь ведёт подменю темы: наведение на родителя открывает его,
+            // уход на обычный пункт выше — закрывает.
+            if is_theme_section(state.section) {
+                if item == parent {
+                    state.submenu = true;
+                } else if item < parent {
+                    state.submenu = false;
+                }
+            }
+        }
         Outcome::Done
     }
 
     pub fn menu_move(&mut self, delta: isize) -> Outcome {
+        let Some(state) = self.menu else {
+            return Outcome::Done;
+        };
+        let count = self.menu_items_for(state.section).len() as isize;
+        if count == 0 {
+            return Outcome::Done;
+        }
+        let next = wrap(state.item as isize + delta, count);
         if let Some(state) = self.menu.as_mut() {
-            let count = menu_items(state.section).len() as isize;
-            if count > 0 {
-                state.item = wrap(state.item as isize + delta, count);
+            state.item = next;
+            // Уход с вариантов темы на обычный пункт закрывает подменю;
+            // круг внутри списка (родитель ↔ варианты) его не трогает.
+            if is_theme_section(state.section) && next < menu_items(state.section).len() {
+                state.submenu = false;
             }
         }
         Outcome::Done
+    }
+
+    /// Стрелка влево в меню: открытое подменю темы сначала закрывается
+    /// (курсор — на родителя), и только закрытое отдаёт влево соседнему разделу.
+    pub fn menu_left(&mut self) -> Outcome {
+        if self.menu.is_some_and(|state| state.submenu) {
+            let parent = self
+                .menu
+                .map(|state| menu_items(state.section).len())
+                .unwrap_or(0);
+            if let Some(state) = self.menu.as_mut() {
+                state.item = parent;
+                state.submenu = false;
+            }
+            return Outcome::Done;
+        }
+        self.menu_section(-1)
+    }
+
+    /// Стрелка вправо в меню: на родителе «Тема» раскрывает подменю и ставит
+    /// выбор на первый вариант; внутри подменю вправо — остаться на месте.
+    pub fn menu_right(&mut self) -> Outcome {
+        if self.menu.is_some_and(|state| state.submenu) {
+            return Outcome::Done;
+        }
+        if let Some(state) = self.menu
+            && is_theme_section(state.section)
+            && !self.theme_options.is_empty()
+        {
+            let parent = menu_items(state.section).len();
+            if state.item == parent {
+                if let Some(state) = self.menu.as_mut() {
+                    state.submenu = true;
+                    state.item = parent + 1;
+                }
+                return Outcome::Done;
+            }
+        }
+        self.menu_section(1)
+    }
+
+    /// `Esc` в меню: открытое подменю закрывается первым, всё меню — следующим.
+    pub fn menu_escape(&mut self) -> Outcome {
+        if self.menu.is_some_and(|state| state.submenu) {
+            let parent = self
+                .menu
+                .map(|state| menu_items(state.section).len())
+                .unwrap_or(0);
+            if let Some(state) = self.menu.as_mut() {
+                state.item = parent;
+                state.submenu = false;
+            }
+            return Outcome::Done;
+        }
+        self.menu_close()
     }
 
     /// Выполнить подсвеченный пункт. Меню закрывается — как в TC.
@@ -281,6 +445,11 @@ impl Shell {
             MenuItem::Command(command) => {
                 self.menu = None;
                 self.dispatch(command)
+            }
+            MenuItem::ThemeParent => self.menu_open_theme(),
+            MenuItem::ThemeOption(id) => {
+                self.menu = None;
+                self.set_theme(&id)
             }
         }
     }
@@ -298,6 +467,11 @@ impl Shell {
             MenuItem::Command(command) => {
                 self.menu = None;
                 self.dispatch_main(command)
+            }
+            MenuItem::ThemeParent => self.menu_open_theme(),
+            MenuItem::ThemeOption(id) => {
+                self.menu = None;
+                self.set_theme(&id)
             }
         }
     }
@@ -320,7 +494,14 @@ impl Shell {
 
     pub fn menu_lines(&self) -> Vec<String> {
         let section = self.menu.map(|state| state.section).unwrap_or(0);
-        menu::render(&self.map, section)
+        let mut lines = menu::render(&self.map, section);
+        if is_theme_section(section) && !self.theme_options.is_empty() {
+            lines.push("  Тема ▸".to_string());
+            if self.menu.is_some_and(|state| state.submenu) {
+                lines.extend(self.menu_submenu_view().into_iter().map(|line| line.text));
+            }
+        }
+        lines
     }
 
     /// Меню для окна: строки с пометкой выбора и заголовком раздела, который
@@ -330,14 +511,118 @@ impl Shell {
             .menu
             .map(|state| (state.section, state.item))
             .unwrap_or((0, usize::MAX));
-        menu::render_view(&self.map, section, item)
+        let mut lines = menu::render_view(&self.map, section, item);
+        // Родитель подменю темы: статике ядра он не принадлежит — варианты
+        // отдаёт семейный кит, и оболочка добавляет их строки здесь.
+        if is_theme_section(section) && !self.theme_options.is_empty() {
+            let parent = menu_items(section).len();
+            lines.push(menu::MenuLine {
+                text: String::new(),
+                title: String::new(),
+                key: None,
+                missing: false,
+                marked: false,
+                selected: false,
+                header: false,
+                selectable: false,
+                item: None,
+            });
+            lines.push(menu::MenuLine {
+                text: "  Тема ▸".to_string(),
+                title: "Тема ▸".to_string(),
+                key: None,
+                missing: false,
+                marked: false,
+                selected: item == parent,
+                header: false,
+                selectable: true,
+                item: Some(parent),
+            });
+        }
+        lines
+    }
+
+    /// Строки открытого подменю «Тема»: варианты кита, текущая отмечена.
+    /// Пусто, когда подменю закрыто или список кита не передан.
+    pub fn menu_submenu_view(&self) -> Vec<menu::MenuLine> {
+        let Some(state) = self.menu else {
+            return Vec::new();
+        };
+        if !state.submenu || !is_theme_section(state.section) {
+            return Vec::new();
+        }
+        let parent = menu_items(state.section).len();
+        self.theme_options
+            .iter()
+            .enumerate()
+            .map(|(index, (id, title))| {
+                let marked = id == &self.theme_id;
+                menu::MenuLine {
+                    text: format!("{} {}", if marked { "✓" } else { " " }, title),
+                    title: title.clone(),
+                    key: None,
+                    missing: false,
+                    marked,
+                    selected: state.item == parent + 1 + index,
+                    header: false,
+                    selectable: true,
+                    item: Some(parent + 1 + index),
+                }
+            })
+            .collect()
+    }
+
+    /// Номер пункта-родителя открытого подменю темы: окно по нему ставит
+    /// вложенный список ровно у строки «Тема».
+    pub fn theme_submenu_parent(&self) -> Option<usize> {
+        let state = self.menu?;
+        if state.submenu
+            && is_theme_section(state.section)
+            && !self.theme_options.is_empty()
+        {
+            Some(menu_items(state.section).len())
+        } else {
+            None
+        }
+    }
+
+    /// Раскрыть подменю темы и поставить выбор на первый вариант (`Enter`
+    /// на родителе). Меню при этом остаётся открытым.
+    fn menu_open_theme(&mut self) -> Outcome {
+        let Some(state) = self.menu else {
+            return Outcome::Error("menu-closed".to_string());
+        };
+        let parent = menu_items(state.section).len();
+        if let Some(state) = self.menu.as_mut() {
+            state.submenu = true;
+            state.item = parent + 1;
+        }
+        Outcome::Done
+    }
+
+    /// Пункты раздела с темой: статика ядра плюс родитель «Тема», а при
+    /// открытом подменю — ещё и варианты кита. Единственный список для
+    /// выбора, движения и запуска: номера обязаны совпадать со строками.
+    fn menu_items_for(&self, section: usize) -> Vec<MenuItem> {
+        let mut items = menu_items(section);
+        if is_theme_section(section) && !self.theme_options.is_empty() {
+            items.push(MenuItem::ThemeParent);
+            if self.menu.is_some_and(|state| state.submenu) {
+                items.extend(
+                    self.theme_options
+                        .iter()
+                        .map(|(id, _)| MenuItem::ThemeOption(id.clone())),
+                );
+            }
+        }
+        items
     }
 
     /// Что выполнит `Enter` в меню прямо сейчас. Одна точка правды и для выбора,
     /// и для `menu_run`: иначе подсветка и действие расходятся (баг со скриншота).
     pub fn menu_selected_command(&self) -> Option<MenuItem> {
         let state = self.menu?;
-        menu_items(state.section).get(state.item).copied()
+        self.menu_items_for(state.section).get(state.item).cloned()
     }
 
     /// Сводка панели для нижней полосы: `свободно 0 Б · 0 Кб из 243 Кб, файлов: 0 из 5…`.
@@ -536,7 +821,7 @@ impl Shell {
         // отфильтрованное `rows` не показывает, а `plan` обещает видеть весь каталог. Иначе
         // `notes.txt → .hidden` выглядело бы свободным и легло бы поверх чужого имени.
         // Имена соседей передаются как есть. Чувствительность регистра спрашиваем у каталога
-        // по API (`FM-105`): где API не отвечает, preview честно предупреждает о возможной
+        // по API: где API не отвечает, preview честно предупреждает о возможной
         // коллизии по регистру; применение защищено переименованием без замены.
         let existing: std::collections::HashSet<String> = pane.all_names().into_iter().collect();
         let mut snapshots = Vec::with_capacity(sources.len());
@@ -638,4 +923,12 @@ impl Shell {
     pub fn activate_side(&mut self, side: Side) {
         self.active = side;
     }
+}
+
+/// Раздел «Конфигурация» (`tools`): единственный, куда оболочка добавляет
+/// динамический пункт — подменю темы из списка семейного кита.
+fn is_theme_section(section: usize) -> bool {
+    menu::SECTIONS
+        .get(section)
+        .is_some_and(|section| section.id == "tools")
 }

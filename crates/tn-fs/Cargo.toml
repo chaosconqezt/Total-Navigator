@@ -27,9 +27,9 @@ rustix = { version = "1.1.6", features = ["fs", "process"] }
 [features]
 experimental-linux-delete = []
 
-# Переименование без замены на Windows (`FM-93`): безопасная обёртка над `MoveFileExW` без
+# Переименование без замены на Windows: безопасная обёртка над `MoveFileExW` без
 # `REPLACE_EXISTING` и без `COPY_ALLOWED`. Своей `unsafe`-обёртки не заводим — в проекте
-# `unsafe_code = "deny"`. Согласована человеком в карточке FM-93.
+# `unsafe_code = "deny"`. Согласована человеком.
 [target.'cfg(windows)'.dependencies]
 atomicwrites = "=0.4.4"
 # Чтение установленного SystemRoot из HKLM без небезопасного Win32-вызова.
@@ -37,7 +37,7 @@ winreg = "=0.56.0"
 # `FileId` на Windows: том и файловый индекс из дескриптора, а не путь.
 # Безопасный API: снимок переживает переименование в резерв и обратно.
 file-id = "=0.2.3"
-# Чувствительность регистра каталога (`caseprobe`, FM-105): `GetFileInformationByHandleEx`
+# Чувствительность регистра каталога (`caseprobe`): `GetFileInformationByHandleEx`
 # с `FileCaseSensitiveInfo` — единственный API на Windows. Вызов обёрнут в отдельный
 # модуль с точечным `allow(unsafe_code)` (прецедент — `tn-platform::disk`/`time`).
 windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

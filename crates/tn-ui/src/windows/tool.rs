@@ -47,7 +47,7 @@ fn tool_window_size(dialog: Option<&tn_core::dialog::Dialog>) -> (f32, f32) {
     if dialog.has_rows() {
         height += dialog.rows().len().min(10) as f32 * 30.0 + 24.0;
     }
-    // Список сравнения (FM-107): строки длинные (путь, размер, дата), а тело
+    // Список сравнения: строки длинные (путь, размер, дата), а тело
     // окна скроллится — высоте хватает десяти видимых строк, как у `Pick`.
     if matches!(dialog.kind, tn_core::dialog::DialogKind::CompareTransfer) {
         height += dialog.compare_lines().len().min(10) as f32 * 26.0 + 10.0;
@@ -55,7 +55,7 @@ fn tool_window_size(dialog: Option<&tn_core::dialog::Dialog>) -> (f32, f32) {
     (width, height.clamp(185.0, 520.0))
 }
 
-/// Окно инструментального диалога (шаг 3 FM-095): один слот — одно окно ОС.
+/// Окно инструментального диалога: один слот — одно окно ОС.
 /// Содержание — общий `dialog_layer` по id слота; клавиши и решения — у `Shell`
 /// через корень главного окна, как у `F3`/`F4`.
 pub struct ToolWindow {

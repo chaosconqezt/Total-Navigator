@@ -580,6 +580,8 @@ impl Render for EditorWindow {
         };
 
         let window_border = cx.theme().window_border;
+        // Радиусы углов окна — как у главного окна: ОС округляет углы, рамка идёт по дуге.
+        let radii = gpui_kit::component::window_corner_radii(window, cx);
         div()
             .id("editor-window-body")
             .relative()
@@ -589,6 +591,10 @@ impl Render for EditorWindow {
             .bg(palette.content)
             .border_1()
             .border_color(window_border)
+            .rounded_tl(radii.top_left)
+            .rounded_tr(radii.top_right)
+            .rounded_bl(radii.bottom_left)
+            .rounded_br(radii.bottom_right)
             .text_color(palette.text)
             .text_body()
             .track_focus(&self.focus)
@@ -1161,7 +1167,7 @@ impl Render for EditorWindow {
             // размер, кодировка, концы строк, итог проверки. Порции те же и в том же порядке,
             // что у `F3`; обрезка — у левой группы, поэтому подсказки справа целы.
             .child(
-                status_bar(palette)
+                status_bar(palette, radii)
                     .child(
                         status_facts()
                             // Режим чтения: место в файле и кегль одной строкой.

@@ -45,7 +45,7 @@ fn row_px(window: &Window) -> f32 {
 }
 
 /// Плотная высота строки файловой панели: доля токена `ROW_HEIGHT` с полом 18 px —
-/// при плотном токене темы (22 px) строка панели становится 18 px, ритм TC (FM-108, второй шаг).
+/// при плотном токене темы (22 px) строка панели становится 18 px, ритм TC.
 fn panel_row_px(window: &Window) -> f32 {
     (row_px(window) * 0.78).round().max(18.0)
 }
@@ -899,7 +899,7 @@ pub struct NavigatorRoot {
     /// Отложенный эффект окон уже поставлен: `render` только замечает
     /// расхождение, а открывает/закрывает окна один `defer` за раз.
     windows_queued: bool,
-    /// Окна инструментов (шаг 3 FM-095): `(id слота, ручка окна)` — по одному
+    /// Окна инструментов: `(id слота, ручка окна)` — по одному
     /// на немодальный слот-инструмент. Живут ровно столько, сколько слот в модели.
     tool_windows: Vec<(u64, gpui_kit::AnyWindowHandle)>,
     /// Слоты, которым платформа отказала в окне: не стучимся каждый кадр.
@@ -912,6 +912,17 @@ pub struct NavigatorRoot {
     /// окно, но кадр сам по себе при смене фокуса не приходит. Ставится из
     /// `tn-app` после создания корня — там есть окно.
     _activation: Option<gpui_kit::Subscription>,
+    /// Подписка на смену темы ОС (`gpui_kit_theme::watch`): живёт в корне,
+    /// потому что выбор темы меняется в меню — подписка со старым выбором
+    /// перекрыла бы ручной выбор при следующем сигнале системы.
+    theme_watch: Option<gpui_kit::Subscription>,
+    /// Тема, применённая сейчас: смена в модели видна по расхождению с ней.
+    theme_applied: Option<String>,
+    /// Отложенное применение темы уже поставлено (`defer` за раз).
+    theme_queued: bool,
+    /// Ручка главного окна: через неё отложенное применение ставит тему
+    /// с окном (подписка и полоса заголовка требуют окно). Ставит `tn-app`.
+    main_window: Option<gpui_kit::AnyWindowHandle>,
     /// Сколько раз `Tab` пришёл перехватом. Нужно тесту окна: без счётчика нельзя
     /// отличить работающий перехват от случайного попадания в `on_key_down` —
     /// именно эта разница и держала баг живым при зелёном тесте.
@@ -1150,6 +1161,10 @@ impl NavigatorRoot {
             context_menu: None,
             _tab_interceptor: tab_interceptor,
             _activation: None,
+            theme_watch: None,
+            theme_applied: None,
+            theme_queued: false,
+            main_window: None,
             tabs_intercepted: 0,
         }
     }
@@ -1160,6 +1175,17 @@ impl NavigatorRoot {
         self._activation = Some(cx.observe_window_activation(window, |_, _, cx| {
             cx.notify();
         }));
+    }
+
+    /// Ручка главного окна от `tn-app`: отложенная смена темы идёт через неё.
+    pub fn set_main_window_handle(&mut self, handle: gpui_kit::AnyWindowHandle) {
+        self.main_window = Some(handle);
+    }
+
+    /// Подписка на смену темы ОС от `tn-app`: корень владеет ею, чтобы смена
+    /// выбора в меню могла её перекрыть (`apply_theme`).
+    pub fn set_theme_watch(&mut self, subscription: gpui_kit::Subscription) {
+        self.theme_watch = Some(subscription);
     }
 
     /// Сколько `Tab` прошло перехватом. По этому числу тест окна понимает, что
@@ -2097,6 +2123,26 @@ impl NavigatorRoot {
     ) -> Option<gpui_kit::Div> {
         let menu = self.shell.menu()?;
         let lines = self.shell.menu_view();
+        let submenu_lines = self.shell.menu_submenu_view();
+        let parent_row = self.shell.theme_submenu_parent().and_then(|parent| {
+            lines
+                .iter()
+                .filter(|line| !line.header)
+                .position(|line| line.item == Some(parent))
+        });
+        let longest = lines
+            .iter()
+            .filter(|line| !line.header)
+            .map(|line| {
+                line.title.chars().count()
+                    + line
+                        .key
+                        .as_ref()
+                        .map(|key| key.chars().count() + 2)
+                        .unwrap_or(0)
+            })
+            .max()
+            .unwrap_or(0);
         let anchor = self
             .section_x
             .borrow()
@@ -2134,18 +2180,61 @@ impl NavigatorRoot {
         } else {
             menu_el.into_any_element()
         };
+        let on_close = |this: &mut Self, cx: &mut Context<Self>| {
+            if this.shell.menu().is_some() {
+                let outcome = this.shell.menu_close();
+                this.status = status_text(&outcome);
+            }
+            cx.notify();
+        };
+        if submenu_lines.is_empty() {
+            return Some(dropdown_layer(
+                0.0,
+                f32::from(TITLE_BAR_HEIGHT),
+                content,
+                cx,
+                on_close,
+            ));
+        }
+        // Вложенный список темы: рядом со строкой «Тема», чуть внахлёст на рамку
+        // главного списка, чтобы мышь не теряла меню на щели между ними. Ширина
+        // главного списка — по самой длинной строке, как рисует `dropdown`.
+        let fly_top = top + 3.0 + parent_row.unwrap_or(0) as f32 * row_height;
+        let fly_widest = submenu_lines
+            .iter()
+            .map(|line| line.title.chars().count())
+            .max()
+            .unwrap_or(0);
+        let fly_width = MENU_MIN_WIDTH.max(fly_widest as f32 * 7.0 + 48.0);
+        let fly_left = (anchor + MENU_MIN_WIDTH.max(longest as f32 * 7.0 + 48.0) - 2.0)
+            .min((viewport_width - fly_width - 4.0).max(0.0));
+        let fly_el = dropdown(
+            submenu_lines,
+            fly_left,
+            fly_top,
+            palette,
+            None,
+            cx,
+            |this: &mut Self, item, cx| {
+                this.menu_hover_main(item);
+                cx.notify();
+            },
+            |this: &mut Self, item, _window, cx| {
+                this.menu_run_main_item(item);
+                cx.notify();
+            },
+        );
+        let both = div()
+            .absolute()
+            .inset_0()
+            .child(content)
+            .child(fly_el);
         Some(dropdown_layer(
             0.0,
             f32::from(TITLE_BAR_HEIGHT),
-            content,
+            both,
             cx,
-            |this: &mut Self, cx| {
-                if this.shell.menu().is_some() {
-                    let outcome = this.shell.menu_close();
-                    this.status = status_text(&outcome);
-                }
-                cx.notify();
-            },
+            on_close,
         ))
     }
 
@@ -2179,6 +2268,7 @@ impl NavigatorRoot {
                     title,
                     key: self.shell.shortcut_label(cmd),
                     missing: false,
+                    marked: false,
                     selected: index == menu.selected,
                     header: false,
                     selectable: true,
@@ -2597,11 +2687,33 @@ impl NavigatorRoot {
         self.shell.editor().is_none()
     }
 
+    /// Тема из модели: стартовую тему и подписку на ОС поставил `tn-app`
+    /// (`set_theme_watch`), здесь только замечаем смену выбора в меню и
+    /// применяем её отложенно (`apply_theme`), как окна: внутри кадра тему
+    /// не трогаем.
+    fn sync_theme(&mut self, _window: &Window, cx: &mut Context<Self>) {
+        let current = self.shell.theme_id().to_string();
+        if self.theme_applied.is_none() {
+            // Первое касание: стартовую тему уже поставил `tn-app` по тому же
+            // выбору модели, а подписку на ОС держит ручка главного окна
+            // (`set_main_window_handle`): здесь только запоминаем, что применено.
+            self.theme_applied = Some(current);
+            return;
+        }
+        if self.theme_applied.as_deref() == Some(current.as_str()) || self.theme_queued {
+            return;
+        }
+        self.theme_queued = true;
+        let root = cx.entity();
+        cx.defer(move |cx| apply_theme(&root, cx));
+    }
+
     /// Окна `F3`/`F4` живут ровно столько, сколько открыты слои в модели.
     /// Здесь **ничего не открываем и не закрываем**: `render` не обновляет модель, иначе закрытие окна
     /// из его же `on_window_should_close` снова входит в `NavigatorRoot` и паника «cannot update … while
     /// it is already being updated» неизбежна. Расхождение замечается, эффект ставится одним `defer`.
     fn sync_windows(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.sync_theme(window, cx);
         if self.shell.viewer().is_none() {
             self.viewer_window_failed = false;
         }
@@ -2677,6 +2789,57 @@ impl NavigatorRoot {
         self.status = status_text(&outcome);
         Some(text)
     }
+}
+
+/// Применить тему из модели вне кадра: окно — через ручку главного окна,
+/// подписка на ОС пересоздаётся с новым выбором, иначе старая перекрыла бы
+/// ручной выбор при следующей смене системной темы.
+fn apply_theme(root: &gpui_kit::Entity<NavigatorRoot>, cx: &mut gpui_kit::App) {
+    let (id, handle) = {
+        let this = root.read(cx);
+        (this.shell.theme_id().to_string(), this.main_window)
+    };
+    let preference = gpui_kit_theme::ThemePreference::from_id(&id).unwrap_or_default();
+    let documents = match gpui_kit_theme::embedded_documents() {
+        Ok(documents) => documents,
+        Err(_) => {
+            // Документы кита не читаются: помечаем тему применённой, иначе
+            // каждый кадр заново ставил бы отложенную попытку.
+            root.update(cx, move |this, cx| {
+                this.theme_applied = Some(id.clone());
+                this.theme_queued = false;
+                cx.notify();
+            });
+            return;
+        }
+    };
+    let overrides = gpui_kit_theme::Overrides::default();
+    let mut new_watch = None;
+    if let Some(handle) = handle {
+        let watch_documents = documents.clone();
+        new_watch = handle
+            .update(cx, move |_, window, cx| {
+                let _ = gpui_kit_theme::apply(
+                    preference,
+                    &documents,
+                    &overrides,
+                    Some(window),
+                    cx,
+                );
+                gpui_kit_theme::watch(preference, watch_documents, overrides, window, cx)
+            })
+            .ok();
+    } else {
+        let _ = gpui_kit_theme::apply(preference, &documents, &overrides, None, cx);
+    }
+    root.update(cx, |this, cx| {
+        if new_watch.is_some() {
+            this.theme_watch = new_watch;
+        }
+        this.theme_applied = Some(id);
+        this.theme_queued = false;
+        cx.notify();
+    });
 }
 
 /// Открыть/закрыть окна `F3`/`F4` **вне** `NavigatorRoot::update`.
@@ -3318,6 +3481,10 @@ impl Render for NavigatorRoot {
             });
 
         let window_border = cx.theme().window_border;
+        // Углы окна округляет ОС (DWM; радиус зеркалит тема `window.radius` в ките),
+        // и рамка корня округляется теми же радиусами — квадратную ОС срезает на дугах
+        // углов. У развёрнутого окна радиусы нулевые сами (`window_corner_radii` смотрит tiling).
+        let radii = gpui_kit::component::window_corner_radii(window, cx);
         div()
             .flex()
             .flex_col()
@@ -3325,6 +3492,10 @@ impl Render for NavigatorRoot {
             .bg(palette.content)
             .border_1()
             .border_color(window_border)
+            .rounded_tl(radii.top_left)
+            .rounded_tr(radii.top_right)
+            .rounded_bl(radii.bottom_left)
+            .rounded_br(radii.bottom_right)
             .text_color(palette.text)
             // Кегль — токен семейной темы: окно не держит своего размера и не спорит с `rem`.
             .text_body()
@@ -3437,6 +3608,10 @@ impl Render for NavigatorRoot {
                     .bg(palette.chrome)
                     .border_t_1()
                     .border_color(palette.border)
+                    // Нижняя полоса касается углов окна: без своих радиусов её фон
+                    // закрывает дугу рамки корня.
+                    .rounded_bl(radii.bottom_left)
+                    .rounded_br(radii.bottom_right)
                     .text_color(palette.folder)
                     .children(bottom_cells),
             )

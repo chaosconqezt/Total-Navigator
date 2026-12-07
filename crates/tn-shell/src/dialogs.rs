@@ -244,7 +244,7 @@ impl Shell {
             // а до того клавиши обязаны идти ему, а не панели под ним.
             focused: true,
         };
-        // Открытие поверх открытого — новый верхний слот (шаг 3 FM-095): прежний
+        // Открытие поверх открытого — новый верхний слот: прежний
         // диалог не затирается, а остаётся под новым; модальный вопрос поверх
         // инструмента не даёт ему клавиш, пока не отвечен.
         for existing in &mut self.dialogs {
@@ -442,7 +442,7 @@ impl Shell {
         }
         if matches!(dialog.kind, DialogKind::Transfer { .. }) {
             // Строка 0 — политика конфликтов, строка 1 — проверка копии только этой передачи,
-            // строка 2 — режим сравнения (FM-107, только у копирования).
+            // строка 2 — режим сравнения (только у копирования).
             match index {
                 1 => dialog.cycle_transfer_verify(),
                 2 if matches!(dialog.kind, DialogKind::Transfer { moving: false }) => {
@@ -568,7 +568,7 @@ impl Shell {
     /// Вынуть слот по позиции с побочными эффектами отказа (`Esc`).
     fn dialog_close_at(&mut self, index: usize) {
         let was_filter = self.dialogs[index].dialog.is_filter();
-        // FM-107: `Esc` в списке сравнения — назад в диалог передачи, а не выход:
+        // `Esc` в списке сравнения — назад в диалог передачи, а не выход:
         // источники и строки диалога лежат в намерении слота.
         let compare_back = if matches!(
             self.dialogs[index].dialog.kind,
@@ -594,7 +594,7 @@ impl Shell {
     }
 
     /// Вернуться из сравнения в диалог передачи с теми же источниками,
-    /// назначением и строками политики, проверки и режима сравнения (FM-107).
+    /// назначением и строками политики, проверки и режима сравнения.
     pub(crate) fn reopen_transfer_dialog(&mut self, pc: &PendingCompare) -> Outcome {
         let names: Vec<String> = pc
             .sources
@@ -618,7 +618,7 @@ impl Shell {
         outcome
     }
 
-    /// Открыть список сравнения по готовому отчёту (FM-107): строки в порядке
+    /// Открыть список сравнения по готовому отчёту: строки в порядке
     /// отчёта, новые и изменённые отмечены, остальные — серым текстом без отметки.
     pub(crate) fn open_compare_dialog(&mut self, pc: PendingCompare) -> Outcome {
         let Some(report) = &pc.report else {
@@ -649,7 +649,7 @@ impl Shell {
         self.dialog_open(Dialog::compare_copy(lines, &prompt))
     }
 
-    /// Копировать отмеченные строки сравнения (FM-107): пары и проверка копии —
+    /// Копировать отмеченные строки сравнения: пары и проверка копии —
     /// из диалога передачи, где сравнение запускалось.
     fn copy_compare_checked(&mut self, dialog: &Dialog, pc: &PendingCompare) -> Outcome {
         let Some(report) = &pc.report else {
@@ -760,7 +760,7 @@ impl Shell {
             return Outcome::Error("dialog-closed".to_string());
         };
         if matches!(choice, Choice::Cancel | Choice::No) {
-            // FM-107: «Отмена» в списке сравнения — назад в диалог передачи.
+            // «Отмена» в списке сравнения — назад в диалог передачи.
             let compare_back = if matches!(dialog.kind, DialogKind::CompareTransfer) {
                 match &pending {
                     PendingAction::Compare(Some(pc)) => Some(pc.clone()),
@@ -863,7 +863,7 @@ impl Shell {
                 if target.is_empty() {
                     Outcome::Error("bad-path: empty".to_string())
                 } else if choice == Choice::Compare && !moving {
-                    // FM-107: вместо копирования — фоновая задача сравнения.
+                    // Вместо копирования — фоновая задача сравнения.
                     // Диалог передачи уже закрыт выбором; всё нужное для возврата
                     // в него (`Esc` из списка или отмена задачи) лежит в намерении.
                     let sources = match take_pending(&mut pending) {
@@ -1262,7 +1262,7 @@ impl Shell {
                 }
                 _ => Outcome::Done,
             },
-            // Список сравнения (FM-107): «Копировать выбранное» ставит пары в очередь.
+            // Список сравнения: «Копировать выбранное» ставит пары в очередь.
             DialogKind::CompareTransfer => {
                 let pc = match take_pending(&mut pending) {
                     PendingAction::Compare(pc) => pc,

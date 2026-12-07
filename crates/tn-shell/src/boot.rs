@@ -15,8 +15,13 @@ impl Shell {
         keys_path: PathBuf,
     ) -> Result<Self, FsError> {
         let mut shell = Self::with_scans(left, right, ScanPool::production()?)?;
-        shell.keys_path = keys_path;
+        shell.keys_path = keys_path.clone();
+        shell.theme_path = keys_path
+            .parent()
+            .map(|parent| parent.join("theme.conf"))
+            .unwrap_or_else(|| PathBuf::from("theme.conf"));
         shell.load_keys();
+        shell.load_theme();
         Ok(shell)
     }
 
@@ -64,6 +69,10 @@ impl Shell {
         let keys_path = match &test_config_root {
             Some(root) => root.join("keys.conf"),
             None => tn_fs::config::keys_path()?,
+        };
+        let theme_path = match &test_config_root {
+            Some(root) => root.join("theme.conf"),
+            None => tn_fs::config::theme_path()?,
         };
         let mut shell = Self {
             branch: [false; 2],
@@ -139,6 +148,10 @@ impl Shell {
             finished_scans: Vec::new(),
             keys_path,
             keys_note: None,
+            theme_options: Vec::new(),
+            theme_id: "system".to_string(),
+            theme_path,
+            theme_note: None,
             last_job: None,
             views: HashMap::new(),
             viewer: None,
@@ -196,6 +209,7 @@ impl Shell {
         shell.load(Side::Left, left, false)?;
         shell.load(Side::Right, right, false)?;
         shell.load_keys();
+        shell.load_theme();
         // Сохранённые запросы читаются на старте: битый файл не роняет запуск, а называется
         // причиной в `state.search.note`.
         shell.load_saved_queries();

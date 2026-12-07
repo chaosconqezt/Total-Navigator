@@ -166,8 +166,11 @@ pub enum ReportWork {
         compare: bool,
         /// Сверять содержимое у файлов, совпавших по мете (дорого, только по требованию).
         verify_content: bool,
-        /// Перезаписать существующий снимок при съёмке.
+        /// Записать снимок на диск при съёмке.
         save: bool,
+        /// Разрешить перезапись занятого имени (отдельная дверь); иначе запись
+        /// без замены — занятое имя отказывает, а не перезаписывается.
+        overwrite: bool,
     },
     /// «Сравнить каталоги»: две панели; рекурсия и скрытие одинаковых — отдельные пункты.
     CompareDirs {
@@ -714,23 +717,6 @@ pub type Runner = Box<dyn Fn(&Work) -> Result<OpReport, FsError> + Send + 'stati
 
 fn real_runner(work: &Work) -> Result<OpReport, FsError> {
     let control: &dyn Control = work.progress.as_ref();
-    if let Some(path) = &work.measure {
-        let measured = ops::measure_with(std::slice::from_ref(path), control);
-        let mut report = OpReport {
-            files: measured.files,
-            bytes: measured.bytes,
-            ..OpReport::default()
-        };
-        // Отменили — итога нет вовсе: отдаём отмену, а не «0 файлов» (ноль читался бы как
-        // «пусто»). Нечитаемое дерево — другое дело: там число есть, но оно занижено.
-        if measured.cancelled {
-            return Err(FsError::Canceled);
-        }
-        if !measured.complete {
-            report.notes.push(ops::MEASURE_INCOMPLETE_NOTE.to_string());
-        }
-        return Ok(report);
-    }
     // Удаление — по снимкам из задачи: по выбранному пути могло оказаться другое,
     // и снимать «то, что сейчас по пути» нельзя.
     if let Some(exact) = work.exact.as_ref() {
@@ -864,36 +850,75 @@ fn worker_loop(
     }
 }
 
+/// Обход только спрашивает отмену: его `add_file`/`add_bytes` в счётчик задачи
+/// не идут, иначе прогресс убежит за сто процентов раньше времени.
+struct CancelOnly<'a>(&'a dyn Control);
+
+impl Control for CancelOnly<'_> {
+    fn is_cancelled(&self) -> bool {
+        self.0.is_cancelled()
+    }
+}
+
 /// Сколько байт действительно потребует передача на целевом томе: для копирования — весь объём
 /// источников (`bytes`), для переноса — только те элементы, которые лежат на другом томе (перенос
 /// внутри одного тома идёт через `rename` и нового места не просит).
-fn transfer_needed_bytes(work: &Work, measured_bytes: u64) -> u64 {
+/// `None` — обход отменён посреди: объём неизвестен, и проверка места по нему не делается.
+fn transfer_needed_bytes(work: &Work, measured_bytes: u64, control: &dyn Control) -> Option<u64> {
     if work.destination.as_os_str().is_empty()
         || work.ignore_space
         || work.measure.is_some()
         || work.digest.is_some()
     {
-        return 0;
+        return Some(0);
     }
     if !work.moving {
-        return measured_bytes;
+        return Some(measured_bytes);
     }
-    work.sources
+    // Второй обход — тем же отменимым замером, что и первый: неотменяемый
+    // `tn_fs::measure` отменой не останавливался и мог идти минутами.
+    let mut total = 0u64;
+    for source in work
+        .sources
         .iter()
         .filter(|src| !tn_fs::drives::same_volume(src, &work.destination))
-        .map(|src| tn_fs::measure(std::slice::from_ref(src)).1)
-        .sum()
+    {
+        let measured = tn_fs::measure_with(std::slice::from_ref(source), control);
+        if measured.cancelled {
+            return None;
+        }
+        total += measured.bytes;
+    }
+    Some(total)
 }
 
 /// Одна задача целиком: оценка объёма, ветки «маленькой» работы и движок.
 ///
 /// `false` — получатель результатов закрылся: дальше работать не для кого.
 fn run_work(
-    work: Work,
+    mut work: Work,
     runner: &Runner,
     free_probe: &FreeSpaceFn,
     results: &Sender<Event>,
 ) -> bool {
+    // Поиск идёт своим ограниченным обходом (`tn_fs::search` с бюджетами
+    // записей и каталогов): пред-замер всего дерева до него — лишний полный
+    // проход вне этих бюджетов, а его итог поиску не нужен.
+    if let Some(query) = work.search.as_ref() {
+        let finished = run_search(&work, query);
+        return results.send(Event::Done(Box::new(finished))).is_ok();
+    }
+    // Поверхностное сравнение каталогов идёт только по верхнему уровню:
+    // рекурсивный пред-замер проходил всё дерево ради итога, который
+    // сравнению не нужен (замер на дереве в ~13 тыс. файлов стоил 23 мс
+    // против 0,1 мс самого поверхностного сравнения). Как у поиска выше —
+    // без пред-замера: счётчик прогресса ведёт само сравнение.
+    if let Some(report) = work.report.as_ref()
+        && let ReportWork::CompareDirs { recursive: false, .. } = report
+    {
+        let finished = run_report(&work, report);
+        return results.send(Event::Done(Box::new(finished))).is_ok();
+    }
     // Оценка объёма — здесь же, в рабочем потоке: обход дерева
     // в потоке интерфейса был бы вводом-выводом не на своём месте (I24).
     // Счёт читает отмену: обход большого дерева — работа, которую человек
@@ -902,12 +927,6 @@ fn run_work(
     // Пред-замер только считает итог и спрашивает отмену: его собственные
     // add_file/add_bytes в счётчик задачи не идут, иначе движок досчитает поверх
     // и прогресс убежит за сто процентов раньше времени.
-    struct CancelOnly<'a>(&'a dyn Control);
-    impl Control for CancelOnly<'_> {
-        fn is_cancelled(&self) -> bool {
-            self.0.is_cancelled()
-        }
-    }
     let measured = tn_fs::measure_with(&work.sources, &CancelOnly(progress));
     let bytes = measured.bytes;
     if results
@@ -943,15 +962,11 @@ fn run_work(
         let finished = run_thumbs(&work, paths);
         return results.send(Event::Done(Box::new(finished))).is_ok();
     }
-    if let Some(query) = work.search.as_ref() {
-        let finished = run_search(&work, query);
-        return results.send(Event::Done(Box::new(finished))).is_ok();
-    }
     if let Some(report) = work.report.as_ref() {
         let finished = run_report(&work, report);
         return results.send(Event::Done(Box::new(finished))).is_ok();
     }
-    if let Some(dupes) = work.dupes.as_ref() {
+    if let Some(dupes) = work.dupes.take() {
         let finished = run_dupes(&work, dupes);
         return results.send(Event::Done(Box::new(finished))).is_ok();
     }
@@ -959,8 +974,37 @@ fn run_work(
         let finished = run_compare(&work, compare);
         return results.send(Event::Done(Box::new(finished))).is_ok();
     }
+    if let Some(path) = work.measure.as_ref() {
+        // Счёт размера: пред-замер выше и есть итог. Второй обход в движке
+        // ничего не добавлял, кроме повторного прохода по дереву.
+        let mut finished = Finished::from_work(
+            &work,
+            Ok(OpReport {
+                files: measured.files,
+                bytes: measured.bytes,
+                ..OpReport::default()
+            }),
+        );
+        finished.measure = Some(SizeReport {
+            path: path.clone(),
+            files: measured.files,
+            bytes: measured.bytes,
+            complete: measured.complete,
+        });
+        return results.send(Event::Done(Box::new(finished))).is_ok();
+    }
     // Проверка свободного места на целевом томе — до записи первого байта.
-    let needed = transfer_needed_bytes(&work, bytes);
+    let needed = match transfer_needed_bytes(&work, bytes, &CancelOnly(progress)) {
+        Some(needed) => needed,
+        None => {
+            return results
+                .send(Event::Done(Box::new(Finished::from_work(
+                    &work,
+                    Err(FsError::Canceled),
+                ))))
+                .is_ok();
+        }
+    };
     if needed > 0
         && let Some(available) = free_probe(&work.destination)
         && needed > available
@@ -980,25 +1024,7 @@ fn run_work(
         }
         other => other,
     };
-    let measure = match (work.measure.clone(), &result) {
-        // Счёт не удался (отменили) — итога нет: строка панели останется `<dir>`,
-        // А не «≥0», которое читалось бы как «пусто».
-        (Some(_), Err(_)) => None,
-        (None, _) => None,
-        (Some(path), Ok(report)) => Some(SizeReport {
-            path,
-            files: report.files,
-            bytes: report.bytes,
-            // Оговорка «счёт неполон» из `OpReport` переезжает в `SizeReport.complete`:
-            // у счёта размера нет своего отчёта, а слово «неполон» терять нельзя.
-            complete: !report
-                .notes
-                .iter()
-                .any(|note| note == ops::MEASURE_INCOMPLETE_NOTE),
-        }),
-    };
     let mut finished = Finished::from_work(&work, result);
-    finished.measure = measure;
     finished.digest = digest;
     results.send(Event::Done(Box::new(finished))).is_ok()
 }
@@ -1065,10 +1091,16 @@ fn run_search(work: &Work, query: &SearchQuery) -> Finished {
 }
 
 /// Поиск одинаковых файлов: чтение — здесь, отчёт и кэш возвращаются в оболочку.
-fn run_dupes(work: &Work, dupes: &DupeWork) -> Finished {
+fn run_dupes(work: &Work, dupes: DupeWork) -> Finished {
     let control: &dyn Control = work.progress.as_ref();
-    let mut cache = dupes.cache.clone();
-    let report = tn_fs::dupes::find(&dupes.paths, control, &mut cache, dupes.confirm);
+    // Кэш переходит без клона: владение им отдано сюда из `Work` целиком,
+    // обновлённый он уезжает обратно в оболочку в `DupeDone`.
+    let DupeWork {
+        paths,
+        confirm,
+        mut cache,
+    } = dupes;
+    let report = tn_fs::dupes::find(&paths, control, &mut cache, confirm);
     let result = if report.canceled {
         Err(FsError::Canceled)
     } else {
@@ -1160,9 +1192,19 @@ fn run_report(work: &Work, report: &ReportWork) -> Finished {
         compare,
         verify_content,
         save,
+        overwrite,
     } = report
     {
-        return run_dirsnapshot(work, root, name, *compare, *verify_content, *save, control);
+        return run_dirsnapshot(
+            work,
+            root,
+            name,
+            *compare,
+            *verify_content,
+            *save,
+            *overwrite,
+            control,
+        );
     }
     let done = run_report_task(report, control);
     let result = match &done {
@@ -1185,6 +1227,7 @@ fn run_dirsnapshot(
     compare: bool,
     verify_content: bool,
     save: bool,
+    overwrite: bool,
     control: &dyn Control,
 ) -> Finished {
     let mut done = DirSnapshotDone {
@@ -1222,26 +1265,41 @@ fn run_dirsnapshot(
                 Err(FsError::NotFound { path: path.clone() })
             }
             Err(error) => {
-                done.error = Some(error);
-                Err(FsError::Canceled)
+                // Битый или недоступный снимок — не отмена: исходная причина уходит
+                // и в строку отчёта, и в тип ошибки задачи.
+                done.error = Some(error.clone());
+                Err(FsError::Io {
+                    path: Some(path.clone()),
+                    message: error,
+                })
             }
         }
     } else {
         match tn_fs::dirsnapshot::take(root, now_secs(), control) {
             Ok(snapshot) => {
+                let mut failure: Option<FsError> = None;
                 if save {
-                    match tn_fs::dirsnapshot::save(&path, &snapshot) {
+                    let saved = if overwrite {
+                        tn_fs::dirsnapshot::save(&path, &snapshot)
+                    } else {
+                        tn_fs::dirsnapshot::save_new(&path, &snapshot)
+                    };
+                    match saved {
                         Ok(_) => done.saved = true,
                         Err(error) => {
-                            done.error = Some(format!("снимок не записан: {error}"));
+                            let message = format!("снимок не записан: {error}");
+                            done.error = Some(message.clone());
+                            failure = Some(FsError::Io {
+                                path: Some(path.clone()),
+                                message,
+                            });
                         }
                     }
                 }
                 done.made = Some(snapshot);
-                if done.error.is_some() {
-                    Err(FsError::Canceled)
-                } else {
-                    Ok(OpReport::default())
+                match failure {
+                    Some(error) => Err(error),
+                    None => Ok(OpReport::default()),
                 }
             }
             Err(error) => {
@@ -1307,13 +1365,7 @@ fn editor_read_notice(path: &Path) -> ReportDone {
             "прочитано для F4: {}",
             safe_report_text(&path.display().to_string())
         ),
-        context: None,
-        dialog: false,
-        refresh: false,
-        last_op: None,
-        report: None,
-        branch: None,
-        selection: None,
+        ..ReportDone::silent()
     }
 }
 
@@ -1976,30 +2028,35 @@ impl Jobs {
         let Some(sender) = &self.to_worker else {
             return;
         };
-        if sender.send(work.clone()).is_err() {
-            // Поток умер: задача не потеряется молча, она станет ошибкой.
-            self.finish(Finished::from_work(
-                &work,
-                Err(FsError::Io {
-                    path: None,
-                    message: "очередь задач недоступна".to_string(),
-                }),
-            ));
-            return;
-        }
         let detail = describe_running(&work);
         let trash = work.trash;
-        self.running = Some(Running {
+        let running = Running {
             id: work.id,
             kind: work.kind,
             moving: work.moving,
-            progress: work.progress,
+            progress: work.progress.clone(),
             // Итог объявит поток событием `Measured`: до него в `current` нули.
             files_total: 0,
             bytes_total: 0,
             detail,
             trash,
-        });
+        };
+        // Работа уходит в поток с переносом владения: клон всего `Work`
+        // (включая кэш дубликатов) ради отправки не нужен — при отказе канала
+        // значение возвращается в `SendError`, и итог ошибки строится из него.
+        match sender.send(work) {
+            Ok(()) => self.running = Some(running),
+            Err(error) => {
+                // Поток умер: задача не потеряется молча, она станет ошибкой.
+                self.finish(Finished::from_work(
+                    &error.0,
+                    Err(FsError::Io {
+                        path: None,
+                        message: "очередь задач недоступна".to_string(),
+                    }),
+                ));
+            }
+        }
     }
 
     fn finish(&mut self, finished: Finished) {
@@ -2031,7 +2088,13 @@ impl Jobs {
                     continue;
                 }
                 Ok(Event::Done(finished)) => {
+                    // В журнал последних завершений идут только лёгкие поля: большой
+                    // отчёт сравнения (до SNAPSHOT_LIMIT строк) живёт в возвращаемом
+                    // итоге, а не в истории — иначе на потолке дерева один такой клон
+                    // стоил ~15 мс на каждую завершённую задачу.
                     let mut history = (*finished).clone();
+                    history.compare = None;
+                    history.report = None;
                     // Большой F4 `TextFile` нужен только до применения к модели; хранить его
                     // ещё и в журнале последних завершений удвоило бы память без пользы.
                     history.editor_open = None;
@@ -2319,6 +2382,60 @@ mod tests {
             jobs.poll();
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn surface_compare_answers_without_the_recursive_pre_measure() {
+        // Поверхностное сравнение видит только верхний уровень: расхождение
+        // в глубине отчёта нет, а верхнее — есть. Задача при этом доходит
+        // до итога своим путём, без пред-замера всего дерева.
+        let dir = work_dir("surface-compare");
+        let left = dir.join("left");
+        let right = dir.join("right");
+        for root in [&left, &right] {
+            std::fs::create_dir_all(root.join("sub/deep")).expect("каталоги");
+            std::fs::write(root.join("sub/deep/only.txt"), b"x").expect("файл в глубине");
+        }
+        std::fs::write(left.join("top.txt"), b"left").expect("верхний слева");
+        std::fs::write(right.join("top.txt"), b"right longer").expect("верхний справа");
+
+        let mut queue = Jobs::production().expect("очередь");
+        queue.enqueue_report(
+            "compare-dirs",
+            vec![left.clone(), right.clone()],
+            ReportWork::CompareDirs {
+                left: left.clone(),
+                right: right.clone(),
+                recursive: false,
+                hide_same: false,
+            },
+        );
+        // Итог читаем возвращаемым из poll_one (как это делает окно): в журнал
+        // последних завершений большой отчёт не кладётся.
+        let mut seen = None;
+        let start = Instant::now();
+        while queue.open() > 0 {
+            assert!(start.elapsed() < Duration::from_secs(10), "очередь не опустела");
+            if let Some(finished) = queue.poll_one() {
+                seen = Some(finished);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let finished = seen.expect("итог");
+        let report = finished
+            .report
+            .as_ref()
+            .expect("отчёт")
+            .as_ref()
+            .expect("успешный отчёт");
+        assert!(report.body.contains("top.txt"), "верхнее расхождение: {}", report.body);
+        assert!(
+            !report.body.contains("only.txt"),
+            "глубокое расхождение поверхностному сравнению не видно: {}",
+            report.body
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

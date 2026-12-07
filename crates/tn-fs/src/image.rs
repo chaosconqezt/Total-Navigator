@@ -129,9 +129,14 @@ fn bmp_size(bytes: &[u8]) -> Option<(u32, u32)> {
     if bytes.len() < 26 {
         return None;
     }
-    let width = i32::from_le_bytes(bytes[18..22].try_into().ok()?) as u32;
-    let height = i32::from_le_bytes(bytes[22..26].try_into().ok()?) as u32;
-    Some((width, height))
+    let width = i32::from_le_bytes(bytes[18..22].try_into().ok()?);
+    let height = i32::from_le_bytes(bytes[22..26].try_into().ok()?);
+    // Отрицательная высота — top-down порядок строк: размер — её модуль.
+    // Ширина обязана быть положительной, ноль высоты размера не даёт.
+    if width <= 0 || height == 0 {
+        return None;
+    }
+    Some((width as u32, height.unsigned_abs()))
 }
 
 /// WebP: три варианта заголовка — `VP8 `, `VP8L`, `VP8X`.
@@ -293,6 +298,25 @@ mod tests {
                 .map(|info| info.size),
             Some(Some((12, 34))),
             "stroke-width не должен подменять отсутствующий/заданный width"
+        );
+    }
+
+    #[test]
+    fn bmp_top_down_height_is_a_magnitude_not_a_huge_number() {
+        let mut bmp = vec![0u8; 26];
+        bmp[0] = b'B';
+        bmp[1] = b'M';
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&640i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&(-480i32).to_le_bytes());
+        let info = info_of(&bmp).expect("BMP");
+        assert_eq!(info.size, Some((640, 480)), "top-down высота — модуль: {info:?}");
+
+        bmp[18..22].copy_from_slice(&(-640i32).to_le_bytes());
+        assert_eq!(
+            info_of(&bmp).expect("BMP").size,
+            None,
+            "отрицательная ширина — не размер"
         );
     }
 

@@ -40,4 +40,4 @@ pub use command::Command;
 pub use entry::{EntryKind, FileEntry};
 pub use mask::MaskSet;
 pub use pane::Pane;
-pub use sort::{NameOrder, SortKey, SortSpec};
+pub use sort::{SortKey, SortSpec};

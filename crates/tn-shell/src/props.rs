@@ -62,8 +62,8 @@ pub(crate) fn rule_of(fields: &[String]) -> tn_fs::massrename::RenameRule {
 /// Сколько строк превью показывать до «ещё N» — как в диалоге первой версии.
 pub(crate) const MASS_RENAME_PREVIEW: usize = 8;
 
-/// Текст превью: что станет с именами и что мешает операции.
-/// Превью массового переименования: по строке на элемент и счётчики.
+/// Текст превью массового переименования: по строке на элемент — что станет с именами
+/// и что мешает операции.
 pub(crate) fn mass_rename_text(plan: &tn_fs::massrename::RenamePlan) -> String {
     use tn_fs::massrename::RenameStatus;
     if plan.items.is_empty() {
@@ -373,9 +373,12 @@ pub(crate) fn patch_for(
             }
         }
     }
+    // База патча — текущие биты файла. Не прочитались — отказ: нулевая база
+    // стёрла бы остальные биты при изменении одной галочки.
     #[cfg(windows)]
-    {
-        let mut attributes = tn_fs::attributes::read(path).unwrap_or_default();
+    if touched.iter().any(|row| matches!(row.letter, Some('r' | 'h' | 's' | 'a'))) {
+        let mut attributes = tn_fs::attributes::read(path)
+            .map_err(|_| format!("bad-attributes: {}", path.display()))?;
         let mut changed = false;
         for row in &touched {
             let Some(letter) = row.letter else {
@@ -396,10 +399,11 @@ pub(crate) fn patch_for(
         }
     }
     #[cfg(unix)]
-    {
+    if touched.iter().any(|row| unix_bit(&row.id).is_some()) {
         let mut mode = tn_fs::link::permissions(path)
-            .map(|perms| perms.mode & 0o777)
-            .unwrap_or(0);
+            .ok_or_else(|| format!("bad-permissions: {}", path.display()))?
+            .mode
+            & 0o777;
         let mut changed = false;
         for row in &touched {
             let Some(bit) = unix_bit(&row.id) else {

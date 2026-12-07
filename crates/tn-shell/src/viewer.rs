@@ -238,7 +238,8 @@ fn binary_text(bytes: &[u8]) -> String {
 
 /// Готовое содержимое файла для просмотра — то, что переживает закрытие окна.
 /// Читает один раз `Shell::load_view_data`; повторный показ берёт копию отсюда, а не
-/// перечитывает. Ключ — `PreviewKey` (путь, длина, время изменения), счётчики — в `state.preview`.
+/// перечитывает. Ключ — `PreviewKey` (путь, длина, время изменения), попадание
+/// дополнительно сверяется с идентичностью элемента (`identity`), счётчики — в `state.preview`.
 #[derive(Clone, Debug)]
 pub(super) struct ViewerData {
     lines: Vec<String>,
@@ -253,6 +254,9 @@ pub(super) struct ViewerData {
     binary: bool,
     image: Option<tn_fs::ImageInfo>,
     stamp: Option<tn_fs::FileStamp>,
+    /// Идентичность элемента при чтении: путь+размер+время может повторить
+    /// подменённый целиком файл, а `FileId` — нет.
+    identity: Option<tn_fs::ops::FileId>,
     has_ansi: bool,
     /// Вид, которым это прочитано: в кэш попадает только авто, поэтому у кэша всегда `Auto`.
     mode: ViewerMode,
@@ -529,6 +533,25 @@ impl Viewer {
             .unwrap_or(0)
     }
 
+    /// Текстовая строка в показанном виде: разметка Markdown рендерится в текст,
+    /// иначе с неё снимается ANSI. Отдельной функцией над полями, а не методом:
+    /// потоковый поиск слова зовёт её из замыкания, пока окно занято мутабельно.
+    fn shown_text_line(
+        lines: &[String],
+        markup: Option<&[tn_core::markdown::MarkdownLine]>,
+        raw: bool,
+        row: usize,
+    ) -> Option<String> {
+        let line = lines.get(row)?;
+        Some(match markup.filter(|_| !raw) {
+            Some(markup) => markup
+                .get(row)
+                .map(tn_core::markdown::render)
+                .map_or_else(String::new, |line| line.text),
+            None => tn_core::highlight::strip_ansi(line),
+        })
+    }
+
     /// Строка в том виде, в каком она лежит в окне: текст, hex-дамп или строки
     /// по 64 знака. По ней считаются каретка, выделение и буфер — то же, что видно.
     fn shown_line(&self, row: usize) -> Option<String> {
@@ -540,15 +563,7 @@ impl Viewer {
             };
             return shown.map(|row| row.text);
         }
-        let line = self.lines.get(row)?;
-        Some(match self.markup.as_ref().filter(|_| !self.raw) {
-            Some(markup) => markup
-                .get(row)
-                .map(tn_core::markdown::render)
-                .map_or_else(String::new, |line| line.text),
-            None if self.ansi => tn_core::highlight::strip_ansi(line),
-            None => tn_core::highlight::strip_ansi(line),
-        })
+        Self::shown_text_line(&self.lines, self.markup.as_deref(), self.raw, row)
     }
 
     /// Строки для выделения: от `start` до `end` включительно, в координатах окна.
@@ -684,9 +699,21 @@ impl Viewer {
         if word.as_deref() == self.window.selected_word() {
             return;
         }
-        let last = self.line_count().saturating_sub(1);
-        let lines = self.shown_lines(0, last).unwrap_or_default();
-        self.window.refresh_word(word, &lines);
+        if self.binary {
+            // Дамп и так читается блоками по диапазону; вхождения по нему прежним путём.
+            let last = self.line_count().saturating_sub(1);
+            let lines = self.shown_lines(0, last).unwrap_or_default();
+            self.window.refresh_word(word, &lines);
+        } else {
+            // Текстовый режим: строки рендерятся по одной прямо в поиск слова.
+            // Замыкание берёт поля по отдельности: `self.shown_line` занял бы
+            // всё окно целиком и не дал бы мутабельного займа на `refresh`.
+            let count = self.line_count();
+            self.window.refresh_word_iter(word, (0..count).map(|row| {
+                Self::shown_text_line(&self.lines, self.markup.as_deref(), self.raw, row)
+                    .unwrap_or_default()
+            }));
+        }
     }
 
     /// Нажатие в тексте начинает протяжку: с этого места автопрокрутка за краем законна.
@@ -1113,7 +1140,7 @@ impl Viewer {
                 // ширине окна, сдвиг срезает начало. Номер строки — только у первого куска:
                 // продолжение принадлежит той же строке файла.
                 if wrap {
-                    let mut folded = tn_core::textwin::fold(&text, cols);
+                    let mut folded = tn_core::textwin::fold_limited(&text, cols, visible);
                     let mut parts = Vec::with_capacity(folded.len());
                     // `fold` режет строку подряд кусками по `cols` знаков, поэтому диапазон
                     // каждой части известен: куски разметки нарезаются по тем же границам и
@@ -1206,9 +1233,19 @@ impl Viewer {
             return Vec::new();
         };
         let offset = (self.window.scroll() as u64) * BINARY_ROW_BYTES as u64;
-        let bytes = paged
-            .read_bytes(offset, visible * BINARY_ROW_BYTES)
-            .unwrap_or_default();
+        // Ошибка чтения (файл изменился или исчез после открытия) — видимая
+        // строка, а не пустой список: пустота неотличима от конца файла.
+        let bytes = match paged.read_bytes(offset, visible * BINARY_ROW_BYTES) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return vec![ViewerRow {
+                    number: String::new(),
+                    text: format!("ошибка чтения: {error}"),
+                    class: tn_core::highlight::LineClass::Plain,
+                    runs: Vec::new(),
+                }];
+            }
+        };
         bytes
             .chunks(BINARY_ROW_BYTES)
             .map(|chunk| ViewerRow {
@@ -1228,9 +1265,17 @@ impl Viewer {
         };
         let width = tn_core::preview::HEX_BYTES_PER_ROW;
         let offset = (self.window.scroll() as u64) * width as u64;
-        let bytes = paged
-            .read_bytes(offset, visible * width)
-            .unwrap_or_default();
+        let bytes = match paged.read_bytes(offset, visible * width) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return vec![ViewerRow {
+                    number: String::new(),
+                    text: format!("ошибка чтения: {error}"),
+                    class: tn_core::highlight::LineClass::Plain,
+                    runs: Vec::new(),
+                }];
+            }
+        };
         tn_core::preview::format_hex_window(offset, &bytes)
             .into_iter()
             .map(|row| ViewerRow {
@@ -1279,17 +1324,17 @@ impl Viewer {
     /// остаются номерами исходника — строка разметки рендерится в одну строку окна.
     fn search(&mut self, query: &str) -> Option<usize> {
         self.window.set_query(query);
-        let markup_shown = self.search_in() == "shown";
-        let shown: Vec<String> = if markup_shown {
-            (0..self.lines.len())
-                .map(|row| self.shown_line(row).unwrap_or_default())
-                .collect()
+        // Показанный текст рендерится по строке прямо в поиск: весь документ
+        // вторым списком в память не собирается.
+        let found = if self.search_in() == "shown" {
+            tn_core::textwin::match_positions_iter(
+                (0..self.lines.len()).map(|row| self.shown_line(row).unwrap_or_default()),
+                query,
+            )
         } else {
-            Vec::new()
+            tn_core::textwin::match_positions(&self.lines, query)
         };
-        let lines: &[String] = if markup_shown { &shown } else { &self.lines };
-        self.window
-            .store_matches(tn_core::textwin::match_positions(lines, query))
+        self.window.store_matches(found)
     }
 
     /// Следующее/предыдущее совпадение — `n`/`N` в просмотре. Шаг идёт по списку
@@ -1767,6 +1812,15 @@ impl Shell {
         // не берём, иначе авто-показ взял бы чужую кодировку, а выбор — авто-данные.
         let plain = self.viewer_encoding.is_none() && mode == ViewerMode::Auto;
         let cached = plain.then(|| self.preview_cache.get(&key)).flatten();
+        // Попадание по ключу (путь+размер+время) ещё не доказательство, что файл
+        // тот же: замена целиком с теми же метками проходит ключ, но не идентичность.
+        // Сверка здесь, у вызывающего: модель кэша в `tn-core` файлов не знает.
+        let cached = cached.filter(|data| {
+            matches!(
+                (&data.identity, &Self::identity_of(path)),
+                (Some(was), Some(now)) if was == now
+            )
+        });
         let data = match cached {
             Some(data) => data,
             None => match self.load_view_data(path, mode) {
@@ -1804,7 +1858,7 @@ impl Shell {
             }
         }
         if mode == ViewerMode::Hex || mode == ViewerMode::Binary {
-            return Ok(Self::binary_data(path, mode));
+            return Self::binary_data(path, mode);
         }
         let read = match mode {
             // «Только текст»: двоичный файл читается как текст, NUL выбрасывается.
@@ -1867,6 +1921,7 @@ impl Shell {
                     binary: false,
                     image: None,
                     stamp: Some(file.stamp),
+                    identity: Self::identity_of(path),
                     has_ansi,
                     mode,
                     trailing_newline: file.text.ends_with('\n'),
@@ -1874,7 +1929,7 @@ impl Shell {
             }
             // Двоичный файл — не отказ, а другой вид: hex-дамп, как в первой версии (в «Только
             // текст» сюда не попадают: forced-чтение двоичным не считает).
-            Err(tn_fs::FsError::NotText { path }) => Ok(Self::binary_data(&path, mode)),
+            Err(tn_fs::FsError::NotText { path }) => Self::binary_data(&path, mode),
             Err(error) => {
                 self.stats.errors += 1;
                 Err(Outcome::Error(error.wire()))
@@ -1891,28 +1946,33 @@ impl Shell {
         lines.push("Здесь — формат, размеры и размер файла; в текстовом".to_string());
         lines.push("протоколе самой картинки нет.".to_string());
         lines.push(format!("файл: {size} Б"));
+        let classes = vec![tn_core::highlight::LineClass::default(); lines.len()];
         ViewerData {
-            classes: vec![tn_core::highlight::LineClass::default(); lines.len()],
+            classes,
             lines,
-            markup: None,
-            bytes: size,
-            encoding: tn_fs::TextEncoding::Utf8,
-            line_ending: tn_fs::LineEnding::Lf,
-            mixed: false,
-            truncated: false,
-            binary: true,
             image: Some(image),
-            stamp: tn_fs::file_stamp(path).ok(),
-            has_ansi: false,
-            mode,
-            trailing_newline: false,
+            ..Self::stub_data(path, size, mode)
         }
     }
 
+    /// Идентичность элемента по пути сейчас: им кэш отличает «тот же файл»
+    /// от «файл с теми же метками на том же пути».
+    fn identity_of(path: &Path) -> Option<tn_fs::ops::FileId> {
+        tn_fs::ops::snapshot(path).ok().map(|shot| shot.id)
+    }
+
     /// Двоичные данные для hex-дампа и «двоичного» вида: строки читаются окнами байт (`PagedFile`),
-    /// поэтому здесь только размер и метка.
-    fn binary_data(path: &Path, mode: ViewerMode) -> ViewerData {
-        let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+    /// поэтому здесь только размер и метка. Исчезнувший файл — отказ открытия, а не
+    /// пустой успешный просмотр размером ноль.
+    fn binary_data(path: &Path, mode: ViewerMode) -> Result<ViewerData, Outcome> {
+        let size = std::fs::metadata(path)
+            .map(|meta| meta.len())
+            .map_err(|error| Outcome::Error(tn_fs::FsError::from_io(&error, path).wire()))?;
+        Ok(Self::stub_data(path, size, mode))
+    }
+
+    /// Общий костяк данных без строк: разметки и текста нет, метка файла одна на оба вида.
+    fn stub_data(path: &Path, size: u64, mode: ViewerMode) -> ViewerData {
         ViewerData {
             lines: Vec::new(),
             classes: Vec::new(),
@@ -1925,6 +1985,7 @@ impl Shell {
             binary: true,
             image: None,
             stamp: tn_fs::file_stamp(path).ok(),
+            identity: Self::identity_of(path),
             has_ansi: false,
             mode,
             trailing_newline: false,
@@ -3172,6 +3233,61 @@ mod tests {
     }
 
     #[test]
+    fn reloading_a_vanished_binary_file_is_an_error_not_an_empty_view() {
+        let dir = work_dir("viewer-reload-gone");
+        let path = dir.join("data.bin");
+        std::fs::write(&path, vec![0u8; 100]).expect("файл");
+        let mut shell = Shell::new(&dir).expect("оболочка");
+        assert_eq!(shell.open_view_path(&path), Outcome::Done);
+        assert_eq!(shell.press("3"), Outcome::Done, "режим hex удержан");
+        assert_eq!(shell.viewer_mode(), ViewerMode::Hex);
+
+        std::fs::remove_file(&path).expect("убрать файл");
+        let outcome = shell.viewer_reload();
+        assert!(
+            matches!(outcome, Outcome::Error(_)),
+            "F5 по исчезнувшему файлу — отказ, а не пустой успех: {outcome:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_cache_does_not_serve_a_replaced_file_with_the_same_stamp() {
+        let dir = work_dir("viewer-cache-replaced");
+        let file = dir.join("note.txt");
+        std::fs::write(&file, b"one\ntwo\n").expect("файл");
+        let stamp = tn_fs::file_stamp(&file).expect("метка");
+        let mut shell = Shell::new(&dir).expect("оболочка");
+        assert_eq!(shell.open_view_path(&file), Outcome::Done);
+        assert_eq!(shell.viewer_close(), Outcome::Done);
+
+        // Замена целиком (другой элемент) с тем же размером и тем же временем:
+        // ключ кэша совпадает, содержимое уже другое.
+        let replacement = dir.join("replacement.tmp");
+        std::fs::write(&replacement, b"ONE\nTWO\n").expect("замена");
+        std::fs::remove_file(&file).expect("убрать оригинал");
+        std::fs::rename(&replacement, &file).expect("поставить замену");
+        if let Some(modified) = stamp.modified {
+            let handle = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&file)
+                .expect("открыть для времени");
+            handle
+                .set_times(std::fs::FileTimes::new().set_modified(modified))
+                .expect("вернуть метку времени");
+        }
+
+        assert_eq!(shell.open_view_path(&file), Outcome::Done);
+        let rows = shell.viewer_rows();
+        assert!(
+            rows[0].text.contains("ONE"),
+            "показано новое содержимое, а не кэш: {:?}",
+            rows.iter().map(|row| row.text.clone()).collect::<Vec<_>>()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn hex_and_cut_short_files_say_the_truth_about_their_lines() {
         // Находка D: у hex-дампа `lines` пустые, и статистика говорила «строк: 0»
         // при 125 строках; усечённый файл считался без пометки.
@@ -3274,6 +3390,11 @@ mod tests {
 
         assert_eq!(shell.viewer_set_mode("hex"), Outcome::Done);
         assert_eq!(shell.press("f6"), Outcome::Done);
+        // `Shift+End` — конец строки, не документа: до последней строки
+        // выделение тянем стрелками вниз (каретка упирается в последнюю).
+        for _ in 0..20 {
+            assert_eq!(shell.press("shift-down"), Outcome::Done);
+        }
         assert_eq!(shell.press("shift-end"), Outcome::Done);
         assert_eq!(shell.press("ctrl-c"), Outcome::Done);
         let text = shell.last_clipboard().expect("буфер после копии");
@@ -3285,6 +3406,9 @@ mod tests {
 
         assert_eq!(shell.viewer_set_mode("binary"), Outcome::Done);
         assert_eq!(shell.press("f6"), Outcome::Done);
+        for _ in 0..20 {
+            assert_eq!(shell.press("shift-down"), Outcome::Done);
+        }
         assert_eq!(shell.press("shift-end"), Outcome::Done);
         assert_eq!(shell.press("ctrl-c"), Outcome::Done);
         let text = shell.last_clipboard().expect("буфер после копии");
@@ -4540,6 +4664,30 @@ mod tests {
         assert_eq!(selection.lines, 1);
         assert_eq!(selection.chars, 64);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Файл исчез после открытия: ошибка чтения диапазона — видимая строка
+    /// в обоих дамповых видах, а не пустой экран, неотличимый от конца файла.
+    #[test]
+    fn a_read_error_in_the_dump_is_a_visible_row_not_an_empty_screen() {
+        for mode in ["hex", "binary"] {
+            let dir = work_dir(&format!("viewer-dump-read-error-{mode}"));
+            let path = dir.join("dump.bin");
+            std::fs::write(&path, (0u8..=63).collect::<Vec<_>>()).expect("файл");
+            let mut shell =
+                Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+            shell.settle_scans();
+            assert!(matches!(shell.open_view_path(&path), Outcome::Done));
+            assert_eq!(shell.viewer_set_mode(mode), Outcome::Done);
+            std::fs::remove_file(&path).expect("удалить файл под просмотром");
+
+            let rows = shell.viewer_rows();
+            assert!(
+                rows.iter().any(|row| row.text.contains("ошибка чтения")),
+                "режим {mode}: строка ошибки на экране, а не пустота: {rows:?}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// Меню окна — как меню панелей: `F10` раскрывает, стрелки ходят по выбираемым строкам

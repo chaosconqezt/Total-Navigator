@@ -663,6 +663,22 @@ fn mass_rename_applies_the_plan() {
 }
 
 #[test]
+fn mass_rename_counts_a_renamed_directory_as_a_directory() {
+    let dir = work_dir("mass-rename-dir");
+    std::fs::create_dir(dir.join("folder")).expect("каталог");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    shell.press("down");
+    assert!(matches!(shell.press("ctrl-m"), Outcome::Question(_)));
+    assert!(matches!(shell.dialog_type("pre-"), Outcome::Done));
+    assert_eq!(shell.dialog_accept(), Outcome::Done);
+    assert!(dir.join("pre-folder").is_dir(), "каталог переименован");
+    let last = shell.last_op.as_ref().expect("итог операции записан");
+    assert_eq!(last.report.dirs, 1, "каталог посчитан каталогом");
+    assert_eq!(last.report.files, 0, "файлом не притворяется");
+}
+
+#[test]
 fn mass_rename_that_fails_midway_keeps_what_it_renamed() {
     // Ошибка на второй паре не отменяет первую: имена, которые успели смениться, названы
     // в отчёте. Раньше `return` стоял выше учёта, и первое переименование исчезало вместе

@@ -21,6 +21,18 @@ use crate::ops::{self, Control, FileId, OpState, Snapshot};
 /// То же число, что у поиска по содержимому, — один предел на все обходы.
 pub const LIMIT: usize = 10_000;
 
+/// Предел записей кэша свёрток сессии. Кэш живёт в памяти оболочки и сам
+/// записи исчезнувших путей не удалял: поиски по разным каталогам копили его
+/// без предела. При переполнении сначала уходят записи путей, которых уже
+/// нет, живые не трогаются (см. `HashCache::put`).
+pub const MAX_CACHE_ENTRIES: usize = 100_000;
+
+/// Предел хранимых пропусков в отчёте. `LIMIT` ограничивал только кандидатов:
+/// пропуски (ссылки, недоступное, спецфайлы) встречаются в цикле раньше него
+/// и копились без предела, раздувая отчёт и его текстовую копию (`lines()`).
+/// Дальше предела пропуски только считаются — сводка говорит полное число.
+pub const MAX_SKIPPED: usize = 10_000;
+
 /// Один элемент группы.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DupeMember {
@@ -131,6 +143,9 @@ pub struct DupeReport {
     /// выбранные и оставляемые копии нужно заново сверить, в том числе по байтам.
     pub snapshots: HashMap<PathBuf, Snapshot>,
     pub skipped: Vec<Skip>,
+    /// Всего пропусков встретилось. Когда их больше `MAX_SKIPPED`, в `skipped`
+    /// лежат первые `MAX_SKIPPED`, а это число говорит правду целиком.
+    pub skipped_total: usize,
     /// Сколько файлов реально прочитано (жёсткие ссылки на одну запись читаются один раз).
     pub read_files: usize,
     /// Сколько байт прочитано — цена отчёта числом.
@@ -155,6 +170,19 @@ impl DupeReport {
         OpState::Done
     }
 
+    /// Запомнить пропуск: храним до `MAX_SKIPPED`, остальные только считаем.
+    fn skip(&mut self, skip: Skip) {
+        self.skipped_total += 1;
+        if self.skipped.len() < MAX_SKIPPED {
+            self.skipped.push(skip);
+        }
+    }
+
+    /// Сколько пропусков было всего, с обрезанным хвостом.
+    fn skipped_count(&self) -> usize {
+        self.skipped_total.max(self.skipped.len())
+    }
+
     /// Строка для строки статуса и протокола: сколько групп, сколько прочитано, что не так.
     pub fn summary(&self) -> String {
         let mut text = format!(
@@ -164,8 +192,9 @@ impl DupeReport {
             tn_core::units::size_text(self.read_bytes),
             self.unique
         );
-        if !self.skipped.is_empty() {
-            text.push_str(&format!(" · пропущено: {}", self.skipped.len()));
+        let skipped = self.skipped_count();
+        if skipped > 0 {
+            text.push_str(&format!(" · пропущено: {skipped}"));
         }
         if self.limited {
             text.push_str(&format!(" · предел {LIMIT}: отчёт неполон"));
@@ -197,6 +226,13 @@ impl DupeReport {
                     }
                 ));
             }
+            let total = self.skipped_count();
+            if total > self.skipped.len() {
+                lines.push(format!(
+                    "  …и ещё {} пропущено (список обрезан)",
+                    total - self.skipped.len()
+                ));
+            }
         }
         lines
     }
@@ -222,7 +258,7 @@ impl Imprint {
 }
 
 /// Кэш свёрток в памяти сессии: `(путь, размер, слепок) → SHA-256`. На диск не пишется — индекс
-/// это отдельная история. Живёт, пока живёт оболочка.
+/// это отдельная история. Живёт, пока живёт оболочка, но не бездонно: предел — `MAX_CACHE_ENTRIES`.
 #[derive(Clone, Debug, Default)]
 pub struct HashCache {
     entries: HashMap<PathBuf, (Imprint, String)>,
@@ -253,6 +289,16 @@ impl HashCache {
     }
 
     fn put(&mut self, path: &Path, imprint: Imprint, sha: String) {
+        if !self.entries.contains_key(path) && self.entries.len() >= MAX_CACHE_ENTRIES {
+            // Переполнение: сперва выбрасываем записи путей, которых уже нет
+            // (удалены/переименованы с прошлых поисков), живые свёртки целы.
+            // Если и после этого тесно — каталоги разные и все живые, — кэш
+            // начинается заново: перечитать дешевле, чем расти без предела.
+            self.entries.retain(|candidate, _| candidate.exists());
+            if self.entries.len() >= MAX_CACHE_ENTRIES {
+                self.entries.clear();
+            }
+        }
         self.entries.insert(path.to_path_buf(), (imprint, sha));
     }
 }
@@ -303,7 +349,7 @@ pub fn find(
         let meta = match std::fs::symlink_metadata(path) {
             Ok(meta) => meta,
             Err(error) => {
-                report.skipped.push(Skip {
+                report.skip(Skip {
                     path: path.clone(),
                     why: SkipWhy::Unreadable,
                     detail: FsError::from_io(&error, path).code().to_string(),
@@ -312,7 +358,7 @@ pub fn find(
             }
         };
         if meta.file_type().is_symlink() {
-            report.skipped.push(Skip {
+            report.skip(Skip {
                 path: path.clone(),
                 why: SkipWhy::Link,
                 detail: String::new(),
@@ -324,7 +370,7 @@ pub fn find(
             continue;
         }
         if !meta.file_type().is_file() {
-            report.skipped.push(Skip {
+            report.skip(Skip {
                 path: path.clone(),
                 why: SkipWhy::Special,
                 detail: String::new(),
@@ -337,7 +383,7 @@ pub fn find(
         }
         match ops::snapshot(path) {
             Ok(shot) => candidates.push((path.clone(), shot)),
-            Err(error) => report.skipped.push(Skip {
+            Err(error) => report.skip(Skip {
                 path: path.clone(),
                 why: SkipWhy::Unreadable,
                 detail: error.code().to_string(),
@@ -395,7 +441,7 @@ pub fn find(
                         break;
                     }
                     Err(error) => {
-                        report.skipped.push(Skip {
+                        report.skip(Skip {
                             path: path.clone(),
                             why: SkipWhy::Unreadable,
                             detail: error.code().to_string(),
@@ -414,7 +460,7 @@ pub fn find(
                         detail: String::new(),
                     };
                     if !report.skipped.contains(&skip) {
-                        report.skipped.push(skip);
+                        report.skip(skip);
                     }
                     cache.entries.remove(path);
                     continue;
@@ -461,6 +507,10 @@ pub fn find(
         if confirm == Confirm::Bytes {
             // Свёртка совпала — сверяем байты: коллизия перестаёт быть спором.
             kept = confirm_bytes(kept, control, &mut report);
+            if report.canceled {
+                // Группа не подтверждена до конца — в отчёт не попадает и дальше не идём.
+                break;
+            }
             if kept.iter().filter(|member| !member.same_link).count() < 2 {
                 continue;
             }
@@ -503,12 +553,18 @@ fn confirm_bytes(
         };
         match crate::compare::compare_files_with(&first.path, &member.path, control) {
             Ok(result) if result.same => kept.push(member),
-            Ok(_) => report.skipped.push(Skip {
+            Ok(_) => report.skip(Skip {
                 path: member.path,
                 why: SkipWhy::Collision,
                 detail: String::new(),
             }),
-            Err(error) => report.skipped.push(Skip {
+            // Отмена — не непрочитанный файл: останавливаем подтверждение целиком,
+            // а вызывающий ставит отчёту `canceled` и дальше не идёт.
+            Err(FsError::Canceled) => {
+                report.canceled = true;
+                break;
+            }
+            Err(error) => report.skip(Skip {
                 path: member.path,
                 why: SkipWhy::Unreadable,
                 detail: error.code().to_string(),
@@ -542,6 +598,58 @@ mod tests {
     }
 
     #[test]
+    fn skipped_beyond_the_cap_are_counted_not_stored() {
+        let mut report = DupeReport::default();
+        for _ in 0..MAX_SKIPPED + 2 {
+            report.skip(Skip {
+                path: PathBuf::from("x"),
+                why: SkipWhy::Link,
+                detail: String::new(),
+            });
+        }
+        assert_eq!(report.skipped.len(), MAX_SKIPPED);
+        assert_eq!(report.skipped_count(), MAX_SKIPPED + 2);
+        let summary = report.summary();
+        assert!(
+            summary.contains(&format!("пропущено: {}", MAX_SKIPPED + 2)),
+            "{summary}"
+        );
+        let lines = report.lines();
+        assert!(
+            lines.iter().any(|line| line.contains("список обрезан")),
+            "{:?}",
+            lines.last()
+        );
+    }
+
+    #[test]
+    fn cache_drops_dead_paths_at_the_cap_instead_of_growing_forever() {
+        let mut cache = HashCache::new();
+        let imprint = Imprint {
+            size: 1,
+            modified: None,
+            id: FileId::Fallback {
+                created: None,
+                size: 1,
+                modified: None,
+            },
+        };
+        for index in 0..MAX_CACHE_ENTRIES + 5 {
+            cache.put(
+                &PathBuf::from(format!("/definitely/not/here/{index}")),
+                imprint.clone(),
+                "0".to_string(),
+            );
+        }
+        assert!(
+            cache.len() <= MAX_CACHE_ENTRIES,
+            "кэш ограничен пределом, а не числом поисков: {}",
+            cache.len()
+        );
+        assert!(cache.len() < 100, "мёртвые пути вычищены sweep-ом: {}", cache.len());
+    }
+
+    #[test]
     fn a_group_counts_real_copies_and_spells_them_out() {
         let group = DupeGroup {
             size: 3,
@@ -566,6 +674,38 @@ mod tests {
         let line = group.line();
         assert!(line.contains("та же ссылка"), "{line}");
         assert!(line.contains("повторов одной записи: 1"), "{line}");
+    }
+
+    #[test]
+    fn cancelling_byte_confirmation_is_a_cancel_not_an_unreadable_file() {
+        let dir = std::env::temp_dir().join(format!("tn-dupes-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("каталог");
+        let a = dir.join("a.bin");
+        let b = dir.join("b.bin");
+        std::fs::write(&a, b"same").expect("первый");
+        std::fs::write(&b, b"same").expect("второй");
+        let token = crate::ops::CancelToken::new();
+        token.cancel();
+        let mut report = DupeReport::default();
+        let kept = confirm_bytes(
+            vec![
+                DupeMember {
+                    path: a.clone(),
+                    same_link: false,
+                },
+                DupeMember {
+                    path: b,
+                    same_link: false,
+                },
+            ],
+            &token,
+            &mut report,
+        );
+        assert!(report.canceled, "отмена названа отменой");
+        assert!(report.skipped.is_empty(), "непрочитанных файлов нет: {report:?}");
+        assert_eq!(kept.len(), 1, "первый удержан, второй не подтверждён");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

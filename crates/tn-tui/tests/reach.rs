@@ -87,16 +87,17 @@ fn id_of() -> std::collections::BTreeMap<String, String> {
         if name.is_empty() {
             continue;
         }
-        // `Command::X => "x"` — отображение объявлено рядом с реестром.
+        // Отображение объявлено рядом с реестром: раньше `Command::X => "x"`,
+        // теперь одна таблица `(Command::X, "x")` — парсер знает оба формата,
+        // иначе множество id пусто и тест краснеет на здоровом коде.
         let after = rest[name.len()..].trim_start();
-        if let Some(arrow) = after.strip_prefix("=>") {
-            let arrow = arrow.trim_start();
-            if let Some(quoted) = arrow.strip_prefix('"')
-                && let Some(close) = quoted.find('"')
-                && close > 0
-            {
-                out.insert(name, quoted[..close].to_string());
-            }
+        let after = after.strip_prefix("=>").unwrap_or(after).trim_start();
+        let after = after.strip_prefix(',').unwrap_or(after).trim_start();
+        if let Some(quoted) = after.strip_prefix('"')
+            && let Some(close) = quoted.find('"')
+            && close > 0
+        {
+            out.insert(name, quoted[..close].to_string());
         }
     }
     out

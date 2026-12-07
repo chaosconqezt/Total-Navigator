@@ -105,13 +105,20 @@ pub fn read(path: &Path) -> Result<Option<String>, FsError> {
 /// каталог проверяется как доверенный (R12): предки не проверяются, иначе
 /// конфиги в `/tmp` и общих каталогах не работали бы; сверка и перенос не атомарны.
 pub fn write(path: &Path, text: &str) -> Result<Vec<String>, FsError> {
-    write_with(path, text, |_| {})
+    write_with(path, text, |_| {}, true)
+}
+
+/// Записать только отсутствующий файл: занятое имя — `AlreadyExists`, публикация
+/// без замены. Для снимков каталога: перезапись — отдельная дверь.
+pub fn write_new(path: &Path, text: &str) -> Result<Vec<String>, FsError> {
+    write_with(path, text, |_| {}, false)
 }
 
 fn write_with(
     path: &Path,
     text: &str,
     after_fill: impl FnOnce(&Path),
+    overwrite: bool,
 ) -> Result<Vec<String>, FsError> {
     use std::io::Write;
     let parent = path.parent().ok_or_else(|| FsError::Io {
@@ -119,18 +126,26 @@ fn write_with(
         message: "у файла настроек нет каталога".to_string(),
     })?;
     ensure_config_dir(parent)?;
-    let expected = match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_file() => {
-            Some(crate::ops::snapshot_from_metadata(path, &metadata))
+    let expected = if !overwrite && std::fs::symlink_metadata(path).is_ok() {
+        return Err(FsError::AlreadyExists {
+            path: path.to_path_buf(),
+        });
+    } else if overwrite {
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_file() => {
+                Some(crate::ops::snapshot_from_metadata(path, &metadata))
+            }
+            Ok(_) => {
+                return Err(FsError::Io {
+                    path: Some(path.to_path_buf()),
+                    message: "настройки: назначение не является обычным файлом".to_string(),
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(FsError::from_io(&error, path)),
         }
-        Ok(_) => {
-            return Err(FsError::Io {
-                path: Some(path.to_path_buf()),
-                message: "настройки: назначение не является обычным файлом".to_string(),
-            });
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(FsError::from_io(&error, path)),
+    } else {
+        None
     };
     let name = path
         .file_name()
@@ -188,11 +203,28 @@ fn ensure_config_dir(parent: &Path) -> Result<(), FsError> {
         }),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             std::fs::create_dir_all(parent).map_err(|error| FsError::from_io(&error, parent))?;
+            // Каталог мог появиться между проверкой и созданием (чужой, ссылка):
+            // chmod — только обычному каталогу владельца, иначе отказ.
+            let metadata =
+                std::fs::symlink_metadata(parent).map_err(|error| FsError::from_io(&error, parent))?;
+            if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                return Err(FsError::Io {
+                    path: Some(parent.to_path_buf()),
+                    message: "каталог настроек не является обычным каталогом".to_string(),
+                });
+            }
             #[cfg(unix)]
             {
+                use std::os::unix::fs::MetadataExt as _;
                 use std::os::unix::fs::PermissionsExt as _;
+                if metadata.uid() != rustix::process::geteuid().as_raw() {
+                    return Err(FsError::Io {
+                        path: Some(parent.to_path_buf()),
+                        message: "каталог настроек принадлежит другому пользователю".to_string(),
+                    });
+                }
                 // Созданный каталог — только наш и только для нас: режим мог оказаться
-                // шире из-за umask, а успевший появиться чужой каталог chmod не примет.
+                // шире из-за umask.
                 std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
                     .map_err(|error| FsError::from_io(&error, parent))?;
             }
@@ -345,10 +377,15 @@ mod tests {
         let foreign = dir.join("foreign");
         let saved = dir.join("saved");
         std::fs::write(&foreign, b"foreign").unwrap();
-        let error = write_with(&target, "our config", |spare| {
-            std::fs::rename(spare, &saved).unwrap();
-            symlink(&foreign, spare).unwrap();
-        })
+        let error = write_with(
+            &target,
+            "our config",
+            |spare| {
+                std::fs::rename(spare, &saved).unwrap();
+                symlink(&foreign, spare).unwrap();
+            },
+            true,
+        )
         .unwrap_err();
         assert_eq!(error.code(), "element-changed");
         assert!(!target.exists());

@@ -573,15 +573,16 @@ impl OpReport {
         } else {
             format!("; {}", self.notes.join("; "))
         };
+        // «Создано» называют только там, где счётчик пуст: иначе созданное уже названо в счёте.
+        let created = if self.items() == 0 {
+            self.created
+                .first()
+                .map(|path| format!(", создано: {}", path.display()))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         if let Some(error) = &self.error {
-            let created = if self.items() == 0 {
-                self.created
-                    .first()
-                    .map(|path| format!(", создано: {}", path.display()))
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
             return Some(format!(
                 "{}{done_tail}{created}{left}{uncertain_tail}{notes_tail}",
                 error.wire()
@@ -594,14 +595,6 @@ impl OpReport {
             ));
         }
         if self.canceled {
-            let created = if self.items() == 0 {
-                self.created
-                    .first()
-                    .map(|path| format!(", создано: {}", path.display()))
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
             return Some(format!("canceled{done_tail}{created}{left}{notes_tail}"));
         }
         if !self.parts_left.is_empty() {
@@ -661,6 +654,12 @@ impl OpReport {
 /// здесь тоже отказ — у него свой путь (`read_dir`), а не чтение байтов.
 pub fn regular_file(path: &Path) -> Result<std::fs::Metadata, FsError> {
     let metadata = std::fs::metadata(path).map_err(|error| FsError::from_io(&error, path))?;
+    ensure_regular_file(&metadata, path)?;
+    Ok(metadata)
+}
+
+/// Каталог и не-обычный файл — отказ с именем проверяемого пути (не разрешённого).
+fn ensure_regular_file(metadata: &std::fs::Metadata, path: &Path) -> Result<(), FsError> {
     if metadata.is_dir() {
         return Err(FsError::IsADirectory {
             path: path.to_path_buf(),
@@ -671,7 +670,7 @@ pub fn regular_file(path: &Path) -> Result<std::fs::Metadata, FsError> {
             path: path.to_path_buf(),
         });
     }
-    Ok(metadata)
+    Ok(())
 }
 
 /// На Linux чтение закрепляется за проверенным обычным файлом, не открывая подменённые
@@ -690,16 +689,7 @@ fn open_regular_for_copy_with(
     let resolved = std::fs::canonicalize(path).map_err(|error| FsError::from_io(&error, path))?;
     let metadata =
         std::fs::symlink_metadata(&resolved).map_err(|error| FsError::from_io(&error, path))?;
-    if metadata.is_dir() {
-        return Err(FsError::IsADirectory {
-            path: path.to_path_buf(),
-        });
-    }
-    if !metadata.file_type().is_file() {
-        return Err(FsError::SpecialFile {
-            path: path.to_path_buf(),
-        });
-    }
+    ensure_regular_file(&metadata, path)?;
     let expected = snapshot_from_metadata(&resolved, &metadata);
     open_regular_snapshot_with(&expected, path, before_open)
 }
@@ -1003,12 +993,16 @@ pub struct CopyPair {
 }
 
 /// Что лежало в назначении, когда сравнение составляло список.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PairExpect {
     pub size: u64,
     /// Время изменения назначения; `None` — файловая система его не отдала,
     /// тогда сверяется только размер.
     pub modified_ms: Option<u64>,
+    /// Идентичность назначения в момент сравнения; `None` — не снята, тогда
+    /// сверяются только размер и время. Без неё подмена с теми же метками
+    /// проходила бы как «то же самое назначение».
+    pub id: Option<FileId>,
 }
 
 /// Копирование выбранных по сравнению пар. Отметка в списке сравнения — согласие
@@ -1076,7 +1070,11 @@ fn copy_pair(
                 (Some(want), Some(got)) => want == got,
                 _ => true,
             };
-            if meta.len() != expected.size || !same_time {
+            let same_id = match &expected.id {
+                Some(want) => snapshot_from_metadata(&pair.target, &meta).id == *want,
+                None => true,
+            };
+            if meta.len() != expected.size || !same_time || !same_id {
                 return Err(FsError::Io {
                     path: Some(pair.target.clone()),
                     message: "назначение изменилось после сравнения; ничего не заменено"
@@ -1097,6 +1095,7 @@ fn copy_pair(
         allow_overwrite,
         None,
         verify,
+        0,
     )? {
         report.canceled = true;
     }
@@ -1640,6 +1639,7 @@ fn one_entry_hooked(
         allow_overwrite,
         Some(&facts),
         verify,
+        0,
     ) {
         Ok(copied) => copied,
         Err(error) => {
@@ -2234,6 +2234,11 @@ fn uncertain_rename_error(source: &Path, target: &Path, reason: Option<&FsError>
     }
 }
 
+/// Предел глубины рекурсивного обхода дерева (`copy_tree`, `measure_with`):
+/// без него патологически глубокое дерево упиралось в стек процесса посреди
+/// операции. За пределом — честный отказ/неполный счёт, а не падение.
+const MAX_WALK_DEPTH: usize = 512;
+
 /// Копирует дерево. Файлы публикуются через `.tn-part-*`; каталоги создаются сразу.
 /// `false` — операцию отменили.
 fn copy_tree(
@@ -2246,7 +2251,74 @@ fn copy_tree(
     // верхнему уровню, детям они не передаются.
     root: Option<&RootFacts>,
     verify: VerifyMode,
+    depth: usize,
 ) -> Result<bool, FsError> {
+    if depth > 0 {
+        return copy_tree_inner(
+            source,
+            target,
+            control,
+            report,
+            allow_overwrite,
+            root,
+            verify,
+            depth,
+        );
+    }
+    // Рекурсия по глубине до MAX_WALK_DEPTH в дебаге не влезает в обычный стек
+    // потока (2 МиБ у воркера и тестовых потоков): кадр `copy_tree_inner`
+    // крупный. Верхний уровень поэтому идёт в потоке со стеком с запасом —
+    // предел глубины остаётся честным отказом, а не переполнением стека
+    // вызывающего (как в `compare_dirs_with`).
+    let result = std::thread::scope(|scope| {
+        let spawned = std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn_scoped(scope, || {
+                copy_tree_inner(
+                    source,
+                    target,
+                    control,
+                    report,
+                    allow_overwrite,
+                    root,
+                    verify,
+                    depth,
+                )
+            });
+        match spawned {
+            Ok(handle) => match handle.join() {
+                Ok(result) => result,
+                Err(payload) => std::panic::resume_unwind(payload),
+            },
+            Err(error) => Err(FsError::Io {
+                path: Some(source.to_path_buf()),
+                message: format!("поток копирования дерева не запустился: {error}"),
+            }),
+        }
+    });
+    result
+}
+
+fn copy_tree_inner(
+    source: &Path,
+    target: &Path,
+    control: &dyn Control,
+    report: &mut OpReport,
+    allow_overwrite: bool,
+    root: Option<&RootFacts>,
+    verify: VerifyMode,
+    depth: usize,
+) -> Result<bool, FsError> {
+    if depth > MAX_WALK_DEPTH {
+        // Дальше — стек процесса. Ошибка называет причину, а не падение
+        // потока вместе с операцией внутри.
+        return Err(FsError::Io {
+            path: Some(source.to_path_buf()),
+            message: format!(
+                "каталог глубже предела обхода {MAX_WALK_DEPTH} уровней: копия остановлена, дерево нужно разобрать вручную"
+            ),
+        });
+    }
     if control.is_cancelled() {
         return Ok(false);
     }
@@ -2352,7 +2424,7 @@ fn copy_tree(
         let reader = std::fs::read_dir(source).map_err(|error| FsError::from_io(&error, source))?;
         for child in reader {
             let child = child.map_err(|error| FsError::from_io(&error, source))?;
-            if !copy_tree(
+            if !copy_tree_inner(
                 &child.path(),
                 &target.join(child.file_name()),
                 control,
@@ -2360,6 +2432,7 @@ fn copy_tree(
                 allow_overwrite,
                 None,
                 verify,
+                depth + 1,
             )? {
                 return Ok(false);
             }
@@ -4639,9 +4712,15 @@ pub fn measure_with(paths: &[PathBuf], control: &dyn Control) -> Measured {
         unreadable: bool,
     }
     impl Walk<'_> {
-        fn walk(&mut self, path: &Path, files: &mut usize, bytes: &mut u64) {
+        fn walk(&mut self, path: &Path, files: &mut usize, bytes: &mut u64, depth: usize) {
             if self.cancelled || self.control.is_cancelled() {
                 self.cancelled = true;
+                return;
+            }
+            if depth > MAX_WALK_DEPTH {
+                // Глубже не идём (стек), но неполноту называем флагом:
+                // `complete` не должен обещать посчитанное дерево.
+                self.unreadable = true;
                 return;
             }
             let Ok(metadata) = std::fs::symlink_metadata(path) else {
@@ -4654,8 +4733,13 @@ pub fn measure_with(paths: &[PathBuf], control: &dyn Control) -> Measured {
                     self.unreadable = true;
                     return;
                 };
-                for child in reader.flatten() {
-                    self.walk(&child.path(), files, bytes);
+                for child in reader {
+                    // Ошибка отдельной записи — дерево посчитано не полностью:
+                    // тот же отказ, что и непрочитанный каталог целиком.
+                    match child {
+                        Ok(child) => self.walk(&child.path(), files, bytes, depth + 1),
+                        Err(_) => self.unreadable = true,
+                    }
                 }
                 return;
             }
@@ -4676,7 +4760,7 @@ pub fn measure_with(paths: &[PathBuf], control: &dyn Control) -> Measured {
     let mut files = 0;
     let mut bytes = 0;
     for path in paths {
-        walk.walk(path, &mut files, &mut bytes);
+        walk.walk(path, &mut files, &mut bytes, 0);
     }
     Measured {
         files,
@@ -4810,6 +4894,7 @@ mod tests {
                     .ok()
                     .and_then(|when| when.duration_since(std::time::UNIX_EPOCH).ok())
                     .map(|d| d.as_millis() as u64),
+                id: Some(snapshot_from_metadata(path, &meta).id),
             }
         };
         let pairs = vec![
@@ -5258,6 +5343,7 @@ mod tests {
             true,
             None,
             VerifyMode::Off,
+            0,
         );
         assert!(matches!(result, Err(FsError::ElementChanged { .. })));
         assert!(!foreign.join("child").exists());
@@ -5716,6 +5802,59 @@ mod tests {
         assert_eq!(probe.bytes(), 350, "каждый посчитанный байт доложен пульту");
     }
 
+    // Глубокое дерево фабрикуется только там, где путь в тысячу с лишним
+    // символов не упрётся в лимит длины пути ОС.
+    #[cfg(unix)]
+    #[test]
+    fn measure_of_a_tree_deeper_than_the_walk_limit_says_incomplete() {
+        let dir = temp_dir("measure-deep");
+        let mut deep = dir.clone();
+        for _ in 0..MAX_WALK_DEPTH + 8 {
+            deep.push("a");
+            std::fs::create_dir(&deep).expect("каталог");
+        }
+        std::fs::write(deep.join("leaf.bin"), b"x").expect("файл");
+
+        let measured = measure_with(std::slice::from_ref(&dir), &Probe::default());
+        assert!(
+            !measured.complete,
+            "дерево глубже предела не посчитано до конца — счёт неполон: {measured:?}"
+        );
+        assert_eq!(measured.files, 0, "лист за пределом не посчитан: {measured:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_tree_refuses_a_tree_deeper_than_the_walk_limit() {
+        let dir = temp_dir("copy-deep");
+        let source = dir.join("source");
+        std::fs::create_dir(&source).unwrap();
+        let mut deep = source.clone();
+        for _ in 0..MAX_WALK_DEPTH + 8 {
+            deep.push("a");
+            std::fs::create_dir(&deep).unwrap();
+        }
+        std::fs::write(deep.join("leaf.bin"), b"x").unwrap();
+
+        let mut report = OpReport::default();
+        let result = copy_tree(
+            &source,
+            &dir.join("target"),
+            &CancelToken::new(),
+            &mut report,
+            false,
+            None,
+            VerifyMode::Off,
+            0,
+        );
+        assert!(
+            matches!(result, Err(FsError::Io { .. })),
+            "глубже предела — честный отказ, не стек: {result:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_cancelled_count_says_it_is_incomplete_instead_of_pretending_to_be_a_total() {
         let dir = temp_dir("measure-cancel");
@@ -6110,6 +6249,7 @@ mod tests {
             false,
             None,
             VerifyMode::Off,
+            0,
         );
         assert!(
             matches!(result, Err(FsError::AlreadyExists { .. })),

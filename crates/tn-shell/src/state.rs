@@ -324,15 +324,13 @@ impl Shell {
             "pending": self.thumbs_pending.len(),
             "failed": self.thumbs_failed.len(),
             "labels": self
-                .thumbs_labels()
+                .thumbs_labels_limited(8)
                 .iter()
-                .take(8)
                 .map(|(path, label)| json!({"path": path, "label": label}))
                 .collect::<Vec<_>>(),
             "errors": self
-                .thumbs_failures()
+                .thumbs_failures_limited(8)
                 .iter()
-                .take(8)
                 .map(|(path, why)| json!({"path": path, "error": why}))
                 .collect::<Vec<_>>(),
         })
@@ -402,7 +400,11 @@ impl Shell {
     /// Блок `snapshot`: имена сохранённых снимков, где они лежат, что снято
     /// последним и что показало последнее сравнение. Числа и имена — без догадок.
     fn dirsnapshot_json(&self) -> Value {
-        let names = self.dirsnapshot_names();
+        // Неполный список честно помечен, а не выдан за полный с меньшим count.
+        let (names, names_error) = match self.dirsnapshot_names() {
+            Ok(names) => (names, None),
+            Err(error) => (Vec::new(), Some(error)),
+        };
         let last = self.dirsnapshot_last_taken().map(|done| {
             json!({
                 "name": done.name,
@@ -433,6 +435,7 @@ impl Shell {
             "dir": self.dirsnapshot_dir_text(),
             "count": names.len(),
             "names": names,
+            "names_error": names_error,
             "last": last,
             "diff": diff,
         })
@@ -866,7 +869,7 @@ fn pane_json(
     free: Option<u64>,
     virtual_panel: Option<&SearchPanel>,
 ) -> Value {
-    let counts = pane.counts();
+    let stats = pane.stats();
     json!({
         "path": pane.location().display().to_string(),
         "cursor": pane.cursor(),
@@ -874,8 +877,8 @@ fn pane_json(
         "rows": pane.rows().len(),
         // «Показано N из M» для плашки фильтра `shown` — строки без `..`,
         // `total` — сколько записей в каталоге всего. Разница и есть работа фильтра.
-        "shown": counts.0,
-        "total": counts.1,
+        "shown": stats.shown,
+        "total": stats.total,
         "filter": pane.filter(),
         "sort": pane.sort().key.id(),
         "ascending": pane.sort().ascending,
@@ -904,7 +907,7 @@ fn pane_json(
             })).collect::<Vec<_>>(),
         },
         "marked_only": pane.marked_only(),
-        "summary": pane.summary(),
+        "summary": stats.summary,
         // Свободное место тома панели, в байтах; `null` — «не знаю»
         // (нет прав, нет утилиты, том не определён). Ноль сюда не
         // попадает: его читают как «места нет».
@@ -941,7 +944,7 @@ fn pane_json(
             None => Value::Null,
         },
         "history": {"length": pane.history().len(), "index": pane.history_index()},
-        "marks": {"count": pane.marked_count(), "bytes": pane.marked_bytes()},
+        "marks": {"count": stats.marked_count, "bytes": stats.marked_bytes},
         "active": active,
     })
 }

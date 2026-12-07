@@ -148,10 +148,19 @@ impl Shell {
 
     /// Подписи готовых миниатюр: путь и `PNG 640×480 → 96×72`.
     pub fn thumbs_labels(&self) -> Vec<(String, String)> {
+        self.thumbs_labels_limited(usize::MAX)
+    }
+
+    /// Первые `limit` подписей миниатюр: `state` показывает восемь, а не все —
+    /// собирать полный список ради восьми незачем.
+    pub fn thumbs_labels_limited(&self, limit: usize) -> Vec<(String, String)> {
         let side = self.active;
         let pane = self.pane(side);
         let mut out = Vec::new();
         for entry in pane.rows() {
+            if out.len() >= limit {
+                break;
+            }
             let stamp = Stamp::new(entry.size(), entry.modified());
             if let Some(thumb) = self.thumb_of(entry.path(), stamp) {
                 out.push((entry.path().display().to_string(), thumb.label()));
@@ -162,8 +171,14 @@ impl Shell {
 
     /// Почему эскиза нет: отказ виден в `state`, а не молчит.
     pub fn thumbs_failures(&self) -> Vec<(String, String)> {
+        self.thumbs_failures_limited(usize::MAX)
+    }
+
+    /// Первые `limit` отказов миниатюр — для `state` (там восемь).
+    pub fn thumbs_failures_limited(&self, limit: usize) -> Vec<(String, String)> {
         self.thumbs_failed
             .iter()
+            .take(limit)
             .map(|(path, why)| (path.display().to_string(), why.clone()))
             .collect()
     }
@@ -190,11 +205,15 @@ impl Shell {
             .collect()
     }
 
-    /// Одно поле строки в том виде, который просили.
-    pub(crate) fn entry_field(entry: &tn_core::entry::FileEntry, kind: TextKind) -> String {
+    /// Одно поле строки в том виде, который просили. UNC-поле может отказать:
+    /// путь, не представимый строкой точно, в буфер не пишется подменой.
+    pub(crate) fn entry_field(
+        entry: &tn_core::entry::FileEntry,
+        kind: TextKind,
+    ) -> Result<String, String> {
         match kind {
-            TextKind::Names => entry.display().to_string(),
-            TextKind::Paths => entry.path().display().to_string(),
+            TextKind::Names => Ok(entry.display().to_string()),
+            TextKind::Paths => Ok(entry.path().display().to_string()),
             TextKind::Unc => unc_text(entry.path()),
         }
     }
@@ -229,12 +248,14 @@ impl Shell {
     /// «Копировать имена файлов…»: строки через перевод строки, без хвостового.
     pub fn clipboard_text(&mut self, kind: TextKind) -> Outcome {
         let entries = self.copy_entries();
-        let text = entries
+        let lines: Result<Vec<String>, String> = entries
             .iter()
             .map(|entry| Self::entry_field(entry, kind))
-            .collect::<Vec<_>>()
-            .join("\n");
-        self.system_write("clipboard-names", entries.len(), text)
+            .collect();
+        match lines {
+            Ok(lines) => self.system_write("clipboard-names", entries.len(), lines.join("\n")),
+            Err(error) => Outcome::Error(error),
+        }
     }
 
     /// «Копировать в буфер путь источника / получателя».
@@ -265,31 +286,34 @@ impl Shell {
         &self,
         entries: &[tn_core::entry::FileEntry],
         kind: TextKind,
-    ) -> String {
-        entries
+    ) -> Result<String, String> {
+        let lines: Result<Vec<String>, String> = entries
             .iter()
             .map(|entry| {
-                let name = Self::entry_field(entry, kind);
-                let size = if entry.is_dir() {
-                    "<dir>".to_string()
-                } else {
-                    human_size(entry.size())
-                };
-                let date = entry
-                    .modified()
-                    .map(format_time)
-                    .unwrap_or_else(|| "-".to_string());
-                format!("{name}\t{size}\t{date}")
+                Self::entry_field(entry, kind).map(|name| {
+                    let size = if entry.is_dir() {
+                        "<dir>".to_string()
+                    } else {
+                        human_size(entry.size())
+                    };
+                    let date = entry
+                        .modified()
+                        .map(format_time)
+                        .unwrap_or_else(|| "-".to_string());
+                    format!("{name}\t{size}\t{date}")
+                })
             })
-            .collect::<Vec<_>>()
-            .join("\n")
+            .collect();
+        lines.map(|lines| lines.join("\n"))
     }
 
     /// «Копировать содержимое всех колонок…» — в системный буфер.
     pub fn clipboard_columns(&mut self, kind: TextKind) -> Outcome {
         let entries = self.copy_entries();
-        let text = self.columns_text(&entries, kind);
-        self.system_write("columns-copy", entries.len(), text)
+        match self.columns_text(&entries, kind) {
+            Ok(text) => self.system_write("columns-copy", entries.len(), text),
+            Err(error) => Outcome::Error(error),
+        }
     }
 
     /// «Сохранить содержимое всех колонок в файл». ANSI-вариант — `\r\n` и
@@ -306,8 +330,12 @@ impl Shell {
         } else {
             COLUMNS_FILE
         });
+        let columns = match self.columns_text(&entries, TextKind::Names) {
+            Ok(columns) => columns,
+            Err(error) => return Outcome::Error(error),
+        };
         let mut text = String::new();
-        for line in self.columns_text(&entries, TextKind::Names).split('\n') {
+        for line in columns.split('\n') {
             let line = if ansi {
                 line.chars()
                     .map(|ch| if ch.is_ascii() { ch } else { '?' })
@@ -342,13 +370,7 @@ impl Shell {
         let dir = self.pane(self.active).location().to_path_buf();
         match tn_platform::terminal::open_terminal(&dir) {
             Ok(program) => {
-                self.last_op = Some(LastOp {
-                    kind: "open-terminal",
-                    report: OpReport {
-                        files: 1,
-                        ..OpReport::default()
-                    },
-                });
+                self.note_simple_op("open-terminal");
                 self.terminal_program = Some(program);
                 Outcome::Done
             }
@@ -578,13 +600,7 @@ impl Shell {
             }
         }
         self.command_history_index = None;
-        self.last_op = Some(LastOp {
-            kind: "command",
-            report: OpReport {
-                files: 1,
-                ..OpReport::default()
-            },
-        });
+        self.note_simple_op("command");
         self.dialog_open(Dialog::report(
             &format!("Команда: {line}"),
             text,

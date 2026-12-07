@@ -62,64 +62,56 @@ pub enum Transform {
     JsonMinify,
 }
 
-/// Все преобразования в том порядке, в каком они стоят в меню «Текст».
-pub const ALL: &[Transform] = &[
-    Transform::Upper,
-    Transform::Lower,
-    Transform::Title,
-    Transform::Sort,
-    Transform::SortUnique,
-    Transform::UniqueAdjacent,
-    Transform::TrimTrailing,
-    Transform::RemoveEmpty,
-    Transform::Comment,
-    Transform::CommentAdd,
-    Transform::Uncomment,
-    Transform::JsonFormat,
-    Transform::JsonMinify,
+/// Преобразование, его `id` для протокола и подпись для меню — одной таблицей:
+/// порядок в меню «Текст» задаёт она же.
+const TABLE: [(Transform, &str, &str); 13] = [
+    (Transform::Upper, "upper", "Верхний регистр"),
+    (Transform::Lower, "lower", "Нижний регистр"),
+    (Transform::Title, "title", "Каждое слово с заглавной"),
+    (Transform::Sort, "sort", "Сортировать строки"),
+    (Transform::SortUnique, "sort-unique", "Сортировать и убрать дубли"),
+    (Transform::UniqueAdjacent, "unique-adjacent", "Убрать соседние дубли"),
+    (Transform::TrimTrailing, "trim-trailing", "Обрезать пробелы в конце строк"),
+    (Transform::RemoveEmpty, "remove-empty", "Убрать пустые строки"),
+    (Transform::Comment, "comment", "Комментарий"),
+    (Transform::CommentAdd, "comment-add", "Закомментировать"),
+    (Transform::Uncomment, "uncomment", "Раскомментировать"),
+    (Transform::JsonFormat, "json-format", "JSON: форматировать"),
+    (Transform::JsonMinify, "json-minify", "JSON: сжать"),
 ];
+
+/// Все преобразования в порядке меню «Текст».
+pub const ALL: [Transform; 13] = {
+    let mut all = [Transform::Upper; 13];
+    let mut i = 0;
+    while i < TABLE.len() {
+        all[i] = TABLE[i].0;
+        i += 1;
+    }
+    all
+};
 
 impl Transform {
     /// Идентификатор для протокола (`edit transform upper`).
     pub fn id(self) -> &'static str {
-        match self {
-            Transform::Upper => "upper",
-            Transform::Lower => "lower",
-            Transform::Title => "title",
-            Transform::Sort => "sort",
-            Transform::SortUnique => "sort-unique",
-            Transform::UniqueAdjacent => "unique-adjacent",
-            Transform::TrimTrailing => "trim-trailing",
-            Transform::RemoveEmpty => "remove-empty",
-            Transform::Comment => "comment",
-            Transform::CommentAdd => "comment-add",
-            Transform::Uncomment => "uncomment",
-            Transform::JsonFormat => "json-format",
-            Transform::JsonMinify => "json-minify",
-        }
+        TABLE
+            .iter()
+            .find(|(item, _, _)| *item == self)
+            .map(|(_, id, _)| *id)
+            .unwrap_or_else(|| panic!("каждое преобразование есть в TABLE"))
     }
 
     /// Подпись для меню окна.
     pub fn label(self) -> &'static str {
-        match self {
-            Transform::Upper => "Верхний регистр",
-            Transform::Lower => "Нижний регистр",
-            Transform::Title => "Каждое слово с заглавной",
-            Transform::Sort => "Сортировать строки",
-            Transform::SortUnique => "Сортировать и убрать дубли",
-            Transform::UniqueAdjacent => "Убрать соседние дубли",
-            Transform::TrimTrailing => "Обрезать пробелы в конце строк",
-            Transform::RemoveEmpty => "Убрать пустые строки",
-            Transform::Comment => "Комментарий",
-            Transform::CommentAdd => "Закомментировать",
-            Transform::Uncomment => "Раскомментировать",
-            Transform::JsonFormat => "JSON: форматировать",
-            Transform::JsonMinify => "JSON: сжать",
-        }
+        TABLE
+            .iter()
+            .find(|(item, _, _)| *item == self)
+            .map(|(_, _, label)| *label)
+            .unwrap_or_else(|| panic!("каждое преобразование есть в TABLE"))
     }
 
     pub fn parse(id: &str) -> Option<Transform> {
-        ALL.iter().copied().find(|item| item.id() == id)
+        TABLE.iter().find(|(_, candidate, _)| *candidate == id).map(|(item, _, _)| *item)
     }
 
     /// Применить к тексту. `None` — менять нечего (или это не наш текст).
@@ -444,7 +436,7 @@ mod tests {
         ids.dedup();
         assert_eq!(ids.len(), count, "идентификаторы преобразований повторяются");
         for item in ALL {
-            assert_eq!(Transform::parse(item.id()), Some(*item));
+            assert_eq!(Transform::parse(item.id()), Some(item));
         }
     }
 }

@@ -82,6 +82,65 @@ pub struct Pane {
 /// Больше 512 шагов назад никто не ходит, а память конечна.
 const HISTORY_LIMIT: usize = 512;
 
+/// Отметить/снять одну строку в множестве отметок; `true` — состояние изменилось.
+/// Свободная функция, а не метод: вызывающие обходят строки по `&self.rows`, и `&mut self`
+/// поверх этого заимствования не встал бы.
+fn set_row_mark(marks: &mut HashSet<PathBuf>, path: &Path, mark: bool) -> bool {
+    if mark {
+        marks.insert(path.to_path_buf())
+    } else {
+        marks.remove(path)
+    }
+}
+
+/// Счёт панели одним проходом: всё, что спрашивают `summary`, `counts` и
+/// сводки состояния, собирается здесь один раз, а не каждым методом по себе.
+#[derive(Default)]
+struct Tally {
+    shown: usize,
+    total: usize,
+    files: usize,
+    dirs: usize,
+    marked_files: usize,
+    marked_dirs: usize,
+    marked_count: usize,
+    total_bytes: u64,
+    /// Байты отмеченных файлов — как в `marked_bytes` (только вид `File`).
+    marked_bytes: u64,
+    /// Байты отмеченных не-каталогов — как в строке `summary`.
+    marked_summary_bytes: u64,
+}
+
+impl Tally {
+    fn summary_line(&self) -> String {
+        format!(
+            "{} из {}, файлов: {} из {}, папок: {} из {}",
+            size_label(self.marked_summary_bytes),
+            size_label(self.total_bytes),
+            self.marked_files,
+            self.files,
+            self.marked_dirs,
+            self.dirs
+        )
+    }
+}
+
+/// Вся статистика панели одним проходом — для `state_json` и подобных сводок:
+/// раньше `counts`, `summary`, `marked_count` и `marked_bytes` каждый
+/// обходил строки сам по себе.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaneStats {
+    /// Строк без `..` — первое число `counts()`.
+    pub shown: usize,
+    /// Записей всего, до фильтра.
+    pub total: usize,
+    pub marked_count: usize,
+    /// Байты отмеченных файлов, как `marked_bytes()`.
+    pub marked_bytes: u64,
+    /// Строка сводки, та же, что строит `summary()`.
+    pub summary: String,
+}
+
 impl Pane {
     pub fn new(location: PathBuf) -> Self {
         Self {
@@ -116,10 +175,8 @@ impl Pane {
             return;
         }
         self.show_parent = show;
-        if !show && self.cursor > 0 && self.cursor == self.rows.len().saturating_sub(1) {
-            // Курсор стоял на `..` — уводим его на первую строку списка.
-            self.cursor = usize::from(!self.rows.is_empty());
-        }
+        // Курсор сохраняет путь через `rebuild`: `..` в новый список не попадает
+        // и курсор встаёт на первую строку, а последняя запись — на себя же.
         self.rebuild(true);
     }
 
@@ -244,8 +301,14 @@ impl Pane {
             .iter()
             .map(|entry| entry.path().to_path_buf())
             .collect();
+        let before = self.marks.len();
         self.marks.retain(|path| alive.contains(path));
-        self.rebuild(true);
+        // Ничего не отвалилось — видимый список уже пересобран при замене
+        // данных (`set_entries_partial`/`append_entries`); повторная
+        // пересборка с сортировкой на завершении скана — лишняя работа.
+        if self.marks.len() != before {
+            self.rebuild(true);
+        }
     }
 
     /// Дописать партию прочитанного, не теряя места пользователя.
@@ -355,6 +418,22 @@ impl Pane {
             self.scroll = self.cursor + 1 - visible;
         }
         self.scroll = self.scroll.min(rows - visible);
+    }
+
+    /// Начальная строка окна, которую выставил бы `ensure_visible`, но без
+    /// мутации: рендер только смотрит на панель, а клонировать её целиком
+    /// (записи, отметки, дерево) ради одного числа не нужно.
+    pub fn visible_start(&self, visible: usize) -> usize {
+        let Some((rows, visible)) = self.clamped_window(visible) else {
+            return 0;
+        };
+        let mut scroll = self.scroll;
+        if self.cursor < scroll {
+            scroll = self.cursor;
+        } else if self.cursor >= scroll + visible {
+            scroll = self.cursor + 1 - visible;
+        }
+        scroll.min(rows - visible)
     }
 
     /// Сбросить диапазон `Shift+↑/↓`: якорь и снимок отметок.
@@ -506,7 +585,6 @@ impl Pane {
 
     // Отметки
 
-    /// Отметить/снять строку под курсором. `..` отметить нельзя: это переход, а не файл.
     /// Где начался диапазон отметок. `None` — диапазона нет.
     pub fn mark_anchor(&self) -> Option<usize> {
         self.mark_anchor
@@ -571,6 +649,7 @@ impl Pane {
         high.saturating_sub(low)
     }
 
+    /// Отметить/снять строку под курсором. `..` отметить нельзя: это переход, а не файл.
     pub fn toggle_mark_at_cursor(&mut self) -> bool {
         let Some(path) = self
             .rows
@@ -606,8 +685,10 @@ impl Pane {
 
     pub fn toggle_mark_path(&mut self, path: &Path) -> bool {
         let path = path.to_path_buf();
-        if self.marks.contains(&path) {
-            self.marks.remove(&path);
+        if self.marks.remove(&path) {
+            if self.marked_only {
+                self.rebuild(true);
+            }
             false
         } else {
             self.marks.insert(path);
@@ -619,8 +700,8 @@ impl Pane {
         let path = path.to_path_buf();
         if marked {
             self.marks.insert(path);
-        } else {
-            self.marks.remove(&path);
+        } else if self.marks.remove(&path) && self.marked_only {
+            self.rebuild(true);
         }
     }
 
@@ -644,14 +725,12 @@ impl Pane {
             if !keep(entry) {
                 continue;
             }
-            let changed = if marked {
-                self.marks.insert(entry.path().to_path_buf())
-            } else {
-                self.marks.remove(entry.path())
-            };
-            if changed {
+            if set_row_mark(&mut self.marks, entry.path(), marked) {
                 count += 1;
             }
+        }
+        if !marked && count > 0 && self.marked_only {
+            self.rebuild(true);
         }
         count
     }
@@ -689,6 +768,9 @@ impl Pane {
         self.clear_range();
         let count = self.marks.len();
         self.marks.clear();
+        if count > 0 && self.marked_only {
+            self.rebuild(true);
+        }
         count
     }
 
@@ -696,6 +778,7 @@ impl Pane {
     pub fn invert_marks(&mut self) -> usize {
         self.clear_range();
         let mut count = 0;
+        let mut removed = false;
         let paths: Vec<PathBuf> = self
             .rows
             .iter()
@@ -705,10 +788,14 @@ impl Pane {
         for path in paths {
             if self.marks.remove(&path) {
                 count += 1;
+                removed = true;
             } else {
                 self.marks.insert(path);
                 count += 1;
             }
+        }
+        if removed && self.marked_only {
+            self.rebuild(true);
         }
         count
     }
@@ -752,17 +839,21 @@ impl Pane {
     pub fn invert_files(&mut self) -> usize {
         self.clear_range();
         let mut count = 0;
+        let mut removed = false;
         for entry in &self.rows {
             if entry.kind() != EntryKind::File {
                 continue;
             }
             let path = entry.path().to_path_buf();
-            if self.marks.contains(&path) {
-                self.marks.remove(&path);
+            if self.marks.remove(&path) {
+                removed = true;
             } else {
                 self.marks.insert(path);
                 count += 1;
             }
+        }
+        if removed && self.marked_only {
+            self.rebuild(true);
         }
         count
     }
@@ -881,12 +972,7 @@ impl Pane {
             if !same {
                 continue;
             }
-            let changed = if mark {
-                self.marks.insert(candidate.path().to_path_buf())
-            } else {
-                self.marks.remove(candidate.path())
-            };
-            if changed {
+            if set_row_mark(&mut self.marks, candidate.path(), mark) {
                 count += 1;
             }
         }
@@ -935,12 +1021,7 @@ impl Pane {
             if candidate.path().parent() != Some(parent.as_path()) {
                 continue;
             }
-            let changed = if mark {
-                self.marks.insert(candidate.path().to_path_buf())
-            } else {
-                self.marks.remove(candidate.path())
-            };
-            if changed {
+            if set_row_mark(&mut self.marks, candidate.path(), mark) {
                 count += 1;
             }
         }
@@ -987,40 +1068,53 @@ impl Pane {
     /// отмеченное «из» всего. Считается по видимым строкам: скрытое фильтром или `Ctrl+H` не
     /// участвует, иначе сумма спорила бы с тем, что видно на экране.
     pub fn summary(&self) -> String {
-        let mut total_bytes = 0;
-        let mut marked_bytes = 0;
-        let mut files = 0;
-        let mut marked_files = 0;
-        let mut dirs = 0;
-        let mut marked_dirs = 0;
+        self.tally().summary_line()
+    }
+
+    /// Вся статистика одним проходом — см. `PaneStats`.
+    pub fn stats(&self) -> PaneStats {
+        let tally = self.tally();
+        PaneStats {
+            shown: tally.shown,
+            total: tally.total,
+            marked_count: tally.marked_count,
+            marked_bytes: tally.marked_bytes,
+            summary: tally.summary_line(),
+        }
+    }
+
+    fn tally(&self) -> Tally {
+        let mut tally = Tally {
+            total: self.entries.len(),
+            ..Tally::default()
+        };
         for entry in &self.rows {
             if entry.kind() == EntryKind::Parent {
                 continue;
             }
+            tally.shown += 1;
             let marked = self.marks.contains(entry.path());
+            if marked {
+                tally.marked_count += 1;
+            }
             if entry.is_dir() {
-                dirs += 1;
+                tally.dirs += 1;
                 if marked {
-                    marked_dirs += 1;
+                    tally.marked_dirs += 1;
                 }
                 continue;
             }
-            files += 1;
-            total_bytes += entry.size();
+            tally.files += 1;
+            tally.total_bytes += entry.size();
             if marked {
-                marked_files += 1;
-                marked_bytes += entry.size();
+                tally.marked_files += 1;
+                tally.marked_summary_bytes += entry.size();
+                if entry.kind() == EntryKind::File {
+                    tally.marked_bytes += entry.size();
+                }
             }
         }
-        format!(
-            "{} из {}, файлов: {} из {}, папок: {} из {}",
-            size_label(marked_bytes),
-            size_label(total_bytes),
-            marked_files,
-            files,
-            marked_dirs,
-            dirs
-        )
+        tally
     }
 
     /// Байты отмеченных файлов: каталоги в сумму не входят, их размер считается отдельно.
@@ -1043,18 +1137,26 @@ impl Pane {
         };
         let previous_index = self.cursor;
 
+        // Запросы фильтра и исключений готовятся один раз на пересборку,
+        // а не на каждую строку.
+        let prepared = filter::PreparedFilter::new(&self.filter);
+        let excludes: Vec<filter::PreparedFilter> = self
+            .excludes
+            .iter()
+            .map(|mask| filter::PreparedFilter::new(mask))
+            .collect();
+
         let mut rows: Vec<FileEntry> = self
             .entries
             .iter()
             .filter(|entry| self.show_hidden || !entry.is_hidden())
-            .filter(|entry| filter::matches(entry.display(), &self.filter))
+            .filter(|entry| prepared.matches(entry.display()))
             // Список исключений — тоже маска, поэтому проверка та же.
             .filter(|entry| {
-                self.excludes.is_empty()
-                    || !self
-                        .excludes
+                excludes.is_empty()
+                    || !excludes
                         .iter()
-                        .any(|mask| filter::matches(entry.display(), mask))
+                        .any(|exclude| exclude.matches(entry.display()))
             })
             .filter(|entry| !self.marked_only || self.marks.contains(entry.path()))
             .cloned()
@@ -1283,6 +1385,65 @@ mod tests {
             pane.summary(),
             "243 Кб из 244 Кб, файлов: 1 из 2, папок: 1 из 2"
         );
+    }
+
+    #[test]
+    fn marked_only_projection_drops_rows_unmarked_by_bulk_actions() {
+        let mut pane = Pane::new(PathBuf::from("/tmp"));
+        pane.set_entries(vec![entry("a.txt"), entry("b.txt"), dir("sub")]);
+        pane.toggle_mark_path(Path::new("/tmp/a.txt"));
+        pane.toggle_mark_path(Path::new("/tmp/sub"));
+        pane.set_marked_only(true);
+        assert_eq!(pane.rows().len(), 3, "`..`, a.txt и sub");
+        pane.unmark_files();
+        assert_eq!(pane.rows().len(), 2, "снятый файл ушёл из проекции");
+        pane.clear_marks();
+        assert_eq!(pane.rows().len(), 1, "остался только `..`");
+    }
+
+    #[test]
+    fn hiding_the_parent_row_keeps_the_cursor_on_the_same_entry() {
+        let mut pane = Pane::new(PathBuf::from("/tmp"));
+        pane.set_entries(vec![dir("alpha"), dir("beta")]);
+        pane.set_cursor(pane.rows().len() - 1);
+        pane.set_parent_row(false);
+        assert_eq!(pane.cursor_path(), Some(Path::new("/tmp/beta")));
+        pane.set_parent_row(true);
+        pane.set_cursor(0);
+        pane.set_parent_row(false);
+        assert_eq!(pane.cursor_path(), Some(Path::new("/tmp/alpha")));
+    }
+
+    #[test]
+    fn stats_matches_the_individual_counters() {
+        let mut pane = Pane::new(PathBuf::from("/tmp"));
+        pane.set_entries(vec![
+            FileEntry::new(
+                PathBuf::from("/tmp/one.bin"),
+                EntryKind::File,
+                248_000,
+                None,
+                None,
+            ),
+            FileEntry::new(
+                PathBuf::from("/tmp/two.txt"),
+                EntryKind::File,
+                1024,
+                None,
+                None,
+            ),
+            dir("alpha"),
+            dir("beta"),
+        ]);
+        pane.toggle_mark_path(Path::new("/tmp/one.bin"));
+        pane.toggle_mark_path(Path::new("/tmp/alpha"));
+
+        let stats = pane.stats();
+        assert_eq!(stats.shown, pane.counts().0);
+        assert_eq!(stats.total, pane.counts().1);
+        assert_eq!(stats.marked_count, pane.marked_count());
+        assert_eq!(stats.marked_bytes, pane.marked_bytes());
+        assert_eq!(stats.summary, pane.summary());
     }
 
     #[test]

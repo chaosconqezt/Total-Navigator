@@ -51,7 +51,12 @@ impl std::error::Error for PatternError {}
 #[derive(Debug)]
 pub enum Pattern {
     /// Обычная подстрока без учёта регистра.
-    Plain(String),
+    Plain {
+        /// Шаблон как задан — его возвращает `template()` для сохранения запроса.
+        text: String,
+        /// Тот же шаблон в нижнем регистре: считается при разборе, а не на каждую строку.
+        lower: String,
+    },
     /// Регулярное выражение. Регистр — как задан в шаблоне; `(?i)` включает нечувствительность.
     Regex(regex::Regex),
 }
@@ -61,7 +66,10 @@ impl Pattern {
     /// остаётся глобом, а не превращается в выражение с точкой-любым-символом.
     pub fn parse(template: &str, regex: bool) -> Result<Self, PatternError> {
         if !regex {
-            return Ok(Pattern::Plain(template.to_string()));
+            return Ok(Pattern::Plain {
+                text: template.to_string(),
+                lower: template.to_lowercase(),
+            });
         }
         match regex::Regex::new(template) {
             Ok(compiled) => Ok(Pattern::Regex(compiled)),
@@ -80,13 +88,13 @@ impl Pattern {
     /// Есть ли совпадение в строке.
     pub fn is_match(&self, line: &str) -> bool {
         match self {
-            Pattern::Plain(text) => {
-                if text.is_empty() {
+            Pattern::Plain { lower, .. } => {
+                if lower.is_empty() {
                     return false;
                 }
                 // Подстрока сверяется без учёта регистра — как `match_positions` в окне
                 // и как искал `search` раньше. Поведение по умолчанию не меняется.
-                line.to_lowercase().contains(&text.to_lowercase())
+                line.to_lowercase().contains(lower)
             }
             Pattern::Regex(compiled) => compiled.is_match(line),
         }
@@ -95,7 +103,7 @@ impl Pattern {
     /// Подстрока поиска как текст — для сохранённого запроса и `state`.
     pub fn template(&self) -> &str {
         match self {
-            Pattern::Plain(text) => text,
+            Pattern::Plain { text, .. } => text,
             Pattern::Regex(compiled) => compiled.as_str(),
         }
     }

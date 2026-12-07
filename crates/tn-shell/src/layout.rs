@@ -155,7 +155,9 @@ impl Shell {
         let Some(chosen) = dialog.picked().map(str::to_string) else {
             return Outcome::Error("pick-empty".to_string());
         };
-        let action = action.unwrap_or(PickAction::GoTo);
+        // Список без назначенного действия — информационный: Enter закрывает,
+        // а не идёт по подписи строки как по пути.
+        let action = action.unwrap_or(PickAction::Info);
         match action {
             PickAction::GoTo => {
                 // Первая строка избранного — команда, а не путь.
@@ -183,11 +185,16 @@ impl Shell {
             PickAction::SearchHit => {
                 // Строка списка — `путь` или `путь:12: текст`. Ищем попадание по
                 // самой строке: путь может содержать `:`, поэтому не режем по нему.
-                let path = self
-                    .search_items()
-                    .into_iter()
-                    .find(|(item, _)| *item == chosen)
-                    .map(|(_, path)| path);
+                // Список для диалога уже собран там, где диалог открывался; здесь
+                // нужен один путь — обход с форматированием до совпадения, без
+                // пересборки всего списка с клонами путей.
+                let path = self.search.report.as_ref().and_then(|report| {
+                    report
+                        .hits
+                        .iter()
+                        .find(|hit| hit.line_text() == chosen)
+                        .map(|hit| hit.path.clone())
+                });
                 let Some(path) = path else {
                     return Outcome::Error("search-hit-unknown".to_string());
                 };
@@ -216,6 +223,7 @@ impl Shell {
             // Возврат — вопрос, а не тихий перенос: занятое имя на месте даст отказ
             // `occupied`, и молчать об этом нельзя (`FS-SAFETY.md` §7).
             PickAction::TrashRestore => self.trash_restore_pick(&chosen),
+            PickAction::Info => Outcome::Done,
         }
     }
 
@@ -241,8 +249,8 @@ impl Shell {
             other => return Outcome::Error(format!("regex-unknown: {other}")),
         };
         self.search.regex = on;
-        // Новый режим — новый взгляд на шаблон: старый отчёт о поиске к нему уже не относится.
-        // Оставляем его как есть (человек мог не дочитать), но `state` покажет и режим.
+        // Отчёт прежнего режима не трогаем: он останется отчётом прошлого запроса,
+        // а новый режим виден в `state` — перечитывание запускает человек, а не смена флага.
         Outcome::Done
     }
 
@@ -356,17 +364,6 @@ impl Shell {
     }
 
     /// Список попаданий: строки отчёта и путь за каждой строкой.
-    pub(crate) fn search_items(&self) -> Vec<(String, PathBuf)> {
-        match &self.search.report {
-            Some(report) => report
-                .hits
-                .iter()
-                .map(|hit| (hit.line_text(), hit.path.clone()))
-                .collect(),
-            None => Vec::new(),
-        }
-    }
-
     /// Корни, по которым ходят «следующий/предыдущий диск»: точки монтирования.
     pub fn drives() -> Vec<PathBuf> {
         // Список и правило «какой диск у пути» живут в `tn-fs`: одни и те же

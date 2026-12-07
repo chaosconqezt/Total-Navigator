@@ -272,14 +272,15 @@ fn the_first_batch_makes_the_pane_live_and_the_rest_extends_it() {
     );
     assert!(shell.has_pending_scans(), "чтение ещё идёт");
 
-    // Курсор стоит на втором файле; следующая партия приносит имена, которые
-    // встанут перед ним — курсор обязан остаться на том же файле.
+    // Курсор стоит на втором файле; следующая партия приносит новые имена —
+    // одно встанет перед ним, другое после: курсор обязан остаться на том же файле.
+    // Партии настоящего сканирования не повторяются: каждая запись приходит один раз.
     shell.set_cursor_row(2);
     let before = shell
         .pane(Side::Left)
         .cursor_path()
         .map(|path| path.to_path_buf());
-    shell.apply_answer(batch(&["a-late.txt", "m-one.txt"], false), false);
+    shell.apply_answer(batch(&["a-late.txt", "m-three.txt"], false), false);
     assert_eq!(
         shell
             .pane(Side::Left)
@@ -298,6 +299,17 @@ fn the_first_batch_makes_the_pane_live_and_the_rest_extends_it() {
     shell.apply_answer(batch(&["z-last.txt"], true), false);
     assert_eq!(shell.pane(Side::Left).rows().len(), 6);
     assert!(!shell.has_pending_scans(), "конец чтения снял запрос");
+    // Ни одна партия не принесла запись повторно: строк ровно столько же, сколько имён.
+    let names: Vec<String> = shell
+        .pane(Side::Left)
+        .rows()
+        .iter()
+        .map(|entry| entry.display().to_string())
+        .collect();
+    let mut unique = names.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), names.len(), "дублей между партиями нет: {names:?}");
 }
 
 #[test]
@@ -393,11 +405,12 @@ fn a_marked_pair_shows_mixed_bits_and_writes_only_the_touched_one() {
         "разными оказались только права группы и остальных: {mixed:?}"
     );
     // Трогаем только `g-w`: «разное» по нажатию становится «есть» у всех.
-    assert_eq!(
-        shell.properties_targets.len(),
-        2,
-        "окно открылось на пачке отмеченных"
-    );
+    // Цели при открытии переезжают в pending слота диалога, поле оболочки пусто.
+    let slot_targets = match &shell.dialogs.last().expect("слот диалога").pending {
+        PendingAction::Properties { targets, .. } => targets.len(),
+        _ => 0,
+    };
+    assert_eq!(slot_targets, 2, "окно открылось на пачке отмеченных");
     cursor_to_row(&mut shell, "g-w");
     assert_eq!(shell.dialog_toggle_row(), Outcome::Done);
     assert!(matches!(shell.dialog_accept(), Outcome::Question(_)));

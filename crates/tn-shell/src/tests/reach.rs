@@ -8,11 +8,11 @@
 //! Тест читает `command.rs` и `dispatch.rs` и сверяет списки. Он не знает про `match`:
 //! обе команды — обычные файлы, а тест — единственный, кто видит оба целиком.
 
-/// Имена вариантов из `Command::ALL` — в порядке объявления.
+/// Имена вариантов из `Command::TABLE` (из неё собирается `ALL`) — в порядке объявления.
 fn all_commands() -> Vec<String> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tn-core/src/command.rs");
     let source = std::fs::read_to_string(&path).expect("command.rs читается");
-    let start = source.find("pub const ALL").expect("в реестре есть ALL");
+    let start = source.find("const TABLE").expect("в реестре есть TABLE");
     let body = &source[start..];
     let end = body.find("\n    ];").expect("список ALL закрыт");
     body[..end]

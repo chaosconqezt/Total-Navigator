@@ -41,7 +41,10 @@ impl Shell {
                 return Ok(candidate);
             }
         }
-        Ok(base)
+        Err(tn_fs::error::FsError::Io {
+            path: None,
+            message: format!("свободных имён снимков для «{base}» больше нет"),
+        })
     }
 
     /// Имя по умолчанию — имя каталога: «снимок Downloads» читается, «снимок» — нет.
@@ -73,6 +76,7 @@ impl Shell {
                 compare: false,
                 verify_content: false,
                 save: true,
+                overwrite: false,
             },
         );
         Outcome::Queued(id)
@@ -93,6 +97,7 @@ impl Shell {
                 compare: false,
                 verify_content: false,
                 save: true,
+                overwrite: true,
             },
         );
         Outcome::Queued(id)
@@ -119,6 +124,7 @@ impl Shell {
                 compare: true,
                 verify_content: verify,
                 save: false,
+                overwrite: false,
             },
         );
         Outcome::Queued(id)
@@ -137,7 +143,8 @@ impl Shell {
         {
             return Some(last.name.clone());
         }
-        let names = self.dirsnapshot_names();
+        // Неполный список угадывать нельзя: при ошибке чтения каталога выбора нет.
+        let names = self.dirsnapshot_names().ok()?;
         match names.len() {
             0 => None,
             1 => Some(names[0].clone()),
@@ -145,36 +152,37 @@ impl Shell {
         }
     }
 
-    /// Имена сохранённых снимков — по файлам в каталоге снимков.
-    pub fn dirsnapshot_names(&self) -> Vec<String> {
-        let Ok(dir) = dirsnapshot::snapshots_dir() else {
-            return Vec::new();
-        };
-        let Ok(reader) = std::fs::read_dir(&dir) else {
-            return Vec::new();
-        };
-        let mut names: Vec<String> = reader
-            .flatten()
-            .filter_map(|entry| {
-                let path = entry.path();
-                let stem = path.file_stem()?.to_string_lossy().into_owned();
-                (path.extension().is_some_and(|ext| ext == "json")).then_some(stem)
-            })
-            .collect();
+    /// Имена сохранённых снимков — по файлам в каталоге снимков. Ошибка чтения
+    /// каталога или отдельной записи — `Err`, а не частичный список под видом полного.
+    pub fn dirsnapshot_names(&self) -> Result<Vec<String>, String> {
+        let dir = dirsnapshot::snapshots_dir().map_err(|error| error.to_string())?;
+        let reader = std::fs::read_dir(&dir).map_err(|error| error.to_string())?;
+        let mut names: Vec<String> = Vec::new();
+        for entry in reader {
+            let entry = entry.map_err(|error| {
+                format!("список снимков неполон: часть каталога не прочиталась ({error})")
+            })?;
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext == "json")
+                && let Some(stem) = path.file_stem()
+            {
+                names.push(stem.to_string_lossy().into_owned());
+            }
+        }
         names.sort();
-        names
+        Ok(names)
     }
 
     /// Список снимков строкой — для `state` и двери без аргумента.
     pub fn dirsnapshot_list(&self) -> String {
-        let names = self.dirsnapshot_names();
-        if names.is_empty() {
-            return match dirsnapshot::snapshots_dir() {
+        match self.dirsnapshot_names() {
+            Ok(names) if names.is_empty() => match dirsnapshot::snapshots_dir() {
                 Ok(dir) => format!("снимков нет (каталог: {})", dir.display()),
                 Err(error) => format!("каталог снимков недоступен: {error}"),
-            };
+            },
+            Ok(names) => names.join(", "),
+            Err(error) => error,
         }
-        names.join(", ")
     }
 
     /// Последний отчёт сравнения — для окна и `state`. `None` — сравнивать ещё не пробовали.
@@ -244,6 +252,7 @@ impl Shell {
                 compare: true,
                 verify_content: verify,
                 save: false,
+                overwrite: false,
             },
         );
         Outcome::Queued(id)
@@ -251,15 +260,23 @@ impl Shell {
 
     /// Снять снимок названного каталога под названным именем — дверь для агента.
     pub fn dirsnapshot_take_at(&mut self, root: &Path, name: &str) -> Outcome {
+        let name = name.trim();
+        if name.is_empty() {
+            return Outcome::Error("need-name: snapshot at <каталог> <имя>".to_string());
+        }
+        if dirsnapshot::snapshot_path(name).is_ok_and(|path| path.exists()) {
+            return Outcome::Error(format!("snapshot-exists: {name}"));
+        }
         let id = self.jobs.enqueue_report(
             "snapshot-take",
             vec![root.to_path_buf()],
             ReportWork::Snapshot {
                 root: root.to_path_buf(),
-                name: name.trim().to_string(),
+                name: name.to_string(),
                 compare: false,
                 verify_content: false,
                 save: true,
+                overwrite: false,
             },
         );
         Outcome::Queued(id)

@@ -3,6 +3,39 @@
 use super::*;
 
 #[test]
+fn row_doors_reject_out_of_range_rows_without_touching_marks_or_active_side() {
+    let dir = work_dir("row-doors");
+    std::fs::write(dir.join("a.txt"), b"x").expect("файл");
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    shell.settle_scans();
+    // Строки: `..` и a.txt — валидны 1 и 2.
+    assert_eq!(shell.mark_row(0, true), Outcome::Error("bad-row".to_string()));
+    assert_eq!(shell.mark_row(3, true), Outcome::Error("bad-row".to_string()));
+    assert_eq!(shell.pane(Side::Left).marked_count(), 0, "отметок нет");
+
+    let active_before = shell.active();
+    assert_eq!(
+        shell.click_mark(Side::Right, 99),
+        Outcome::Error("bad-row".to_string())
+    );
+    assert_eq!(
+        shell.click_range(Side::Right, 99),
+        Outcome::Error("bad-row".to_string())
+    );
+    assert_eq!(shell.active(), active_before, "панель не переключилась");
+
+    assert_eq!(shell.set_cursor_row(0), Outcome::Error("bad-row".to_string()));
+    assert_eq!(shell.set_cursor_row(3), Outcome::Error("bad-row".to_string()));
+    assert_eq!(shell.pane(Side::Left).cursor(), 0, "курсор не сдвинулся");
+    assert_eq!(
+        shell.click_at(Side::Right, 99),
+        Outcome::Error("bad-row".to_string())
+    );
+    assert_eq!(shell.active(), active_before, "клик мимо строки панель не трогает");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn comparing_directories_lists_only_the_differences_and_refuses_one_directory() {
     let dir = work_dir("compare");
     let left = dir.join("left");

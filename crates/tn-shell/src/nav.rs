@@ -91,29 +91,21 @@ impl Shell {
     /// Горизонтальная навигация по дереву: вправо раскрывает/заходит в ребёнка,
     /// влево сворачивает или выбирает родителя.
     pub fn tree_horizontal(&mut self, side: Side, right: bool) -> Outcome {
-        let (selected, row) = {
-            let tree = self.pane(side).directory_tree();
-            let selected = tree.selected().to_path_buf();
-            let row = tree
-                .visible_rows()
-                .into_iter()
-                .find(|row| row.path == selected);
-            (selected, row)
+        // Видимые строки — один раз: выбранная и ребёнок ищутся в том же списке.
+        let rows = self.pane(side).directory_tree().visible_rows();
+        let selected = self.pane(side).directory_tree().selected().to_path_buf();
+        let Some(row) = rows.iter().find(|row| row.path == selected) else {
+            return Outcome::Done;
         };
-        let Some(row) = row else { return Outcome::Done };
+        let (expanded, depth) = (row.expanded, row.depth);
         if right {
-            if row.expanded {
-                if let Some(child) = self
-                    .pane(side)
-                    .directory_tree()
-                    .visible_rows()
-                    .into_iter()
-                    .find(|candidate| {
-                        candidate.depth == row.depth + 1
-                            && candidate.path.parent() == Some(selected.as_path())
-                    })
-                {
-                    self.pane_mut(side).directory_tree_mut().select(&child.path);
+            if expanded {
+                if let Some(child) = rows.iter().find(|candidate| {
+                    candidate.depth == depth + 1
+                        && candidate.path.parent() == Some(selected.as_path())
+                }) {
+                    let child = child.path.clone();
+                    self.pane_mut(side).directory_tree_mut().select(&child);
                 }
             } else if self
                 .pane_mut(side)
@@ -222,20 +214,16 @@ impl Shell {
     /// Отметка строки по номеру с экрана (1-based) — для протокола.
     pub fn mark_row(&mut self, row: usize, marked: bool) -> Outcome {
         let side = self.active;
-        let last = self.pane(side).rows().len().saturating_sub(1);
-        let index = row.saturating_sub(1).min(last);
-        let path = self
-            .pane(side)
-            .rows()
-            .get(index)
-            .map(|entry| entry.path().to_path_buf());
-        match path {
-            Some(path) => {
-                self.pane_mut(side).set_marked(&path, marked);
-                Outcome::Done
-            }
-            None => Outcome::Error("empty-pane".to_string()),
+        let rows = self.pane(side).rows().len();
+        if rows == 0 {
+            return Outcome::Error("empty-pane".to_string());
         }
+        if row == 0 || row > rows {
+            return Outcome::Error("bad-row".to_string());
+        }
+        let path = self.pane(side).rows()[row - 1].path().to_path_buf();
+        self.pane_mut(side).set_marked(&path, marked);
+        Outcome::Done
     }
 
     /// Переключение активной панели по имени — для протокола (`panel right`).
@@ -262,22 +250,33 @@ impl Shell {
         Outcome::Done
     }
 
+    /// Число строк панели в текущем режиме: для дерева — видимые узлы, иначе строки списка.
+    fn row_count(&self, side: Side) -> usize {
+        let pane = self.pane(side);
+        if pane.tree_mode() {
+            pane.directory_tree().visible_rows().len()
+        } else {
+            pane.rows().len()
+        }
+    }
+
     /// Курсор по номеру строки с единицы, как в текстовом экране.
     pub fn set_cursor_row(&mut self, row: usize) -> Outcome {
         let side = self.active;
+        if row == 0 || row > self.row_count(side) {
+            return Outcome::Error("bad-row".to_string());
+        }
         if self.pane(side).tree_mode() {
             let rows = self.pane(side).directory_tree().visible_rows();
-            let Some(target) = rows.get(row.saturating_sub(1)) else {
+            let Some(target) = rows.get(row - 1) else {
                 return Outcome::Error("bad-row".to_string());
             };
             let path = target.path.clone();
             return self.tree_select(side, &path);
         }
-        let last = self.pane(side).rows().len().saturating_sub(1);
-        let index = row.saturating_sub(1).min(last);
         let visible = self.window_rows;
         let pane = self.pane_mut(side);
-        pane.set_cursor(index);
+        pane.set_cursor(row - 1);
         pane.ensure_visible(visible);
         Outcome::Done
     }
@@ -286,6 +285,9 @@ impl Shell {
     /// клик по «не той» панели двигал бы курсор в другой), потом курсор встаёт
     /// на строку. Номер строки — тот же, что видит человек: с единицы, как в `screen`.
     pub fn click_at(&mut self, side: Side, row: usize) -> Outcome {
+        if row == 0 || row > self.row_count(side) {
+            return Outcome::Error("bad-row".to_string());
+        }
         if self.active != side {
             self.dispatch_switch(side);
         }
@@ -294,7 +296,8 @@ impl Shell {
 
     /// `Ctrl+клик` по строке панели: переключить отметку без сдвига курсора вниз.
     pub fn click_mark(&mut self, side: Side, row: usize) -> Outcome {
-        if row == 0 {
+        // Проверка до смены активной панели: неверный номер не меняет ничего.
+        if row == 0 || row > self.pane(side).rows().len() {
             return Outcome::Error("bad-row".to_string());
         }
         if self.active != side {
@@ -306,7 +309,7 @@ impl Shell {
 
     /// `Shift+клик` по строке панели: отметить диапазон от якоря/курсора до строки.
     pub fn click_range(&mut self, side: Side, row: usize) -> Outcome {
-        if row == 0 {
+        if row == 0 || row > self.pane(side).rows().len() {
             return Outcome::Error("bad-row".to_string());
         }
         if self.active != side {

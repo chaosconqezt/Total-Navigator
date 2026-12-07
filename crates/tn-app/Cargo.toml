@@ -9,7 +9,6 @@ publish = false
 workspace = true
 
 [dependencies]
-tn-core = { path = "../tn-core" }
 tn-shell = { path = "../tn-shell" }
 tn-ui = { path = "../tn-ui" }
 # Системный буфер подставляется окном: без графической сессии он честно

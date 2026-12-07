@@ -16,6 +16,12 @@ impl Shell {
 
     /// `screen --sizes`: те же строки плюс колонки размера и даты изменения.
     pub fn render_opts(&self, sizes: bool) -> String {
+        self.render_inner(sizes, true)
+    }
+
+    /// Тело экрана; статусная строка — только когда попросили явно: рама
+    /// ставит свой футер и не должна платить за статус дважды за кадр.
+    fn render_inner(&self, sizes: bool, status_line: bool) -> String {
         let mut out = String::new();
         // «Скрыть неактивную панель»: на экране остаётся одна — активная.
         let sides: Vec<Side> = if self.layout.hide_inactive {
@@ -45,8 +51,10 @@ impl Shell {
             out.push('\n');
         }
         out.push_str("----\n");
-        out.push_str(&self.status());
-        out.push('\n');
+        if status_line {
+            out.push_str(&self.status());
+            out.push('\n');
+        }
         out
     }
 
@@ -70,10 +78,12 @@ impl Shell {
             ));
         } else {
             // Диалога нет — в теле то же, что на экране: панели и их шапки.
-            // Строка состояния уходит в футер, чтобы она была одна на окно.
-            for line in self.render_opts(false).lines() {
+            // Строка состояния уходит в футер ниже, поэтому здесь её не просим:
+            // считать статус дважды за кадр (а в дереве — строить список
+            // видимых строк дважды) незачем.
+            for line in self.render_inner(false, false).lines() {
                 let line = line.trim_end();
-                if line.is_empty() || line.starts_with("status:") {
+                if line.is_empty() {
                     continue;
                 }
                 body.push(fit(line, inner));
@@ -146,9 +156,8 @@ impl Shell {
         }
 
         // Окно — из панели, а не «вокруг курсора»: иначе колесо было бы не видно.
-        let mut window = pane.clone();
-        window.ensure_visible(RENDER_WINDOW);
-        let start = window.scroll();
+        // Начальную строку считаем без мутации и без клона всей панели.
+        let start = pane.visible_start(RENDER_WINDOW);
         let end = (start + RENDER_WINDOW).min(rows.len());
 
         if start > 0 {
@@ -165,6 +174,10 @@ impl Shell {
                     number = index + 1,
                     size = if entry.is_dir() {
                         match self.measured.get(entry.path()) {
+                            // Неполный счёт — с `≥`: то же правило, что у снапшота окна.
+                            Some(bytes) if self.measured_partial.contains(entry.path()) => {
+                                format!("≥{bytes}")
+                            }
                             Some(bytes) => bytes.to_string(),
                             None => "<dir>".to_string(),
                         }
@@ -191,17 +204,20 @@ impl Shell {
 
     fn render_tree_pane(&self, side: Side) -> String {
         let tree = self.pane(side).directory_tree();
-        let rows = tree.visible_rows();
-        let Some(selected) = rows.iter().position(|row| row.selected) else {
+        // Окно вокруг выбранной строки — без материализации всего раскрытого
+        // дерева: плоский список нужен только этому куску.
+        let (Some(selected), total) = tree.selected_and_visible_count() else {
             return String::new();
         };
         let start = selected.saturating_sub(RENDER_WINDOW / 2);
-        let end = (start + RENDER_WINDOW).min(rows.len());
+        let end = (start + RENDER_WINDOW).min(total);
+        let rows = tree.visible_rows_window(start, end - start);
         let mut out = String::new();
         if start > 0 {
             out.push_str("   ...\n");
         }
-        for (index, row) in rows.iter().enumerate().take(end).skip(start) {
+        for (offset, row) in rows.iter().enumerate() {
+            let index = start + offset;
             let cursor = if row.selected { '>' } else { ' ' };
             let twisty = if !row.expandable {
                 ' '
@@ -222,7 +238,7 @@ impl Shell {
                 indent = "  ".repeat(row.depth),
             ));
         }
-        if end < rows.len() {
+        if end < total {
             out.push_str("   ...\n");
         }
         out
@@ -231,12 +247,9 @@ impl Shell {
     pub(crate) fn status(&self) -> String {
         let pane = self.pane(self.active);
         let (position, total) = if pane.tree_mode() {
-            let rows = pane.directory_tree().visible_rows();
-            let position = rows
-                .iter()
-                .position(|row| row.selected)
-                .map_or(0, |index| index + 1);
-            (position, rows.len())
+            let (selected, total) = pane.directory_tree().selected_and_visible_count();
+            let position = selected.map_or(0, |index| index + 1);
+            (position, total)
         } else {
             let position = if pane.rows().is_empty() {
                 0

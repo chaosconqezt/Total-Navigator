@@ -47,7 +47,10 @@ fn taking_a_snapshot_writes_it_and_the_state_names_it() {
     assert_eq!(dirsnapshot::snapshot_bytes(made), 30);
     assert!(dirsnapshot::snapshot_path(&name).unwrap().exists());
     // И в `state` он тоже назван.
-    assert!(shell.dirsnapshot_names().contains(&name));
+    assert!(shell
+        .dirsnapshot_names()
+        .expect("имена снимков читаются")
+        .contains(&name));
     drop_snapshot(&name);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -128,6 +131,17 @@ fn a_second_take_under_the_same_name_does_not_overwrite_silently() {
     let free = shell.dirsnapshot_free_name(&name).unwrap();
     assert_ne!(free, name, "имя занято — предлагается другое: {free}");
     assert!(free.starts_with(&name), "и оно рядом: {free}");
+    // Второй take под тем же именем — отказ, а не перезапись: файл не тронут.
+    let before = std::fs::read(&path).expect("занятый файл");
+    assert!(
+        matches!(shell.dirsnapshot_take_at(&dir, &name), Outcome::Error(ref code) if code.starts_with("snapshot-exists")),
+        "повторный take под занятым именем отказывает"
+    );
+    assert_eq!(
+        std::fs::read(&path).expect("файл после отказа"),
+        before,
+        "занятый снимок не перезаписан"
+    );
     drop_snapshot(&name);
     let _ = std::fs::remove_dir_all(&dir);
 }

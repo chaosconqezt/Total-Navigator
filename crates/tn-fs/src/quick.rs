@@ -64,6 +64,9 @@ pub fn quick_view(path: impl AsRef<Path>) -> Result<QuickView, FsError> {
 }
 
 fn directory_view(path: &Path) -> Result<QuickView, FsError> {
+    // Удерживаются только первые `QUICK_LINES` имён в сортировке (список всегда
+    // отсортирован): имя вне окна в него не вставляется, а `total` считается точно.
+    // Каталог на миллион записей не превращается в миллион строк ради шестнадцати.
     let mut names: Vec<String> = Vec::new();
     let mut total = 0usize;
     let entries = std::fs::read_dir(path).map_err(|error| FsError::from_io(&error, path))?;
@@ -75,10 +78,15 @@ fn directory_view(path: &Path) -> Result<QuickView, FsError> {
             .file_type()
             .map_err(|error| FsError::from_io(&error, &entry.path()))?
             .is_dir();
-        names.push(if is_dir { format!("{name}/") } else { name });
+        let shown = if is_dir { format!("{name}/") } else { name };
+        let at = names
+            .binary_search(&shown)
+            .unwrap_or_else(|at| at);
+        if at < QUICK_LINES {
+            names.insert(at, shown);
+            names.truncate(QUICK_LINES);
+        }
     }
-    names.sort();
-    names.truncate(QUICK_LINES);
     Ok(QuickView {
         path: path.to_path_buf(),
         kind: "dir",
@@ -95,15 +103,25 @@ fn text_view(path: &Path, file: crate::textfile::TextFile) -> QuickView {
         .map(str::to_string)
         .collect();
     let total = file.text.lines().count();
-    let more = if file.truncated || total > lines.len() {
-        format!(" · показаны первые {}", lines.len())
+    // Прочитан только префикс (`truncated`): его число строк — нижняя граница,
+    // а не общее число строк файла. Называть его общим — врать подписью.
+    let (count_text, more) = if file.truncated {
+        (
+            format!("не меньше {total}"),
+            format!(" · показаны первые {}", lines.len()),
+        )
+    } else if total > lines.len() {
+        (
+            total.to_string(),
+            format!(" · показаны первые {}", lines.len()),
+        )
     } else {
-        String::new()
+        (total.to_string(), String::new())
     };
     QuickView {
         path: path.to_path_buf(),
         kind: "text",
-        note: format!("{} · строк {total}{more}", file.encoding.label()),
+        note: format!("{} · строк {count_text}{more}", file.encoding.label()),
         lines,
     }
 }
@@ -181,6 +199,28 @@ mod tests {
         assert!(view.note.contains("строк 40"), "{}", view.note);
         assert!(view.note.contains("показаны первые"), "{}", view.note);
         assert_eq!(view.title(), "note.txt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncated_text_does_not_claim_the_prefix_count_is_the_file_total() {
+        let dir = work_dir("truncated");
+        let path = dir.join("big.txt");
+        let line = "x".repeat(100);
+        let mut text = String::new();
+        for _ in 0..2000 {
+            text.push_str(&line);
+            text.push('\n');
+        }
+        std::fs::write(&path, text).expect("файл");
+        let view = quick_view(&path).expect("просмотр");
+        assert_eq!(view.kind, "text");
+        assert!(
+            view.note.contains("не меньше"),
+            "префикс не выдаётся за итог: {}",
+            view.note
+        );
+        assert!(view.note.contains("показаны первые"), "{}", view.note);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

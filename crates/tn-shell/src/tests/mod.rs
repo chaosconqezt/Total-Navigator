@@ -62,7 +62,6 @@ pub(crate) fn expect_clean_save(shell: &mut Shell, outcome: Outcome) {
 
 // Перенос возможностей просмотра из первой версии (F3)
 
-/// Курсор на файл по имени — так тесты не зависят от порядка строк.
 /// Поставить курсор карточки свойств на строку с именем: строки адресуются
 /// в протоколе именем, и тест ходит тем же путём.
 #[cfg(unix)]
@@ -83,6 +82,7 @@ fn cursor_to_row(shell: &mut Shell, id: &str) {
     }
 }
 
+/// Курсор на файл по имени — так тесты не зависят от порядка строк.
 fn cursor_to(shell: &mut Shell, name: &str) {
     let rows = shell.pane(Side::Left).rows().len();
     for row in 0..rows {

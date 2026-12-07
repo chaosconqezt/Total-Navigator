@@ -305,6 +305,11 @@ pub fn compare(
 
     // Собираем, что есть сейчас: тем же обходом, но без хранения в структуре — сравниваем сразу.
     let mut current: BTreeMap<PathBuf, (bool, u64, Option<u64>)> = BTreeMap::new();
+    // Поддеревья (относительные пути), чьё текущее содержимое неизвестно:
+    // каталог не прочитался, запись каталога не прочиталась, тип/метаданные
+    // записи не прочитались. Старые записи оттуда — не «удалено», а незнание:
+    // без этого подавления нечитаемый каталог выглядел бы вычищенным.
+    let mut unknown: Vec<PathBuf> = Vec::new();
     let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
     while let Some(directory) = stack.pop() {
         if control.is_cancelled() {
@@ -315,9 +320,33 @@ pub fn compare(
             report
                 .failed
                 .push((directory.clone(), "каталог не прочитан".to_string()));
+            if let Ok(relative) = directory.strip_prefix(root) {
+                unknown.push(relative.to_path_buf());
+            }
             continue;
         };
-        for entry in reader.flatten() {
+        let mut entry_error_noted = false;
+        for entry in reader {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => {
+                    // Ошибка записи каталога: какое имя потеряно — неизвестно,
+                    // поэтому всё поддерево каталога помечаем неизвестным,
+                    // а не молча пропускаем (как `take_with_reader` помечает
+                    // неполноту снимка в той же ситуации).
+                    if !entry_error_noted {
+                        entry_error_noted = true;
+                        report.failed.push((
+                            directory.clone(),
+                            "запись каталога не прочитана".to_string(),
+                        ));
+                        if let Ok(relative) = directory.strip_prefix(root) {
+                            unknown.push(relative.to_path_buf());
+                        }
+                    }
+                    continue;
+                }
+            };
             if control.is_cancelled() {
                 report.notes.push("сравнение прервано".to_string());
                 return report;
@@ -330,6 +359,7 @@ pub fn compare(
                 report
                     .failed
                     .push((relative.to_path_buf(), "тип не прочитан".to_string()));
+                unknown.push(relative.to_path_buf());
                 continue;
             };
             if kind.is_dir() {
@@ -353,18 +383,24 @@ pub fn compare(
                         ),
                     );
                 }
-                Err(_) => report.failed.push((
-                    relative.to_path_buf(),
-                    "метаданные не прочитаны".to_string(),
-                )),
+                Err(_) => {
+                    report.failed.push((
+                        relative.to_path_buf(),
+                        "метаданные не прочитаны".to_string(),
+                    ));
+                    unknown.push(relative.to_path_buf());
+                }
             }
         }
     }
 
     let previous = snapshot.map();
-    // Удалено: было в снимке, нет сейчас.
+    // Удалено: было в снимке, нет сейчас — и путь не под неизвестным
+    // поддеревом: там отсутствия записи мы не знаем, а не констатируем.
     for (path, _) in &previous {
-        if !current.contains_key(*path) {
+        if !current.contains_key(*path)
+            && !unknown.iter().any(|subtree| path.starts_with(subtree))
+        {
             report.removed.push(path.to_path_buf());
         }
     }
@@ -463,6 +499,12 @@ pub fn snapshot_path(name: &str) -> Result<PathBuf, FsError> {
 /// наполовину записанного снимка не бывает.
 pub fn save(path: &Path, snapshot: &DirSnapshot) -> Result<Vec<String>, FsError> {
     crate::config::write(path, &to_json(snapshot))
+}
+
+/// Записать новый снимок, не перезаписывая занятое имя: публикация без замены,
+/// проигравший гонку получает `AlreadyExists`, а не молча снесённую точку отсчёта.
+pub fn save_new(path: &Path, snapshot: &DirSnapshot) -> Result<Vec<String>, FsError> {
+    crate::config::write_new(path, &to_json(snapshot))
 }
 
 /// Прочитать снимок. `Ok(None)` — файла нет (ещё не снимали), ошибка — файл есть, но битый.
@@ -657,6 +699,46 @@ mod tests {
         let report = compare(&snapshot, &dir, false, &NeverCancel);
         assert_eq!(report.changes(), 0, "{:?}", report.lines());
         assert!(report.summary().contains("не менялся"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_subdirectory_does_not_report_its_contents_as_removed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = work_dir("unreadable-sub");
+        write(&dir.join("sub/file.bin"), 3);
+        write(&dir.join("top.bin"), 4);
+        let sub = dir.join("sub");
+        let snapshot = take(&dir, 1000, &NeverCancel).expect("снимок");
+
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).expect("права");
+        if std::fs::read_dir(&sub).is_ok() {
+            // Права не мешают (root): сценарий невоспроизводим, как в тестах dupes.
+            std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755))
+                .expect("права");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let report = compare(&snapshot, &dir, false, &NeverCancel);
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).expect("права");
+
+        assert!(
+            report.failed.iter().any(|(path, _)| path == &sub),
+            "каталог назван в failed: {:?}",
+            report.failed
+        );
+        assert!(
+            !report.removed.contains(&PathBuf::from("sub/file.bin")),
+            "непрочитанное — не удалено: {:?}",
+            report.removed
+        );
+        assert!(
+            !report.removed.iter().any(|path| path.starts_with("sub")),
+            "поддерево целиком не названо удалённым: {:?}",
+            report.removed
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

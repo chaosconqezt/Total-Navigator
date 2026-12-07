@@ -102,6 +102,9 @@ impl SearchQuery {
 pub struct SearchHit {
     pub path: PathBuf,
     pub size: u64,
+    /// Время изменения из того же чтения метаданных, что дало `size`: показ
+    /// результатов не делает второй `stat` на каждое попадание.
+    pub modified: Option<std::time::SystemTime>,
     /// Номер строки с единицы — только при поиске по содержимому.
     pub line: Option<usize>,
     /// Строка файла — только при поиске по содержимому.
@@ -579,8 +582,8 @@ fn search_with_budgets(
             if !tn_core::filter::matches(&name, &query.mask) {
                 continue;
             }
-            let size = match entry.metadata() {
-                Ok(meta) => meta.len(),
+            let (size, modified) = match entry.metadata() {
+                Ok(meta) => (meta.len(), meta.modified().ok()),
                 Err(error) => {
                     record_search_failure(
                         &mut report,
@@ -597,6 +600,7 @@ fn search_with_budgets(
                 None => Some(SearchHit {
                     path,
                     size,
+                    modified,
                     line: None,
                     text: None,
                 }),
@@ -608,6 +612,7 @@ fn search_with_budgets(
                         Ok(Some((line, source))) => Some(SearchHit {
                             path,
                             size,
+                            modified,
                             line: Some(line),
                             text: Some(source),
                         }),

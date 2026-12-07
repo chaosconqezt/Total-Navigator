@@ -242,6 +242,13 @@ impl Shell {
         Outcome::Question(title)
     }
 
+    /// Текст фильтра открытого диалога, если это он: панельный фильтр живёт его вводом,
+    /// а не закрытием формы. `Filter` всегда имеет поле ввода, поэтому проверка одна.
+    fn dialog_filter_text(&self) -> Option<String> {
+        self.dialog()
+            .and_then(|dialog| dialog.is_filter().then(|| dialog.text.clone()))
+    }
+
     /// Полный снимок текста/каретки из настоящего GPUI Input. Не синтезирует набор
     /// посимвольно: мышиное выделение и вставка сохраняют свои точные байтовые смещения.
     pub fn dialog_input_changed(
@@ -250,16 +257,12 @@ impl Shell {
         caret: usize,
         selection: Option<(usize, usize)>,
     ) -> Outcome {
-        let mut filter = None;
         if let Some(dialog) = self.dialog_mut()
             && dialog.has_input()
         {
             dialog.set_input_state(text, caret, selection);
-            if dialog.is_filter() {
-                filter = Some(dialog.text.clone());
-            }
         }
-        if let Some(text) = filter {
+        if let Some(text) = self.dialog_filter_text() {
             self.pane_mut(self.active).set_filter(text);
         }
         self.refresh_mass_rename();
@@ -294,21 +297,17 @@ impl Shell {
     }
 
     pub fn dialog_type(&mut self, text: &str) -> Outcome {
-        let mut filter = None;
         if let Some(dialog) = self.dialog_mut()
             && dialog.has_input()
         {
             dialog.insert(text);
-            if dialog.is_filter() {
-                filter = Some(dialog.text.clone());
-            }
         }
         // Форма массового переименования: превью пересчитывается на каждый
         // символ, иначе «заменить» пришлось бы проверять вслепую.
         self.refresh_mass_rename();
-        if let Some(text) = filter {
-            // Список меняется под пальцами: фильтр применяется на каждый символ,
-            // а не после `Enter` — иначе быстрый фильтр не быстрый.
+        // Список меняется под пальцами: фильтр применяется на каждый символ,
+        // а не после `Enter` — иначе быстрый фильтр не быстрый.
+        if let Some(text) = self.dialog_filter_text() {
             self.pane_mut(self.active).set_filter(text);
         }
         Outcome::Done
@@ -331,14 +330,10 @@ impl Shell {
     }
 
     pub fn dialog_backspace(&mut self) -> Outcome {
-        let mut filter = None;
         if let Some(dialog) = self.dialog_mut() {
             dialog.backspace();
-            if dialog.is_filter() {
-                filter = Some(dialog.text.clone());
-            }
         }
-        if let Some(text) = filter {
+        if let Some(text) = self.dialog_filter_text() {
             self.pane_mut(self.active).set_filter(text);
         }
         self.refresh_mass_rename();
@@ -522,6 +517,18 @@ impl Shell {
             Some(EditorIntent::OpenBackground(path)) => self.open_edit_path_now(&path),
             Some(EditorIntent::Close) | None => self.close_editor_now(),
         }
+    }
+
+    /// Хвост сохранения из вопроса цепочки: ошибка записи — сразу, открывшийся
+    /// следующий вопрос — наружу, иначе — продолжить отложенное намерение.
+    fn editor_save_then_resume(&mut self, saved: Outcome) -> Outcome {
+        if let Outcome::Error(code) = saved {
+            return Outcome::Error(code);
+        }
+        if let Some(question) = self.dialog() {
+            return Outcome::Question(question.title.clone());
+        }
+        self.resume_editor_intent()
     }
 
     /// Продолжить то, ради чего сохранение и начиналось: закрыть окно или открыть отложенный файл.
@@ -956,23 +963,11 @@ impl Shell {
                 ConfirmAction::EditorMixedEol => match choice {
                     Choice::ConvertLf => {
                         let saved = self.editor_save_as_lf();
-                        if let Outcome::Error(code) = saved {
-                            return Outcome::Error(code);
-                        }
-                        if let Some(question) = self.dialog() {
-                            return Outcome::Question(question.title.clone());
-                        }
-                        self.resume_editor_intent()
+                        self.editor_save_then_resume(saved)
                     }
                     Choice::KeepAsIs => {
                         let saved = self.editor_save_as_was();
-                        if let Outcome::Error(code) = saved {
-                            return Outcome::Error(code);
-                        }
-                        if let Some(question) = self.dialog() {
-                            return Outcome::Question(question.title.clone());
-                        }
-                        self.resume_editor_intent()
+                        self.editor_save_then_resume(saved)
                     }
                     _ => Outcome::Done,
                 },
@@ -1007,16 +1002,8 @@ impl Shell {
                 // туда же: иначе окно оставалось, а отложенный файл не открывался (аудит 03.12).
                 ConfirmAction::EditorOverwrite => match choice {
                     Choice::Overwrite => {
-                        let written = self.editor_overwrite();
-                        if let Outcome::Error(code) = written {
-                            return Outcome::Error(code);
-                        }
-                        if self.dialog().is_some() {
-                            return Outcome::Question(
-                                self.dialog().map(|d| d.title.clone()).unwrap_or_default(),
-                            );
-                        }
-                        self.resume_editor_intent()
+                        let saved = self.editor_overwrite();
+                        self.editor_save_then_resume(saved)
                     }
                     _ => {
                         // Отказ от замены отменяет и отложенное закрытие/открытие.
@@ -1276,7 +1263,6 @@ mod path_field_tests {
     use super::normalize_panel_path;
     use std::path::Path;
 
-    #[cfg(unix)]
     #[test]
     fn relative_panel_path_is_resolved_lexically_against_panel_location() {
         assert_eq!(

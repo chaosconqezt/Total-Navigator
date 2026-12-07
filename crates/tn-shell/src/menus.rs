@@ -377,18 +377,28 @@ impl Shell {
         Outcome::Done
     }
 
+    /// Открытое подменю закрывается первым: курсор возвращается на родителя,
+    /// подменю сворачивается. `true` — подменю было открыто и закрыто, дальше
+    /// решает сама дверь; `false` — подменю не было.
+    fn close_submenu_to_parent(&mut self) -> bool {
+        if !self.menu.is_some_and(|state| state.submenu) {
+            return false;
+        }
+        let parent = self
+            .menu
+            .map(|state| menu_items(state.section).len())
+            .unwrap_or(0);
+        if let Some(state) = self.menu.as_mut() {
+            state.item = parent;
+            state.submenu = false;
+        }
+        true
+    }
+
     /// Стрелка влево в меню: открытое подменю темы сначала закрывается
     /// (курсор — на родителя), и только закрытое отдаёт влево соседнему разделу.
     pub fn menu_left(&mut self) -> Outcome {
-        if self.menu.is_some_and(|state| state.submenu) {
-            let parent = self
-                .menu
-                .map(|state| menu_items(state.section).len())
-                .unwrap_or(0);
-            if let Some(state) = self.menu.as_mut() {
-                state.item = parent;
-                state.submenu = false;
-            }
+        if self.close_submenu_to_parent() {
             return Outcome::Done;
         }
         self.menu_section(-1)
@@ -418,15 +428,7 @@ impl Shell {
 
     /// `Esc` в меню: открытое подменю закрывается первым, всё меню — следующим.
     pub fn menu_escape(&mut self) -> Outcome {
-        if self.menu.is_some_and(|state| state.submenu) {
-            let parent = self
-                .menu
-                .map(|state| menu_items(state.section).len())
-                .unwrap_or(0);
-            if let Some(state) = self.menu.as_mut() {
-                state.item = parent;
-                state.submenu = false;
-            }
+        if self.close_submenu_to_parent() {
             return Outcome::Done;
         }
         self.menu_close()
@@ -434,28 +436,16 @@ impl Shell {
 
     /// Выполнить подсвеченный пункт. Меню закрывается — как в TC.
     pub fn menu_run(&mut self) -> Outcome {
-        if self.menu.is_none() {
-            return Outcome::Error("menu-closed".to_string());
-        }
-        let Some(command) = self.menu_selected_command() else {
-            return Outcome::Error("menu-empty".to_string());
-        };
-        match command {
-            MenuItem::Command(command) => {
-                self.menu = None;
-                self.dispatch(command)
-            }
-            MenuItem::ThemeParent => self.menu_open_theme(),
-            MenuItem::ThemeOption(id) => {
-                self.menu = None;
-                self.set_theme(&id)
-            }
-        }
+        self.menu_run_inner(false)
     }
 
     /// Вариант [`menu_run`] из главного окна: не перехватывает фоновые окна `F3`/`F4`
     /// и удерживает возможный диалог за главным окном.
     pub fn menu_run_main(&mut self) -> Outcome {
+        self.menu_run_inner(true)
+    }
+
+    fn menu_run_inner(&mut self, main: bool) -> Outcome {
         if self.menu.is_none() {
             return Outcome::Error("menu-closed".to_string());
         }
@@ -465,7 +455,11 @@ impl Shell {
         match command {
             MenuItem::Command(command) => {
                 self.menu = None;
-                self.dispatch_main(command)
+                if main {
+                    self.dispatch_main(command)
+                } else {
+                    self.dispatch(command)
+                }
             }
             MenuItem::ThemeParent => self.menu_open_theme(),
             MenuItem::ThemeOption(id) => {
@@ -884,7 +878,12 @@ impl Shell {
             // Имя на диск идёт байтами: у не-UTF-8 имени строка потеряла бы исходные байты.
             match ops::rename_in_place_os_checked(shot, &name) {
                 Ok(path) => {
-                    report.files += 1;
+                    // Счётчик — по типу источника: каталог каталогом и записан.
+                    if shot.is_dir {
+                        report.dirs += 1;
+                    } else {
+                        report.files += 1;
+                    }
                     report.moved.push((from, path));
                 }
                 Err(error) => {

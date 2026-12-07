@@ -7,6 +7,23 @@
 use super::*;
 
 #[test]
+fn enter_on_the_leftover_list_just_closes_it() {
+    let dir = work_dir("screens-leftovers");
+    std::fs::write(dir.join(".tn-part-1"), b"x").expect("остаток");
+    let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+    shell.settle_scans();
+
+    let _ = shell.open_leftover_parts();
+    assert_eq!(shell.dialog_accept(), Outcome::Done, "Enter только закрывает список");
+    assert_eq!(
+        shell.pane(Side::Left).location(),
+        dir.as_path(),
+        "панель не ушла по тексту подписи"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn an_empty_trash_is_an_honest_refusal_not_an_empty_list() {
     let dir = work_dir("screens-trash-empty");
     let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");

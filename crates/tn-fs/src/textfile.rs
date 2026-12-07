@@ -386,6 +386,45 @@ fn read_text_impl_with(
     })
 }
 
+/// Кодирование отказало (UTF-16 из текста с одиночным суррогатом не бывает — отказ честный).
+fn encode_or_refuse(encoded: Option<Vec<u8>>, encoding: TextEncoding) -> Result<Vec<u8>, FsError> {
+    encoded.ok_or_else(|| FsError::Io {
+        path: None,
+        message: format!("cannot encode text as {}", encoding.label()),
+    })
+}
+
+/// Собранный после публикации результат: отпечаток снимается с записанного файла,
+/// отказ чтения метаданных — `after_publication_error`, а не молчаливая метка.
+fn finish_written(
+    path: &Path,
+    bytes: Vec<u8>,
+    eols: Vec<LineEnding>,
+    mixed: bool,
+    warnings: Vec<String>,
+) -> Result<WrittenText, FsError> {
+    let stamp = file_stamp(path).map_err(|error| after_publication_error(error, path, &warnings))?;
+    Ok(WrittenText {
+        stamp,
+        bytes,
+        eols,
+        mixed,
+        warnings,
+    })
+}
+
+/// Запись нового файла до результата: публикация решает судьбу имени, отпечаток — `finish_written`.
+fn write_new_text(
+    path: &Path,
+    bytes: Vec<u8>,
+    eols: Vec<LineEnding>,
+    mixed: bool,
+    publish: impl FnOnce(&Path, &Path) -> Result<crate::ops::Publication, FsError>,
+) -> Result<WrittenText, FsError> {
+    let warnings = write_bytes_new_using(path, &bytes, |_| {}, publish)?;
+    finish_written(path, bytes, eols, mixed, warnings)
+}
+
 /// Записывает текст с сохранением кодировки и концов строк. Обычная замена оставляет
 /// прежнюю версию в резерве и публикует новую без замены; между действиями имя отсутствует.
 pub fn write_text_file(
@@ -408,10 +447,7 @@ pub fn write_text_file_checked(
     line_ending: LineEnding,
     expected: Option<u64>,
 ) -> Result<WrittenText, FsError> {
-    let bytes = encode_text(text, encoding, line_ending).ok_or_else(|| FsError::Io {
-        path: None,
-        message: format!("cannot encode text as {}", encoding.label()),
-    })?;
+    let bytes = encode_or_refuse(encode_text(text, encoding, line_ending), encoding)?;
     let eols = line_endings(&line_ending.apply(text));
     publish_text(path, bytes, eols, expected)
 }
@@ -443,22 +479,10 @@ fn write_text_file_new_with(
     line_ending: LineEnding,
     publish: impl FnOnce(&Path, &Path) -> Result<crate::ops::Publication, FsError>,
 ) -> Result<WrittenText, FsError> {
-    let bytes = encode_text(text, encoding, line_ending).ok_or_else(|| FsError::Io {
-        path: None,
-        message: format!("cannot encode text as {}", encoding.label()),
-    })?;
+    let bytes = encode_or_refuse(encode_text(text, encoding, line_ending), encoding)?;
     let eols = line_endings(&line_ending.apply(text));
     let path = path.as_ref().to_path_buf();
-    let warnings = write_bytes_new_using(&path, &bytes, |_| {}, publish)?;
-    let stamp =
-        file_stamp(&path).map_err(|error| after_publication_error(error, &path, &warnings))?;
-    Ok(WrittenText {
-        stamp,
-        bytes,
-        eols,
-        mixed: false,
-        warnings,
-    })
+    write_new_text(&path, bytes, eols, false, publish)
 }
 
 /// Запись «как было»: у каждой строки остаётся её собственный конец — тот, что был в файле.
@@ -474,10 +498,7 @@ pub fn write_text_file_keeping_eols(
     expected: Option<u64>,
 ) -> Result<WrittenText, FsError> {
     let (ended, written_eols) = end_lines(text, eols, fallback);
-    let bytes = encode_raw(&ended, encoding).ok_or_else(|| FsError::Io {
-        path: None,
-        message: format!("cannot encode text as {}", encoding.label()),
-    })?;
+    let bytes = encode_or_refuse(encode_raw(&ended, encoding), encoding)?;
     publish_text(path, bytes, written_eols, expected)
 }
 
@@ -512,22 +533,10 @@ fn write_text_file_new_keeping_eols_with(
     publish: impl FnOnce(&Path, &Path) -> Result<crate::ops::Publication, FsError>,
 ) -> Result<WrittenText, FsError> {
     let (ended, written_eols) = end_lines(text, eols, fallback);
-    let bytes = encode_raw(&ended, encoding).ok_or_else(|| FsError::Io {
-        path: None,
-        message: format!("cannot encode text as {}", encoding.label()),
-    })?;
+    let bytes = encode_or_refuse(encode_raw(&ended, encoding), encoding)?;
     let path = path.as_ref().to_path_buf();
-    let warnings = write_bytes_new_using(&path, &bytes, |_| {}, publish)?;
-    let metadata = std::fs::metadata(&path).map_err(|error| {
-        after_publication_error(FsError::from_io(&error, &path), &path, &warnings)
-    })?;
-    Ok(WrittenText {
-        stamp: stamp_of(&metadata),
-        mixed: written_eols.windows(2).any(|pair| pair[0] != pair[1]),
-        eols: written_eols,
-        bytes,
-        warnings,
-    })
+    let mixed = written_eols.windows(2).any(|pair| pair[0] != pair[1]);
+    write_new_text(&path, bytes, written_eols, mixed, publish)
 }
 
 /// Подставляет каждому переводу строки его собственный конец: возвращает готовый текст и
@@ -559,16 +568,8 @@ fn publish_text(
 ) -> Result<WrittenText, FsError> {
     let path = path.as_ref().to_path_buf();
     let warnings = write_bytes_atomically_checked(&path, &bytes, expected)?.warnings();
-    let metadata = std::fs::metadata(&path).map_err(|error| {
-        after_publication_error(FsError::from_io(&error, &path), &path, &warnings)
-    })?;
-    Ok(WrittenText {
-        stamp: stamp_of(&metadata),
-        bytes,
-        mixed: eols.windows(2).any(|pair| pair[0] != pair[1]),
-        eols,
-        warnings,
-    })
+    let mixed = eols.windows(2).any(|pair| pair[0] != pair[1]);
+    finish_written(&path, bytes, eols, mixed, warnings)
 }
 
 /// После успешной публикации отказ чтения метаданных не означает, что файла не появилось.
@@ -665,13 +666,10 @@ pub fn decode_file_bytes_strict(bytes: &[u8], encoding: TextEncoding) -> Result<
     Ok(normalize_newlines(&decode_bytes(bytes, encoding)))
 }
 
-/// Нечётная длина или одиночный суррогат — байты не UTF-16 в указанном порядке.
-fn utf16_has_no_lone_surrogates(bytes: &[u8], little_endian: bool) -> bool {
-    let (chunks, rest) = bytes.as_chunks::<2>();
-    if !rest.is_empty() {
-        return false;
-    }
-    let units: Vec<u16> = chunks
+/// Байты — в единицы UTF-16 указанного порядка; хвост нечётного байта отбрасывается.
+fn utf16_units(bytes: &[u8], little_endian: bool) -> Vec<u16> {
+    let (chunks, _) = bytes.as_chunks::<2>();
+    chunks
         .iter()
         .map(|chunk| {
             if little_endian {
@@ -680,8 +678,15 @@ fn utf16_has_no_lone_surrogates(bytes: &[u8], little_endian: bool) -> bool {
                 u16::from_be_bytes([chunk[0], chunk[1]])
             }
         })
-        .collect();
-    String::from_utf16(&units).is_ok()
+        .collect()
+}
+
+/// Нечётная длина или одиночный суррогат — байты не UTF-16 в указанном порядке.
+fn utf16_has_no_lone_surrogates(bytes: &[u8], little_endian: bool) -> bool {
+    if !bytes.len().is_multiple_of(2) {
+        return false;
+    }
+    String::from_utf16(&utf16_units(bytes, little_endian)).is_ok()
 }
 
 /// Определяет кодировку по BOM, валидному UTF-8 или статистике.
@@ -741,17 +746,7 @@ fn decode_bytes(bytes: &[u8], encoding: TextEncoding) -> String {
 }
 
 fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
-    let (chunks, _) = bytes.as_chunks::<2>();
-    let mut units: Vec<u16> = chunks
-        .iter()
-        .map(|chunk| {
-            if little_endian {
-                u16::from_le_bytes([chunk[0], chunk[1]])
-            } else {
-                u16::from_be_bytes([chunk[0], chunk[1]])
-            }
-        })
-        .collect();
+    let mut units = utf16_units(bytes, little_endian);
     if units.first() == Some(&0xFEFF) {
         units.remove(0);
     }

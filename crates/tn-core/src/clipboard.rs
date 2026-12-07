@@ -71,15 +71,21 @@ impl SystemClipboard for MemoryClipboard {
 /// Путь в форме UNC: `\\?\C:\dir\file` на Windows, обычный путь в остальных системах (там у
 /// пути нет буквы диска). «Копировать имена с UNC-путями» — отдельный пункт TC: префикс `\\?\`
 /// снимает предел `MAX_PATH` и запрет на разбор `..`.
-pub fn unc_text(path: &Path) -> String {
-    let text = path.display().to_string();
+///
+/// Строка обязана быть точным представлением пути: путь, который в строку без
+/// потерь не ложится (на Windows — непарный surrogate в имени), отказывается,
+/// а не подменяется lossy-символом — такой «путь» в буфере уже никуда не ведёт.
+pub fn unc_text(path: &Path) -> Result<String, String> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| format!("bad-path: {}", path.display()))?;
     #[cfg(windows)]
     {
-        win_unc(&text)
+        Ok(win_unc(text))
     }
     #[cfg(not(windows))]
     {
-        text
+        Ok(text.to_string())
     }
 }
 
@@ -129,7 +135,7 @@ mod tests {
     #[test]
     fn unc_path_is_unchanged_on_unix_and_prefixed_on_windows() {
         let path = Path::new("/home/user/file.txt");
-        let text = unc_text(path);
+        let text = unc_text(path).expect("путь представляется точно");
         #[cfg(not(windows))]
         assert_eq!(text, "/home/user/file.txt");
         #[cfg(windows)]
@@ -155,8 +161,18 @@ mod tests {
 
     #[test]
     fn unc_text_does_not_double_prefix_windows_paths() {
-        let text = unc_text(Path::new(r"\\?\C:\dir"));
+        let text = unc_text(Path::new(r"\\?\C:\dir")).expect("путь представляется точно");
         assert!(text.starts_with(r"\\?\"), "{text}");
         assert!(!text.starts_with(r"\\?\\?\"), "префикс один: {text}");
+    }
+
+    /// Непарный surrogate в имени: `display()` подменил бы его на `�`, и в буфер
+    /// ушёл бы путь, которого нет. Отказ честен, подмена — нет.
+    #[cfg(windows)]
+    #[test]
+    fn unc_text_refuses_a_path_it_cannot_represent_losslessly() {
+        use std::os::windows::ffi::OsStringExt;
+        let os = std::ffi::OsString::from_wide(&[0x43, 0x3A, 0x5C, 0xD800, 0x5C, 0x66]);
+        assert!(unc_text(Path::new(&os)).is_err());
     }
 }

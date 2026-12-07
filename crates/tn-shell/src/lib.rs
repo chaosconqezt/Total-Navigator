@@ -622,6 +622,9 @@ enum PickAction {
     /// Вернуть запись корзины на место: строка списка — исходный путь,
     /// по нему же находится запись. `Enter` на строке — вопрос «вернуть?», а не тихий перенос.
     TrashRestore,
+    /// Информационный список: строка — подпись для глаз, `Enter` только закрывает.
+    /// Без этого действия общий fallback вёл по тексту подписи как по пути.
+    Info,
 }
 
 /// Состояние поиска файлов (`Alt+F7`): запрос, номер задачи и последний отчёт. Отчёт живёт
@@ -1115,6 +1118,18 @@ impl FreeSpaceProbe {
 }
 
 impl Shell {
+
+    /// Последняя операция — одно простое действие над одним файлом (ярлык, терминал,
+    /// команда): отчёт здесь — только счётчик, сделанное видно по `kind`.
+    fn note_simple_op(&mut self, kind: &'static str) {
+        self.last_op = Some(LastOp {
+            kind,
+            report: OpReport {
+                files: 1,
+                ..OpReport::default()
+            },
+        });
+    }
     /// Окно-владелец открытого модального диалога (`Main`, когда диалога нет).
     pub fn dialog_owner(&self) -> DialogOwner {
         self.dialogs
@@ -1407,9 +1422,9 @@ pub enum MenuItem {
 
 impl MenuItem {
     /// Команда, которую пункт означает; у темы команды нет — `None`.
-    pub fn command(self) -> Option<Command> {
+    pub fn command(&self) -> Option<Command> {
         match self {
-            MenuItem::Command(command) => Some(command),
+            MenuItem::Command(command) => Some(*command),
             MenuItem::ThemeParent | MenuItem::ThemeOption(_) => None,
         }
     }

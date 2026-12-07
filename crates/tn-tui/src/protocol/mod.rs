@@ -175,6 +175,14 @@ pub(super) fn conflict_policy(text: &str) -> Result<ConflictPolicy, String> {
     }
 }
 
+/// Ошибка одной строкой и продолжение цикла: неверный глагол протокола — не повод умирать,
+/// а точка после ответа принадлежит циклу.
+pub(super) fn error_continue(out: &mut impl Write, message: &str) -> Control {
+    let _ = writeln!(out, "error: {message}");
+    let _ = out.flush();
+    Control::Continue
+}
+
 #[cfg(test)]
 mod tests {
     use super::frame;

@@ -1306,14 +1306,20 @@ fn name_mask_and_confirm_dialogs_do_their_job() {
     // корзину тестовым мусором; изолированный Windows unit test проверяет адаптер и отказ без fallback.
     #[cfg(unix)]
     {
-        let answers = run(&["mark *.txt", "key f8", "wait", "state", "quit"], &dir);
-        assert_eq!(answers[1], "queued: 1", "удаление поставлено в очередь");
-        assert_eq!(answers[2], "ok", "рабочий поток завершил удаление");
+        // F8 сначала спрашивает «Удалить», Enter подтверждает — и только
+        // тогда удаление уходит в очередь.
+        let answers = run(
+            &["mark *.txt", "key f8", "key enter", "wait", "state", "quit"],
+            &dir,
+        );
+        assert_eq!(answers[1], "question: Удалить", "F8 спрашивает перед корзиной");
+        assert_eq!(answers[2], "queued: 1", "удаление поставлено в очередь");
+        assert_eq!(answers[3], "ok", "рабочий поток завершил удаление");
         assert!(
-            answers[3].contains("\"last_op\":{\"kind\":\"delete\",\"files\":3")
-                && answers[3].contains("\"state\":\"done\""),
+            answers[4].contains("\"last_op\":{\"kind\":\"delete\",\"files\":3")
+                && answers[4].contains("\"state\":\"done\""),
             "итог назван: {}",
-            answers[3]
+            answers[4]
         );
         assert!(!dir.join("a10.txt").exists(), "файл уехал в корзину");
         // Возврат лежит в корзине прогона, а не в настоящей: путь задан `TN_TRASH_DIR`.

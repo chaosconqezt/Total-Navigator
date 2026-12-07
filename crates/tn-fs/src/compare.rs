@@ -152,6 +152,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_tree_deeper_than_the_compare_limit_is_an_error_not_a_stack_overflow() {
+        let dir = dir("deep");
+        let left = dir.join("left");
+        let right = dir.join("right");
+        let (mut l, mut r) = (left.clone(), right.clone());
+        std::fs::create_dir_all(&l).unwrap();
+        std::fs::create_dir_all(&r).unwrap();
+        for _ in 0..MAX_COMPARE_DEPTH + 8 {
+            l.push("a");
+            r.push("a");
+            std::fs::create_dir(&l).unwrap();
+            std::fs::create_dir(&r).unwrap();
+        }
+
+        let result = compare_dirs(&left, &right, true, false);
+        assert!(
+            matches!(result, Err(FsError::Io { .. })),
+            "глубже предела — честный отказ, не переполнение стека"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_first_different_byte_is_named() {
         let dir = dir("diff");
@@ -324,15 +348,37 @@ pub fn compare_dirs_with(
     control: &dyn crate::ops::Control,
 ) -> Result<Vec<DirDiffRow>, FsError> {
     let mut rows = Vec::new();
-    compare_level(
-        left,
-        right,
-        Path::new(""),
-        recursive,
-        hide_same,
-        &mut rows,
-        control,
-    )?;
+    // Рекурсия по глубине до MAX_COMPARE_DEPTH в дебаге не влезает в обычный
+    // стек потока (2 МиБ у воркера и тестовых потоков): кадр уровня крупный.
+    // Поэтому обход идёт в потоке со стеком с запасом — предел глубины при
+    // этом остаётся честным отказом, а не переполнением стека вызывающего.
+    let result = std::thread::scope(|scope| {
+        let spawned = std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn_scoped(scope, || {
+                compare_level(
+                    left,
+                    right,
+                    Path::new(""),
+                    recursive,
+                    hide_same,
+                    &mut rows,
+                    control,
+                    0,
+                )
+            });
+        match spawned {
+            Ok(handle) => match handle.join() {
+                Ok(result) => result,
+                Err(payload) => std::panic::resume_unwind(payload),
+            },
+            Err(error) => Err(FsError::Io {
+                path: Some(left.to_path_buf()),
+                message: format!("поток сравнения не запустился: {error}"),
+            }),
+        }
+    });
+    result?;
     rows.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(rows)
 }
@@ -358,6 +404,11 @@ fn read_names(path: &Path) -> Result<std::collections::BTreeMap<Vec<u8>, Named>,
     Ok(map)
 }
 
+/// Предел глубины рекурсивного сравнения каталогов: тот же смысл, что
+/// `MAX_WALK_DEPTH` в `ops` (стек процесса дороже правды), но свой предел —
+/// у сравнения свой кадр и свой контракт отказа.
+const MAX_COMPARE_DEPTH: usize = 512;
+
 fn compare_level(
     left: &Path,
     right: &Path,
@@ -366,7 +417,16 @@ fn compare_level(
     hide_same: bool,
     rows: &mut Vec<DirDiffRow>,
     control: &dyn crate::ops::Control,
+    depth: usize,
 ) -> Result<(), FsError> {
+    if depth > MAX_COMPARE_DEPTH {
+        return Err(FsError::Io {
+            path: Some(left.to_path_buf()),
+            message: format!(
+                "каталог глубже предела сравнения {MAX_COMPARE_DEPTH} уровней: сравнение остановлено"
+            ),
+        });
+    }
     let left_names = read_names(left)?;
     let right_names = read_names(right)?;
     let mut keys: Vec<&Vec<u8>> = left_names.keys().chain(right_names.keys()).collect();
@@ -400,17 +460,18 @@ fn compare_level(
                 let right_path = right.join(&name);
                 if left_is_dir == Some(true) {
                     if recursive {
-                        let mut nested = Vec::new();
+                        // Ряды пишутся сразу в общий вектор: промежуточный
+                        // `nested` ничего не преобразовывал, а только копировал.
                         compare_level(
                             &left_path,
                             &right_path,
                             &relative,
                             recursive,
                             hide_same,
-                            &mut nested,
+                            rows,
                             control,
+                            depth + 1,
                         )?;
-                        rows.extend(nested);
                     }
                     continue;
                 }

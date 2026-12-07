@@ -574,11 +574,21 @@ impl TextWindow {
     /// одного слова текст не перечитывает. Строки даёт вызывающий — у просмотра это
     /// показанный текст, у правки строки буфера.
     pub(crate) fn refresh_word(&mut self, word: Option<String>, lines: &[String]) {
+        self.refresh_word_iter(word, lines.iter().map(|line| line.as_str()));
+    }
+
+    /// То же по итератору строк: показанный текст отдаётся по строке, и весь
+    /// документ списком не собирается. Слово не сменилось — итератор не трогаем.
+    pub(crate) fn refresh_word_iter(
+        &mut self,
+        word: Option<String>,
+        lines: impl Iterator<Item = impl AsRef<str>>,
+    ) {
         if word == self.word {
             return;
         }
         self.word_matches = match word.as_deref() {
-            Some(word) => tn_core::textwin::match_positions(lines, word),
+            Some(word) => tn_core::textwin::match_positions_iter(lines, word),
             None => Vec::new(),
         };
         self.word = word;

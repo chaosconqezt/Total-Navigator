@@ -53,9 +53,7 @@ pub(super) fn handle(
                         None | Some("asc") => true,
                         Some("desc") => false,
                         Some(other) => {
-                            let _ = writeln!(out, "error: unknown-direction: {other}");
-                            let _ = out.flush();
-                            return Some(Control::Continue);
+                            return Some(error_continue(out, &format!("unknown-direction: {other}")));
                         }
                     };
                     report(&mut out, shell.set_sort(key, ascending));

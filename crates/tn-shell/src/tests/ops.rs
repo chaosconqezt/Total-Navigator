@@ -177,6 +177,18 @@ fn save_and_restore_selection_survives_a_move_away_and_back() {
     assert_eq!(shell.saved_selection().len(), 1);
     shell.dispatch(Command::UnmarkFiles);
     assert_eq!(shell.pane(Side::Left).marked().len(), 0, "отметки сняты");
+    // Уход в подкаталог и обратно — по-настоящему: панель уходит со своего
+    // каталога, и восстановление обязано найти файлы по сохранённым путям,
+    // а не по строкам, которые в подкаталоге вообще другие.
+    assert_eq!(shell.navigate(Side::Left, &dir.join("sub")), Outcome::Done);
+    shell.settle_scans();
+    assert_eq!(
+        shell.pane(Side::Left).location(),
+        dir.join("sub").as_path(),
+        "панель в подкаталоге"
+    );
+    assert_eq!(shell.navigate(Side::Left, &dir), Outcome::Done);
+    shell.settle_scans();
     assert_eq!(shell.dispatch(Command::RestoreSelection), Outcome::Done);
     let marks: Vec<String> = shell
         .pane(Side::Left)

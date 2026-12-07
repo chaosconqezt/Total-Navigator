@@ -200,81 +200,51 @@ pub enum Choice {
 }
 
 impl Choice {
+    /// Вариант, его `id` и заголовок — одной таблицей: три места не могут разъехаться.
+    const ALL: [(Choice, &'static str, &'static str); 20] = [
+        (Choice::Ok, "ok", "Ок"),
+        (Choice::Cancel, "cancel", "Отмена"),
+        (Choice::Yes, "yes", "Да"),
+        (Choice::No, "no", "Нет"),
+        (Choice::Overwrite, "overwrite", "Заменить"),
+        (Choice::Skip, "skip", "Пропустить"),
+        (Choice::KeepBoth, "keep-both", "Оставить оба"),
+        (Choice::Merge, "merge", "Объединить"),
+        (Choice::OverwriteAll, "overwrite-all", "Заменить все"),
+        (Choice::SkipAll, "skip-all", "Пропустить все"),
+        (Choice::Apply, "apply", "Применить"),
+        (Choice::Save, "save", "Сохранить"),
+        (Choice::Discard, "discard", "Не сохранять"),
+        (Choice::Reload, "reload", "Перечитать"),
+        (Choice::ConvertLf, "convert-lf", "Привести к LF"),
+        (Choice::KeepAsIs, "keep-as-is", "Оставить как было"),
+        (Choice::Copy, "copy", "Копировать"),
+        (Choice::Move, "move", "Переместить"),
+        (Choice::Compare, "compare", "Сравнить"),
+        (Choice::CopySelected, "copy-selected", "Копировать выбранное"),
+    ];
+
     pub fn id(self) -> &'static str {
-        match self {
-            Choice::Ok => "ok",
-            Choice::Cancel => "cancel",
-            Choice::Yes => "yes",
-            Choice::No => "no",
-            Choice::Overwrite => "overwrite",
-            Choice::Skip => "skip",
-            Choice::KeepBoth => "keep-both",
-            Choice::Merge => "merge",
-            Choice::OverwriteAll => "overwrite-all",
-            Choice::SkipAll => "skip-all",
-            Choice::Apply => "apply",
-            Choice::Save => "save",
-            Choice::Discard => "discard",
-            Choice::Reload => "reload",
-            Choice::ConvertLf => "convert-lf",
-            Choice::KeepAsIs => "keep-as-is",
-            Choice::Copy => "copy",
-            Choice::Move => "move",
-            Choice::Compare => "compare",
-            Choice::CopySelected => "copy-selected",
-        }
+        Self::ALL
+            .iter()
+            .find(|(choice, _, _)| *choice == self)
+            .map(|(_, id, _)| *id)
+            .unwrap_or_else(|| panic!("каждый вариант есть в ALL"))
     }
 
     pub fn from_id(id: &str) -> Option<Self> {
-        [
-            Choice::Ok,
-            Choice::Cancel,
-            Choice::Yes,
-            Choice::No,
-            Choice::Overwrite,
-            Choice::Skip,
-            Choice::KeepBoth,
-            Choice::Merge,
-            Choice::OverwriteAll,
-            Choice::SkipAll,
-            Choice::Apply,
-            Choice::Save,
-            Choice::Discard,
-            Choice::Reload,
-            Choice::ConvertLf,
-            Choice::KeepAsIs,
-            Choice::Copy,
-            Choice::Move,
-            Choice::Compare,
-            Choice::CopySelected,
-        ]
-        .into_iter()
-        .find(|choice| choice.id() == id)
+        Self::ALL
+            .iter()
+            .find(|(_, candidate, _)| *candidate == id)
+            .map(|(choice, _, _)| *choice)
     }
 
     pub fn title(self) -> &'static str {
-        match self {
-            Choice::Ok => "Ок",
-            Choice::Cancel => "Отмена",
-            Choice::Yes => "Да",
-            Choice::No => "Нет",
-            Choice::Overwrite => "Заменить",
-            Choice::Skip => "Пропустить",
-            Choice::KeepBoth => "Оставить оба",
-            Choice::Merge => "Объединить",
-            Choice::OverwriteAll => "Заменить все",
-            Choice::SkipAll => "Пропустить все",
-            Choice::Apply => "Применить",
-            Choice::Save => "Сохранить",
-            Choice::Discard => "Не сохранять",
-            Choice::Reload => "Перечитать",
-            Choice::ConvertLf => "Привести к LF",
-            Choice::KeepAsIs => "Оставить как было",
-            Choice::Copy => "Копировать",
-            Choice::Move => "Переместить",
-            Choice::Compare => "Сравнить",
-            Choice::CopySelected => "Копировать выбранное",
-        }
+        Self::ALL
+            .iter()
+            .find(|(choice, _, _)| *choice == self)
+            .map(|(_, _, title)| *title)
+            .unwrap_or_else(|| panic!("каждый вариант есть в ALL"))
     }
 
     /// Кнопка по умолчанию для `Enter`: у подтверждения — «Да», у остальных «Ок».
@@ -1924,7 +1894,9 @@ mod tests {
 
     #[test]
     fn choices_round_trip_by_id_for_protocol_and_config() {
-        for choice in [
+        // Полный список вариантов: новый вариант обязан попасть сюда и в `Choice::ALL` —
+        // сверка длин ловит пропуск в любом из мест.
+        let all = [
             Choice::Ok,
             Choice::Cancel,
             Choice::Yes,
@@ -1935,8 +1907,24 @@ mod tests {
             Choice::Merge,
             Choice::OverwriteAll,
             Choice::SkipAll,
-        ] {
+            Choice::Apply,
+            Choice::Save,
+            Choice::Discard,
+            Choice::Reload,
+            Choice::ConvertLf,
+            Choice::KeepAsIs,
+            Choice::Copy,
+            Choice::Move,
+            Choice::Compare,
+            Choice::CopySelected,
+        ];
+        assert_eq!(all.len(), Choice::ALL.len(), "вариант пропущен в тесте или в ALL");
+        let mut ids = Vec::new();
+        for choice in all {
             assert_eq!(Choice::from_id(choice.id()), Some(choice), "{choice:?}");
+            assert!(!choice.title().is_empty(), "{choice:?} без заголовка");
+            assert!(!ids.contains(&choice.id()), "дубль id: {}", choice.id());
+            ids.push(choice.id());
         }
         assert_eq!(Choice::from_id("nope"), None);
     }

@@ -22,7 +22,12 @@ pub struct PagedFile {
 impl PagedFile {
     pub fn new(path: impl Into<PathBuf>, size: u64, encoding: TextEncoding) -> Self {
         let path = path.into();
-        let expected = crate::ops::snapshot(&path).ok();
+        // Закрепляется цель, а не сама ссылка: чтение идёт через `open_regular_for_copy`
+        // в цель, и снимок ссылки с ним никогда не совпал бы. Смена мишени после
+        // открытия — другая идентичность, и чтение откажет `ElementChanged`.
+        let expected = std::fs::metadata(&path)
+            .ok()
+            .map(|meta| crate::ops::snapshot_from_metadata(&path, &meta));
         Self {
             path,
             size,
@@ -104,5 +109,51 @@ impl PagedFile {
             });
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn work_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tn-paged-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("каталог теста");
+        dir
+    }
+
+    #[test]
+    fn a_regular_file_reads_its_bytes() {
+        let dir = work_dir("plain");
+        let path = dir.join("data.bin");
+        std::fs::write(&path, b"abcdefgh").expect("файл");
+        let paged = PagedFile::new(&path, 8, TextEncoding::Utf8);
+        assert_eq!(paged.read_bytes(2, 3).expect("чтение"), b"cde");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Бинарный просмотр через ссылку: читается цель, а закреплённая при открытии
+    /// цель при смене мишени после открытия чтение отказывает, а не отдаёт чужие байты.
+    #[cfg(unix)]
+    #[test]
+    fn reading_through_a_link_pins_its_target() {
+        let dir = work_dir("link");
+        let first = dir.join("first.bin");
+        let second = dir.join("second.bin");
+        std::fs::write(&first, b"first-bytes").expect("первая цель");
+        std::fs::write(&second, b"second-byte").expect("вторая цель");
+        let link = dir.join("view.bin");
+        std::os::unix::fs::symlink(&first, &link).expect("ссылка");
+        let paged = PagedFile::new(&link, 11, TextEncoding::Utf8);
+        assert_eq!(paged.read_bytes(0, 11).expect("цель читается"), b"first-bytes");
+
+        std::fs::remove_file(&link).expect("убрать ссылку");
+        std::os::unix::fs::symlink(&second, &link).expect("ссылка на вторую");
+        assert!(
+            matches!(paged.read_bytes(0, 11), Err(FsError::ElementChanged { .. })),
+            "мишень сменилась после открытия"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

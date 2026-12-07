@@ -95,6 +95,77 @@ impl DirectoryTree {
         rows
     }
 
+    /// Индекс выбранной строки и всего видимых строк одним обходом, без
+    /// материализации списка: статус спрашивает именно эти числа, а весь
+    /// плоский список на каждый кадр строить не нужно.
+    pub fn selected_and_visible_count(&self) -> (Option<usize>, usize) {
+        fn walk(
+            tree: &DirectoryTree,
+            path: &Path,
+            index: &mut usize,
+            selected: &mut Option<usize>,
+        ) {
+            let Some(node) = tree.nodes.get(path) else {
+                return;
+            };
+            if path == tree.selected {
+                *selected = Some(*index);
+            }
+            *index += 1;
+            if node.expanded {
+                for child in &node.children {
+                    walk(tree, child, index, selected);
+                }
+            }
+        }
+        let (mut index, mut selected) = (0usize, None);
+        walk(self, &self.root, &mut index, &mut selected);
+        (selected, index)
+    }
+
+    /// Видимые строки `[start, start + limit)` без материализации всего
+    /// списка: обход идёт по дереву, а строки собираются только из окна —
+    /// экран показывает часть строк, а не всё раскрытое дерево.
+    pub fn visible_rows_window(&self, start: usize, limit: usize) -> Vec<TreeRow> {
+        fn collect(
+            tree: &DirectoryTree,
+            path: &Path,
+            depth: usize,
+            index: &mut usize,
+            start: usize,
+            limit: usize,
+            rows: &mut Vec<TreeRow>,
+        ) {
+            let Some(node) = tree.nodes.get(path) else {
+                return;
+            };
+            let here = *index;
+            *index += 1;
+            if here >= start && here < start + limit {
+                rows.push(TreeRow {
+                    path: path.to_path_buf(),
+                    depth,
+                    expanded: node.expanded,
+                    expandable: !node.children_loaded || !node.children.is_empty(),
+                    current: path == tree.current,
+                    selected: path == tree.selected,
+                });
+            }
+            if here >= start + limit {
+                return;
+            }
+            if node.expanded {
+                for child in &node.children {
+                    collect(tree, child, depth + 1, index, start, limit, rows);
+                }
+            }
+        }
+        let mut rows = Vec::new();
+        let mut index = 0usize;
+        collect(self, &self.root, 0, &mut index, start, limit, &mut rows);
+        rows
+    }
+
     /// Установить курсор на видимый узел. Скрытую свёрнутую ветку выбрать нельзя.
     pub fn select(&mut self, path: &Path) -> bool {
         if !self.visible_rows().iter().any(|row| row.path == path) {
@@ -277,6 +348,37 @@ mod tests {
         let rows = tree.visible_rows();
         assert!(rows.iter().any(|row| row.path == Path::new("/work/project/src")));
         assert!(rows.iter().any(|row| row.path == Path::new("/work/project/tests/unit") && row.current && row.selected));
+    }
+
+    #[test]
+    fn counting_and_window_agree_with_the_flattened_list() {
+        let mut tree = DirectoryTree::new("/work/project");
+        assert!(tree.set_children(
+            Path::new("/work/project"),
+            vec![
+                PathBuf::from("/work/project/a"),
+                PathBuf::from("/work/project/z"),
+                PathBuf::from("/work/project/a/nested"),
+            ],
+        ));
+        assert!(tree.toggle_expanded(Path::new("/work/project")).is_some());
+        assert!(tree.select(Path::new("/work/project/z")));
+
+        let rows = tree.visible_rows();
+        let (selected, total) = tree.selected_and_visible_count();
+        assert_eq!(total, rows.len(), "счётчик равен полному списку");
+        assert_eq!(
+            selected,
+            rows.iter().position(|row| row.selected),
+            "индекс выбранной строки тот же"
+        );
+        assert_eq!(
+            tree.visible_rows_window(1, 3),
+            rows[1..4].to_vec(),
+            "окно совпадает со срезом полного списка"
+        );
+        assert!(tree.visible_rows_window(0, 0).is_empty());
+        assert!(tree.visible_rows_window(rows.len(), 5).is_empty());
     }
 
     #[test]

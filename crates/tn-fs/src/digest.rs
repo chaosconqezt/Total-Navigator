@@ -55,7 +55,12 @@ pub fn checksums_with(
 ) -> Result<Checksums, FsError> {
     let path = path.as_ref();
     let file = crate::ops::open_regular_for_copy(path)?;
-    let size = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+    // Размер для прогресса — не украшение: ошибка metadata честно прерывает
+    // счёт, а не подставляет знаменатель 0 при живом чтении файла.
+    let size = file
+        .metadata()
+        .map_err(|error| FsError::from_io(&error, path))?
+        .len();
     control.start_file(path, size);
     checksums_from_reader(file, path, control)
 }
@@ -105,7 +110,12 @@ pub fn sha256_with(
 ) -> Result<String, FsError> {
     let path = path.as_ref();
     let file = crate::ops::open_regular_for_copy(path)?;
-    let size = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+    // Размер для прогресса — не украшение: ошибка metadata честно прерывает
+    // счёт, а не подставляет знаменатель 0 при живом чтении файла.
+    let size = file
+        .metadata()
+        .map_err(|error| FsError::from_io(&error, path))?
+        .len();
     control.start_file(path, size);
     let mut reader = BufReader::new(file);
     let mut sha = Sha256::new();

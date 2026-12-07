@@ -10,11 +10,21 @@
 /// из окна, и высота поехала бы. `cols` меньше единицы считается единицей — иначе деление на ноль
 /// и бесконечный цикл.
 pub fn fold(line: &str, cols: usize) -> Vec<String> {
+    fold_limited(line, cols, usize::MAX)
+}
+
+/// То же, но не дальше `limit` фрагментов: окну нужны только видимые строки,
+/// а одна очень длинная строка иначе материализовалась бы целиком.
+pub fn fold_limited(line: &str, cols: usize, limit: usize) -> Vec<String> {
     let cols = cols.max(1);
     if line.is_empty() {
         return vec![String::new()];
     }
-    let chars: Vec<char> = line.chars().collect();
+    if limit == 0 {
+        return Vec::new();
+    }
+    let take = limit.saturating_mul(cols);
+    let chars: Vec<char> = line.chars().take(take).collect();
     let mut out = Vec::with_capacity(chars.len().div_ceil(cols));
     for chunk in chars.chunks(cols) {
         out.push(chunk.iter().collect());
@@ -35,12 +45,21 @@ pub fn shift(line: &str, skip: usize) -> String {
 /// Регистр не важен — так ищут оба окна (`KEYS.md`: поиск один на `F3` и `Ctrl+F`). Пустой запрос
 /// не находит ничего: «найти пустое» — не поиск, а сброс, и совпадение в каждой строке было бы ложью.
 pub fn match_positions<S: AsRef<str>>(lines: &[S], query: &str) -> Vec<(usize, usize)> {
+    match_positions_iter(lines.iter().map(|line| line.as_ref()), query)
+}
+
+/// То же по итератору строк: вызывающий отдаёт строки по одной (рендер показанного
+/// текста), и весь документ в память второй раз не собирается.
+pub fn match_positions_iter<S: AsRef<str>>(
+    lines: impl Iterator<Item = S>,
+    query: &str,
+) -> Vec<(usize, usize)> {
     let needle = query.to_lowercase();
     if needle.is_empty() {
         return Vec::new();
     }
     let mut found = Vec::new();
-    for (row, line) in lines.iter().enumerate() {
+    for (row, line) in lines.enumerate() {
         let mut haystack = String::new();
         // Lowercase may expand one source scalar into several (for example, U+0130).
         // Keep a byte-to-source-column map so match offsets never become columns in

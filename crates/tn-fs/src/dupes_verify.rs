@@ -519,7 +519,7 @@ mod tests {
 
     #[test]
     fn real_plan_refuses_before_deleting_while_trash_is_disabled() {
-        let (dir, a, b) = ab();
+        let (_dir, a, b) = ab();
         let plan = RemovalPlan::new(&report(&[a.clone(), b.clone()]), &[a.path.clone()]).unwrap();
         assert_eq!(
             plan.execute(&ops::CancelToken::new()).unwrap_err().code(),
@@ -531,7 +531,7 @@ mod tests {
 
     #[test]
     fn plan_verifies_every_pair_and_reports_successful_steps() {
-        let (dir, a, b, c) = abc();
+        let (_dir, a, b, c) = abc();
         let plan = RemovalPlan::new(
             &report(&[a.clone(), b.clone(), c.clone()]),
             &[a.path.clone(), b.path.clone()],
@@ -567,7 +567,7 @@ mod tests {
 
     #[test]
     fn keeper_change_after_first_step_reports_partial_and_stops() {
-        let (dir, a, b, c) = abc();
+        let (_dir, a, b, c) = abc();
         let plan = RemovalPlan::new(
             &report(&[a.clone(), b.clone(), c.clone()]),
             &[a.path.clone(), b.path.clone()],
@@ -588,7 +588,7 @@ mod tests {
 
     #[test]
     fn uncertain_removal_path_is_not_lost_by_plan_aggregation() {
-        let (dir, a, b) = ab();
+        let (_dir, a, b) = ab();
         let plan = RemovalPlan::new(&report(&[a.clone(), b.clone()]), &[a.path.clone()]).unwrap();
         let result = plan
             .execute_with(&ops::CancelToken::new(), |target, _| {
@@ -610,7 +610,7 @@ mod tests {
 
     #[test]
     fn cancellation_after_first_step_preserves_partial_removal_list() {
-        let (dir, a, b, c) = abc();
+        let (_dir, a, b, c) = abc();
         let plan = RemovalPlan::new(
             &report(&[a.clone(), b.clone(), c.clone()]),
             &[a.path.clone(), b.path.clone()],
@@ -631,7 +631,7 @@ mod tests {
 
     #[test]
     fn concurrent_plans_in_the_same_process_are_serialized() {
-        let (dir, a, b) = ab();
+        let (_dir, a, b) = ab();
         let report = report(&[a.clone(), b.clone()]);
         let first = RemovalPlan::new(&report, &[a.path.clone()]).unwrap();
         let second = RemovalPlan::new(&report, &[b.path.clone()]).unwrap();
@@ -670,7 +670,7 @@ mod tests {
 
     #[test]
     fn waiting_for_another_plan_can_be_canceled() {
-        let (dir, a, b) = ab();
+        let (_dir, a, b) = ab();
         let report = report(&[a.clone(), b.clone()]);
         let first = RemovalPlan::new(&report, &[a.path.clone()]).unwrap();
         let second = RemovalPlan::new(&report, &[b.path.clone()]).unwrap();
@@ -702,7 +702,7 @@ mod tests {
 
     #[test]
     fn trash_failure_after_success_reports_partial() {
-        let (dir, a, b, c) = abc();
+        let (_dir, a, b, c) = abc();
         let plan = RemovalPlan::new(
             &report(&[a.clone(), b.clone(), c.clone()]),
             &[a.path.clone(), b.path.clone()],
@@ -732,7 +732,7 @@ mod tests {
 
     #[test]
     fn queued_plans_cannot_both_remove_the_last_copies() {
-        let (dir, a, b) = ab();
+        let (_dir, a, b) = ab();
         let report = report(&[a.clone(), b.clone()]);
         let first = RemovalPlan::new(&report, &[a.path.clone()]).unwrap();
         let second = RemovalPlan::new(&report, &[b.path.clone()]).unwrap();
@@ -851,7 +851,7 @@ mod tests {
 
     #[test]
     fn cancellation_is_propagated() {
-        let (dir, a, b) = ab();
+        let (_dir, a, b) = ab();
         let token = ops::CancelToken::new();
         token.cancel();
         assert_eq!(verify_pair(&a, &b, &token), Err(FsError::Canceled));

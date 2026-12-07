@@ -202,6 +202,12 @@ pub fn plan_for(
         .iter()
         .map(|name| fold(name, sensitivity))
         .collect();
+    // Байтовые цели сверяются по байтам: lossy-строка не-UTF8 имени сливает
+    // разные имена в одно («p�.txt») и даёт ложное Taken.
+    let existing_bytes: HashSet<Vec<u8>> = existing
+        .iter()
+        .map(|name| fold_bytes(&crate::names::name_key(std::ffi::OsStr::new(name)), sensitivity))
+        .collect();
 
     let mut items: Vec<RenamePlanItem> = sources
         .iter()
@@ -229,19 +235,23 @@ pub fn plan_for(
         })
         .collect();
 
-    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut counts: HashMap<Vec<u8>, usize> = HashMap::new();
     for item in items.iter().filter(|item| item.is_change()) {
-        *counts.entry(fold(&item.to, sensitivity)).or_default() += 1;
+        *counts.entry(target_key(item, sensitivity)).or_default() += 1;
     }
 
     for item in &mut items {
         if !item.is_change() {
             continue;
         }
-        let key = fold(&item.to, sensitivity);
-        item.status = if counts.get(&key).copied().unwrap_or_default() > 1 {
+        let taken = match &item.to_raw {
+            Some(_) => existing_bytes.contains(&target_key(item, sensitivity)),
+            None => existing.contains(&fold(&item.to, sensitivity)),
+        };
+        item.status = if counts.get(&target_key(item, sensitivity)).copied().unwrap_or_default() > 1
+        {
             RenameStatus::Duplicate
-        } else if existing.contains(&key) {
+        } else if taken {
             RenameStatus::Taken
         } else {
             RenameStatus::Change
@@ -372,6 +382,22 @@ fn is_unchanged(from: &str, to: &str, sensitivity: CaseSensitivity) -> bool {
 /// При неизвестном правиле сравниваем только точное написание: расхождения показываются как
 /// возможная коллизия в предупреждении, но не выдаются за занятое имя. No-replace остаётся защитой
 /// при применении. Известное нечувствительное правило использует Unicode lower-case key.
+/// Ключ цели для сверки коллизий: байтовое имя — по байтам, строковое — по строке.
+fn target_key(item: &RenamePlanItem, sensitivity: CaseSensitivity) -> Vec<u8> {
+    match &item.to_raw {
+        Some(raw) => fold_bytes(&crate::names::name_key(raw), sensitivity),
+        None => fold(&item.to, sensitivity).into_bytes(),
+    }
+}
+
+fn fold_bytes(bytes: &[u8], sensitivity: CaseSensitivity) -> Vec<u8> {
+    if sensitivity == CaseSensitivity::Insensitive {
+        bytes.iter().map(u8::to_ascii_lowercase).collect()
+    } else {
+        bytes.to_vec()
+    }
+}
+
 fn fold(name: &str, sensitivity: CaseSensitivity) -> String {
     if sensitivity == CaseSensitivity::Insensitive {
         name.to_lowercase()
@@ -425,9 +451,15 @@ fn replace_ignore_case(haystack: &str, needle: &str, replacement: &str) -> Strin
 
     while index < characters.len() {
         let mut folded = String::new();
+        // Символы нижнего регистра считаем по мере сборки: пересчёт
+        // `folded.chars().count()` на каждую итерацию сканировал накопленный
+        // префикс заново (квадрат на длинных именах в превью).
+        let mut folded_chars = 0usize;
         let mut end = index;
-        while end < characters.len() && folded.chars().count() < needle_len {
-            folded.extend(characters[end].to_lowercase());
+        while end < characters.len() && folded_chars < needle_len {
+            let lower: String = characters[end].to_lowercase().collect();
+            folded_chars += lower.chars().count();
+            folded.push_str(&lower);
             end += 1;
         }
         if folded == needle {
@@ -499,6 +531,18 @@ mod tests {
         let plan = plan(&[source("Report_2026.txt")], &existing(&[]), &rule);
 
         assert_eq!(plan.items[0].to, "summary_2026.txt");
+    }
+
+    #[test]
+    fn replace_ignore_case_counts_expanding_lowercase_once() {
+        // `İ` в нижнем регистре — два символа (`i` + combining dot): счётчик
+        // окна обязан сойтись с длиной иглы после одного исходного символа,
+        // а перелёт окна через границу совпадения — прежний, как до счётчика.
+        assert_eq!(
+            replace_ignore_case("İstanbul.txt", "i̇stanbul", "CONST"),
+            "CONST.txt"
+        );
+        assert_eq!(replace_ignore_case("aİb", "i̇", "X"), "aXb");
     }
 
     #[test]
@@ -672,6 +716,26 @@ mod tests {
             to.file_name().expect("имя").as_bytes(),
             b"new-caf\xE9.txt",
             "на диск идёт байтовое имя"
+        );
+    }
+
+    /// Цель из не-UTF8 байтов не занята именем, чья lossy-строка совпала: `p\xFF`
+    /// и буквальное `p�` — разные имена, ложного Taken быть не должно.
+    #[cfg(unix)]
+    #[test]
+    fn a_byte_target_is_not_taken_by_a_lossy_equal_name() {
+        use std::os::unix::ffi::OsStringExt;
+        let raw = std::ffi::OsString::from_vec(b"p\xFF.txt".to_vec());
+        let source = RenameSource::new(PathBuf::from("C:/files").join(&raw), raw, false);
+        let rule = RenameRule {
+            prefix: "new-".to_string(),
+            ..RenameRule::default()
+        };
+        let built = plan(&[source], &existing(&["new-p\u{fffd}.txt"]), &rule);
+        assert_eq!(
+            built.items[0].status,
+            RenameStatus::Change,
+            "байты new-p\\xFF.txt не равны буквальным new-p\u{fffd}.txt"
         );
     }
 

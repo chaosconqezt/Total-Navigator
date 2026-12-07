@@ -13,18 +13,14 @@ fn scroll_parts(arg: &str) -> (&str, isize) {
     let count = parts
         .next()
         .and_then(|count| count.parse::<isize>().ok())
-        .map_or(3, |count| count.abs().max(1));
+        // `saturating_abs`: рукотворный `isize::MIN` не паникует переполнением.
+        .map_or(3, |count| count.saturating_abs().max(1));
     (direction, count)
 }
 
 /// Разбор мышиной двери: строка с единицы и колонка (по умолчанию ноль).
 fn row_col(arg: &str) -> (Option<usize>, usize) {
-    let mut parts = arg.split_whitespace();
-    let row = parts.next().and_then(|row| row.parse::<usize>().ok());
-    let col = parts
-        .next()
-        .and_then(|col| col.parse::<usize>().ok())
-        .unwrap_or(0);
+    let (row, col, _) = row_col_clicks(arg);
     (row, col)
 }
 
@@ -234,7 +230,7 @@ pub(super) fn handle(
                 "left" | "right" => {
                     let step = arg
                         .parse::<isize>()
-                        .map(|step| step.abs().max(1))
+                        .map(|step| step.saturating_abs().max(1))
                         .unwrap_or(4);
                     let delta = if rest.starts_with("left") {
                         -step
@@ -536,7 +532,7 @@ pub(super) fn handle(
                 "left" | "right" => {
                     let step = arg
                         .parse::<isize>()
-                        .map(|step| step.abs().max(1))
+                        .map(|step| step.saturating_abs().max(1))
                         .unwrap_or(4);
                     let delta = if sub == "left" { -step } else { step };
                     report(&mut out, shell.viewer_shift_horizontal(delta));

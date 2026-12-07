@@ -272,10 +272,28 @@ fn walk_branch(
         };
         let name = entry.name().to_string_lossy().into_owned();
         let child = relative.join(&name);
-        if entry.is_dir() && item.file_type().is_ok_and(|kind| kind.is_dir()) {
-            // Настоящий каталог: раскрываем. Каталожные ссылки сюда не попадают:
-            // обход по ним может уйти наружу или зациклиться. Они показываются
-            // элементом ветки ниже — в обычной панели видны, прятать их нельзя.
+        // Раскрываем только настоящий каталог. Каталожные ссылки сюда не попадают:
+        // обход по ним может уйти наружу или зациклиться. Они показываются
+        // элементом ветки ниже — в обычной панели видны, прятать их нельзя.
+        // Ошибка `file_type` — не «не каталог»: содержимое могло остаться
+        // непрочитанным, и ветка обязана сказать об этом в `failed`.
+        let descend = if entry.is_dir() {
+            match item.file_type() {
+                Ok(kind) => kind.is_dir(),
+                Err(error) => {
+                    record_branch_failure(
+                        out,
+                        failure_details,
+                        branch_path(&child),
+                        FsError::from_io(&error, &item.path()).to_string(),
+                    );
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        if descend {
             walk_branch(
                 &item.path(),
                 &child,
@@ -489,8 +507,15 @@ mod tests {
             names.iter().any(|name| name.ends_with("linkdir")),
             "ссылка-каталог видна в ветке: {names:?}"
         );
+        // Настоящий каталог `inside` обход раскрывает (его файл виден), а вот
+        // путь под ссылкой `linkdir/` появляться не должен: внутрь ссылки
+        // обход не идёт, иначе тот же файл показался бы дважды.
         assert!(
-            !names.iter().any(|name| name.contains("hidden.txt")),
+            names.iter().any(|name| name == "inside/hidden.txt"),
+            "настоящий каталог раскрыт: {names:?}"
+        );
+        assert!(
+            !names.iter().any(|name| name.starts_with("linkdir/")),
             "внутрь ссылки обход не идёт: {names:?}"
         );
     }

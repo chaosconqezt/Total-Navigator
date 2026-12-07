@@ -705,12 +705,39 @@ impl Shell {
                                 self.clipboard_confirmed.as_ref(),
                                 finished.confirmed.as_ref(),
                             ) {
-                                (Some(current), Some(finished)) => moved.iter().all(|path| {
-                                    finished
-                                        .iter()
-                                        .find(|item| &item.path == path)
-                                        .is_some_and(|item| current.contains(item))
-                                }),
+                                (Some(current), Some(finished)) => {
+                                    // Сверка по пути — через индексы, а не линейным
+                                    // поиском на каждую строку: на большом переносе
+                                    // это была квадратичная работа. Первый снимок
+                                    // по пути выигрывает, как в прежнем `find`, а
+                                    // снимок обязан совпасть целиком, как в `contains`.
+                                    let mut current_by_path: HashMap<
+                                        &std::path::Path,
+                                        Vec<&tn_fs::Confirmed>,
+                                    > = HashMap::new();
+                                    for item in current {
+                                        current_by_path
+                                            .entry(item.path.as_path())
+                                            .or_default()
+                                            .push(item);
+                                    }
+                                    let mut finished_by_path: HashMap<
+                                        &std::path::Path,
+                                        &tn_fs::Confirmed,
+                                    > = HashMap::new();
+                                    for item in finished {
+                                        finished_by_path
+                                            .entry(item.path.as_path())
+                                            .or_insert(item);
+                                    }
+                                    moved.iter().all(|path| {
+                                        finished_by_path.get(path.as_path()).is_some_and(|item| {
+                                            current_by_path
+                                                .get(item.path.as_path())
+                                                .is_some_and(|items| items.contains(item))
+                                        })
+                                    })
+                                }
                                 (None, None) => true,
                                 _ => false,
                             };
@@ -719,8 +746,9 @@ impl Shell {
                                     clipboard_after_paste(self.clipboard.take(), &moved);
                                 if let Some(clipboard) = &self.clipboard {
                                     if let Some(confirmed) = &mut self.clipboard_confirmed {
-                                        confirmed
-                                            .retain(|item| clipboard.paths.contains(&item.path));
+                                        let remaining: HashSet<&PathBuf> =
+                                            clipboard.paths.iter().collect();
+                                        confirmed.retain(|item| remaining.contains(&item.path));
                                     }
                                 } else {
                                     self.clipboard_confirmed = None;
@@ -1054,6 +1082,14 @@ impl Shell {
         )
     }
 
+    /// Общий хвост успешного отчёта: итог, запоминание, перечитывание панелей.
+    fn report_and_refresh(&mut self, kind: &'static str, report: &OpReport) -> Outcome {
+        let outcome = report_outcome(report);
+        self.remember_op(kind, report.clone());
+        self.refresh_both();
+        outcome
+    }
+
     /// Общий хвост операции: прогон, отчёт, перечитывание панелей.
     pub(crate) fn finish_operation<F>(&mut self, kind: &'static str, run: F) -> Outcome
     where
@@ -1061,12 +1097,7 @@ impl Shell {
     {
         let cancel = CancelToken::new();
         match run(&cancel) {
-            Ok(report) => {
-                let outcome = report_outcome(&report);
-                self.remember_op(kind, report.clone());
-                self.refresh_both();
-                outcome
-            }
+            Ok(report) => self.report_and_refresh(kind, &report),
             Err(error) => {
                 self.stats.errors += 1;
                 self.refresh_both();
@@ -1081,12 +1112,7 @@ impl Shell {
         result: Result<(PathBuf, OpReport), FsError>,
     ) -> Outcome {
         match result {
-            Ok((_path, report)) => {
-                let outcome = report_outcome(&report);
-                self.remember_op(kind, report.clone());
-                self.refresh_both();
-                outcome
-            }
+            Ok((_path, report)) => self.report_and_refresh(kind, &report),
             Err(error) => {
                 self.stats.errors += 1;
                 Outcome::Error(error.wire())
@@ -1122,18 +1148,18 @@ fn clipboard_after_paste(
     sources: &[std::path::PathBuf],
 ) -> Option<crate::Clipboard> {
     let mut clipboard = clipboard?;
-    if !clipboard.cut
-        || sources
-            .iter()
-            .any(|source| !clipboard.paths.contains(source))
-    {
+    // Пути индексируем один раз: проверки «есть в списке» на каждую строку
+    // обоих списков иначе линейны с обеих сторон (квадрат на больших буферах).
+    let source_set: HashSet<&PathBuf> = sources.iter().collect();
+    let path_set: HashSet<&PathBuf> = clipboard.paths.iter().collect();
+    if !clipboard.cut || sources.iter().any(|source| !path_set.contains(source)) {
         return Some(clipboard);
     }
     // `Path::exists` следует ссылке и превращает ошибки в false: битая ссылка или
     // недоступный источник не являются доказательством успешного переноса. Обрабатываем и
     // успешный префикс: `PendingRest` продолжит перенос остальной части отдельными задачами.
     clipboard.paths.retain(|path| {
-        !sources.contains(path)
+        !source_set.contains(path)
             || match std::fs::symlink_metadata(path) {
                 Ok(_) => true,
                 Err(error) => error.kind() != std::io::ErrorKind::NotFound,

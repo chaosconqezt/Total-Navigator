@@ -141,9 +141,12 @@ impl Interrupted {
                 None => sources_unknown += 1,
             }
         }
-        let destination = self.intent.destination.as_deref().map(path_presence);
-        let destination_exists = destination == Some(Some(true));
-        let destination_unknown = destination == Some(None);
+        let (destination_exists, destination_unknown) =
+            match self.intent.destination.as_deref().map(path_presence) {
+                Some(Some(true)) => (true, false),
+                Some(None) => (false, true),
+                _ => (false, false),
+            };
         let parts = self
             .intent
             .destination
@@ -326,21 +329,25 @@ impl Journal {
                     return true;
                 };
                 match value["kind"].as_str() {
+                    // Формат пишет все поля всегда (`intent_value`): отсутствующий —
+                    // повреждение, даже если `parse_intent` подставил умолчание и строка
+                    // ещё видна в recovery. Иначе пустое намерение можно dismiss-нуть,
+                    // скрыв неизвестную операцию.
                     Some("intent") => {
                         parse_intent(&value).is_none()
                             || matches!(parse_token(&value), Token::Invalid(_))
-                            || value.get("sources").is_some_and(|sources| {
+                            || value.get("sources").is_none_or(|sources| {
                                 sources
                                     .as_array()
                                     .is_none_or(|items| items.iter().any(|item| !item.is_string()))
                             })
-                            || value.get("op").is_some_and(|op| !op.is_string())
-                            || value.get("destination").is_some_and(|destination| {
+                            || value.get("op").is_none_or(|op| !op.is_string())
+                            || value.get("destination").is_none_or(|destination| {
                                 !destination.is_null() && !destination.is_string()
                             })
-                            || value.get("trash").is_some_and(|trash| !trash.is_boolean())
-                            || value.get("at").is_some_and(|at| at.as_u64().is_none())
-                            || value.get("pid").is_some_and(|pid| {
+                            || value.get("trash").is_none_or(|trash| !trash.is_boolean())
+                            || value.get("at").is_none_or(|at| at.as_u64().is_none())
+                            || value.get("pid").is_none_or(|pid| {
                                 pid.as_u64()
                                     .and_then(|pid| u32::try_from(pid).ok())
                                     .is_none()
@@ -1337,6 +1344,19 @@ mod tests {
             Err("recovery-journal-corrupt")
         );
         assert_eq!(journal.interrupted().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn incomplete_intent_is_visible_as_journal_damage() {
+        let dir = dir("incomplete-intent");
+        let journal = Journal::at(dir.join(JOURNAL_NAME));
+        assert!(journal.append(json!({"kind":"intent", "id":7})));
+        assert_eq!(
+            journal.damaged_count().unwrap(),
+            1,
+            "нет op/sources/destination/trash/at/pid — это повреждение, не пустое намерение"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

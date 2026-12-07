@@ -74,6 +74,11 @@ pub struct Editor {
     /// Пара скобок под кареткой. Ищется только когда каретка рядом со скобкой: иначе весь
     /// текст собирался бы на каждое движение.
     bracket: Option<tn_core::brackets::BracketMatch>,
+    /// Совпадения устарели: текст менялся после их подсчёта. Ставит
+    /// `note_editor_change` (все правки проходят через неё), снимают
+    /// пересчёты в `search`/`refresh_matches`. Пока метки нет, `step_match`
+    /// листает кэш и не сканирует буфер на каждое нажатие.
+    matches_stale: bool,
 }
 
 /// Кнопка полосы окна правки `F4`, обогащённая состоянием модели.
@@ -90,6 +95,47 @@ pub struct ToolbarItem {
 }
 
 impl Editor {
+    /// Редактор из только что прочитанного файла: буфер, отпечаток и свёртка — из него,
+    /// окно и режим только-чтения собирает вызывающий.
+    fn from_file(
+        window: TextWindow,
+        file: &tn_fs::textfile::TextFile,
+        encoding_choice: Option<tn_fs::TextEncoding>,
+        readonly: bool,
+    ) -> Self {
+        Self {
+            window,
+            buffer: tn_core::edit::Buffer::from_text(&file.text),
+            stamp: file.stamp,
+            check: tn_core::check::CheckStatus::Unsupported,
+            check_pending: false,
+            colors: Vec::new(),
+            external_change: false,
+            content_hash: tn_fs::content_hash(&file.bytes),
+            bytes: file.bytes.clone(),
+            encoding_choice,
+            readonly,
+            last_check: Instant::now(),
+            problem_return: None,
+            unnamed: false,
+            bracket: None,
+            // Окно могло прийти с уже выставленным запросом (перечитание по `F5`),
+            // а список совпадений ещё пуст: первый шаг пересчитает честно.
+            matches_stale: true,
+        }
+    }
+
+    /// Запись прошла: буфер синхронизирован с диском — отпечаток и свёртка записанного,
+    /// исходные байты больше не нужны, метка «изменён снаружи» снята.
+    fn note_written(&mut self, stamp: tn_fs::FileStamp, written_bytes: &[u8]) {
+        self.stamp = stamp;
+        self.content_hash = tn_fs::content_hash(written_bytes);
+        self.bytes.clear();
+        self.external_change = false;
+        self.window.ignore_stamp(None);
+        self.buffer.mark_saved();
+    }
+
     /// Метка файла на момент чтения: по ней `watch_text_now` решает, изменился ли файл.
     pub fn stamp(&self) -> tn_fs::FileStamp {
         self.stamp
@@ -354,7 +400,7 @@ impl Editor {
                 };
                 // Продолжение перенесённой строки номера не получает: это та же строка файла.
                 if wrap {
-                    tn_core::textwin::fold(&text, cols)
+                    tn_core::textwin::fold_limited(&text, cols, visible)
                         .into_iter()
                         .enumerate()
                         .map(|(part, text)| ViewerRow {
@@ -426,6 +472,7 @@ impl Editor {
     /// Снять запрос, совпадения и текущую подсветку.
     pub fn clear_search(&mut self) {
         self.window.clear_search();
+        self.matches_stale = false;
     }
 
     /// Найти `query` и встать на первое совпадение; возвращает их число.
@@ -435,6 +482,7 @@ impl Editor {
         self.window.set_query(query);
         let found = self.buffer.find_matches(self.window.query());
         self.window.replace_matches(found);
+        self.matches_stale = false;
         match self.window.first_match() {
             Some((row, col)) => {
                 self.window.current = Some(0);
@@ -450,10 +498,14 @@ impl Editor {
     /// `(строка, колонка, всего)` — с нуля, как в `cursor()`. Ход по кругу, как в просмотре:
     /// с последнего совпадения `n` возвращает к первому, а не упирается в конец.
     pub fn step_match(&mut self, delta: isize, visible: usize) -> Option<(usize, usize, usize)> {
-        // Источник истины — буфер: между поиском и `F3` текст мог измениться, а список
-        // совпадений обязан говорить о том, что видно сейчас. Модель его запоминает, чтобы
-        // `state`, подсказка и окно считали по одному числу.
-        self.window.matches = self.buffer.find_matches(self.window.query());
+        // Кэш списка — истина, пока текст не менялся: листать совпадения по
+        // кругу (`F3` много раз подряд) не должно стоить полного скана буфера
+        // на каждое нажатие. Правка ставит `matches_stale`, и первый шаг после
+        // неё пересчитывает список ровно один раз; модель по-прежнему помнит
+        // его, чтобы `state`, подсказка и окно считали по одному числу.
+        if self.matches_stale {
+            self.refresh_matches();
+        }
         if self.window.matches.is_empty() {
             self.window.current = None;
             return None;
@@ -494,6 +546,7 @@ impl Editor {
                     .unwrap_or(self.window.matches.len() - 1),
             )
         };
+        self.matches_stale = false;
     }
 
     /// Каретка всегда в поле зрения: окно подтягивается к ней, а не наоборот.
@@ -704,22 +757,10 @@ impl Shell {
     /// Синхронная дверь совместимости для вызовов модели вне UI. F4 и диалоговые двери используют
     /// `open_edit_path_background`, чтобы чтение не занимало обработчик кадра.
     pub fn open_edit_path(&mut self, path: &Path) -> Outcome {
-        self.invalidate_pending_editor_open();
-        if self
-            .editor
-            .as_ref()
-            .is_some_and(|editor| editor.is_dirty() && editor.path() == path)
+        if let Some(outcome) =
+            self.guard_dirty_editor(path, EditorIntent::Open(path.to_path_buf()))
         {
-            return Outcome::Done;
-        }
-        let dirty_other = self
-            .editor
-            .as_ref()
-            .is_some_and(|editor| editor.is_dirty() && editor.path() != path);
-        if dirty_other {
-            self.editor_intent = Some(EditorIntent::Open(path.to_path_buf()));
-            let question = tn_core::dialog::Dialog::editor_open_other(&self.editor_file_name());
-            return self.dialog_open(question);
+            return outcome;
         }
         self.open_edit_path_sync_now(path)
     }
@@ -727,24 +768,36 @@ impl Shell {
     /// F4/UI-вариант: сначала разрешить dirty-буфер, затем enqueue чтение; прежнее окно остаётся
     /// на месте до доставки актуального worker-ответа.
     pub fn open_edit_path_background(&mut self, path: &Path) -> Outcome {
+        if let Some(outcome) =
+            self.guard_dirty_editor(path, EditorIntent::OpenBackground(path.to_path_buf()))
+        {
+            return outcome;
+        }
+        self.open_edit_path_now(path)
+    }
+
+    /// Страж грязного буфера на входе обеих дверей открытия правки: тот же файл не
+    /// перечитывается, другой грязный буфер спрашивает человека (`intent` — что сделать
+    /// по «да»), чистый путь возвращает `None` — дальше решает уже сама дверь.
+    fn guard_dirty_editor(&mut self, path: &Path, intent: EditorIntent) -> Option<Outcome> {
         self.invalidate_pending_editor_open();
         if self
             .editor
             .as_ref()
             .is_some_and(|editor| editor.is_dirty() && editor.path() == path)
         {
-            return Outcome::Done;
+            return Some(Outcome::Done);
         }
         let dirty_other = self
             .editor
             .as_ref()
             .is_some_and(|editor| editor.is_dirty() && editor.path() != path);
         if dirty_other {
-            self.editor_intent = Some(EditorIntent::OpenBackground(path.to_path_buf()));
+            self.editor_intent = Some(intent);
             let question = tn_core::dialog::Dialog::editor_open_other(&self.editor_file_name());
-            return self.dialog_open(question);
+            return Some(self.dialog_open(question));
         }
-        self.open_edit_path_now(path)
+        None
     }
 
     /// Устаревший/отменённый запрос не должен заменять редактор, открытый позже.
@@ -857,23 +910,7 @@ impl Shell {
             file.truncated,
         );
         window.set_line_info(file.mixed, file.eols.clone());
-        self.editor = Some(Editor {
-            window,
-            buffer: tn_core::edit::Buffer::from_text(&file.text),
-            stamp: file.stamp,
-            check: tn_core::check::CheckStatus::Unsupported,
-            check_pending: false,
-            colors: Vec::new(),
-            external_change: false,
-            content_hash: tn_fs::content_hash(&file.bytes),
-            bytes: file.bytes.clone(),
-            encoding_choice: None,
-            readonly,
-            last_check: Instant::now(),
-            problem_return: None,
-            unnamed: false,
-            bracket: None,
-        });
+        self.editor = Some(Editor::from_file(window, file, None, readonly));
         self.refresh_editor_check();
         self.refresh_editor_colors();
     }
@@ -1072,6 +1109,13 @@ impl Shell {
         };
         let len = editor.buffer.byte_len();
         let kind = tn_core::check::CheckKind::for_path(editor.window.path());
+        // Любая правка проходит здесь (печать, клавиши, замены, вставка, отмена):
+        // совпадения поиска после неё устарели. Сразу не пересчитываем — в большом
+        // файле с активным запросом это был бы скан на каждую букву; `step_match`
+        // обновит кэш один раз перед следующим шагом.
+        if let Some(editor) = self.editor.as_mut() {
+            editor.matches_stale = true;
+        }
         match kind {
             Some(kind) if len > CHECK_LIMIT => {
                 if let Some(editor) = self.editor.as_mut() {
@@ -1323,12 +1367,7 @@ impl Shell {
         editor
             .window
             .set_line_info(written.mixed, written.eols.clone());
-        editor.stamp = written.stamp;
-        editor.content_hash = tn_fs::content_hash(&written.bytes);
-        editor.bytes.clear();
-        editor.external_change = false;
-        editor.window.ignore_stamp(None);
-        editor.buffer.mark_saved();
+        editor.note_written(written.stamp, &written.bytes);
         editor.unnamed = false;
         let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Editor);
         if let Some(editor) = self.editor.as_mut() {
@@ -1404,12 +1443,7 @@ impl Shell {
         };
         match result {
             Ok(written) => {
-                editor.stamp = written.stamp;
-                editor.content_hash = tn_fs::content_hash(&written.bytes);
-                editor.bytes.clear();
-                editor.external_change = false;
-                editor.window.ignore_stamp(None);
-                editor.buffer.mark_saved();
+                editor.note_written(written.stamp, &written.bytes);
                 editor.follow_cursor(visible);
                 // В файле теперь ровно те концы строк, что легли при записи: окно берёт их
                 // себе, поэтому следующий `F2` не спрашивает о том, о чём уже ответили.
@@ -1816,27 +1850,16 @@ impl Shell {
             Ok(file) => {
                 let mut window =
                     TextWindow::new(path, file.encoding, file.line_ending, file.truncated);
-                window.set_line_info(file.mixed, file.eols);
+                window.set_line_info(file.mixed, file.eols.clone());
                 // Поиск — часть состояния окна, а не файла: `F5` не забывает «3/7».
                 window.set_query(&query);
-                self.editor = Some(Editor {
+                // Файл, выросший за предел, тоже открыт не весь: печатать в него нельзя.
+                self.editor = Some(Editor::from_file(
                     window,
-                    buffer: tn_core::edit::Buffer::from_text(&file.text),
-                    stamp: file.stamp,
-                    check: tn_core::check::CheckStatus::Unsupported,
-                    check_pending: false,
-                    colors: Vec::new(),
-                    external_change: false,
-                    content_hash: tn_fs::content_hash(&file.bytes),
-                    bytes: file.bytes,
-                    encoding_choice: choice,
-                    // Файл, выросший за предел, тоже открыт не весь: печатать в него нельзя.
-                    readonly: file.truncated || readonly,
-                    last_check: Instant::now(),
-                    problem_return: None,
-                    unnamed: false,
-                    bracket: None,
-                });
+                    &file,
+                    choice,
+                    file.truncated || readonly,
+                ));
                 if let Some(editor) = self.editor.as_mut() {
                     editor.buffer.set_cursor(cursor.0, cursor.1);
                     // «3/7» — часть состояния поиска, а не файла: список совпадений
@@ -1890,47 +1913,44 @@ impl Shell {
     /// Преобразование текста: выделение, а если его нет — весь файл. Маркер комментария — по
     /// расширению (`transform::comment_for`): у `data.bin` его нет, и тогда отказ `no-comment`.
     pub fn editor_transform(&mut self, kind: tn_core::transform::Transform) -> Outcome {
+        self.editor_edit(|editor| {
+            let comment = tn_core::transform::comment_for(editor.path());
+            if matches!(
+                kind,
+                tn_core::transform::Transform::Comment | tn_core::transform::Transform::Uncomment
+            ) && comment.is_none()
+            {
+                return Err(Outcome::Error("no-comment".to_string()));
+            }
+            Ok(editor.buffer.transform(kind, comment))
+        })
+    }
+
+    /// Общая дверь правок буфера: страж записи и окна, сама правка — замыканием.
+    /// `Ok(true)` — изменено: проверка и отметка правки здесь. `Ok(false)` — менять нечего:
+    /// не ошибка правки, но и не «ok» — нажатие обязано сказать, что ничего не сделало.
+    fn editor_edit(&mut self, edit: impl FnOnce(&mut Editor) -> Result<bool, Outcome>) -> Outcome {
         if let Some(denied) = self.editor_write_denied() {
             return denied;
         }
         let Some(editor) = self.editor.as_mut() else {
             return Outcome::Error("no-editor".to_string());
         };
-        let comment = tn_core::transform::comment_for(editor.path());
-        if matches!(
-            kind,
-            tn_core::transform::Transform::Comment | tn_core::transform::Transform::Uncomment
-        ) && comment.is_none()
-        {
-            return Outcome::Error("no-comment".to_string());
-        }
-        if editor.buffer.transform(kind, comment) {
-            editor.check_pending = true;
-            self.note_editor_change();
-            Outcome::Done
-        } else {
-            // Менять нечего — это не ошибка правки, но и не «ok»: человек должен
-            // видеть, что нажатие ничего не сделало.
-            Outcome::Error("nothing-to-change".to_string())
+        match edit(editor) {
+            Ok(true) => {
+                editor.check_pending = true;
+                self.note_editor_change();
+                Outcome::Done
+            }
+            Ok(false) => Outcome::Error("nothing-to-change".to_string()),
+            Err(outcome) => outcome,
         }
     }
 
     /// Маркер Markdown: вокруг выделения или в начале строки. Разметка — обычный текст, поэтому
     /// работает в любом файле; меню зовёт её из раздела «Markdown», где таких кнопок и ждут.
     pub fn editor_md(&mut self, mark: tn_core::markdown::MdMark) -> Outcome {
-        if let Some(denied) = self.editor_write_denied() {
-            return denied;
-        }
-        let Some(editor) = self.editor.as_mut() else {
-            return Outcome::Error("no-editor".to_string());
-        };
-        if editor.buffer.markdown(mark) {
-            editor.check_pending = true;
-            self.note_editor_change();
-            Outcome::Done
-        } else {
-            Outcome::Error("nothing-to-change".to_string())
-        }
+        self.editor_edit(|editor| Ok(editor.buffer.markdown(mark)))
     }
 
     /// Клавиши редактора: одна дверь для окна и протокола.
@@ -2355,6 +2375,7 @@ impl Shell {
             problem_return: None,
             unnamed: true,
             bracket: None,
+            matches_stale: true,
         });
         Outcome::Done
     }
@@ -2826,6 +2847,33 @@ mod tests {
             serde_json::from_str(&shell.state_json()).expect("state — JSON");
         assert_eq!(state["editor"]["matches"], 0);
         assert!(state["editor"]["current"].is_null());
+    }
+
+    /// Листание совпадений идёт по кэшу, но правка между шагами не должна
+    /// врать: первый `F3` после правки пересчитывает список по актуальному
+    /// тексту, дальше — снова кэш.
+    #[test]
+    fn stepping_after_an_edit_refreshes_the_cached_matches() {
+        let (mut shell, _path) =
+            shell_with_editor("editor-search-stale", b"foo foo\nbar\nfoo\n");
+        assert_eq!(shell.editor_search("foo"), Outcome::Done);
+        assert_eq!(shell.editor().expect("правка").matches(), 3);
+
+        // Каретка на первом вхождении; вставка перед ним добавляет четвёртое.
+        assert_eq!(shell.editor_type("foo "), Outcome::Done);
+        assert_eq!(shell.editor_next_match(1), Outcome::Done);
+        let editor = shell.editor().expect("правка");
+        assert_eq!(editor.matches(), 4, "шаг после правки пересчитал совпадения");
+        // Каретка стоит ровно на вхождении (0, 4): шаг вперёд ищет строго
+        // следующее, поэтому landing — на третьем, а не на том же.
+        assert_eq!(editor.cursor(), (0, 8), "следующее вхождение — за вставленным");
+
+        assert_eq!(shell.editor_next_match(1), Outcome::Done);
+        assert_eq!(
+            shell.editor().expect("правка").cursor(),
+            (2, 0),
+            "дальше листка по кэшу без правок"
+        );
     }
 
     /// `F5` на грязном буфере спрашивает, а не отказывает кодом в пустоту; по умолчанию выбран

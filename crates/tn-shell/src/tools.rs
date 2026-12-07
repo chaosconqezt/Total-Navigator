@@ -296,13 +296,7 @@ impl Shell {
         match tn_fs::create_shortcut(&shot.path, destination) {
             Ok(_) => {
                 self.refresh_both();
-                self.last_op = Some(LastOp {
-                    kind: "shortcut",
-                    report: OpReport {
-                        files: 1,
-                        ..OpReport::default()
-                    },
-                });
+                self.note_simple_op("shortcut");
                 Outcome::Done
             }
             Err(error) => Outcome::Error(error.wire()),
@@ -327,13 +321,7 @@ impl Shell {
         match tn_fs::create_shortcut(entry.path(), &destination) {
             Ok(_) => {
                 self.refresh_both();
-                self.last_op = Some(LastOp {
-                    kind: "shortcut",
-                    report: OpReport {
-                        files: 1,
-                        ..OpReport::default()
-                    },
-                });
+                self.note_simple_op("shortcut");
                 Outcome::Done
             }
             Err(error) => Outcome::Error(error.wire()),

@@ -79,6 +79,32 @@ fn is_word_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }
 
+/// `Ctrl+→`/`Ctrl+Delete`: конец слова от `from`, затем конец пробелов за ним —
+/// начало следующего слова (или конец строки).
+fn word_right_end(line: &[char], from: usize) -> usize {
+    let mut col = from;
+    while col < line.len() && is_word_char(line[col]) {
+        col += 1;
+    }
+    while col < line.len() && !is_word_char(line[col]) {
+        col += 1;
+    }
+    col
+}
+
+/// `Ctrl+←`/`Ctrl+Backspace`: начало слова слева от `from` — назад через пробелы
+/// и через само слово.
+fn word_left_start(line: &[char], from: usize) -> usize {
+    let mut col = from.min(line.len());
+    while col > 0 && !is_word_char(line[col - 1]) {
+        col -= 1;
+    }
+    while col > 0 && is_word_char(line[col - 1]) {
+        col -= 1;
+    }
+    col
+}
+
 /// К какому разряду относится знак: слово, пробелы или пунктуация. Двойной клик выделяет
 /// **разряд целиком** — по нему же строится протяжка после него.
 fn char_class(ch: char) -> u8 {
@@ -567,13 +593,7 @@ impl Buffer {
         if self.col >= line.len() {
             return self.move_right();
         }
-        let mut col = self.col;
-        while col < line.len() && is_word_char(line[col]) {
-            col += 1;
-        }
-        while col < line.len() && !is_word_char(line[col]) {
-            col += 1;
-        }
+        let col = word_right_end(&line, self.col);
         if col == self.col {
             return self.move_right();
         }
@@ -587,13 +607,7 @@ impl Buffer {
             return self.move_left();
         }
         let line: Vec<char> = self.line_chars(self.row);
-        let mut col = self.col.min(line.len());
-        while col > 0 && !is_word_char(line[col - 1]) {
-            col -= 1;
-        }
-        while col > 0 && is_word_char(line[col - 1]) {
-            col -= 1;
-        }
+        let col = word_left_start(&line, self.col);
         if col == self.col {
             return false;
         }
@@ -614,13 +628,7 @@ impl Buffer {
             return self.backspace();
         }
         let line: Vec<char> = self.line_chars(self.row);
-        let mut col = self.col.min(line.len());
-        while col > 0 && !is_word_char(line[col - 1]) {
-            col -= 1;
-        }
-        while col > 0 && is_word_char(line[col - 1]) {
-            col -= 1;
-        }
+        let mut col = word_left_start(&line, self.col);
         // Пробел перед словом уходит вместе с ним: иначе `Ctrl+Backspace`
         // оставлял бы висячий пробел, а второе нажатие — второй.
         while col > 0 && line[col - 1].is_whitespace() && line[col - 1] != '\t' {
@@ -647,13 +655,7 @@ impl Buffer {
         if self.col >= line.len() {
             return self.delete_forward();
         }
-        let mut col = self.col;
-        while col < line.len() && is_word_char(line[col]) {
-            col += 1;
-        }
-        while col < line.len() && !is_word_char(line[col]) {
-            col += 1;
-        }
+        let col = word_right_end(&line, self.col);
         if col == self.col {
             return false;
         }
@@ -802,7 +804,9 @@ impl Buffer {
                 .map(|line| line.trim_start().starts_with(prefix))
                 .unwrap_or(false)
         });
-        self.snapshot();
+        // Сначала пересобираем строки: если ни одна не изменилась (пустые строки
+        // префикс не получают), это не правка — без снапшота, dirty и touch.
+        let mut rebuilt_lines: Vec<(usize, String)> = Vec::new();
         for row in &rows {
             let Some(line) = self.lines.get(*row).cloned() else {
                 continue;
@@ -816,7 +820,17 @@ impl Buffer {
             } else {
                 format!("{prefix}{body}")
             };
-            self.lines[*row] = format!("{}{rebuilt}", &line[..indent]);
+            rebuilt_lines.push((*row, format!("{}{rebuilt}", &line[..indent])));
+        }
+        if rebuilt_lines
+            .iter()
+            .all(|(row, new)| self.lines[*row] == *new)
+        {
+            return false;
+        }
+        self.snapshot();
+        for (row, new) in rebuilt_lines {
+            self.lines[row] = new;
         }
         // Каретка едет вместе со строкой: префикс встал — на его длину вправо,
         // снялся — на его длину влево.
@@ -1143,7 +1157,8 @@ impl Buffer {
         if cut == 0 {
             return false;
         }
-        self.snapshot_row(self.row);
+        // Снапшот — только когда снимать есть что: `snapshot_row` чистит redo,
+        // и no-op обязан оставить оба стека как были.
         let start = self.byte_offset(self.row, 0);
         let end = self.byte_offset(self.row, cut);
         let removed_spaces = self.lines[self.row][start..end]
@@ -1151,9 +1166,9 @@ impl Buffer {
             .take_while(|ch| *ch == ' ' || *ch == '\t')
             .count();
         if removed_spaces == 0 {
-            self.undo.pop();
             return false;
         }
+        self.snapshot_row(self.row);
         let end = self.byte_offset(self.row, removed_spaces);
         self.lines[self.row].replace_range(start..end, "");
         self.col = self.col.saturating_sub(removed_spaces);
@@ -1365,6 +1380,17 @@ mod tests {
     }
 
     #[test]
+    fn noop_outdent_keeps_redo() {
+        let mut buffer = Buffer::from_text("abc");
+        buffer.end();
+        assert!(buffer.insert("d"));
+        assert!(buffer.undo());
+        assert!(!buffer.outdent(4), "отступа нет — снимать нечего");
+        assert!(buffer.redo(), "no-op Shift+Tab не теряет Redo");
+        assert_eq!(buffer.text(), "abcd");
+    }
+
+    #[test]
     fn markdown_wraps_the_selection_and_prefixes_the_line() {
         use crate::markdown::MdMark;
         let mut buffer = Buffer::from_text("текст");
@@ -1389,6 +1415,18 @@ mod tests {
         buffer.end();
         assert!(buffer.markdown(MdMark::Rule));
         assert_eq!(buffer.text(), "текст\n---");
+    }
+
+    #[test]
+    fn markdown_prefix_on_empty_line_changes_nothing() {
+        use crate::markdown::MdMark;
+        let mut buffer = Buffer::from_text("");
+        assert!(
+            !buffer.markdown(MdMark::Heading),
+            "пустая строка префикс не получает"
+        );
+        assert!(!buffer.is_dirty(), "неизменённый текст не грязный");
+        assert!(!buffer.undo(), "пустого шага отмены нет");
     }
 
     #[test]

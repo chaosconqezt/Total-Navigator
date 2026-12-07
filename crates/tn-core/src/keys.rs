@@ -729,11 +729,11 @@ mod tests {
     fn primary_label_is_the_first_binding_not_the_second_alias() {
         let map = KeyMap::default_map();
         for command in Command::ALL {
-            let Some((first, _)) = map.bindings().iter().find(|(_, bound)| bound == command) else {
+            let Some((first, _)) = map.bindings().iter().find(|(_, bound)| *bound == command) else {
                 continue;
             };
             assert_eq!(
-                map.primary_chord(*command),
+                map.primary_chord(command),
                 Some(*first),
                 "{command:?}: primary обязан быть первой привязкой"
             );

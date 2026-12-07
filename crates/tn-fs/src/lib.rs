@@ -12,7 +12,7 @@ mod delete;
 pub mod digest;
 pub mod drives;
 pub mod dupes;
-// Готовит план и выполняет перепроверку; дверь оболочки пока закрыта до интеграционных тестов.
+// Атрибуты и времена файлов; оболочка читает и применяет через `read`/`apply_patch_confirmed`.
 pub mod attributes;
 pub mod compare;
 pub mod config;

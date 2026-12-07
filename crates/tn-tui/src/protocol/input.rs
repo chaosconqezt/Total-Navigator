@@ -38,8 +38,7 @@ pub(super) fn handle(
                 Some("viewer") => Some(tn_core::winmenu::WindowKind::Viewer),
                 Some("editor") => Some(tn_core::winmenu::WindowKind::Editor),
                 Some(other) => {
-                    let _ = writeln!(out, "error: unknown-window: {other}");
-                    return Some(Control::Continue);
+                    return Some(error_continue(out, &format!("unknown-window: {other}")));
                 }
             };
             if code.is_empty() {
@@ -97,11 +96,7 @@ pub(super) fn handle(
             let delta = match direction.as_str() {
                 "up" => -count,
                 "down" => count,
-                _ => {
-                    let _ = writeln!(out, "error: usage: wheel up|down [строк]");
-                    let _ = out.flush();
-                    return Some(Control::Continue);
-                }
+                _ => return Some(error_continue(out, "usage: wheel up|down [строк]")),
             };
             report(&mut out, shell.scroll(delta));
         }

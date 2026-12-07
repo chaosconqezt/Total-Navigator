@@ -58,21 +58,19 @@ impl Shell {
     }
 
     /// Строки панели из попаданий: подпись — путь от корня поиска, путь — настоящий (как у ветки
-    /// `Ctrl+B`). Файл могли убрать между поиском и показом: строка остаётся, дата — прочерком.
+    /// `Ctrl+B`). Размер и дата — из обхода поиска (`SearchHit`), повторного `stat`
+    /// на каждое попадание при показе нет.
     fn panel_rows(report: &SearchReport, root: &Path) -> Vec<FileEntry> {
         report
             .hits
             .iter()
             .map(|hit| {
-                let modified = std::fs::metadata(&hit.path)
-                    .ok()
-                    .and_then(|meta| meta.modified().ok());
                 FileEntry::with_display_name(
                     hit.path.clone(),
                     display_from_root(&hit.path, root),
                     EntryKind::File,
                     hit.size,
-                    modified,
+                    hit.modified,
                 )
             })
             .collect()

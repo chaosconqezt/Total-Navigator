@@ -32,8 +32,7 @@ pub(crate) fn parse_time_with(text: &str, offset: i64) -> Option<std::time::Syst
     from_secs(parse_local_secs(text)? - offset)
 }
 
-/// Введённая дата как секунды от эпохи «по местным часам», ещё без перевода в UTC. Номер дня
-/// проверяется обратным пересчётом: `2026-02-31` — отказ, а не «третье марта».
+/// Введённая дата как секунды от эпохи «по местным часам», ещё без перевода в UTC.
 pub(crate) fn parse_local_secs(text: &str) -> Option<i64> {
     let text = text.trim();
     let (date, clock) = match text.split_once(' ') {

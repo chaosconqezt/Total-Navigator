@@ -125,18 +125,15 @@ impl Shell {
             // Свойства: стрелки по строкам, `Space` — галочка или пробел между датой и временем.
             // `Enter` нажимает «Применить» только когда есть что применять: у недоступной кнопки
             // нажатие ничего не делает (`UI.md` §4), и окно остаётся открытым.
-            "up" if is_properties => Some(self.dialog_row_step(-1)),
-            "down" if is_properties => Some(self.dialog_row_step(1)),
+            "up" if is_properties || is_compare => Some(self.dialog_row_step(-1)),
+            "down" if is_properties || is_compare => Some(self.dialog_row_step(1)),
             "space" if date_needs_space => {
                 if let Some(dialog) = self.dialog_mut() {
                     dialog.append_row_date(' ');
                 }
                 Some(Outcome::Done)
             }
-            "space" if is_properties => Some(self.dialog_toggle_row()),
-            "up" if is_compare => Some(self.dialog_row_step(-1)),
-            "down" if is_compare => Some(self.dialog_row_step(1)),
-            "space" if is_compare => Some(self.dialog_toggle_row()),
+            "space" if is_properties || is_compare => Some(self.dialog_toggle_row()),
             "backspace" if is_date_row => {
                 if let Some(dialog) = self.dialog_mut() {
                     dialog.backspace_row_date();
@@ -160,10 +157,8 @@ impl Shell {
             "enter" => Some(self.dialog_accept()),
             // В свойствах `Tab` ходит по строкам таблицы: кнопок две, и доскакать
             // до них, чтобы вернуться на строку, — лишний круг.
-            "tab" if is_properties => Some(self.dialog_row_step(1)),
-            "shift-tab" if is_properties => Some(self.dialog_row_step(-1)),
-            "tab" if is_compare => Some(self.dialog_row_step(1)),
-            "shift-tab" if is_compare => Some(self.dialog_row_step(-1)),
+            "tab" if is_properties || is_compare => Some(self.dialog_row_step(1)),
+            "shift-tab" if is_properties || is_compare => Some(self.dialog_row_step(-1)),
             // У формы `Tab` идёт по полям правила, а не по кнопкам: кнопок две,
             // и добежавшая до них каретка «Ок» вместо «Заменить» — частая опечатка.
             "tab" if is_form => Some(self.dialog_step_field(1)),

@@ -17,11 +17,7 @@ pub(super) fn handle(
         "copy" | "move" => {
             let policy = match conflict_policy(rest) {
                 Ok(policy) => policy,
-                Err(message) => {
-                    let _ = writeln!(out, "error: {message}");
-                    let _ = out.flush();
-                    return Some(Control::Continue);
-                }
+                Err(message) => return Some(error_continue(out, &message)),
             };
             let outcome = if command == "copy" {
                 shell.copy_selection(policy)
@@ -35,9 +31,7 @@ pub(super) fn handle(
                 "" | "trash" => DeleteMode::Trash,
                 "permanent" => DeleteMode::Permanent,
                 other => {
-                    let _ = writeln!(out, "error: unknown-delete-mode: {other}");
-                    let _ = out.flush();
-                    return Some(Control::Continue);
+                    return Some(error_continue(out, &format!("unknown-delete-mode: {other}")));
                 }
             };
             report(&mut out, shell.delete_selection(mode));
@@ -66,11 +60,7 @@ pub(super) fn handle(
         "paste" => {
             let policy = match conflict_policy(rest) {
                 Ok(policy) => policy,
-                Err(message) => {
-                    let _ = writeln!(out, "error: {message}");
-                    let _ = out.flush();
-                    return Some(Control::Continue);
-                }
+                Err(message) => return Some(error_continue(out, &message)),
             };
             report(&mut out, shell.paste(policy));
         }
@@ -107,9 +97,7 @@ pub(super) fn handle(
                     "off" => shell.search_panel_off_now(),
                     other => {
                         // Точку печатает цикл: один ответ — одна строка `.`.
-                        let _ = writeln!(out, "error: search-panel-unknown: {other}");
-                        let _ = out.flush();
-                        return Some(Control::Continue);
+                        return Some(error_continue(out, &format!("search-panel-unknown: {other}")));
                     }
                 },
                 // `search save <имя>` — сохранить условия текущего поиска; дубль имени спросит.
@@ -124,12 +112,10 @@ pub(super) fn handle(
                 "rename" => match arg.split_once("->") {
                     Some((old, new)) => shell.saved_query_rename_name(old.trim(), new.trim()),
                     None => {
-                        let _ = writeln!(
+                        return Some(error_continue(
                             out,
-                            "error: rename-needs-arrow: search rename <старое> -> <новое>"
-                        );
-                        let _ = out.flush();
-                        return Some(Control::Continue);
+                            "rename-needs-arrow: search rename <старое> -> <новое>",
+                        ));
                     }
                 },
                 // `search <маска>`: обход от текущего каталога активной панели.
@@ -195,9 +181,10 @@ pub(super) fn handle(
             let targets = match trash_restore_targets(rest) {
                 Ok(targets) => targets,
                 Err(message) => {
-                    let _ = writeln!(out, "error: bad-trash-restore-arguments: {message}");
-                    let _ = out.flush();
-                    return Some(Control::Continue);
+                    return Some(error_continue(
+                        out,
+                        &format!("bad-trash-restore-arguments: {message}"),
+                    ));
                 }
             };
             if targets.is_empty() {

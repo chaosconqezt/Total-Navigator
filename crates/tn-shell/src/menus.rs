@@ -17,7 +17,7 @@ impl Shell {
     }
 
     pub fn keys_open(&mut self) -> Outcome {
-        self.dialog = None;
+        self.dialogs.pop();
         self.menu = None;
         self.palette = None;
         self.keys = Some(KeySettings::default());
@@ -354,23 +354,21 @@ impl Shell {
     }
 
     /// Свободное место тома панели в байтах. `None` — «не знаю» (в `state` это
-    /// `null`): нет прав, нет утилиты, том не определён.
+    /// `null`): нет прав, том не отвечает.
     pub fn free_space(&self, side: Side) -> Option<u64> {
         let path = self.pane(side).location();
-        let (root, _) = self.free_paths.get(path)?;
-        self.free_cache.get(root).and_then(|(_, bytes)| *bytes)
+        self.free_cache.get(path).and_then(|(_, bytes)| *bytes)
     }
 
-    /// Забрать готовые ответы о свободном месте и спросить про те тома, ответ о которых устарел.
-    /// Ничего не ждёт: работа идёт в своём потоке (I24). Спрашивают по пути панели, а кэшируют по
-    /// корню тома — две панели на одном томе задают один вопрос. Пока ответа нет, повторный вопрос
-    /// откладывается на `FREE_EVERY`, иначе кадр завалил бы поток запросами.
+    /// Забрать готовые ответы о свободном месте и спросить заново про те пути, чей ответ устарел.
+    /// Ничего не ждёт: работа идёт в своём потоке (I24). Спрашивают и кэшируют по пути панели:
+    /// сам путь уже на нужном томе, а приближённый корень из списка дисков мог указать на чужой.
+    /// Пока ответа нет, повторный вопрос откладывается на `FREE_EVERY`, иначе кадр завалил бы
+    /// поток запросами.
     pub(crate) fn poll_free_space(&mut self) {
         if let Some(probe) = self.free_probe.as_ref() {
-            while let Ok((path, root, bytes)) = probe.answers.try_recv() {
-                let now = Instant::now();
-                self.free_cache.insert(root.clone(), (now, bytes));
-                self.free_paths.insert(path, (root, now));
+            while let Ok((path, bytes)) = probe.answers.try_recv() {
+                self.free_cache.insert(path, (Instant::now(), bytes));
             }
         }
         let now = Instant::now();
@@ -379,19 +377,17 @@ impl Shell {
             self.pane(Side::Right).location().to_path_buf(),
         ];
         for path in &paths {
-            if let Some(root) = self.free_paths.get(path).map(|(root, _)| root.clone()) {
-                let fresh = self
-                    .free_cache
-                    .get(&root)
-                    .is_some_and(|(at, _)| now.duration_since(*at) < FREE_EVERY);
-                if fresh {
-                    continue;
-                }
+            let fresh = self
+                .free_cache
+                .get(path)
+                .is_some_and(|(at, _)| now.duration_since(*at) < FREE_EVERY);
+            if fresh {
+                continue;
             }
             if self
-                .free_paths
+                .free_asked
                 .get(path)
-                .is_some_and(|(_, at)| now.duration_since(*at) < FREE_EVERY)
+                .is_some_and(|at| now.duration_since(*at) < FREE_EVERY)
             {
                 continue;
             }
@@ -405,16 +401,12 @@ impl Shell {
                 .as_ref()
                 .is_some_and(|probe| probe.ask.send(path.clone()).is_ok());
             if asked {
-                // Корень узнаем из ответа: пока его нет, помним только вопрос.
-                self.free_paths
-                    .entry(path.clone())
-                    .and_modify(|(_, at)| *at = now)
-                    .or_insert_with(|| (PathBuf::new(), now));
+                self.free_asked.insert(path.clone(), now);
             }
         }
-        // Помним только пути панелей: карта не должна расти вместе с прогулкой
-        // по диску, а корни томов живут в `free_cache` и не пропадают.
-        self.free_paths.retain(|known, _| paths.contains(known));
+        // Помним только пути панелей: обе карты не должны расти вместе с прогулкой по диску.
+        self.free_asked.retain(|known, _| paths.contains(known));
+        self.free_cache.retain(|known, _| paths.contains(known));
     }
 
     /// Включена ли ветка на панели (`Ctrl+B`).
@@ -543,9 +535,9 @@ impl Shell {
         // Какие имена уже есть в каталоге — вопрос не к проекции, а к модели: скрытое и
         // отфильтрованное `rows` не показывает, а `plan` обещает видеть весь каталог. Иначе
         // `notes.txt → .hidden` выглядело бы свободным и легло бы поверх чужого имени.
-        // Имена соседей передаются как есть. `plan` не выводит чувствительность из ОС: пока
-        // правило каталога неизвестно, preview предупреждает о возможной коллизии по регистру;
-        // применение защищено переименованием без замены.
+        // Имена соседей передаются как есть. Чувствительность регистра спрашиваем у каталога
+        // по API (`FM-105`): где API не отвечает, preview честно предупреждает о возможной
+        // коллизии по регистру; применение защищено переименованием без замены.
         let existing: std::collections::HashSet<String> = pane.all_names().into_iter().collect();
         let mut snapshots = Vec::with_capacity(sources.len());
         for source in &sources {
@@ -554,11 +546,18 @@ impl Shell {
                 Err(error) => return Outcome::Error(error.wire()),
             }
         }
+        let dir = sources
+            .first()
+            .and_then(|source| source.path.parent())
+            .map(|parent| parent.to_path_buf())
+            .unwrap_or_default();
+        let sensitivity = tn_fs::massrename::case_sensitivity_of(&dir);
         let count = sources.len();
         self.mass_rename = Some(MassRenameInput {
             sources,
             snapshots,
             existing,
+            sensitivity,
         });
         let outcome = self.dialog_open(Dialog::mass_rename(count));
         self.refresh_mass_rename();
@@ -569,30 +568,34 @@ impl Shell {
     /// «набрал» и «увидел» нет ничего, что могло бы разойтись. Без полей и без материала формы
     /// ничего не делается — форма могла быть уже закрыта.
     pub(crate) fn refresh_mass_rename(&mut self) {
-        let Some(input) = self.mass_rename.clone() else {
+        let Some(slot) = self.dialogs.last_mut() else {
             return;
         };
-        let Some(dialog) = self.dialog.as_mut() else {
+        let PendingAction::MassRename(Some(input)) = &slot.pending else {
             return;
         };
-        if !matches!(dialog.kind, DialogKind::MassRename) {
+        if !matches!(slot.dialog.kind, DialogKind::MassRename) {
             return;
         }
-        let fields = dialog.fields();
+        let fields = slot.dialog.fields();
         let rule = rule_of(&fields);
-        let plan = tn_fs::massrename::plan(&input.sources, &input.existing, &rule);
-        dialog.set_prompt(mass_rename_text(&plan));
+        let plan = tn_fs::massrename::plan_for(&input.sources, &input.existing, input.sensitivity, &rule);
+        slot.dialog.set_prompt(mass_rename_text(&plan));
     }
 
     /// Выполнить план массового переименования: пары уже проверены моделью. Каждая идёт через
     /// `ops::rename_in_place`, то есть с проверкой имени и в журнал отмены. План с коллизией не
     /// выполняется вовсе: половина переименованных имён хуже, чем ни одного.
-    pub(crate) fn apply_mass_rename(&mut self, fields: &[String]) -> Outcome {
-        let Some(input) = self.mass_rename.take() else {
+    pub(crate) fn apply_mass_rename(
+        &mut self,
+        fields: &[String],
+        input: Option<MassRenameInput>,
+    ) -> Outcome {
+        let Some(input) = input else {
             return Outcome::Error("dialog-closed".to_string());
         };
         let rule = rule_of(fields);
-        let plan = tn_fs::massrename::plan(&input.sources, &input.existing, &rule);
+        let plan = tn_fs::massrename::plan_for(&input.sources, &input.existing, input.sensitivity, &rule);
         if plan.is_blocked() {
             return Outcome::Error("rename-blocked".to_string());
         }

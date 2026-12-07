@@ -984,6 +984,119 @@ pub fn copy_seen_with(
     run_copy(sources, destination, policy, control, false, seen, verify)
 }
 
+/// Одна пара копирования по сравнению источника с назначением (FM-107): явное
+/// назначение вместо «источники + каталог», поэтому вложенные файлы не уплощаются
+/// в корень назначения.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyPair {
+    pub source: PathBuf,
+    pub target: PathBuf,
+    /// Состояние назначения в момент сравнения. `None` — назначения тогда не было:
+    /// появившееся с тех пор имя — отказ, а не перезапись.
+    pub expected: Option<PairExpect>,
+}
+
+/// Что лежало в назначении, когда сравнение составляло список.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PairExpect {
+    pub size: u64,
+    /// Время изменения назначения; `None` — файловая система его не отдала,
+    /// тогда сверяется только размер.
+    pub modified_ms: Option<u64>,
+}
+
+/// Копирование выбранных по сравнению пар. Отметка в списке сравнения — согласие
+/// на перезапись именно отмеченных изменённых файлов, поэтому политики конфликта
+/// здесь нет: изменённые пары перезаписываются, новые создаются без затирания.
+/// Назначение, разошедшееся с моментом сравнения, останавливает работу ошибкой
+/// с именем — молчаливой перезаписи чужого не происходит. Защита от занятых
+/// файлов (`refuse_busy`) и проверка копии — как у обычного копирования.
+pub fn copy_pairs(
+    pairs: &[CopyPair],
+    control: &dyn Control,
+    verify: VerifyMode,
+) -> Result<OpReport, FsError> {
+    let sources: Vec<PathBuf> = pairs.iter().map(|pair| pair.source.clone()).collect();
+    refuse_busy(&sources)?;
+    let mut report = OpReport::default();
+    for pair in pairs {
+        if control.is_cancelled() {
+            report.canceled = true;
+            return Ok(report);
+        }
+        match copy_pair(pair, control, verify, &mut report) {
+            Ok(()) => {}
+            // Сделанное и оставленное называются вместе с ошибкой — тот же
+            // контракт, что у `run_copy`: голый `Err` терял бы журнал отмены.
+            Err(error) if report.has_effects() => {
+                report.error = Some(error);
+                return Ok(report);
+            }
+            Err(error) => return Err(error),
+        }
+        if report.canceled {
+            return Ok(report);
+        }
+    }
+    Ok(report)
+}
+
+fn copy_pair(
+    pair: &CopyPair,
+    control: &dyn Control,
+    verify: VerifyMode,
+    report: &mut OpReport,
+) -> Result<(), FsError> {
+    // Страховка момента сравнения: назначение сверяется до записи первого байта.
+    match &pair.expected {
+        None => {
+            if std::fs::symlink_metadata(&pair.target).is_ok() {
+                return Err(FsError::Io {
+                    path: Some(pair.target.clone()),
+                    message: "назначение появилось после сравнения; ничего не заменено"
+                        .to_string(),
+                });
+            }
+        }
+        Some(expected) => {
+            let meta = std::fs::symlink_metadata(&pair.target)
+                .map_err(|error| FsError::from_io(&error, &pair.target))?;
+            let actual_ms = meta
+                .modified()
+                .ok()
+                .and_then(|when| when.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64);
+            let same_time = match (expected.modified_ms, actual_ms) {
+                (Some(want), Some(got)) => want == got,
+                _ => true,
+            };
+            if meta.len() != expected.size || !same_time {
+                return Err(FsError::Io {
+                    path: Some(pair.target.clone()),
+                    message: "назначение изменилось после сравнения; ничего не заменено"
+                        .to_string(),
+                });
+            }
+        }
+    }
+    if let Some(parent) = pair.target.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| FsError::from_io(&error, parent))?;
+    }
+    let allow_overwrite = pair.expected.is_some();
+    if !copy_tree(
+        &pair.source,
+        &pair.target,
+        control,
+        report,
+        allow_overwrite,
+        None,
+        verify,
+    )? {
+        report.canceled = true;
+    }
+    Ok(())
+}
+
 /// Перенос: `rename`, а при копировании — частичный результат с сохранением источника.
 pub fn move_entries(
     sources: &[PathBuf],
@@ -1297,7 +1410,7 @@ fn one_entry_hooked(
             });
         }
         if let Some(before) = &confirmed.tree
-            && tree_snapshot(source)? != *before
+            && tree_snapshot_with(source, control, TREE_SNAPSHOT_LIMIT)? != *before
         {
             return Err(FsError::ElementChanged {
                 path: source.to_path_buf(),
@@ -1410,7 +1523,7 @@ fn one_entry_hooked(
     // 3–5. Перенос внутри тома — это rename, копия только на EXDEV.
     if moving && !target.exists() {
         let tree = confirmed.and_then(|given| given.tree.as_deref());
-        match checked_move_with(source, &target, &shot, tree, || {
+        match checked_move_with(source, &target, &shot, tree, control, || {
             rename_without_overwrite(source, &target, shot.is_dir)
         })? {
             CheckedMove::Uncertain(reason) => {
@@ -1503,7 +1616,7 @@ fn one_entry_hooked(
     // Дерево источника — **до** создания корня в назначении: если снимок не прочитался, ошибка
     // не должна оставить в назначении пустой каталог, о котором отчёт не знает.
     let source_tree = if moving && shot.is_dir && !shot.is_symlink {
-        Some(tree_snapshot(source)?)
+        Some(tree_snapshot_with(source, control, TREE_SNAPSHOT_LIMIT)?)
     } else {
         None
     };
@@ -1616,7 +1729,7 @@ fn one_entry_hooked(
         }
         // Содержимое источника: свежие правки детей корневой снимок не видит.
         if let Some(before) = &source_tree {
-            let now = match tree_snapshot(source) {
+            let now = match tree_snapshot_with(source, control, TREE_SNAPSHOT_LIMIT) {
                 Ok(now) => now,
                 Err(error) => {
                     stop(&mut out, error);
@@ -1651,7 +1764,7 @@ fn one_entry_hooked(
         // Пока читались копии, дерево тоже могло измениться. Проверка не атомарна с путями;
         // независимо от её результата источник не снимается автоматически.
         if let Some(before) = &source_tree {
-            match tree_snapshot(source) {
+            match tree_snapshot_with(source, control, TREE_SNAPSHOT_LIMIT) {
                 Ok(now) if &now == before => {}
                 Ok(_) => {
                     stop(
@@ -2071,6 +2184,7 @@ fn checked_move_with(
     target: &Path,
     shot: &Snapshot,
     tree: Option<&[Snapshot]>,
+    control: &dyn Control,
     rename: impl FnOnce() -> Result<RenameAttempt, FsError>,
 ) -> Result<CheckedMove, FsError> {
     if !shot.still_same() {
@@ -2079,7 +2193,7 @@ fn checked_move_with(
         });
     }
     if let Some(expected) = tree
-        && tree_snapshot(source)?.as_slice() != expected
+        && tree_snapshot_with(source, control, TREE_SNAPSHOT_LIMIT)?.as_slice() != expected
     {
         return Err(FsError::ElementChanged {
             path: source.to_path_buf(),
@@ -2087,7 +2201,7 @@ fn checked_move_with(
     }
     match rename() {
         Ok(RenameAttempt::Renamed) => {
-            if moved_matches(shot, target, tree) {
+            if moved_matches(shot, target, tree, control) {
                 Ok(CheckedMove::Renamed)
             } else {
                 Ok(CheckedMove::Uncertain(None))
@@ -2102,7 +2216,12 @@ fn checked_move_with(
 
 /// Проверка после уже выполненного переноса. Расхождение не разрешает автоматический
 /// откат по имени: исходный путь или назначение могли занять другие записи.
-fn moved_matches(shot: &Snapshot, target: &Path, tree: Option<&[Snapshot]>) -> bool {
+fn moved_matches(
+    shot: &Snapshot,
+    target: &Path,
+    tree: Option<&[Snapshot]>,
+    control: &dyn Control,
+) -> bool {
     let Ok(after) = snapshot(target) else {
         return false;
     };
@@ -2112,7 +2231,7 @@ fn moved_matches(shot: &Snapshot, target: &Path, tree: Option<&[Snapshot]>) -> b
     let Some(tree) = tree else {
         return true;
     };
-    let Ok(moved_tree) = tree_snapshot(target) else {
+    let Ok(moved_tree) = tree_snapshot_with(target, control, TREE_SNAPSHOT_LIMIT) else {
         return false;
     };
     if tree.len() != moved_tree.len() {
@@ -2175,7 +2294,7 @@ fn copy_tree(
         std::fs::create_dir_all(parent).map_err(|error| FsError::from_io(&error, parent))?;
         // Ссылка публикуется **как файл**: сначала она целиком появляется под временным именем, и
         // только потом занимает имя назначения. Прежний порядок снимал назначение до создания
-        // ссылки, и отказ `symlink` (Windows — всегда, Unix — `EPERM`/`ENOSPC`) оставлял человека
+        // ссылки, и отказ `symlink` (нет прав на ссылку, `EPERM`/`ENOSPC`) оставлял человека
         // без того файла, который он не удалял.
         let part = part_path(parent);
         symlink(&link, &part)?;
@@ -2293,6 +2412,9 @@ fn copy_tree(
                 path: target.to_path_buf(),
             });
         }
+        // Время каталога ставится после содержимого: создание детей внутри уже
+        // сдвинуло бы его обратно. Идентичность проверена строкой выше.
+        preserve_modified(shot.modified, target, report);
         return Ok(true);
     }
 
@@ -2318,6 +2440,30 @@ fn copy_tree(
 struct RootFacts<'a> {
     seen: Option<&'a Snapshot>,
     ours_root: bool,
+}
+
+/// Сохранить время изменения источника у только что опубликованной копии (FM-107):
+/// без этого быстрое сравнение «размер + время» после своей же копии видит всё
+/// «изменённым по времени». Отказ установки — оговорка в отчёте, не откат копии:
+/// данные уже на месте, и имя назначения честно названо.
+fn preserve_modified(
+    when: Option<std::time::SystemTime>,
+    target: &Path,
+    report: &mut OpReport,
+) {
+    let Some(when) = when else { return };
+    let patch = crate::attributes::AttributePatch {
+        times: Some(crate::attributes::TimePatch {
+            modified: Some(when),
+        }),
+        ..Default::default()
+    };
+    if let Err(error) = crate::attributes::apply_patch(target, &patch) {
+        report.notes.push(format!(
+            "не удалось сохранить время изменения {}: {error}",
+            target.display()
+        ));
+    }
 }
 
 /// Копия файла: `.tn-part-*` → `sync_all` → публикация через rename. Отмена посреди записи
@@ -2448,6 +2594,18 @@ fn copy_file_with_publisher(
     // Данные уже сброшены (`write_part`), но `rename` durable без сброса **каталога**
     // не становится: после сбоя питания копия могла бы не оказаться в списке (аудит 011, 3.6).
     sync_dir(parent);
+    // Время источника — у копии. Тот ли это элемент, что опубликовали, сверяет
+    // снимок назначения со снимком записанной части: подменённый по пути файл
+    // чужое время не получит.
+    let source_modified = std::fs::metadata(source)
+        .ok()
+        .and_then(|meta| meta.modified().ok());
+    let still_written = written_shot
+        .as_ref()
+        .is_some_and(|written| snapshot(target).is_ok_and(|now| now.same_element(written)));
+    if still_written {
+        preserve_modified(source_modified, target, report);
+    }
     Ok(true)
 }
 
@@ -2971,10 +3129,33 @@ fn symlink(target: &Path, link: &Path) -> Result<(), FsError> {
     std::os::unix::fs::symlink(target, link).map_err(|error| FsError::from_io(&error, link))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn symlink(target: &Path, link: &Path) -> Result<(), FsError> {
+    // Windows различает ссылки на файл и на каталог, поэтому тип берём у цели.
+    // Относительная цель разрешается от каталога новой ссылки, а не от текущего
+    // каталога процесса. Junction на каталог копируется как символическая
+    // ссылка на каталог: для обхода это та же запись, но не junction.
+    // Создание требует прав на символические ссылки (администратор или режим
+    // разработчика); без них — честная ошибка ОС, источник и назначение целы.
+    // Висячая ссылка: тип угадывается как файл — цели нет, спрашивать некого.
+    let resolved = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        link.parent()
+            .map(|parent| parent.join(target))
+            .unwrap_or_else(|| target.to_path_buf())
+    };
+    let target_is_dir = std::fs::metadata(&resolved).is_ok_and(|meta| meta.is_dir());
+    let result = if target_is_dir {
+        std::os::windows::fs::symlink_dir(target, link)
+    } else {
+        std::os::windows::fs::symlink_file(target, link)
+    };
+    result.map_err(|error| FsError::from_io(&error, link))
+}
+
+#[cfg(not(any(unix, windows)))]
 fn symlink(_target: &Path, link: &Path) -> Result<(), FsError> {
-    // Windows требует знать, ссылка на файл или на каталог; до M4-полного это
-    // честный отказ, а не копия содержимого за спиной пользователя.
     Err(FsError::Io {
         path: Some(link.to_path_buf()),
         message: "копирование символических ссылок на этой платформе не поддержано".to_string(),
@@ -3186,7 +3367,7 @@ fn stage_directory_for_deletion(
         return Err(FsError::Canceled);
     }
     if !given.shot.still_same()
-        || tree_snapshot(source)?
+        || tree_snapshot_with(source, control, TREE_SNAPSHOT_LIMIT)?
             != *given.tree.as_ref().ok_or(FsError::ElementChanged {
                 path: source.clone(),
             })?
@@ -3290,7 +3471,7 @@ fn stage_directory_for_deletion(
         if !parent_matches()
             || !stage_matches()
             || !given.shot.still_same()
-            || tree_snapshot(source)?
+            || tree_snapshot_with(source, control, TREE_SNAPSHOT_LIMIT)?
                 != *given.tree.as_ref().ok_or(FsError::ElementChanged {
                     path: source.clone(),
                 })?
@@ -3321,7 +3502,7 @@ fn stage_directory_for_deletion(
         }
         if !parent_matches()
             || !stage_matches()
-            || !moved_matches(&given.shot, &destination, given.tree.as_deref())
+            || !moved_matches(&given.shot, &destination, given.tree.as_deref(), control)
         {
             OpReport::name_once(&mut report.possibly_changed, source);
             OpReport::name_once(&mut report.possibly_changed, &destination);
@@ -3403,6 +3584,14 @@ fn remove_with(
                 count_removed(&mut report, &item);
                 report.removed.push(path.clone());
                 control.add_file();
+                control.add_bytes(
+                    item.nested.bytes
+                        + if item.shot.is_dir {
+                            0
+                        } else {
+                            item.shot.size
+                        },
+                );
             }
             Err(failure) => return finish_remove_error(report, path, failure),
         }
@@ -3452,6 +3641,14 @@ fn remove_exact_with(
                 count_removed(&mut report, &item);
                 report.removed.push(path.clone());
                 control.add_file();
+                control.add_bytes(
+                    item.nested.bytes
+                        + if item.shot.is_dir {
+                            0
+                        } else {
+                            item.shot.size
+                        },
+                );
             }
             Err(failure) => return finish_remove_error(report, path, failure),
         }
@@ -3548,8 +3745,7 @@ fn remove_one_checked(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = control;
-        remove_one_checked_with(path, expected, mode, remove_directory)
+        remove_one_checked_with(path, expected, mode, control, remove_directory)
     }
 }
 
@@ -3621,7 +3817,7 @@ fn remove_one_checked_linux_with(
             .into());
         }
         if let Some(before) = &expected.tree
-            && &tree_snapshot(path)? != before
+            && &tree_snapshot_with(path, control, TREE_SNAPSHOT_LIMIT)? != before
         {
             return Err(FsError::ElementChanged {
                 path: path.to_path_buf(),
@@ -3801,7 +3997,7 @@ fn remove_one_checked_linux_with(
     if let Some(expected) = expected
         && let Some(before_tree) = &expected.tree
     {
-        match tree_matches_after_move(before_tree, path, &staged_path) {
+        match tree_matches_after_move(before_tree, path, &staged_path, control) {
             Ok(true) => {}
             Ok(false) => {
                 restore_linux_staged_entry(
@@ -4211,8 +4407,9 @@ fn tree_matches_after_move(
     before: &[Snapshot],
     original_root: &Path,
     moved_root: &Path,
+    control: &dyn Control,
 ) -> Result<bool, FsError> {
-    let after = tree_snapshot(moved_root)?;
+    let after = tree_snapshot_with(moved_root, control, TREE_SNAPSHOT_LIMIT)?;
     if before.len() != after.len() {
         return Ok(false);
     }
@@ -4307,6 +4504,7 @@ fn remove_one_checked_with(
     path: &Path,
     expected: Option<&Confirmed>,
     mode: DeleteMode,
+    control: &dyn Control,
     remove_dir: impl FnOnce(&Path) -> Result<(), RemoveFailure>,
 ) -> Result<RemovedItem, RemoveFailure> {
     let shot = snapshot(path)?;
@@ -4320,7 +4518,7 @@ fn remove_one_checked_with(
         // Повторная сверка ранее снятого дерева: она не атомарна с удалением. Само удаление
         // не рекурсивно и отказывает для непустого каталога.
         if let Some(before) = &expected.tree {
-            let now = tree_snapshot(path)?;
+            let now = tree_snapshot_with(path, control, TREE_SNAPSHOT_LIMIT)?;
             if &now != before {
                 return Err(FsError::ElementChanged {
                     path: path.to_path_buf(),
@@ -4495,7 +4693,7 @@ fn rename_in_place_os_with_snapshot(
         });
     }
     relocate_without_overwrite(path, &target, shot.is_dir)?;
-    if !moved_matches(&shot, &target, None) {
+    if !moved_matches(&shot, &target, None, &NeverControl) {
         return Err(uncertain_rename_error(path, &target, None));
     }
     Ok(target)
@@ -4584,6 +4782,10 @@ pub fn measure_with(paths: &[PathBuf], control: &dyn Control) -> Measured {
             }
             *files += 1;
             *bytes += metadata.len();
+            // Обход — работа: счётчик размера каталога и оценка перед операцией
+            // обязаны двигать те же числа, что и сама операция.
+            self.control.add_file();
+            self.control.add_bytes(metadata.len());
         }
     }
 
@@ -4658,6 +4860,122 @@ mod tests {
             "{error}"
         );
         assert_eq!(error.code(), "io");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn mtime_of(path: &Path) -> std::time::SystemTime {
+        std::fs::metadata(path)
+            .expect("метаданные")
+            .modified()
+            .expect("время изменения")
+    }
+
+    fn set_mtime_of(path: &Path, when: std::time::SystemTime) {
+        crate::attributes::apply_patch(
+            path,
+            &crate::attributes::AttributePatch {
+                times: Some(crate::attributes::TimePatch {
+                    modified: Some(when),
+                }),
+                ..Default::default()
+            },
+        )
+        .expect("установить время изменения");
+    }
+
+    /// FM-107: копирование сохраняет время изменения источника у файла и каталога —
+    /// без этого быстрое сравнение после своей же копии видит всё изменённым.
+    #[test]
+    fn copy_preserves_modified_times_of_file_and_directory() {
+        let dir = temp_dir("preserve-modified");
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        std::fs::create_dir_all(src.join("sub")).expect("дерево источника");
+        std::fs::create_dir_all(&dst).expect("назначение");
+        std::fs::write(src.join("sub/file.txt"), b"data").expect("файл");
+        let epoch = std::time::UNIX_EPOCH;
+        let file_when = epoch + std::time::Duration::from_secs(1_600_000_000);
+        let sub_when = epoch + std::time::Duration::from_secs(1_600_000_100);
+        let root_when = epoch + std::time::Duration::from_secs(1_600_000_200);
+        set_mtime_of(&src.join("sub/file.txt"), file_when);
+        set_mtime_of(&src.join("sub"), sub_when);
+        set_mtime_of(&src, root_when);
+
+        let report = copy(&[src.clone()], &dst, ConflictPolicy::Ask, &CancelToken::new())
+            .expect("копия");
+        assert!(report.error.is_none(), "копия без ошибок: {:?}", report.error);
+        assert_eq!(mtime_of(&dst.join("src/sub/file.txt")), file_when);
+        assert_eq!(mtime_of(&dst.join("src/sub")), sub_when);
+        assert_eq!(mtime_of(&dst.join("src")), root_when);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// FM-107: пары копируют вложенные файлы по явным назначениям, а назначение,
+    /// разошедшееся с моментом сравнения, останавливает работу до записи.
+    #[test]
+    fn copy_pairs_copies_nested_paths_and_guards_the_compared_state() {
+        let dir = temp_dir("copy-pairs");
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        std::fs::create_dir_all(src.join("root/sub")).expect("источник");
+        std::fs::create_dir_all(dst.join("root/sub")).expect("назначение");
+        std::fs::write(src.join("root/a.txt"), b"new").expect("новый файл");
+        std::fs::write(src.join("root/sub/b.txt"), b"newer").expect("изменённый файл");
+        std::fs::write(dst.join("root/sub/b.txt"), b"old").expect("старое назначение");
+        let expect = |path: &Path| {
+            let meta = std::fs::metadata(path).expect("метаданные назначения");
+            PairExpect {
+                size: meta.len(),
+                modified_ms: meta
+                    .modified()
+                    .ok()
+                    .and_then(|when| when.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64),
+            }
+        };
+        let pairs = vec![
+            CopyPair {
+                source: src.join("root/a.txt"),
+                target: dst.join("root/a.txt"),
+                expected: None,
+            },
+            CopyPair {
+                source: src.join("root/sub/b.txt"),
+                target: dst.join("root/sub/b.txt"),
+                expected: Some(expect(&dst.join("root/sub/b.txt"))),
+            },
+        ];
+        let report = copy_pairs(&pairs, &CancelToken::new(), VerifyMode::Off).expect("пары");
+        assert!(report.error.is_none(), "пары без ошибок: {:?}", report.error);
+        assert_eq!(std::fs::read(dst.join("root/a.txt")).expect("новая копия"), b"new");
+        assert_eq!(
+            std::fs::read(dst.join("root/sub/b.txt")).expect("изменённая копия"),
+            b"newer"
+        );
+
+        // Назначение изменилось после сравнения — отказ, а не перезапись.
+        std::fs::write(dst.join("root/sub/b.txt"), b"tampered-longer").expect("подмена");
+        let again = copy_pairs(&pairs[1..], &CancelToken::new(), VerifyMode::Off);
+        assert!(again.is_err(), "изменившееся назначение останавливает работу");
+        assert_eq!(
+            std::fs::read(dst.join("root/sub/b.txt")).expect("подмена цела"),
+            b"tampered-longer"
+        );
+
+        // Новое назначение появилось после сравнения — тоже отказ.
+        let appeared = CopyPair {
+            source: src.join("root/a.txt"),
+            target: dst.join("root/sub/b.txt"),
+            expected: None,
+        };
+        assert!(
+            copy_pairs(
+                std::slice::from_ref(&appeared),
+                &CancelToken::new(),
+                VerifyMode::Off
+            )
+            .is_err()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5305,6 +5623,11 @@ mod tests {
             fn add_bytes(&self, _: u64) {
                 self.0.store(1, Ordering::SeqCst);
             }
+            // Замер перед копированием тоже репортит байты: без этого пульта
+            // счётчик отмены уехал бы ещё на замере.
+            fn add_file(&self) {
+                self.0.store(1, Ordering::SeqCst);
+            }
         }
 
         let dir = temp_dir("cancel-verification");
@@ -5494,6 +5817,24 @@ mod tests {
         // Исчезнувший источник не мешает оценке остальных.
         let (files, bytes) = measure(&[dir.join("no-such-file"), dir.join("a.bin")]);
         assert_eq!((files, bytes), (1, 100));
+    }
+
+    #[test]
+    fn measure_reports_each_counted_file_and_byte_to_the_control() {
+        let dir = temp_dir("measure-report");
+        std::fs::write(dir.join("a.bin"), vec![0u8; 100]).expect("файл");
+        std::fs::create_dir_all(dir.join("sub")).expect("каталог");
+        std::fs::write(dir.join("sub/b.bin"), vec![0u8; 250]).expect("файл");
+
+        let probe = Probe::default();
+        let measured = measure_with(std::slice::from_ref(&dir), &probe);
+        assert_eq!((measured.files, measured.bytes), (2, 350));
+        assert_eq!(
+            probe.files.load(Ordering::SeqCst),
+            2,
+            "каждый посчитанный файл доложен пульту"
+        );
+        assert_eq!(probe.bytes(), 350, "каждый посчитанный байт доложен пульту");
     }
 
     #[test]
@@ -6314,7 +6655,7 @@ mod tests {
             DeleteMode::Permanent,
             &CancelToken::new(),
             |path, mode| {
-                remove_one_checked_with(path, None, mode, |path| {
+                remove_one_checked_with(path, None, mode, &NeverControl, |path| {
                     remove_directory_with(path, |path| {
                         std::fs::remove_file(path.join("first"))?;
                         Err(std::io::Error::other("simulated partial recursive failure"))
@@ -6358,7 +6699,7 @@ mod tests {
             DeleteMode::Permanent,
             &CancelToken::new(),
             |path, given, mode| {
-                remove_one_checked_with(path, Some(given), mode, |path| {
+                remove_one_checked_with(path, Some(given), mode, &NeverControl, |path| {
                     remove_directory_with(path, |path| {
                         std::fs::remove_file(path.join("a"))?;
                         Err(std::io::Error::other("partial deletion"))
@@ -7022,7 +7363,7 @@ mod tests {
         let chosen = confirm(&tree).unwrap();
         let child = tree.join("new");
         let failure =
-            remove_one_checked_with(&tree, Some(&chosen), DeleteMode::Permanent, |path| {
+            remove_one_checked_with(&tree, Some(&chosen), DeleteMode::Permanent, &NeverControl, |path| {
                 std::fs::write(&child, b"foreign").unwrap();
                 remove_directory(path)
             })
@@ -7948,7 +8289,7 @@ mod tests {
             std::fs::write(&occupied, b"foreign target").unwrap();
             let shot = snapshot(&source).unwrap();
 
-            let collision = checked_move_with(&source, &occupied, &shot, None, || {
+            let collision = checked_move_with(&source, &occupied, &shot, None, &NeverControl, || {
                 rename_without_overwrite(&source, &occupied, false)
             })
             .unwrap();
@@ -7956,7 +8297,7 @@ mod tests {
             assert_eq!(std::fs::read(&source).unwrap(), b"chosen source");
             assert_eq!(std::fs::read(&occupied).unwrap(), b"foreign target");
 
-            let moved = checked_move_with(&source, &target, &shot, None, || {
+            let moved = checked_move_with(&source, &target, &shot, None, &NeverControl, || {
                 rename_without_overwrite(&source, &target, false)
             })
             .unwrap();
@@ -8068,7 +8409,7 @@ mod tests {
         let target = dir.join("target");
         std::fs::write(&source, b"chosen").unwrap();
         let shot = snapshot(&source).unwrap();
-        let outcome = checked_move_with(&source, &target, &shot, None, || {
+        let outcome = checked_move_with(&source, &target, &shot, None, &NeverControl, || {
             std::fs::rename(&source, &target).unwrap();
             Err(FsError::Io {
                 path: Some(source.clone()),
@@ -8121,7 +8462,7 @@ mod tests {
         let target = dir.join("target");
         std::fs::write(&source, b"chosen").unwrap();
         let shot = snapshot(&source).unwrap();
-        let outcome = checked_move_with(&source, &target, &shot, None, || {
+        let outcome = checked_move_with(&source, &target, &shot, None, &NeverControl, || {
             std::fs::rename(&source, &saved).unwrap();
             std::fs::write(&source, b"foreign").unwrap();
             rename_without_overwrite(&source, &target, false)
@@ -8147,7 +8488,7 @@ mod tests {
         std::fs::write(source.join("child"), b"original").unwrap();
         let shot = snapshot(&source).unwrap();
         let tree = tree_snapshot(&source).unwrap();
-        let outcome = checked_move_with(&source, &target, &shot, Some(&tree), || {
+        let outcome = checked_move_with(&source, &target, &shot, Some(&tree), &NeverControl, || {
             std::fs::write(source.join("child"), b"changed during move").unwrap();
             rename_without_overwrite(&source, &target, true)
         })
@@ -8586,25 +8927,61 @@ mod tests {
 }
 
 /// Снимок дерева: что именно лежит по пути — с идентичностью, размером и временем каждого элемента.
-/// Нужен сверке источника при копирующем переносе.
-/// Снимок дерева для сверки перед переносом в корзину и удаления.
+/// Нужен сверке источника перед переносом в корзину, удалением и копирующим переносом.
 pub(crate) fn tree_of(root: &Path) -> Result<Vec<Snapshot>, FsError> {
     tree_snapshot(root)
 }
 
+/// Предел снимка дерева: сверка обходит дерево целиком, и без потолка
+/// глубокое дерево упиралось в рекурсию, а широкое — в память и в зависание
+/// подтверждения (R5). Превышение — явная ошибка: неполный снимок сверкой
+/// не притворяется.
+const TREE_SNAPSHOT_LIMIT: usize = 100_000;
+
+struct NeverControl;
+
+impl Control for NeverControl {
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+}
+
 fn tree_snapshot(root: &Path) -> Result<Vec<Snapshot>, FsError> {
-    let shot = snapshot(root)?;
-    let is_dir = shot.is_dir && !shot.is_symlink;
-    let mut result = vec![shot];
-    if is_dir {
-        let mut children: Vec<PathBuf> = std::fs::read_dir(root)
-            .map_err(|e| FsError::from_io(&e, root))?
-            .map(|entry| entry.map(|e| e.path()))
-            .collect::<Result<_, _>>()
-            .map_err(|e| FsError::from_io(&e, root))?;
-        children.sort();
-        for child in children {
-            result.extend(tree_snapshot(&child)?);
+    tree_snapshot_with(root, &NeverControl, TREE_SNAPSHOT_LIMIT)
+}
+
+/// Итеративный обход стеком в том же порядке, что рекурсия (предварительный
+/// обход, дети по возрастанию): сравнение снимков у вызывающих не меняется.
+fn tree_snapshot_with(
+    root: &Path,
+    control: &dyn Control,
+    limit: usize,
+) -> Result<Vec<Snapshot>, FsError> {
+    let mut result = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        if result.len() % 1024 == 1023 && control.is_cancelled() {
+            return Err(FsError::Canceled);
+        }
+        let shot = snapshot(&path)?;
+        let is_dir = shot.is_dir && !shot.is_symlink;
+        result.push(shot);
+        if result.len() > limit {
+            return Err(FsError::Io {
+                path: Some(root.to_path_buf()),
+                message: format!(
+                    "дерево больше {limit} записей: снимок остановлен, сверка не выполнена"
+                ),
+            });
+        }
+        if is_dir {
+            let mut children: Vec<PathBuf> = std::fs::read_dir(&path)
+                .map_err(|e| FsError::from_io(&e, &path))?
+                .map(|entry| entry.map(|e| e.path()))
+                .collect::<Result<_, _>>()
+                .map_err(|e| FsError::from_io(&e, &path))?;
+            children.sort();
+            stack.extend(children.into_iter().rev());
         }
     }
     Ok(result)
@@ -8612,9 +8989,89 @@ fn tree_snapshot(root: &Path) -> Result<Vec<Snapshot>, FsError> {
 
 #[cfg(test)]
 mod identity_tests {
-    use super::{FileId, Snapshot, VerifyMode};
+    use super::{FileId, NeverControl, Snapshot, VerifyMode, tree_snapshot_with};
     use std::path::PathBuf;
     use std::time::{Duration, SystemTime};
+
+    struct AlwaysCancel;
+
+    impl super::Control for AlwaysCancel {
+        fn is_cancelled(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn tree_snapshot_is_iterative_bounded_and_cancellable() {
+        let dir = std::env::temp_dir().join(format!("tn-tree-snap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Глубокая цепочка: рекурсия на такой глубине не нужна — обход стеком.
+        let mut deep = dir.clone();
+        for index in 0..300 {
+            deep = deep.join(format!("d{index}"));
+        }
+        std::fs::create_dir_all(&deep).expect("глубокое дерево");
+        std::fs::write(deep.join("leaf"), b"x").expect("лист");
+        let tree = tree_snapshot_with(&dir, &NeverControl, 10_000).expect("глубокий снимок");
+        assert_eq!(tree.len(), 302, "корень + 300 каталогов + лист: {}", tree.len());
+
+        // Предел записей: явная ошибка, а не молча обрезанный снимок.
+        let refused = tree_snapshot_with(&dir, &NeverControl, 10);
+        assert!(refused.is_err(), "сверх предела — отказ: {refused:?}");
+
+        // Отмена: контроль опрашивается по ходу обхода.
+        let flat = dir.join("flat");
+        std::fs::create_dir(&flat).expect("плоский каталог");
+        for index in 0..1100 {
+            std::fs::write(flat.join(format!("f{index}")), b"x").expect("файл");
+        }
+        let canceled = tree_snapshot_with(&flat, &AlwaysCancel, 100_000);
+        assert!(
+            matches!(canceled, Err(crate::error::FsError::Canceled)),
+            "отмена посреди обхода: {canceled:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_confirmed_copy_honours_cancellation_in_its_tree_recheck() {
+        // Сверка дерева источника с подтверждённым снимком идёт с тем же
+        // контролем, что и сама копия: отмена посреди сверки останавливает
+        // перенос до создания назначения (R5-остаток).
+        let dir = std::env::temp_dir().join(format!("tn-tree-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let source = dir.join("source");
+        std::fs::create_dir_all(&source).expect("источник");
+        for index in 0..1100 {
+            std::fs::write(source.join(format!("f{index}")), b"x").expect("файл");
+        }
+        let given = super::confirm(&source).expect("подтверждение выбора");
+        let dest = dir.join("dest");
+        std::fs::create_dir_all(&dest).expect("назначение");
+        let mut report = super::OpReport::default();
+        let outcome = super::one_entry_hooked(
+            &source,
+            &dest,
+            super::ConflictPolicy::Ask,
+            &AlwaysCancel,
+            false,
+            None,
+            &mut report,
+            Some(&given),
+            &|| {},
+            &|| {},
+            super::VerifyMode::Off,
+        );
+        assert!(
+            matches!(outcome, Err(crate::error::FsError::Canceled)),
+            "отмена в сверке дерева обязана остановить перенос"
+        );
+        assert!(
+            !dest.join("source").exists(),
+            "назначение не создано после отмены сверки"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn shot(created: Option<SystemTime>) -> Snapshot {
         let stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);

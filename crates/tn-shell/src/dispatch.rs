@@ -598,7 +598,7 @@ impl Shell {
             // «Атрибуты» и «Свойства» — одно окно: отдельного диалога правки
             // атрибутов нет (`UI.md` §6). Дверь осталась ради меню и привычки TC.
             Command::Attributes => self.show_properties(),
-            Command::Shortcut => self.create_shortcut_here(),
+            Command::Shortcut => self.ask_shortcut(),
             Command::CleanParts => self.clean_parts(),
             // четыре экрана, у которых была только дверь протокола.
             Command::TrashList => self.open_trash_list(),
@@ -613,7 +613,7 @@ impl Shell {
             Command::CycleVerify => self.cycle_verify(),
             Command::ClipboardCopy => self.clipboard_set(false),
             Command::ClipboardCut => self.clipboard_set(true),
-            Command::Paste => self.paste(ConflictPolicy::Ask),
+            Command::Paste => self.ask_paste(),
             Command::CreateDir => self.dialog_open(Dialog::name(NameAction::CreateDir, "")),
             Command::CreateFile => self.dialog_open(Dialog::name(NameAction::CreateFile, "")),
             Command::Rename => {
@@ -804,7 +804,7 @@ impl Shell {
             Err(error) => return Outcome::Error(error.wire()),
         };
         if action == ConfirmAction::TrashDelete {
-            // `F8` спрашивает **всегда** (решение человека 06.12): отправка в корзину — операция
+            // `F8` спрашивает **всегда**: отправка в корзину — операция
             // над данными, и до «да» человек должен видеть, **что** уносит. Корзина проверяется
             // до вопроса: её отказ — это второй вопрос (окончательное удаление), а не молчание
             // и не удаление без спроса.
@@ -813,6 +813,7 @@ impl Shell {
                 Err(error) => Err(error),
             };
             let names = selection_names(&paths);
+            self.pending_delete = Some(targets);
             let outcome = match available {
                 // Корзина есть — обычный вопрос об удалении; файл уходит только по «да».
                 Ok(()) => self.dialog_open(Dialog::confirm(action, &names)),
@@ -822,27 +823,21 @@ impl Shell {
                     self.dialog_open(Dialog::delete_without_trash(&names, &error.to_string()))
                 }
             };
-            if self.dialog.is_some() {
-                self.pending_delete = Some(targets);
-            }
             return outcome;
         }
         let names = selection_names(&paths);
+        self.pending_delete = Some(targets);
         let outcome = self.dialog_open(Dialog::confirm(action, &names));
-        if self.dialog.is_some() {
-            self.pending_delete = Some(targets);
-        }
         outcome
     }
 }
 
-/// Имена выбранных элементов для вопроса об удалении: только имя, без полного пути.
+/// Полные пути выбранных элементов для вопроса об удалении: вопрос говорит,
+/// что именно уходит (и куда — см. подпись корзины/окончательного удаления),
+/// а не только имя файла, которое может повторяться в разных каталогах.
 fn selection_names(sources: &[PathBuf]) -> Vec<String> {
     sources
         .iter()
-        .map(|path| match path.file_name() {
-            Some(name) => name.to_string_lossy().into_owned(),
-            None => path.display().to_string(),
-        })
+        .map(|path| path.display().to_string())
         .collect()
 }

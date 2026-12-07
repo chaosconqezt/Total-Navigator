@@ -41,6 +41,10 @@ use crate::ops::Control;
 /// Предел вложенности: дерево глубже человеку не нужно, а рекурсия обязана кончиться.
 pub(crate) const MAX_DEPTH: usize = 512;
 
+/// Предел имён одного каталога: состав снимается списком до обхода, и без
+/// потолка папка на миллион имён съедала память до первой проверки отмены.
+const MAX_NAMES_PER_DIR: usize = 100_000;
+
 static NEXT_PRIVATE_STAGE: AtomicU64 = AtomicU64::new(0);
 
 /// Сколько записей снято. Считается по вложенным элементам; сам выбранный каталог считает
@@ -504,6 +508,14 @@ fn same_entry(left: &rustix::fs::Stat, right: &rustix::fs::Stat) -> bool {
 }
 
 fn read_names(dir: &std::fs::File, display: &Path) -> Result<Vec<OsString>, FsError> {
+    read_names_with_limit(dir, display, MAX_NAMES_PER_DIR)
+}
+
+fn read_names_with_limit(
+    dir: &std::fs::File,
+    display: &Path,
+    limit: usize,
+) -> Result<Vec<OsString>, FsError> {
     let mut reader = Dir::read_from(dir).map_err(|error| io_error(error, display))?;
     let mut names = Vec::new();
     while let Some(entry) = reader.read() {
@@ -514,6 +526,14 @@ fn read_names(dir: &std::fs::File, display: &Path) -> Result<Vec<OsString>, FsEr
             continue;
         }
         names.push(name.to_os_string());
+        if names.len() > limit {
+            return Err(FsError::Io {
+                path: Some(display.to_path_buf()),
+                message: format!(
+                    "в каталоге больше {limit} имён: удаление остановлено, остаток не тронут"
+                ),
+            });
+        }
     }
     Ok(names)
 }
@@ -521,4 +541,25 @@ fn read_names(dir: &std::fs::File, display: &Path) -> Result<Vec<OsString>, FsEr
 fn io_error(error: Errno, path: &Path) -> FsError {
     let io = std::io::Error::from_raw_os_error(error.raw_os_error());
     FsError::from_io(&io, path)
+}
+
+#[cfg(test)]
+mod read_names_tests {
+    use super::read_names_with_limit;
+
+    #[test]
+    fn read_names_stops_at_the_budget_instead_of_collecting_forever() {
+        let dir = std::env::temp_dir().join(format!("tn-delete-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("каталог");
+        for index in 0..3 {
+            std::fs::write(dir.join(format!("f{index}")), b"x").expect("файл");
+        }
+        let fd = std::fs::File::open(&dir).expect("открыть каталог");
+        let names = read_names_with_limit(&fd, &dir, 3).expect("в пределах бюджета");
+        assert_eq!(names.len(), 3);
+        let refused = read_names_with_limit(&fd, &dir, 2);
+        assert!(refused.is_err(), "сверх бюджета — отказ, а не список: {refused:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

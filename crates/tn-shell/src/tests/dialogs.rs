@@ -337,6 +337,137 @@ fn modal_pick_blocks_file_commands_including_direct_dispatch() {
 }
 
 #[test]
+fn unfocused_tool_dialog_lets_the_pane_have_the_keys() {
+    let dir = work_dir("tool-dialog-unfocused");
+    std::fs::write(dir.join("a.txt"), b"a").expect("файл");
+    std::fs::write(dir.join("b.txt"), b"b").expect("файл");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    // Поиск — инструмент, не вопрос: без фокуса клавиши идут панели, диалог остаётся.
+    shell.dialog_open(Dialog::search(&dir.to_string_lossy(), "*", false));
+    assert!(
+        shell.dialog().is_some_and(|dialog| !dialog.is_modal()),
+        "поиск немодален"
+    );
+    shell.set_dialog_focused(false);
+    let before = shell.pane(Side::Left).cursor();
+    assert_eq!(shell.press_main("down"), Outcome::Done);
+    assert_ne!(
+        shell.pane(Side::Left).cursor(),
+        before,
+        "клавиша ушла панели, а не инструменту"
+    );
+    assert!(shell.dialog().is_some(), "инструмент остался открыт");
+    assert_eq!(
+        shell.dispatch(Command::CursorDown),
+        Outcome::Done,
+        "команды не блокируются расфокусированным инструментом"
+    );
+    // Фокус инструменту выдаёт его окно (`dialog_focus_slot`): главное окно
+    // `set_dialog_focused(true)` ему не ставит — иначе оно крало бы клавиши панели.
+    let tool_id = shell.tool_dialogs()[0].0;
+    assert_eq!(shell.dialog_focus_slot(tool_id), Outcome::Done);
+    assert_eq!(shell.press_main("escape"), Outcome::Done);
+    assert!(shell.dialog().is_none(), "в фокусе Escape закрывает инструмент");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn two_tool_dialogs_coexist_and_focus_picks_the_top() {
+    let dir = work_dir("tool-dialogs-stack");
+    std::fs::write(dir.join("a.txt"), b"a").expect("файл");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    shell.dialog_open(Dialog::search(&dir.to_string_lossy(), "*", false));
+    let search_title = shell.dialog().expect("поиск").title.clone();
+    shell.dialog_open(Dialog::name(NameAction::CreateDir, ""));
+    assert_eq!(shell.dialog_count(), 2, "второй инструмент не затирает первый");
+    let tools = shell.tool_dialogs();
+    assert_eq!(tools.len(), 2, "оба — инструменты со своими окнами");
+    let search_id = tools[0].0;
+    assert_eq!(shell.dialog_focus_slot(search_id), Outcome::Done);
+    assert_eq!(
+        shell.dialog().expect("верх").title,
+        search_title,
+        "фокус поднял поиск наверх"
+    );
+    assert!(shell.dialog_focused());
+    assert_eq!(shell.dialog_cancel_slot(search_id), Outcome::Done);
+    assert_eq!(shell.dialog_count(), 1, "закрыт только названный слот");
+    assert!(shell.dialog().is_some(), "второй инструмент остался");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn modal_question_above_a_tool_keeps_its_keys() {
+    let dir = work_dir("tool-under-modal");
+    std::fs::write(dir.join("a.txt"), b"a").expect("файл");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    shell.dialog_open(Dialog::search(&dir.to_string_lossy(), "*", false));
+    let search_title = shell.dialog().expect("поиск").title.clone();
+    let search_id = shell.tool_dialogs()[0].0;
+    shell.dialog_open(Dialog::confirm(
+        ConfirmAction::TrashDelete,
+        &["a.txt".to_string()],
+    ));
+    assert_eq!(shell.dialog_count(), 2);
+    assert_ne!(
+        shell.dialog_focus_slot(search_id),
+        Outcome::Done,
+        "инструмент не поднимается над модальным вопросом"
+    );
+    assert!(
+        shell.dialog().is_some_and(Dialog::is_modal),
+        "модальный остался верхним"
+    );
+    assert_eq!(shell.dialog_cancel(), Outcome::Done);
+    assert_eq!(
+        shell.dialog().map(|dialog| dialog.title.clone()),
+        Some(search_title),
+        "после ответа инструмент снова верхний"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn modal_confirm_takes_keys_even_unfocused() {
+    let dir = work_dir("modal-confirm-unfocused");
+    std::fs::write(dir.join("a.txt"), b"a").expect("файл");
+    std::fs::write(dir.join("b.txt"), b"b").expect("файл");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    shell.dialog_open(Dialog::confirm(
+        ConfirmAction::TrashDelete,
+        &["a.txt".to_string()],
+    ));
+    assert!(
+        shell.dialog().is_some_and(|dialog| dialog.is_modal()),
+        "подтверждение модально"
+    );
+    shell.set_dialog_focused(false);
+    let before = shell.pane(Side::Left).cursor();
+    assert_eq!(
+        shell.press_main("f8"),
+        Outcome::Error("dialog-open".to_string()),
+        "неизвестная клавиша поглощена модальным вопросом и без фокуса"
+    );
+    assert_eq!(
+        shell.pane(Side::Left).cursor(),
+        before,
+        "модальный вопрос не отдал клавишу панели"
+    );
+    assert_eq!(
+        shell.dispatch(Command::CursorDown),
+        Outcome::Error("dialog-open".to_string()),
+        "команды блокируются модальным вопросом и без фокуса"
+    );
+    assert_eq!(shell.press_main("escape"), Outcome::Done);
+    assert!(shell.dialog().is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn dialog_does_not_insert_control_shortcuts_as_text() {
     let dir = work_dir("modal-control-text");
     let mut shell = Shell::new(&dir).unwrap();
@@ -424,6 +555,79 @@ fn rename_dialog_does_not_rename_a_replacement() {
 }
 
 #[test]
+fn split_dialog_can_delete_the_source_after_a_successful_split() {
+    // A14: разрезание по умолчанию исходник не трогает; строка диалога
+    // «Исходник после разрезания» просит удалить его после успешного разрезания.
+    let dir = work_dir("split-delete-source");
+    std::fs::write(dir.join("source.bin"), vec![7u8; 1000]).expect("файл");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    cursor_to(&mut shell, "source.bin");
+    assert!(matches!(
+        shell.dispatch(Command::SplitFile),
+        Outcome::Question(_)
+    ));
+    assert!(
+        !shell
+            .dialog()
+            .expect("диалог разрезания")
+            .split_delete_source(),
+        "по умолчанию исходник остаётся"
+    );
+    assert_eq!(shell.dialog_toggle_row_at(0), Outcome::Done);
+    assert!(
+        shell
+            .dialog()
+            .expect("диалог разрезания")
+            .split_delete_source()
+    );
+    shell.dialog_select_all();
+    shell.dialog_type("300");
+    assert!(matches!(shell.dialog_accept(), Outcome::Queued(_)));
+    shell.wait_jobs(std::time::Duration::from_secs(30));
+    assert!(!dir.join("source.bin").exists(), "исходник удалён после разрезания");
+    assert!(dir.join("source.bin.001").exists(), "части на месте");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn transfer_dialog_verify_row_sets_the_mode_for_this_transfer_only() {
+    // Строка «Проверка копии» в диалоге передачи: выбор действует только на эту
+    // передачу; сессионный режим (`Ctrl+Alt+V`) не меняется (I.7/A3).
+    let dir = work_dir("dialog-verify");
+    let right = dir.join("right");
+    std::fs::create_dir_all(&right).expect("назначение");
+    std::fs::write(dir.join("a.txt"), b"payload").expect("файл");
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    cursor_to(&mut shell, "a.txt");
+    assert!(matches!(shell.ask_transfer(false), Outcome::Question(_)));
+    // Диалог открывается с сессионной ступенью (off), строка циклит её локально.
+    assert_eq!(
+        shell.dialog().expect("диалог передачи").transfer_verify_id(),
+        "off"
+    );
+    assert_eq!(shell.dialog_toggle_row_at(1), Outcome::Done);
+    assert_eq!(shell.dialog_toggle_row_at(1), Outcome::Done);
+    assert_eq!(
+        shell.dialog().expect("диалог передачи").transfer_verify_id(),
+        "size-crc32"
+    );
+    let target = right.to_string_lossy().into_owned();
+    shell.dialog_select_all();
+    shell.dialog_type(&target);
+    assert!(matches!(shell.dialog_accept(), Outcome::Queued(_)));
+    assert_eq!(
+        shell.verify_mode(),
+        tn_fs::ops::VerifyMode::Off,
+        "сессионный режим не тронут выбором в диалоге"
+    );
+    shell.wait_jobs(std::time::Duration::from_secs(30));
+    assert_eq!(std::fs::read(right.join("a.txt")).expect("копия"), b"payload");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn mass_rename_stops_when_a_previewed_entry_is_replaced() {
     let dir = work_dir("mass-rename-replaced");
     let original = dir.join("item.txt");
@@ -442,7 +646,11 @@ fn mass_rename_stops_when_a_previewed_entry_is_replaced() {
     ];
     std::fs::rename(&original, &saved).unwrap();
     std::fs::write(&original, b"foreign replacement").unwrap();
-    let outcome = shell.apply_mass_rename(&fields);
+    let input = match &mut shell.dialogs.last_mut().expect("форма").pending {
+        PendingAction::MassRename(input) => input.take(),
+        _ => None,
+    };
+    let outcome = shell.apply_mass_rename(&fields, input);
     assert!(
         matches!(outcome, Outcome::Error(ref text) if text.contains("element-changed")),
         "{outcome:?}"
@@ -788,10 +996,12 @@ fn split_and_join_run_from_the_dialog_and_restore_the_bytes() {
     let mut shell = Shell::new(&back).expect("оболочка");
     shell.settle_scans();
     cursor_to(&mut shell, "source.bin.001");
+    // Сборка спрашивает перед записью; «да» ставит задачу.
     assert!(matches!(
         shell.dispatch(Command::JoinFiles),
-        Outcome::Queued(_)
+        Outcome::Question(_)
     ));
+    assert!(matches!(shell.dialog_accept(), Outcome::Queued(_)));
     shell.wait_jobs(std::time::Duration::from_secs(30));
     let joined = std::fs::read(back.join("source.bin")).expect("собранный файл");
     assert_eq!(joined, payload, "байты совпали");
@@ -834,10 +1044,12 @@ fn a_split_in_the_queue_answers_with_the_same_report_as_a_copy() {
     std::fs::remove_file(dir.join("payload.bin.002")).expect("убрать середину");
     shell.settle_scans();
     cursor_to(&mut shell, "payload.bin.001");
+    // Сборка спрашивает перед записью; «да» ставит задачу.
     assert!(matches!(
         shell.dispatch(Command::JoinFiles),
-        Outcome::Queued(_)
+        Outcome::Question(_)
     ));
+    assert!(matches!(shell.dialog_accept(), Outcome::Queued(_)));
     shell.wait_jobs(std::time::Duration::from_secs(30));
     let last = shell.last_op.as_ref().expect("итог склейки записан");
     let text = last.report.summary().expect("отказ назван");
@@ -1070,8 +1282,50 @@ fn a_canceled_delete_question_forgets_the_snapshots() {
     assert!(!chosen.exists(), "видимый файл удалён");
 }
 
+#[test]
+fn join_asks_naming_the_output_and_cancel_writes_nothing() {
+    let dir = work_dir("join-ask");
+    std::fs::write(dir.join("a.bin.001"), b"part").unwrap();
+    let mut shell = Shell::new(&dir).unwrap();
+    shell.settle_scans();
+    cursor_to(&mut shell, "a.bin.001");
+
+    assert!(matches!(
+        shell.dispatch(Command::JoinFiles),
+        Outcome::Question(_)
+    ));
+    let dialog = shell.dialog().cloned().expect("вопрос о сборке открыт");
+    assert!(dialog.prompt.contains("a.bin"), "{}", dialog.prompt);
+    let _ = shell.dialog_cancel();
+    assert!(shell.dialog().is_none(), "вопрос закрыт отменой");
+    assert!(!dir.join("a.bin").exists(), "отмена — и файл не собран");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn copy_question_names_the_source_path() {
+    let dir = work_dir("copy-ask");
+    let path = dir.join("a.txt");
+    std::fs::write(&path, b"x").unwrap();
+    let mut shell = Shell::new(&dir).unwrap();
+    shell.settle_scans();
+    shell.pane_mut(Side::Left).set_cursor_to_path(&path);
+
+    assert!(matches!(
+        shell.dispatch(Command::Copy),
+        Outcome::Question(_)
+    ));
+    let dialog = shell.dialog().cloned().expect("вопрос о копировании открыт");
+    assert!(
+        dialog.prompt.contains(&path.display().to_string()),
+        "вопрос называет полный путь источника: {}",
+        dialog.prompt
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(unix)]
-/// `F8` спрашивает **всегда** (решение человека 06.12): до «да» файл на месте,
+/// `F8` спрашивает **всегда**: до «да» файл на месте,
 /// уходит в корзину только по ответу — как у безвозвратного удаления, только обратимого.
 #[test]
 fn f8_asks_before_sending_the_selection_to_the_trash() {
@@ -1281,10 +1535,22 @@ fn a_refused_delete_question_leaves_no_confirmation_behind() {
         shell.dispatch(Command::DeletePermanent),
         Outcome::Question(_)
     ));
-    assert!(shell.pending_delete.is_some(), "подтверждение ждёт ответа");
+    // Снимок подтверждения живёт в слоте диалога, а не в staging-поле оболочки:
+    // `dialog_open` забирает его при открытии.
+    assert!(
+        matches!(
+            shell.dialogs.last().map(|slot| &slot.pending),
+            Some(PendingAction::Delete(Some(targets))) if targets.len() == 1
+        ),
+        "подтверждение ждёт ответа в слоте диалога"
+    );
     assert!(matches!(shell.dialog_choose(Choice::No), Outcome::Done));
     assert!(
-        shell.pending_delete.is_none(),
+        shell.pending_delete.is_none()
+            && !shell
+                .dialogs
+                .iter()
+                .any(|slot| matches!(slot.pending, PendingAction::Delete(Some(_)))),
         "отказ означает, что подтверждения больше нет"
     );
     assert!(dir.join("one.txt").exists(), "файл на месте");
@@ -1450,4 +1716,97 @@ fn enter_takes_the_default_button_and_a_dangerous_question_defaults_to_cancel() 
             dangerous.title
         );
     }
+}
+
+/// FM-107: «Сравнить» в диалоге F5 показывает новые и изменённые файлы,
+/// отметка изменённого — согласие на перезапись, `Esc` из списка — назад в F5.
+#[test]
+fn compare_in_copy_dialog_copies_only_checked() {
+    use tn_core::dialog::Choice;
+    let dir = work_dir("compare-copy");
+    let left = dir.join("left");
+    let right = dir.join("right");
+    std::fs::create_dir_all(left.join("root/sub")).expect("источник");
+    std::fs::create_dir_all(right.join("root")).expect("назначение");
+    std::fs::write(left.join("root/keep.txt"), b"same").expect("одинаковый файл");
+    std::fs::write(right.join("root/keep.txt"), b"same").expect("одинаковое назначение");
+    // Одинаковые по времени: без этого быстрое сравнение увидело бы разницу
+    // в миллисекундах двух последовательных записей.
+    let same_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    for path in [left.join("root/keep.txt"), right.join("root/keep.txt")] {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("открыть для времени");
+        file.set_times(std::fs::FileTimes::new().set_modified(same_time))
+            .expect("одинаковое время");
+    }
+    std::fs::write(left.join("root/changed.txt"), b"new-content").expect("изменённый");
+    std::fs::write(right.join("root/changed.txt"), b"old").expect("старое назначение");
+    std::fs::write(left.join("root/new.txt"), b"fresh").expect("новый файл");
+    std::fs::write(left.join("root/sub/nested.txt"), b"nested").expect("вложенный файл");
+
+    let mut shell = Shell::with_scans(&left, &right, ScanPool::default()).expect("оболочка");
+    shell.settle_scans();
+    shell.pane_mut(Side::Left).set_cursor_to_path(&left.join("root"));
+
+    assert!(matches!(shell.press("f5"), Outcome::Question(_)));
+    assert_eq!(shell.dialog_choose(Choice::Compare), Outcome::Done);
+    assert!(shell.dialog().is_none(), "идёт задача сравнения, а не диалог");
+    let _ = shell.wait_jobs(std::time::Duration::from_secs(10));
+    let dialog = shell.dialog().expect("список сравнения");
+    assert_eq!(dialog.kind, DialogKind::CompareTransfer);
+    assert!(shell.state_json().contains("compare-transfer"));
+    assert!(shell.state_json().contains("changed.txt"));
+    let lines = dialog.compare_lines();
+    assert_eq!(lines.len(), 3, "одинаковый keep.txt строки не даёт: {lines:?}");
+    assert!(
+        lines.iter().all(|line| line.checked && line.selectable),
+        "новые и изменённые отмечены по умолчанию"
+    );
+    assert!(
+        lines[0].text.contains("changed.txt"),
+        "первая строка — изменённый файл: {}",
+        lines[0].text
+    );
+
+    // Снять отметку с изменённого файла: копироваться будут только новые.
+    assert_eq!(shell.press("space"), Outcome::Done);
+    assert!(!shell.dialog().expect("диалог").compare_lines()[0].checked);
+    assert!(matches!(shell.press("enter"), Outcome::Queued(_)));
+    let _ = shell.wait_jobs(std::time::Duration::from_secs(10));
+    assert_eq!(std::fs::read(right.join("root/new.txt")).expect("новый"), b"fresh");
+    assert_eq!(
+        std::fs::read(right.join("root/sub/nested.txt")).expect("вложенный"),
+        b"nested"
+    );
+    assert_eq!(
+        std::fs::read(right.join("root/changed.txt")).expect("нетронутый"),
+        b"old",
+        "снятый с отметки изменённый файл не перезаписан"
+    );
+
+    // Второй круг: changed.txt всё ещё расходится; Esc из списка возвращает в F5.
+    shell.pane_mut(Side::Left).set_cursor_to_path(&left.join("root"));
+    assert!(matches!(shell.press("f5"), Outcome::Question(_)));
+    assert_eq!(shell.dialog_choose(Choice::Compare), Outcome::Done);
+    let _ = shell.wait_jobs(std::time::Duration::from_secs(10));
+    assert_eq!(
+        shell.dialog().expect("список").kind,
+        DialogKind::CompareTransfer
+    );
+    assert_eq!(shell.press("escape"), Outcome::Done);
+    let back = shell.dialog().expect("диалог передачи");
+    assert_eq!(back.kind, DialogKind::Transfer { moving: false });
+    assert!(
+        matches!(
+            shell.dialogs.last().map(|slot| &slot.pending),
+            Some(PendingAction::Transfer(Some(_)))
+        ),
+        "источники диалога передачи сохранены в намерении слота"
+    );
+    assert_eq!(shell.press("escape"), Outcome::Done);
+    assert!(shell.dialog().is_none());
+    assert!(shell.pending_transfer.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
 }

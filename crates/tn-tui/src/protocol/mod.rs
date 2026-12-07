@@ -139,6 +139,10 @@ pub(super) fn dialog_title_id(dialog: &tn_core::dialog::Dialog) -> &'static str 
         // «Убрать временные файлы прерванной операции».
         DialogKind::Confirm(ConfirmAction::RecoveryClean) => "confirm-recovery-clean",
         DialogKind::Confirm(ConfirmAction::RecoveryDismiss) => "confirm-recovery-dismiss",
+        DialogKind::Confirm(ConfirmAction::JoinFiles) => "confirm-join",
+        DialogKind::Confirm(ConfirmAction::TrashRestore) => "confirm-trash-restore",
+        DialogKind::Confirm(ConfirmAction::Paste) => "confirm-paste",
+        DialogKind::Confirm(ConfirmAction::Shortcut) => "confirm-shortcut",
         DialogKind::Conflict => "conflict",
         DialogKind::Filter => "filter",
         DialogKind::Properties => "properties",
@@ -158,6 +162,7 @@ pub(super) fn dialog_title_id(dialog: &tn_core::dialog::Dialog) -> &'static str 
         DialogKind::OpenEditorPath => "open-editor-path",
         DialogKind::Transfer { moving: false } => "transfer-copy",
         DialogKind::Transfer { moving: true } => "transfer-move",
+        DialogKind::CompareTransfer => "compare-transfer",
         DialogKind::ReplaceText => "replace-text",
     }
 }

@@ -157,13 +157,16 @@ fn worker_selection_result_is_discarded_after_the_panel_switches_tabs() {
 #[test]
 fn selection_file_v2_round_trips_special_unicode_paths_and_refuses_oversize_atomically() {
     let dir = work_dir("selection-v2-special");
-    // Windows запрещает перевод строки в имени файла (`InvalidFilename`, код 123), поэтому
-    // там проверяются пробелы, таб, `%` и юникод — то, что ломало разбор сильнее всего.
-    // На остальных системах имя берётся со всем «мусором», включая `\n`.
+    // Windows запрещает перевод строки и управляющие символы в имени файла
+    // (`InvalidFilename`, код 123; таб — 0x09 — под тем же запретом), поэтому там
+    // проверяются пробелы, `%` и юникод — то, что ломало разбор сильнее всего.
+    // Пробел в конце имени Windows молча срезает: файл создаётся под другим именем,
+    // и отметка, поставленная по исходному пути, перестаёт находиться.
+    // На остальных системах имя берётся со всем «мусором», включая `\n` и таб.
     #[cfg(not(windows))]
     let name = " leading\t%Ω\n tail.txt ";
     #[cfg(windows)]
-    let name = " leading\t%Ω tail.txt ";
+    let name = " leading %Ω tail.txt";
     let path = dir.join(name);
     std::fs::write(&path, b"x").expect("file with whitespace, percent and unicode");
     let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("shell");

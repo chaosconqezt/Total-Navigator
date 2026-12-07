@@ -12,13 +12,26 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use gpui_kit::prelude::*;
-use gpui_kit::{Context, Hsla, IntoElement, MouseButton, Window, div, px};
-use gpui_kit_theme::roles::{RowLook, hover_background};
-use gpui_kit_theme::{RADIUS_SURFACE, ROW_HEIGHT, TITLE_BAR_HEIGHT, TextToken as _};
+use gpui_kit::{Context, Hsla, IntoElement, MouseButton, Rems, Window, div, px, rems};
+use gpui_kit_theme::roles::RowLook;
+use gpui_kit_theme::{
+    RADIUS_SURFACE, ROW_HEIGHT, TITLE_BAR_HEIGHT, TextToken as _,
+};
 
 use tn_core::menu::{self, MenuLine};
 
 use crate::gui::{MENU_MIN_WIDTH, Palette, fade};
+
+/// Высота строки выпадающего меню: плотнее панельной сетки — пункты стоят ближе
+/// друг к другу, как в нативных меню (28 px при rem 16).
+const DROPDOWN_ROW: Rems = rems(1.75);
+
+/// Высота строки выпадашки в пикселях при базовой сетке `rem_base`.
+pub(crate) fn dropdown_row_px(rem_base: f32) -> f32 {
+    DROPDOWN_ROW_REMS * rem_base
+}
+
+const DROPDOWN_ROW_REMS: f32 = 1.75;
 
 /// Полоса разделов меню: разделы идут слева подряд, а `RIGHT_SECTIONS` («Справка») прижаты к
 /// правому краю, как в TC — между ними распорка на всю оставшуюся ширину. `open` — индекс
@@ -48,7 +61,10 @@ pub(crate) fn menu_bar<V: 'static>(
         let hover = Rc::clone(&on_hover);
         div()
             .id(format!("menu-section-{index}"))
-            .px_1()
+            .flex()
+            .items_center()
+            .px_1p5()
+            .py_0p5()
             .text_color(if active { palette.accent } else { text })
             .on_mouse_down(
                 MouseButton::Left,
@@ -99,8 +115,8 @@ pub(crate) fn menu_bar<V: 'static>(
         .flex()
         .flex_row()
         .items_center()
-        .gap_3()
-        .px_2()
+        .gap_1p5()
+        .px_1()
         .text_body()
         .when(!in_title_bar, |this| {
             this.h(ROW_HEIGHT)
@@ -108,7 +124,7 @@ pub(crate) fn menu_bar<V: 'static>(
                 .border_b_1()
                 .border_color(palette.border)
         })
-        .when(in_title_bar, |this| this.h(TITLE_BAR_HEIGHT).gap_2())
+        .when(in_title_bar, |this| this.h(TITLE_BAR_HEIGHT).gap_1p5())
         // Границы разделов знает только отрисовка; из них берётся якорь меню.
         .on_children_prepainted(move |bounds, _window, _cx| {
             let mut xs = section_x.borrow_mut();
@@ -183,10 +199,10 @@ pub(crate) fn dropdown_layer<V: 'static>(
 /// выбираемую строку `item` (вызывающий ставит на неё курсор), `on_run` — клик по строке.
 /// Строки без номера (`✗`, разделители, подписи-состояния) не реагируют на мышь.
 pub(crate) fn dropdown_height(lines: &[MenuLine], row_height: f32) -> f32 {
-    let mut height = 10.0; // py_1() сверху/снизу + 2px рамки
+    let mut height = 6.0; // p_0p5() сверху/снизу + нижняя рамка
     for line in lines.iter().filter(|line| !line.header) {
         if line.title.is_empty() && line.key.is_none() && !line.missing {
-            height += 9.0;
+            height += 5.0;
         } else {
             height += row_height;
         }
@@ -199,6 +215,7 @@ pub(crate) fn dropdown<V: 'static>(
     anchor: f32,
     top: f32,
     palette: Palette,
+    width: Option<f32>,
     cx: &mut Context<V>,
     on_hover: impl Fn(&mut V, usize, &mut Context<V>) + 'static,
     on_run: impl Fn(&mut V, usize, &mut Window, &mut Context<V>) + 'static,
@@ -206,22 +223,21 @@ pub(crate) fn dropdown<V: 'static>(
     let on_hover = Rc::new(on_hover);
     let on_run = Rc::new(on_run);
     let has_missing = lines.iter().any(|line| !line.header && line.missing);
-    div()
+    let mut menu_div = div()
         .absolute()
         .top(px(top))
         .left(px(anchor))
         // Высота и ширина — по содержимому. Раньше здесь стояли `h_full()` и `min_w(полокна)`: меню из
         // пяти пунктов рисовалось панелью во всё окно и читалось как «сломанная вёрстка» (007b).
-        .min_w(px(MENU_MIN_WIDTH))
+        // Явная ширина — только у окна попапа; слоем в окне ширина остаётся по содержимому.
         .text_body()
-        .py_1()
+        .p_0p5()
         .flex()
         .flex_col()
-        .rounded(px(RADIUS_SURFACE))
+        .rounded_b(px(RADIUS_SURFACE))
         .bg(palette.panel)
         // Разделители и недоступные пункты тоже перекрывают список под меню.
         .occlude()
-        .border_t_1()
         .border_l_1()
         .border_r_1()
         .border_b_1()
@@ -236,8 +252,8 @@ pub(crate) fn dropdown<V: 'static>(
                     // и не спорит за ширину с названиями.
                     if menu_line.title.is_empty() && menu_line.key.is_none() && !menu_line.missing {
                         return div()
-                            .my_1()
-                            .mx_2()
+                            .my_0p5()
+                            .mx_1()
                             .h(px(1.))
                             .bg(palette.border)
                             .into_any_element();
@@ -253,7 +269,7 @@ pub(crate) fn dropdown<V: 'static>(
                     } else {
                         row_fg
                     };
-                    let key_color = fade(row_fg, 0.7);
+                    let key_color = row_fg;
                     // Уникальный `id` у каждой строки по её месту в списке: у нескольких `✗`
                     // `item == None`, и общий суффикс сталкивал бы их между собой и с нулевым пунктом.
                     let mut row = div()
@@ -261,10 +277,11 @@ pub(crate) fn dropdown<V: 'static>(
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap_2()
-                        .px_2()
-                        // Высота строки — единый ритм `ROW_HEIGHT`: меню и списки читаются одной сеткой.
-                        .h(ROW_HEIGHT)
+                        .gap_1()
+                        .px_1()
+                        // Высота строки — своя плотная сетка выпадашки (`DROPDOWN_ROW`):
+                        // пункты стоят ближе друг к другу, чем строки панелей.
+                        .h(DROPDOWN_ROW)
                         .w_full()
                         .text_color(text_color)
                         // Крестик в своей колонке, только если в меню есть заглушки.
@@ -278,7 +295,10 @@ pub(crate) fn dropdown<V: 'static>(
                         .child(
                             div()
                                 .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
                                 .whitespace_nowrap()
+                                .text_ellipsis()
                                 .child(menu_line.title.clone()),
                         )
                         .child(
@@ -290,10 +310,6 @@ pub(crate) fn dropdown<V: 'static>(
                         );
                     if menu_line.selected {
                         row = row.bg(look.background(&palette));
-                    } else if menu_line.item.is_some() {
-                        // Едва заметный фон при наведении, чтобы не путать с выбором клавиатурой.
-                        let hover = hover_background(&palette);
-                        row = row.hover(move |this| this.bg(hover));
                     }
                     // Мышь как в TC: наведение ставит выбор на пункт, клик запускает. `✗` ничего не делают.
                     let Some(item) = menu_line.item else {
@@ -318,5 +334,10 @@ pub(crate) fn dropdown<V: 'static>(
                     )
                     .into_any_element()
                 }),
-        )
+        );
+    match width {
+        Some(w) => menu_div = menu_div.w(px(w)),
+        None => menu_div = menu_div.min_w(px(MENU_MIN_WIDTH)),
+    }
+    menu_div
 }

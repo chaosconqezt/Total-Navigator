@@ -101,7 +101,9 @@ impl EditorWindow {
             };
             // В форме «Заменить» Tab принадлежит полям Input, но меняет активное поле модели.
             // Не отдаём его переходу фокуса GPUI, если Input сейчас сфокусирован.
-            if !editor_focus.is_focused(window) && !window.has_focused_input(cx) {
+            if !editor_focus.is_focused(window)
+                && !(editor_focus.contains_focused(window, cx) && window.has_focused_input(cx))
+            {
                 return;
             }
             let handled = weak
@@ -172,301 +174,93 @@ impl EditorWindow {
         }
     }
 
-    /// Зум текста: шаг считает модель — тот же, что у просмотра и протокола.
-    fn zoom_by(&mut self, delta: isize, cx: &mut Context<Self>) {
+    fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let dialog_focused = !self.focus.is_focused(window);
         self.root.update(cx, |root, cx| {
-            root.zoom_by(delta);
+            root.set_dialog_focused(dialog_focused);
             cx.notify();
         });
-        cx.notify();
+        <Self as TextWindowHost>::key(self, event, window, cx);
+    }
+}
+
+impl TextWindowHost for EditorWindow {
+    fn window_kind(&self) -> tn_core::winmenu::WindowKind {
+        tn_core::winmenu::WindowKind::Editor
     }
 
-    /// Клик в тексте: колонку считаем по ширине моноширинного знака, модель
-    /// подрезает её по длине строки. Строка и сдвиг — те, что нарисованы.
-    /// Число кликов (`click_count`) решает модель: `1` — каретка, `2` — слово, `3` — строка.
-    fn click_text(
-        &mut self,
-        row: usize,
-        x: f32,
-        h_offset: usize,
-        char_width: f32,
-        clicks: usize,
-        cx: &mut Context<Self>,
-    ) {
-        let local_x = x - self.body.origin_x.get().unwrap_or(0.0);
-        let gutter = editor_gutter(Zoom::new(self.root.read(cx).shell().zoom_percent()));
-        let column = column_at_with(local_x, h_offset, char_width, gutter);
+    fn root_entity(&self) -> &gpui_kit::Entity<NavigatorRoot> {
+        &self.root
+    }
+
+    fn search_field(&mut self) -> &mut Option<String> {
+        &mut self.search
+    }
+
+    fn context_menu_field(&mut self) -> &mut Option<TextMenu> {
+        &mut self.context_menu
+    }
+
+    fn context_section(&self) -> &'static str {
+        EDITOR_CONTEXT_SECTION
+    }
+
+    fn apply_search(&mut self, query: &str, cx: &mut Context<Self>) {
         self.root.update(cx, |root, cx| {
-            root.editor_pointer_click(row, column, clicks);
+            root.editor_search(query);
             cx.notify();
         });
-        cx.notify();
     }
 
-    /// Протяжка мышью: точка считается так же, но якорь уже стоит — выделение тянется.
-    fn drag_text(
-        &mut self,
-        row: usize,
-        x: f32,
-        h_offset: usize,
-        char_width: f32,
-        cx: &mut Context<Self>,
-    ) {
-        let local_x = x - self.body.origin_x.get().unwrap_or(0.0);
-        let gutter = editor_gutter(Zoom::new(self.root.read(cx).shell().zoom_percent()));
-        let column = column_at_with(local_x, h_offset, char_width, gutter);
-        self.root.update(cx, |root, cx| {
-            root.editor_pointer_drag(row, column);
-            cx.notify();
-        });
-        cx.notify();
-    }
-
-    /// Искать набранное в правке: пустая строка — «ещё ничего не ввели», не ошибка.
-    fn search_now(&mut self, cx: &mut Context<Self>) {
-        let query = self.search.clone().unwrap_or_default();
-        if query.is_empty() {
-            self.root.update(cx, |root, cx| {
-                root.editor_search("");
-                cx.notify();
-            });
-            cx.notify();
-            return;
-        }
-        self.root.update(cx, |root, cx| {
-            root.editor_search(&query);
-            cx.notify();
-        });
-        cx.notify();
-    }
-
-    /// `F3`/`Shift+F3` из полосы поиска правки.
-    fn search_step(&mut self, delta: isize, cx: &mut Context<Self>) {
+    fn step_search(&mut self, delta: isize, cx: &mut Context<Self>) {
         self.root.update(cx, |root, cx| {
             root.editor_next_match(delta);
             cx.notify();
         });
-        cx.notify();
     }
 
-    fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let modifiers = event.keystroke.modifiers;
-        let kind = tn_core::winmenu::WindowKind::Editor;
-        // Попап по правой кнопке — верхний слой окна: пока он открыт, `Esc` и стрелки ведут
-        // его, а не текст (`I20`, как у меню окна).
-        if self.context_menu.is_some() {
-            let (lines, chords) = text_menu_lines(kind, EDITOR_CONTEXT_SECTION, 0);
-            let key = event.keystroke.key.to_lowercase();
-            let handled = text_menu_key(&mut self.context_menu, &key, lines.len());
-            // `Enter` — выбранный пункт: та же дверь, что у клавиши пункта.
-            if key == "enter" {
-                if let Some(menu) = self.context_menu.take() {
-                    if let Some(chord) = chords.get(menu.selected).copied() {
-                        self.root.update(cx, |root, cx| {
-                            root.send_key_in(kind, chord);
-                            cx.notify();
-                        });
-                    }
-                    cx.notify();
-                    return;
-                }
-            }
-            if handled {
-                cx.notify();
-                return;
-            }
-            // Остальные клавиши попап забирает себе: буквы и `Ctrl+Z` не должны
-            // править текст за открытым меню.
+    fn window_gone(&self, shell: &tn_shell::Shell) -> bool {
+        shell.editor().is_none()
+    }
+
+    fn pointer_gutter(&self, cx: &mut Context<Self>) -> f32 {
+        editor_gutter(Zoom::new(self.root.read(cx).shell().zoom_percent()))
+    }
+
+    fn pointer_click(&mut self, row: usize, column: usize, clicks: usize, cx: &mut Context<Self>) {
+        self.root.update(cx, |root, cx| {
+            root.editor_pointer_click(row, column, clicks);
             cx.notify();
-            return;
-        }
-        let (overlay_open, text_entry, foreign_modal_open) = {
-            let root = self.root.read(cx);
-            let shell = root.shell();
-            let own_dialog = shell.dialog().is_some()
-                && shell.dialog_owner() == tn_shell::DialogOwner::Window(kind);
-            let foreign_modal_open = (shell.dialog().is_some() && !own_dialog)
-                || shell.palette().is_some()
-                || shell.keys_screen().is_some();
-            let text_entry = own_dialog;
-            let overlay_open = text_entry || shell.window_menu_is_open(kind);
-            (overlay_open, text_entry, foreign_modal_open)
-        };
-        // A modal owned by the main window must shield F4 as well. In particular, Esc
-        // must not route through this child window and replace the main window's dialog.
-        if foreign_modal_open {
-            return;
-        }
-        if overlay_open && window.has_focused_input(cx) {
-            if event.keystroke.key.eq_ignore_ascii_case("escape") {
-                self.root.update(cx, |root, cx| {
-                    root.send_key_in(kind, "escape");
-                    cx.notify();
-                });
-            }
-            return;
-        }
-        if overlay_open {
-            let chord = chord_text(Press::new(
-                &event.keystroke.key,
-                modifiers.control,
-                modifiers.alt,
-                modifiers.shift,
-            ));
-            let menu_runs_search = chord.as_deref() == Some("enter") && {
-                let root = self.root.read(cx);
-                let shell = root.shell();
-                shell.window_menu_is_open(kind)
-                    && shell.window_menu_item(kind).is_some_and(|item| {
-                        matches!(
-                            tn_core::winmenu::menus(kind)[shell.window_menu_section(kind)]
-                                .entries
-                                .get(item),
-                            Some(tn_core::winmenu::WindowEntry::Key { label: "Поиск…" | "Найти…", .. })
-                        )
-                    })
-            };
-            if menu_runs_search {
-                self.root.update(cx, |root, cx| {
-                    root.window_menu_close(kind);
-                    cx.notify();
-                });
-                self.root.update(cx, |root, cx| {
-                    root.editor_search("");
-                    cx.notify();
-                });
-                self.search = Some(String::new());
-                cx.notify();
-                return;
-            }
-            let text = crate::input::layered_key_text(
-                Press::new(
-                    &event.keystroke.key,
-                    modifiers.control,
-                    modifiers.alt,
-                    modifiers.shift,
-                ),
-                modifiers.platform,
-                event.keystroke.key_char.as_deref(),
-                text_entry,
-            );
-            if let Some(text) = text {
-                self.root.update(cx, |root, cx| {
-                    root.send_key_in(kind, &text);
-                    cx.notify();
-                });
-            }
-            return;
-        }
-        // Открытая полоса поиска забирает клавиши себе — ровно так же, как в просмотре:
-        // буква идёт в запрос, а не в текст. `Ctrl`/`Alt` уходят дальше по слоям.
-        if self.search.is_some() {
-            let text = chord_text(Press::new(
-                &event.keystroke.key,
-                modifiers.control,
-                modifiers.alt,
-                modifiers.shift,
-            ));
-            let find_shortcut = text.as_deref().is_some_and(|text| {
-                self.root.read(cx).shell().shortcut_matches(Command::FindText, text)
-            });
-            match text.as_deref() {
-                Some("escape") => {
-                    self.search = None;
-                    cx.notify();
-                    return;
-                }
-                _ if find_shortcut => {
-                    self.search = None;
-                    cx.notify();
-                    return;
-                }
-                Some("enter") => self.search_now(cx),
-                Some("f3") => self.search_step(1, cx),
-                Some("shift-f3") => self.search_step(-1, cx),
-                Some("space") => {
-                    if let Some(query) = self.search.as_mut() {
-                        query.push(' ');
-                    }
-                    self.search_now(cx);
-                }
-                Some("backspace") => {
-                    if let Some(query) = self.search.as_mut() {
-                        query.pop();
-                    }
-                    self.search_now(cx);
-                }
-                _ => {
-                    let save_shortcut = text.as_deref().is_some_and(|chord| {
-                        chord == tn_core::menu::SAVE_KEY.to_ascii_lowercase()
-                    });
-                    if save_shortcut || matches!(text.as_deref(), Some("f5" | "f8" | "f10" | "f11" | "alt-z")) {
-                        if let Some(chord) = text.as_deref() {
-                            self.root.update(cx, |root, cx| {
-                                root.send_key_in(tn_core::winmenu::WindowKind::Editor, chord);
-                                cx.notify();
-                            });
-                        }
-                        cx.notify();
-                        return;
-                    }
-                    if modifiers.control || modifiers.alt || modifiers.platform {
-                        return;
-                    }
-                    if let Some(ch) = layout_char(
-                        &event.keystroke.key,
-                        event.keystroke.key_char.as_deref(),
-                        modifiers.shift,
-                    ) {
-                        if let Some(query) = self.search.as_mut() {
-                            query.push(ch);
-                        }
-                        self.search_now(cx);
-                    }
-                }
-            }
-            return;
-        }
-        let text = editor_key_text_with_char(
+        });
+    }
+
+    fn pointer_drag(&mut self, row: usize, column: usize, cx: &mut Context<Self>) {
+        self.root.update(cx, |root, cx| {
+            root.editor_pointer_drag(row, column);
+            cx.notify();
+        });
+    }
+
+    fn body_pointer(&self) -> &ScrollPointer {
+        &self.body
+    }
+
+    fn final_key_text(&self, event: &KeyDownEvent) -> Option<String> {
+        editor_key_text_with_char(
             Press::new(
                 &event.keystroke.key,
-                modifiers.control,
-                modifiers.alt,
-                modifiers.shift,
+                event.keystroke.modifiers.control,
+                event.keystroke.modifiers.alt,
+                event.keystroke.modifiers.shift,
             ),
-            modifiers.platform,
+            event.keystroke.modifiers.platform,
             event.keystroke.key_char.as_deref(),
-        );
-        // Ввод, клавиши правки, кегль и перенос решает модель (`tn-shell`):
-        // здесь только пересылка — так окно и протокол не расходятся.
-        let Some(text) = text else { return };
-        // `Ctrl+F` открывает полосу в окне, а не диалог главного окна
-        // за спиной окна диалог пришлось бы искать. Сама полоса зовёт дверь модели
-        // `editor_search` — то же, что сделал бы диалог.
-        let find_shortcut = self
-            .root
-            .read(cx)
-            .shell()
-            .shortcut_matches(Command::FindText, &text);
-        if find_shortcut {
-            self.root.update(cx, |root, cx| {
-                root.editor_search("");
-                cx.notify();
-            });
-            self.search = Some(String::new());
-            cx.notify();
-            return;
-        }
-        let closed = self.root.update(cx, |root, cx| {
-            root.send_key_in(tn_core::winmenu::WindowKind::Editor, &text);
-            cx.notify();
-            root.shell().editor().is_none()
-        });
-        if closed {
-            window.remove_window();
-        } else {
-            cx.notify();
-        }
+        )
+    }
+
+    fn search_passthrough(&self, text: Option<&str>) -> bool {
+        let save_shortcut = text.is_some_and(|chord| chord == tn_core::menu::SAVE_KEY.to_ascii_lowercase());
+        save_shortcut || matches!(text, Some("f5" | "f8" | "f10" | "f11" | "alt-z"))
     }
 }
 
@@ -504,7 +298,7 @@ impl Render for EditorWindow {
             (shell.text_paper(), shell.reading_mode())
         };
         let palette = window_palette(paper, cx);
-        let (mono, base) = mono_font(cx);
+        let (mono, base) = mono_font(cx, window);
         // Радиус поля поиска — из темы, как у просмотра: полоса поиска одна на оба окна.
         let radius_control = cx.theme().radius;
         // Баннер — третья полоса, как в просмотре: строки считаются без него,
@@ -544,13 +338,14 @@ impl Render for EditorWindow {
             (
                 shell.dialog().cloned(),
                 root.dialog_gen(),
-                shell.dialog_owner()
-                    == tn_shell::DialogOwner::Window(tn_core::winmenu::WindowKind::Editor),
+                shell.dialog().is_some_and(|dialog| !dialog.is_tool_window())
+                    && shell.dialog_owner()
+                        == tn_shell::DialogOwner::Window(tn_core::winmenu::WindowKind::Editor),
             )
         };
         let dialog_open = if own_dialog {
             active_dialog.as_ref().map(|dialog| {
-                dialog_layer(dialog, dialog_gen, palette, window, cx, |this: &mut Self, action, cx| {
+                dialog_layer(dialog, dialog_gen, palette, window, cx, false, |this: &mut Self, action, cx| {
                     this.root.update(cx, |root, cx| {
                         root.apply_dialog_action(action);
                         cx.notify();
@@ -560,6 +355,22 @@ impl Render for EditorWindow {
             })
         } else {
             None
+        };
+        // Прогресс идущей операции: под диалогом этого окна, но поверх текста —
+        // иначе долгая работа за окном просмотра/правки не видна и не останавливается.
+        let progress_open = {
+            let root = self.root.read(cx);
+            root.shell()
+                .current_job()
+                .filter(|job| job.shows_progress())
+                .map(|job| {
+                    progress_layer(&job, palette, window, cx, |this: &mut Self, id, cx| {
+                        this.root.update(cx, |root, cx| {
+                            root.cancel_job_from_window(id, cx);
+                        });
+                        cx.notify();
+                    })
+                })
         };
         let window_name = {
             let root = self.root.read(cx);
@@ -1029,9 +840,14 @@ impl Render for EditorWindow {
                     .font_family(mono)
                     .text_size(text_size)
                     .line_height(row_height)
-                    // Режим чтения: та же колонка, что в просмотре, и тот же воздух —
-                    // Иначе два окна читались бы по-разному.
-                    .when(reading, |this| this.max_w(px(READING_WIDTH)).mx_auto().px_6().py_4())
+                    // Режим чтения: та же колонка, что в просмотре, и тот же плотный воздух —
+                    // иначе два окна читались бы по-разному.
+                    .when(reading, |this| {
+                        this.max_w(px(READING_WIDTH))
+                            .mx_auto()
+                            .px(px(READING_SIDE_PADDING))
+                            .py(px(READING_VERTICAL_PADDING / 2.0))
+                    })
                     .when(!reading, |this| this.pt_1())
                     .child(
                         div()
@@ -1380,9 +1196,11 @@ impl Render for EditorWindow {
                             .child(format!("{} %", zoom.percent()))
                     })),
             )
-            // Раскрывашка меню и модальный диалог — поверх текста и футера.
+            // Раскрывашка меню и модальный диалог — поверх текста и футера;
+            // прогресс операции — под диалогом, но поверх текста.
             .children(menu_open)
             .children(context_layer)
+            .children(progress_open)
             .children(dialog_open)
     }
 }
@@ -1557,6 +1375,7 @@ pub fn open_viewer(
         parent,
         CHILD_WINDOW_WIDTH,
         CHILD_WINDOW_HEIGHT,
+        (560.0, 360.0),
         "Total Navigator — просмотр",
         cx,
     );
@@ -1577,6 +1396,7 @@ pub fn open_editor(
         parent,
         CHILD_WINDOW_WIDTH,
         CHILD_WINDOW_HEIGHT,
+        (560.0, 360.0),
         "Total Navigator — правка",
         cx,
     );

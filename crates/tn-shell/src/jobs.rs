@@ -45,7 +45,7 @@ pub struct LowSpace {
 }
 
 /// Функция опроса свободного места целевого каталога (по умолчанию — `tn_platform::disk::free_space`
-/// по `volume_root`; в тестах подменяется без заполнения настоящего диска).
+/// ближайшего существующего предка назначения; в тестах подменяется без заполнения настоящего диска).
 pub type FreeSpaceFn = Arc<dyn Fn(&std::path::Path) -> Option<u64> + Send + Sync>;
 
 #[derive(Clone, Debug)]
@@ -91,6 +91,10 @@ pub struct Work {
     /// Поиск одинаковых файлов: кандидаты и режим подтверждения. Чтение — здесь,
     /// в рабочем потоке: отчёт по тысяче файлов не имеет права идти в потоке окна.
     pub dupes: Option<DupeWork>,
+    /// Пары копирования по сравнению (FM-107): явные назначения вместо каталога.
+    pub pairs: Option<Vec<tn_fs::ops::CopyPair>>,
+    /// Сравнение источника с назначением (FM-107): только чтение, итог — список.
+    pub compare: Option<CompareWork>,
     /// Проверять ли копию после записи: опция, снятая с оболочки в момент постановки.
     /// В задаче, а не в настройке очереди: пока задача ждёт, человек может переключить опцию, а
     /// работа обязана идти так, как было решено при постановке.
@@ -105,6 +109,21 @@ pub struct DupeWork {
     pub paths: Vec<PathBuf>,
     pub confirm: tn_fs::dupes::Confirm,
     pub cache: tn_fs::dupes::HashCache,
+}
+
+/// Задача сравнения источника с назначением (FM-107): параметры целиком, поток
+/// не держит ссылок на `Shell`.
+#[derive(Clone, Debug)]
+pub struct CompareWork {
+    pub sources: Vec<PathBuf>,
+    pub destination: PathBuf,
+    pub content: bool,
+}
+
+/// Итог сравнения: отчёт движка целиком — оболочка строит по нему список.
+#[derive(Clone, Debug)]
+pub struct CompareDone {
+    pub report: tn_fs::treecompare::TreeCompareReport,
 }
 
 /// Итог поиска одинаковых файлов вместе с обновлённым кэшем.
@@ -127,6 +146,9 @@ pub enum ReportWork {
     Split {
         shot: tn_fs::ops::Snapshot,
         part: u64,
+        /// Удалить исходник после успешного разрезания (A14): выбор диалога,
+        /// по умолчанию `false` — разрезание само по себе исходник не трогает.
+        delete_source: bool,
     },
     /// «Собрать файлы…»: часть под курсором, с неё и идём.
     Join(tn_fs::ops::Snapshot),
@@ -326,6 +348,9 @@ pub struct Finished {
     pub destination: PathBuf,
     /// Политика конфликтов исходного вызова — чтобы продолжение после предупреждения о месте не теряло её.
     pub policy: ConflictPolicy,
+    /// Режим проверки копии, с которым задача была поставлена: продолжения
+    /// после конфликта или предупреждения о месте берут его, а не текущий сессионный.
+    pub verify: tn_fs::ops::VerifyMode,
     /// Корзина или окончательное удаление — для журнала отмены.
     pub trash: bool,
     /// Сработавшая до записи проверка свободного места целевого тома.
@@ -355,6 +380,8 @@ pub struct Finished {
     pub dirsnapshot: Option<DirSnapshotDone>,
     /// Итог поиска одинаковых файлов: `None`, если это была не такая задача.
     pub dupes: Option<DupeDone>,
+    /// Итог сравнения источника с назначением: `None`, если это была не такая задача.
+    pub compare: Option<CompareDone>,
 }
 
 impl Finished {
@@ -376,6 +403,7 @@ impl Finished {
             sources: work.sources.clone(),
             destination: work.destination.clone(),
             policy: work.policy,
+            verify: work.verify,
             trash: work.trash,
             confirmed: work.confirmed.clone(),
             low_space: None,
@@ -389,6 +417,7 @@ impl Finished {
             editor_request,
             editor_open: None,
             dupes: None,
+            compare: None,
             dirsnapshot: None,
         }
     }
@@ -484,6 +513,153 @@ pub struct Current {
     pub current_file: Option<String>,
     pub file_done: u64,
     pub file_total: u64,
+    /// Одна строка «что и куда» для окна прогресса: источники, назначение,
+    /// у удаления — корзина это или мимо неё.
+    pub detail: String,
+    /// Удаление идёт в корзину (`true`) или навсегда мимо неё (`false`).
+    pub trash: bool,
+}
+
+/// Короткий список имён для строки описания: первые три и счётчик остатка.
+fn describe_paths(paths: &[PathBuf]) -> String {
+    let shown: Vec<String> = paths
+        .iter()
+        .take(3)
+        .map(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string())
+        })
+        .collect();
+    let mut text = shown.join(", ");
+    if paths.len() > 3 {
+        text.push_str(&format!(" (+{})", paths.len() - 3));
+    }
+    if text.is_empty() {
+        text = "—".to_string();
+    }
+    text
+}
+
+fn describe_report(work: &ReportWork, sources: &[PathBuf]) -> String {
+    match work {
+        ReportWork::Compare { left, right } => {
+            format!("{} ↔ {}", left.display(), right.display())
+        }
+        ReportWork::Verify(path) => format!("Проверка: {}", path.display()),
+        ReportWork::Split { shot, part, .. } => {
+            format!("{} → части по {part} байт", shot.path.display())
+        }
+        ReportWork::Join(shot) => match tn_fs::split::base_of_part(&shot.path) {
+            Some(output) => format!("{} → {}", shot.path.display(), output.display()),
+            None => shot.path.display().to_string(),
+        },
+        ReportWork::Snapshot {
+            root,
+            name,
+            compare,
+            ..
+        } => {
+            if *compare {
+                format!("Сравнить {} со снимком «{name}»", root.display())
+            } else {
+                format!("Снимок каталога {} («{name}»)", root.display())
+            }
+        }
+        ReportWork::CompareDirs { left, right, .. } => {
+            format!("{} ↔ {}", left.display(), right.display())
+        }
+        ReportWork::ReadSelection { source, .. } => {
+            format!("Отметки из {}", source.display())
+        }
+        ReportWork::TrashRestore { targets, .. } => {
+            format!("Возврат из корзины: {} записей", targets.len())
+        }
+        ReportWork::EditorOpen { .. } => sources
+            .first()
+            .map(|path| format!("Открыть в правке: {}", path.display()))
+            .unwrap_or_default(),
+        ReportWork::WriteFile { target, .. } => {
+            format!("Записать список: {}", target.display())
+        }
+        ReportWork::BranchSelected { roots, .. } => {
+            format!("Ветка по отмеченным: {}", describe_paths(roots))
+        }
+    }
+}
+
+/// Строка «что и куда» для идущей задачи: считается из самой задачи в момент
+/// показа, поэтому окно прогресса и `state.current_job.detail` не расходятся.
+fn describe_running(work: &Work) -> String {
+    if let Some(report) = &work.report {
+        return describe_report(report, &work.sources);
+    }
+    if work.kind == "delete" {
+        let names = describe_paths(&work.sources);
+        return if work.trash {
+            format!("В корзину: {names}")
+        } else {
+            format!("Навсегда, мимо корзины: {names}")
+        };
+    }
+    if let Some(query) = &work.search {
+        return format!(
+            "Поиск в {}: маска «{}»{}",
+            query.root.display(),
+            query.mask,
+            if query.subdirs {
+                " · с подкаталогами"
+            } else {
+                ""
+            }
+        );
+    }
+    if let Some(path) = &work.measure {
+        return format!("Размер каталога: {}", path.display());
+    }
+    if work.digest.is_some() {
+        return format!("Контрольные суммы: {}", describe_paths(&work.sources));
+    }
+    if let Some(dupes) = &work.dupes {
+        return format!("Одинаковые файлы: {}", describe_paths(&dupes.paths));
+    }
+    if let Some(compare) = &work.compare {
+        return format!(
+            "Сравнение: {} → {}",
+            describe_paths(&compare.sources),
+            compare.destination.display()
+        );
+    }
+    if !work.destination.as_os_str().is_empty() {
+        return format!(
+            "{}: {} → {}",
+            if work.moving {
+                "Перемещение"
+            } else {
+                "Копирование"
+            },
+            describe_paths(&work.sources),
+            work.destination.display()
+        );
+    }
+    describe_paths(&work.sources)
+}
+
+/// Каким задачам положено окно прогресса: явно начатым пользователем операциям —
+/// всем, кроме фоновых служб (миниатюры и быстрый просмотр), которые живут
+/// незаметно и окном только мешали бы. Открытие правки (`editor-open`) — туда же:
+/// окно правки само себе обратная связь, а карточка на быстром чтении успевала
+/// только мигнуть одним кадром перед ним (жалоба человека с живой машины);
+/// чтение при этом по-прежнему с контролем, и `Esc` в главном окне его прерывает.
+pub fn progress_shown_for(kind: &str) -> bool {
+    !matches!(kind, "thumbs" | "quick" | "editor-open")
+}
+
+impl Current {
+    /// См. `progress_shown_for`.
+    pub fn shows_progress(&self) -> bool {
+        progress_shown_for(self.kind)
+    }
 }
 
 /// Как движок исполняется. По умолчанию — настоящий `tn-fs`; тест подставляет
@@ -525,6 +701,11 @@ fn real_runner(work: &Work) -> Result<OpReport, FsError> {
             return tn_fs::trashbin::put_exact_in(&roots, exact, control);
         }
         return ops::remove_exact(exact, mode, control);
+    }
+    // Пары по сравнению (FM-107) идут мимо снимков выбора: страховка момента
+    // сравнения живёт в самих парах (`PairExpect`), а не в подтверждённых снимках.
+    if let Some(pairs) = work.pairs.as_ref() {
+        return tn_fs::ops::copy_pairs(pairs, control, work.verify);
     }
     let seen = work.seen.as_ref();
     // Источники, подтверждённые при выборе: сверяются перед работой, расхождение — отказ
@@ -590,6 +771,10 @@ struct Running {
     progress: Arc<Progress>,
     files_total: usize,
     bytes_total: u64,
+    /// Строка «что и куда» для окна прогресса — снята в начале задачи.
+    detail: String,
+    /// Удаление идёт в корзину (`true`) или навсегда мимо неё (`false`).
+    trash: bool,
 }
 
 pub struct Jobs {
@@ -665,10 +850,9 @@ fn transfer_needed_bytes(work: &Work, measured_bytes: u64) -> u64 {
     if !work.moving {
         return measured_bytes;
     }
-    let dest_root = tn_fs::drives::volume_root(&work.destination);
     work.sources
         .iter()
-        .filter(|src| tn_fs::drives::volume_root(src) != dest_root)
+        .filter(|src| !tn_fs::drives::same_volume(src, &work.destination))
         .map(|src| tn_fs::measure(std::slice::from_ref(src)).1)
         .sum()
 }
@@ -687,7 +871,16 @@ fn run_work(
     // Счёт читает отмену: обход большого дерева — работа, которую человек
     // вправе остановить, не дожидаясь её конца.
     let progress: &dyn Control = work.progress.as_ref();
-    let measured = tn_fs::measure_with(&work.sources, progress);
+    // Пред-замер только считает итог и спрашивает отмену: его собственные
+    // add_file/add_bytes в счётчик задачи не идут, иначе движок досчитает поверх
+    // и прогресс убежит за сто процентов раньше времени.
+    struct CancelOnly<'a>(&'a dyn Control);
+    impl Control for CancelOnly<'_> {
+        fn is_cancelled(&self) -> bool {
+            self.0.is_cancelled()
+        }
+    }
+    let measured = tn_fs::measure_with(&work.sources, &CancelOnly(progress));
     let bytes = measured.bytes;
     if results
         .send(Event::Measured {
@@ -732,6 +925,10 @@ fn run_work(
     }
     if let Some(dupes) = work.dupes.as_ref() {
         let finished = run_dupes(&work, dupes);
+        return results.send(Event::Done(Box::new(finished))).is_ok();
+    }
+    if let Some(compare) = work.compare.clone() {
+        let finished = run_compare(&work, &compare);
         return results.send(Event::Done(Box::new(finished))).is_ok();
     }
     // Проверка свободного места на целевом томе — до записи первого байта.
@@ -882,18 +1079,22 @@ fn run_editor_open(work: &Work, request_id: u64) -> Finished {
             }),
         );
     };
-    let read = tn_fs::read_text_file(path, super::EDIT_LIMIT).map(|file| {
-        let readonly = file.truncated
-            || tn_fs::attributes::read(path)
-                .map(|attributes| attributes.readonly)
-                .unwrap_or(false);
-        EditorReadDone {
-            request_id,
-            path: path.clone(),
-            file: Arc::new(file),
-            readonly,
-        }
-    });
+    // Чтение с контролем: «Остановить» в окне прогресса прерывает его по-настоящему.
+    let read =
+        tn_fs::read_text_file_controlled(path, super::EDIT_LIMIT, work.progress.as_ref()).map(
+            |file| {
+                let readonly = file.truncated
+                    || tn_fs::attributes::read(path)
+                        .map(|attributes| attributes.readonly)
+                        .unwrap_or(false);
+                EditorReadDone {
+                    request_id,
+                    path: path.clone(),
+                    file: Arc::new(file),
+                    readonly,
+                }
+            },
+        );
     match read {
         Ok(read) => {
             let mut finished = Finished::from_work(work, Ok(OpReport::default()));
@@ -906,6 +1107,31 @@ fn run_editor_open(work: &Work, request_id: u64) -> Finished {
             finished
         }
     }
+}
+
+/// Сравнение источника с назначением: только чтение, итог — данные для списка,
+/// а не текст отчёта. Отмена сравнения — `Err(Canceled)` в `result`, как у прочих работ.
+fn run_compare(work: &Work, compare: &CompareWork) -> Finished {
+    let control: &dyn Control = work.progress.as_ref();
+    let mode = if compare.content {
+        tn_fs::treecompare::CompareMode::Content
+    } else {
+        tn_fs::treecompare::CompareMode::Fast
+    };
+    let mut finished =
+        match tn_fs::treecompare::compare_trees(&compare.sources, &compare.destination, mode, control)
+        {
+            Ok(report) => {
+                let mut finished = Finished::from_work(work, Ok(OpReport::default()));
+                finished.compare = Some(CompareDone { report });
+                finished
+            }
+            Err(error) => Finished::from_work(work, Err(error)),
+        };
+    finished.moving = false;
+    finished.destination = PathBuf::new();
+    finished.trash = false;
+    finished
 }
 
 fn run_report(work: &Work, report: &ReportWork) -> Finished {
@@ -1251,9 +1477,35 @@ fn run_report_task(report: &ReportWork, control: &dyn Control) -> Result<ReportD
                 selection: None,
             })
         }
-        ReportWork::Split { shot, part } => {
+        ReportWork::Split {
+            shot,
+            part,
+            delete_source,
+        } => {
             // Ошибка не уносит сделанного: отчёт назовёт готовые части и остаток.
-            let report = tn_fs::split::split_file_confirmed_with(shot, *part, control);
+            let mut report = tn_fs::split::split_file_confirmed_with(shot, *part, control);
+            // Исходник удаляется только после полностью успешного разрезания и
+            // только если он всё ещё тот файл, что разрезали (A14).
+            if *delete_source
+                && report.error.is_none()
+                && !report.canceled
+                && !report.created.is_empty()
+            {
+                if shot.still_same() {
+                    match std::fs::remove_file(&shot.path) {
+                        Ok(()) => report.removed.push(shot.path.clone()),
+                        Err(error) => {
+                            report.possibly_changed.push(shot.path.clone());
+                            report.error = Some(tn_fs::FsError::from_io(&error, &shot.path));
+                        }
+                    }
+                } else {
+                    report.possibly_changed.push(shot.path.clone());
+                    report
+                        .notes
+                        .push("исходник изменился во время разрезания и не удалён".to_string());
+                }
+            }
             Ok(ReportDone {
                 title: String::new(),
                 body: String::new(),
@@ -1375,7 +1627,7 @@ fn run_report_task(report: &ReportWork, control: &dyn Control) -> Result<ReportD
             recursive,
             hide_same,
         } => {
-            let rows = tn_fs::compare_dirs(left, right, *recursive, *hide_same)?;
+            let rows = tn_fs::compare_dirs_with(left, right, *recursive, *hide_same, control)?;
             let differs = rows.iter().filter(|row| !row.same()).count();
             let mut body: Vec<String> = rows.iter().map(tn_fs::DirDiffRow::line).collect();
             if body.is_empty() {
@@ -1422,6 +1674,7 @@ fn run_engine(work: &Work, runner: &Runner) -> (Result<OpReport, FsError>, Optio
                 // только потому, что «Отменить» нажали на первом мегабайте.
                 match tn_fs::checksums_with(path, control) {
                     Ok(checksums) => {
+                        control.add_file();
                         bytes += checksums.size;
                         report.entries.push(DigestEntry {
                             path: path.clone(),
@@ -1470,8 +1723,7 @@ impl Jobs {
         let (to_worker, requests) = channel::<Work>();
         let (results, from_worker) = channel::<Event>();
         let default_probe: FreeSpaceFn = Arc::new(|dest| {
-            let root = tn_fs::drives::volume_root(dest);
-            tn_platform::disk::free_space(&root)
+            tn_platform::disk::free_space(&tn_fs::drives::existing_ancestor(dest))
         });
         let free_probe = Arc::new(std::sync::Mutex::new(default_probe));
         let worker_probe = Arc::clone(&free_probe);
@@ -1531,6 +1783,8 @@ impl Jobs {
             thumbs: None,
             dupes: None,
             verify: tn_fs::ops::VerifyMode::Off,
+            pairs: None,
+            compare: None,
             progress: Arc::new(Progress::new()),
         };
         let id = work.id;
@@ -1571,6 +1825,7 @@ impl Jobs {
             policy,
             ignore_space,
             None,
+            self.verify,
         )
     }
 
@@ -1584,6 +1839,7 @@ impl Jobs {
         policy: ConflictPolicy,
         ignore_space: bool,
         seen: Option<tn_fs::ops::Snapshot>,
+        verify: tn_fs::ops::VerifyMode,
     ) -> u64 {
         self.next_id += 1;
         let work = Work {
@@ -1606,7 +1862,9 @@ impl Jobs {
             report: None,
             thumbs: None,
             dupes: None,
-            verify: self.verify,
+            verify,
+            pairs: None,
+            compare: None,
             progress: Arc::new(Progress::new()),
         };
         let id = work.id;
@@ -1634,6 +1892,7 @@ impl Jobs {
             policy,
             ignore_space,
             None,
+            self.verify,
         )
     }
 
@@ -1648,6 +1907,7 @@ impl Jobs {
         policy: ConflictPolicy,
         ignore_space: bool,
         seen: Option<tn_fs::ops::Snapshot>,
+        verify: tn_fs::ops::VerifyMode,
     ) -> u64 {
         self.next_id += 1;
         let sources: Vec<PathBuf> = confirmed.iter().map(|given| given.path.clone()).collect();
@@ -1671,7 +1931,94 @@ impl Jobs {
             report: None,
             thumbs: None,
             dupes: None,
-            verify: self.verify,
+            verify,
+            pairs: None,
+            compare: None,
+            progress: Arc::new(Progress::new()),
+        };
+        let id = work.id;
+        self.queued.push_back(work);
+        self.pump();
+        id
+    }
+
+    /// Задача сравнения источника с назначением (FM-107). Возвращает номер задачи:
+    /// по нему оболочка отличает свой итог от устаревшего.
+    pub fn enqueue_compare_transfer(
+        &mut self,
+        sources: Vec<PathBuf>,
+        destination: PathBuf,
+        content: bool,
+    ) -> u64 {
+        self.next_id += 1;
+        let work = Work {
+            id: self.next_id,
+            kind: "compare-transfer",
+            moving: false,
+            sources: sources.clone(),
+            destination: destination.clone(),
+            policy: ConflictPolicy::Ask,
+            seen: None,
+            ignore_space: true,
+            trash: false,
+            trash_roots: None,
+            exact: None,
+            confirmed: None,
+            measure: None,
+            digest: None,
+            search: None,
+            quick: None,
+            report: None,
+            thumbs: None,
+            dupes: None,
+            pairs: None,
+            compare: Some(CompareWork {
+                sources,
+                destination,
+                content,
+            }),
+            verify: tn_fs::ops::VerifyMode::Off,
+            progress: Arc::new(Progress::new()),
+        };
+        let id = work.id;
+        self.queued.push_back(work);
+        self.pump();
+        id
+    }
+
+    /// Копирование выбранных по сравнению пар (FM-107) — обычной очередью передачи:
+    /// прогресс, журнал и итог те же, что у `copy`.
+    pub fn enqueue_copy_pairs(
+        &mut self,
+        pairs: Vec<tn_fs::ops::CopyPair>,
+        destination: PathBuf,
+        verify: tn_fs::ops::VerifyMode,
+    ) -> u64 {
+        self.next_id += 1;
+        let sources: Vec<PathBuf> = pairs.iter().map(|pair| pair.source.clone()).collect();
+        let work = Work {
+            id: self.next_id,
+            kind: "copy",
+            moving: false,
+            sources,
+            destination,
+            policy: ConflictPolicy::Overwrite,
+            seen: None,
+            ignore_space: false,
+            trash: false,
+            trash_roots: None,
+            exact: None,
+            confirmed: None,
+            measure: None,
+            digest: None,
+            search: None,
+            quick: None,
+            report: None,
+            thumbs: None,
+            dupes: None,
+            pairs: Some(pairs),
+            compare: None,
+            verify,
             progress: Arc::new(Progress::new()),
         };
         let id = work.id;
@@ -1728,6 +2075,8 @@ impl Jobs {
             thumbs: None,
             dupes: None,
             verify: tn_fs::ops::VerifyMode::Off,
+            pairs: None,
+            compare: None,
             progress: Arc::new(Progress::new()),
         };
         let id = work.id;
@@ -1769,6 +2118,8 @@ impl Jobs {
                 cache,
             }),
             verify: tn_fs::ops::VerifyMode::Off,
+            pairs: None,
+            compare: None,
             progress: Arc::new(Progress::new()),
         };
         let id = work.id;
@@ -1890,6 +2241,8 @@ impl Jobs {
             thumbs,
             dupes: None,
             verify: tn_fs::ops::VerifyMode::Off,
+            pairs: None,
+            compare: None,
             progress: Arc::new(Progress::new()),
         };
         let id = work.id;
@@ -1920,6 +2273,8 @@ impl Jobs {
             ));
             return;
         }
+        let detail = describe_running(&work);
+        let trash = work.trash;
         self.running = Some(Running {
             id: work.id,
             kind: work.kind,
@@ -1928,6 +2283,8 @@ impl Jobs {
             // Итог объявит поток событием `Measured`: до него в `current` нули.
             files_total: 0,
             bytes_total: 0,
+            detail,
+            trash,
         });
     }
 
@@ -2059,6 +2416,8 @@ impl Jobs {
             current_file: running.progress.current_file(),
             file_done: running.progress.file_done(),
             file_total: running.progress.file_total(),
+            detail: running.detail.clone(),
+            trash: running.trash,
         })
     }
 
@@ -2099,6 +2458,77 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn running_job_describes_what_and_where_including_trash_or_not() {
+        let gate = Arc::new(AtomicBool::new(false));
+        let gate_for_runner = gate.clone();
+        let mut queue = Jobs::new(Box::new(move |_: &Work| {
+            while !gate_for_runner.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(OpReport::default())
+        }));
+        let dir = work_dir("describe-running");
+        let source = dir.join("one.bin");
+        std::fs::write(&source, b"x").expect("источник");
+        queue.enqueue(
+            "copy",
+            false,
+            vec![source.clone()],
+            dir.join("out"),
+            ConflictPolicy::Ask,
+        );
+        let start = Instant::now();
+        let job = loop {
+            queue.poll();
+            if let Some(job) = queue.current() {
+                break job;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "движок не начал работу");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert!(job.detail.contains("one.bin"), "{}", job.detail);
+        assert!(job.detail.contains("out"), "{}", job.detail);
+        assert!(!job.trash, "копирование — не удаление");
+        gate.store(true, Ordering::SeqCst);
+        wait_idle(&mut queue, Duration::from_secs(5));
+
+        gate.store(false, Ordering::SeqCst);
+        let confirmed = tn_fs::ops::confirm(&source).expect("снимок");
+        queue.enqueue_delete_in(vec![confirmed], true, None);
+        let start = Instant::now();
+        let job = loop {
+            queue.poll();
+            if let Some(job) = queue.current() {
+                break job;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "движок не начал удаление");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert!(job.detail.starts_with("В корзину:"), "{}", job.detail);
+        assert!(job.detail.contains("one.bin"), "{}", job.detail);
+        assert!(job.trash, "удаление в корзину названо флагом");
+        gate.store(true, Ordering::SeqCst);
+        wait_idle(&mut queue, Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn progress_window_is_for_operations_not_background_services() {
+        for kind in [
+            "copy", "move", "delete", "split", "join", "search", "size", "dupes", "checksums",
+            "compare", "verify", "trash-restore", "snapshot-take",
+        ] {
+            assert!(progress_shown_for(kind), "{kind}: окно прогресса положено");
+        }
+        assert!(!progress_shown_for("thumbs"), "миниатюры живут фоном");
+        assert!(!progress_shown_for("quick"), "быстрый просмотр — не операция");
+        assert!(
+            !progress_shown_for("editor-open"),
+            "открытие правки — окном правки, а не мигающей карточкой"
+        );
+    }
 
     #[test]
     fn trash_restore_report_keeps_partial_cancel_details_and_real_line_breaks() {
@@ -2271,6 +2701,47 @@ mod tests {
             std::fs::read(&path).expect("байты"),
             b"someone else, longer"
         );
+    }
+
+    #[test]
+    fn a_transfer_keeps_the_verify_mode_it_was_queued_with() {
+        // Режим проверки едет в задаче, а не читается из сессии при старте:
+        // диалог передачи задаёт его только для этой передачи (I.7/A3).
+        let dir = work_dir("verify-queued");
+        let left = dir.join("left");
+        let right = dir.join("right");
+        std::fs::create_dir_all(&left).expect("источник");
+        std::fs::create_dir_all(&right).expect("назначение");
+        let path = left.join("a.txt");
+        std::fs::write(&path, b"payload").expect("файл");
+        let confirmed = tn_fs::confirm(&path).expect("снимок выбора");
+
+        let mut queue = Jobs::production().expect("очередь");
+        queue.enqueue_transfer_confirmed_seen(
+            "copy",
+            false,
+            vec![confirmed],
+            right.clone(),
+            ConflictPolicy::Ask,
+            false,
+            None,
+            tn_fs::ops::VerifyMode::SizeCrc32,
+        );
+        wait_idle(&mut queue, Duration::from_secs(5));
+
+        let finished = queue.last_finished().expect("итог");
+        assert_eq!(
+            finished.verify,
+            tn_fs::ops::VerifyMode::SizeCrc32,
+            "задача сохранила поставленный режим проверки"
+        );
+        assert_eq!(
+            queue.verify(),
+            tn_fs::ops::VerifyMode::Off,
+            "сессионный режим не тронут"
+        );
+        assert!(right.join("a.txt").exists(), "копия на месте");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

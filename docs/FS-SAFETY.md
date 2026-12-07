@@ -61,9 +61,12 @@
    при поддержке ФС используется атомарное переименование без замены; без него прямое переименование
    и файла, и каталога отказывает. Перенос при отсутствии атомарного способа или между томами идёт
    копией с проверкой, частичным итогом и сохранением источника: метаданные и жёсткие связи копии могут
-   измениться. Автоматического удаления после копии нет. Смена только регистра на регистронезависимой ФС пока отказывает.
+   измениться. Автоматического удаления после копии нет (A16: частичный итог называет сохранённый источник; уборка остатка — явным действием пользователя). Смена только регистра на регистронезависимой ФС пока отказывает.
 8. **Ни одного файлового вызова в потоке интерфейса.** Весь ввод-вывод — в `tn-fs` на рабочих
-   потоках; UI только применяет результат, если он ещё актуален.
+   потоках; UI только применяет результат, если он ещё актуален. Исключение — снимок выбора
+   (`tn_fs::confirm`) при постановке передачи: он синхронно обходит дерево на потоке окна,
+   ограничен бюджетом 100 000 записей, контроля отмены у него нет (R5); перенос в фон — отдельной работой при замере
+   фриза окна.
 
 **Журнал операций** записывает намерение до работы и итог после неё; `state.recovery` и
 `recovery` показывают незавершённые записи. Это не гарантия полноты: запись может не удаться,
@@ -229,6 +232,10 @@ procfs копирование обычного файла на Linux отказ�
 конфликте создаётся только при успешно снятом снимке назначения: при отказе снимка возвращается
 ошибка, тип назначения в вопросе берётся из снимка. Это закрывает два конкретных окна, но не все
 последующие гонки подмены каталогов.
+
+**Время изменения при копировании (FM-107):** опубликованная копия получает время изменения источника — у файла сразу после публикации, у каталога после содержимого. Без этого быстрое сравнение «размер + время» после своей же копии видело бы всё «изменённым по времени». Отказ установки времени — оговорка в отчёте (`не удалось сохранить время изменения …`), а не откат копии. У самих ссылок время не сохраняется: платформенной двери `lutimes` в `attributes` нет.
+
+**Копирование выбранного по сравнению (`copy_pairs`):** пары несут состояние назначения в момент сравнения; перед записью каждой пары назначение сверяется с ним — появившееся или изменившееся имя останавливает работу ошибкой с именем, молчаливой перезаписи чужого нет. Отметка в списке сравнения — согласие на перезапись именно отмеченного изменённого файла; занятость файлов по-прежнему проверяется до первого эффекта (`refuse_busy`).
 
 **Граница сверки переноса копированием:** файлы сравниваются по байтам, ссылки — по цели,
 каталоги — по типу; лишнее в объединённом каталоге допустимо. Это не атомарный снимок и не
@@ -429,7 +436,7 @@ macOS и отдельные файловые системы в этом сцен
 - `/` и `\0` запрещены, длина — по `f_namelen` монтирования (255 обычно, может быть меньше);
 - регистрозависимое сравнение по умолчанию.
 
-Для **массового переименования** чувствительность регистра каталога пока не определяется надёжно по месту назначения. Превью явно помечает правило как неизвестное и показывает точные совпадения, не обещая отсутствия коллизий по регистру. Применение идёт через переименование без замены: при фактическом конфликте операция останавливается и сообщает уже выполненную часть; это не транзакция и не откат.
+Для **массового переименования** чувствительность регистра каталога определяется по API места назначения (Windows `FileCaseSensitiveInfo`, Linux — флаг casefold у ext4/f2fs; `FM-105`). Где API не отвечает, правило честно помечается неизвестным: превью показывает только точные совпадения и предупреждает о возможных коллизиях по регистру. Применение идёт через переименование без замены: при фактическом конфликте операция останавливается и сообщает уже выполненную часть; это не транзакция и не откат. Переименование только регистра на нечувствительном томе превью показывает как «без изменений».
 
 Общее: имя, введённое пользователем, проверяется **до** создания, а не «как получится».
 
@@ -553,8 +560,8 @@ macOS и отдельные файловые системы в этом сцен
   возврат средствами Total Navigator на Windows пока не реализованы — вернуть элемент можно через
   Проводник. **Платформенная отметка:** Windows Shell-backend и Recycle Bin в этом заходе не
   проверялись; реальный прогон корзины отложен по проектному правилу (см. `SMOKE.md` §1а).
-- `Delete` / F8: отправка в **системную корзину** (`trashbin.rs`), и **вопрос задаётся всегда**
-  (решение человека 06.12: «удаление должно спрашивать»). До «да» файл на месте; имя и число
+- `Delete` / F8: отправка в **системную корзину** (`trashbin.rs`), и **вопрос задаётся всегда**.
+  До «да» файл на месте; имя и число
   элементов названы в вопросе, среди кнопок есть «Отмена». Корзины нет — второй вопрос, с причиной
   и окончательным удалением, по умолчанию «Отмена». Дверь протокола `delete trash` в `tn-tui`
   идёт мимо вопроса: там человек сам написал команду. Реализованы оба места,
@@ -803,14 +810,15 @@ partial/cancel/unreadable и stage-cleanup семантики прошли, но
 | перенос файла внутри тома — атомарное имя без замены | `rename_without_overwrite` → `renameat_with(NOREPLACE)` (Linux/macOS) или `MoveFileExW` без `REPLACE_EXISTING` (Windows) | `move_on_one_volume_is_rename_not_copy` (по inode), `a_rename_moves_the_file_and_refuses_an_occupied_name`, `a_directory_rename_moves_the_tree_and_refuses_an_occupied_name`, `in_place_rename_works_and_never_replaces_a_neighbour`, `saving_over_an_existing_file_goes_through_the_backup` | проверено | **типы проверены, прогона нет**: тесты под `#[cfg(windows)]` ждут настоящую Windows |
 | перенос копированием: копия → сверка → частичный итог, исходник сохранён | `one_entry`, `verify_move_copy` | `move_across_devices_keeps_the_source_and_reports_a_partial_copy`, `cross_device_directory_move_keeps_source_and_reports_the_copy`, проверки повреждённой копии | изолированный стенд, включая два тома; полный прогон нет | Windows не проверена |
 | каталог, занятый во время копирования, — вопрос, а не слияние | `claim_root` → `RootClaim::Foreign` | `a_root_that_appeared_while_we_looked_asks_instead_of_taking_the_foreign_tree` (unit в `ops.rs`, окно подкладывает хук `during`) | проверено | та же логика, отдельного прогона нет |
+| сравнение источника с назначением и копирование выбранного; сохранение времени изменения | `tn_fs::treecompare::compare_trees`, `ops::copy_pairs`, `preserve_modified` | `treecompare::tests` (новый/изменён по размеру, времени, содержимому; тип; ссылка; только-в-назначении; отмена), `ops::tests::copy_pairs_copies_nested_paths_and_guards_the_compared_state`, `copy_preserves_modified_times_of_file_and_directory`, сценарный `compare_in_copy_dialog_copies_only_checked` (`tn-shell`) | не проверено |
 | неудачный снимок не оставляет пустого каталога | `tree_snapshot` до `claim_root` | `a_tree_snapshot_that_cannot_be_read_leaves_nothing_in_the_destination` | проверено | та же логика |
 | «Сохранить как…» не заменяет появившегося файла | `write_text_file_new` → `publish_without_overwrite` | `saving_a_new_file_never_replaces_one_that_appeared_meanwhile`, `save_as_never_replaces_a_file_that_appeared_while_the_dialog_was_open` | проверено | ограничения `hard_link` — как в §4 |
-| проверка выбранного элемента перед удалением (`remove_exact` + `Confirmed`) | снимок записи и всего дерева; постоянное удаление Linux дополнительно карантинирует верхний уровень и вложенные имена | `removal_refuses_a_different_element_under_the_same_path`, `a_mass_removal_stops_at_the_first_changed_element_and_names_what_went`, `a_file_inside_a_directory_that_appeared_after_the_question_saves_the_whole_directory`, `an_unchanged_nonempty_directory_is_refused_and_preserved` | Linux `tn-fs` suite (`experimental-linux-delete`) и `tn-shell` tests прошли | Windows MSVC cross-target check компилирует test targets, но не запускает их; non-Linux path-based удаление остаётся непроверенным. Same-UID/открытый FD — принятая граница доверия, защиты нет; cleanup служебных каталогов по имени остаётся ограничением |
-| Linux-подмена перед постоянным удалением (верхний уровень и вложенные записи) | соседний приватный stage 0700 через `renameat2(NOREPLACE)`; проверка `dev`+`ino` после переноса, восстановление только `NOREPLACE` | `linux_delete_restores_a_file_substituted_before_quarantine`, `linux_delete_restores_a_directory_substituted_before_quarantine`, `linux_delete_restores_a_tree_changed_before_quarantine`, `linux_delete_restores_a_nested_file_substituted_after_stat_before_quarantine`, `linux_delete_restores_a_nested_directory_substituted_before_quarantine`, `linux_delete_refuses_a_parent_swap_before_quarantining_the_entry`, `linux_delete_refuses_a_group_or_world_writable_non_sticky_parent`, `quarantined_name_can_be_replaced_after_identity_check_before_unlinkat`, `rmdir_by_name_can_remove_a_replacement_empty_stage_after_identity_check` | `cargo test --locked -p tn-fs --features experimental-linux-delete` прошёл на Linux; включает подмены, partial/cancel/unreadable и syscall-контрпримеры same-UID для unlink/rmdir | Windows MSVC cross-target check компилирует test targets, но не запускает их; same-UID/открытые FD — принятая граница без гарантии защиты; cleanup пустого stage остаётся по имени; ACL/нестандартные ФС и non-Linux не проверены; аварийные `.tn-delete-stage-*` требуют ручного осмотра |
+| проверка выбранного элемента перед удалением (`remove_exact` + `Confirmed`) | снимок записи и всего дерева; постоянное удаление Linux дополнительно карантинирует верхний уровень и вложенные имена | `removal_refuses_a_different_element_under_the_same_path`, `a_mass_removal_stops_at_the_first_changed_element_and_names_what_went`, `a_file_inside_a_directory_that_appeared_after_the_question_saves_the_whole_directory`, `an_unchanged_nonempty_directory_is_refused_and_preserved` | Linux `tn-fs` suite (`experimental-linux-delete`) и `tn-shell` tests прошли | Windows MSVC cross-target check компилирует test targets, но не запускает их; non-Linux path-based удаление остаётся непроверенным. Same-UID/открытый FD — граница доверия, защиты нет; cleanup служебных каталогов по имени остаётся ограничением |
+| Linux-подмена перед постоянным удалением (верхний уровень и вложенные записи) | соседний приватный stage 0700 через `renameat2(NOREPLACE)`; проверка `dev`+`ino` после переноса, восстановление только `NOREPLACE` | `linux_delete_restores_a_file_substituted_before_quarantine`, `linux_delete_restores_a_directory_substituted_before_quarantine`, `linux_delete_restores_a_tree_changed_before_quarantine`, `linux_delete_restores_a_nested_file_substituted_after_stat_before_quarantine`, `linux_delete_restores_a_nested_directory_substituted_before_quarantine`, `linux_delete_refuses_a_parent_swap_before_quarantining_the_entry`, `linux_delete_refuses_a_group_or_world_writable_non_sticky_parent`, `quarantined_name_can_be_replaced_after_identity_check_before_unlinkat`, `rmdir_by_name_can_remove_a_replacement_empty_stage_after_identity_check` | `cargo test --locked -p tn-fs --features experimental-linux-delete` прошёл на Linux; включает подмены, partial/cancel/unreadable и syscall-контрпримеры same-UID для unlink/rmdir | Windows MSVC cross-target check компилирует test targets, но не запускает их; same-UID/открытые FD — граница без гарантии защиты; cleanup пустого stage остаётся по имени; ACL/нестандартные ФС и non-Linux не проверены; аварийные `.tn-delete-stage-*` требуют ручного осмотра |
 | отчёт не теряет уже сделанного | `OpReport`, `name_once` | `a_remove_that_fails_on_a_later_path_names_what_was_already_deleted`, `a_replaced_file_inside_a_tree_is_named_before_the_next_file` | проверено | та же логика, платформа не влияет — но отдельного прогона нет |
 | сохранение текста | резерв и публикация без замены; при `nlink > 1` — резерв, затем запись на месте (§1, гарантия 4) | `writing_leaves_no_temporary_file_behind`, `a_hard_linked_file_is_written_in_place_so_every_name_sees_the_edit`, `a_failed_in_place_write_names_a_separate_backup_of_the_original` | проверен изолированный Linux-стенд; интеграция не проверена | на Windows обычная замена отказывает; `nlink` не читается |
 | чужой открытый файл не трогаем | `tn_fs::busy` + `refuse_busy` до confirmed copy/move | `busy::tests::*`, `confirmed_copy_and_move_refuse_a_busy_file_before_any_effect` | **нет**: понятия нет, тесты под `cfg(windows)` | **нет**: нужен CI под Windows (M6) |
-| ссылка копируется как ссылка | `symlink`-ветка `copy_tree` | `symlink_is_copied_as_a_link_not_as_content` | проверено | **нет**: на Windows ссылки требуют прав |
+| ссылка копируется как ссылка | `symlink`-ветка `copy_tree` | `symlink_is_copied_as_a_link_not_as_content` | проверено | создаётся при правах на символические ссылки, без прав — отказ; runtime не проверен |
 | имена — по правилам места назначения | `NameRules` | `names_are_checked_by_destination_rules_before_creation` | проверено (правила Windows — как данные) | проверено той же таблицей правил |
 
 Windows MSVC cross-target check проверяет типы и компиляцию test targets, но не линкует и не запускает
@@ -896,7 +904,7 @@ Linux открывает обычные файлы для постранично
 
 ### Согласованная модель и прототипы
 
-Для будущего удаления принята модель доверенных исходных, служебных и корзинных каталогов:
+Для будущего удаления действует модель доверенных исходных, служебных и корзинных каталогов:
 враждебный процесс или несогласованный конкурентный доступ не входят в её защитную гарантию.
 Проверки по снимку и дескрипторам не делают перенос/удаление по имени атомарной проверкой
 идентичности. Поздняя подмена может уже причинить изменение; постпроверка не гарантирует его

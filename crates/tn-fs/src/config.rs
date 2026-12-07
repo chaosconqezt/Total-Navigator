@@ -95,8 +95,9 @@ pub fn read(path: &Path) -> Result<Option<String>, FsError> {
 }
 
 /// Запись конфигурации без обычного `rename`, заменяющего произвольное имя.
-/// Успех возвращает предупреждения о резерве или сохранённом временном имени. Каталог и его
-/// родительские компоненты должны быть доверенными: сверка и перенос не атомарны.
+/// Успех возвращает предупреждения о резерве или сохранённом временном имени. Конечный
+/// каталог проверяется как доверенный (R12): предки не проверяются, иначе
+/// конфиги в `/tmp` и общих каталогах не работали бы; сверка и перенос не атомарны.
 pub fn write(path: &Path, text: &str) -> Result<Vec<String>, FsError> {
     write_with(path, text, |_| {})
 }
@@ -111,7 +112,7 @@ fn write_with(
         path: Some(path.to_path_buf()),
         message: "у файла настроек нет каталога".to_string(),
     })?;
-    std::fs::create_dir_all(parent).map_err(|error| FsError::from_io(&error, parent))?;
+    ensure_config_dir(parent)?;
     let expected = match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_file() => {
             Some(crate::ops::snapshot_from_metadata(path, &metadata))
@@ -164,6 +165,58 @@ fn write_with(
         cause: Box::new(cause),
         temporary: spare,
     })
+}
+
+/// Конечный каталог настроек как доверенный (R12): существующий обязан быть обычным
+/// каталогом (не ссылкой) и пройти проверку владельца/прав; отсутствующий создаётся
+/// приватно (`0700` на Unix). Предки не проверяются: `/tmp` и общие
+/// родительские каталоги легитимны, а подставленный чужой — именно конечный каталог.
+fn ensure_config_dir(parent: &Path) -> Result<(), FsError> {
+    match std::fs::symlink_metadata(parent) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+            check_config_leaf(parent, &metadata)
+        }
+        Ok(_) => Err(FsError::Io {
+            path: Some(parent.to_path_buf()),
+            message: "каталог настроек не является обычным каталогом".to_string(),
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(parent).map_err(|error| FsError::from_io(&error, parent))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                // Созданный каталог — только наш и только для нас: режим мог оказаться
+                // шире из-за umask, а успевший появиться чужой каталог chmod не примет.
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|error| FsError::from_io(&error, parent))?;
+            }
+            Ok(())
+        }
+        Err(error) => Err(FsError::from_io(&error, parent)),
+    }
+}
+
+#[cfg(unix)]
+fn check_config_leaf(parent: &Path, metadata: &std::fs::Metadata) -> Result<(), FsError> {
+    use std::os::unix::fs::MetadataExt as _;
+    if metadata.uid() != rustix::process::geteuid().as_raw() {
+        return Err(FsError::Io {
+            path: Some(parent.to_path_buf()),
+            message: "каталог настроек принадлежит другому пользователю".to_string(),
+        });
+    }
+    if metadata.mode() & 0o022 != 0 {
+        return Err(FsError::Io {
+            path: Some(parent.to_path_buf()),
+            message: "каталог настроек доступен на запись другим пользователям".to_string(),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_config_leaf(_parent: &Path, _metadata: &std::fs::Metadata) -> Result<(), FsError> {
+    Ok(())
 }
 
 fn create_spare(initial: &Path) -> Result<(PathBuf, std::fs::File), FsError> {
@@ -329,6 +382,45 @@ mod tests {
         assert!(leftovers.is_empty(), "резервов не осталось: {leftovers:?}");
         assert!(warnings.is_empty(), "{warnings:?}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_world_writable_config_dir_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = scratch("world-writable");
+        std::fs::create_dir_all(&dir).expect("каталог");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777))
+            .expect("режим");
+        let error = write(&dir.join("keys.conf"), "x").expect_err("чужой режим — отказ");
+        assert!(error.to_string().contains("каталог настроек"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_config_dir_is_refused_and_a_created_one_is_private() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let base = scratch("leaf-mode");
+        let real = base.join("real");
+        std::fs::create_dir_all(&real).expect("каталог");
+        let link = base.join("link");
+        symlink(&real, &link).expect("ссылка");
+        let error = write(&link.join("keys.conf"), "x").expect_err("symlink-каталог — отказ");
+        assert!(
+            error.to_string().contains("не является обычным каталогом"),
+            "{error}"
+        );
+
+        let fresh = base.join("fresh").join("cfg");
+        write(&fresh.join("keys.conf"), "x").expect("создание с приватным режимом");
+        let mode = std::fs::metadata(&fresh)
+            .expect("каталог создан")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "созданный каталог настроек приватный: {mode:o}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

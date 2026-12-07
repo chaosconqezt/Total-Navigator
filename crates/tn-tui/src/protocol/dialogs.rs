@@ -105,6 +105,17 @@ pub(super) fn handle(
                 }
             }
         }
+        "dialog" if rest.trim() == "count" => {
+            let _ = writeln!(out, "{}", shell.dialog_count());
+        }
+        "dialog" if rest.trim().starts_with("focus ") => {
+            match rest.trim()[6..].trim().parse::<u64>() {
+                Ok(id) => report(&mut out, shell.dialog_focus_slot(id)),
+                Err(_) => {
+                    let _ = writeln!(out, "error: usage: dialog focus <id>");
+                }
+            }
+        }
         "dialog" => match shell.dialog() {
             Some(dialog) => {
                 let _ = writeln!(out, "kind: {}", dialog_title_id(dialog));
@@ -145,6 +156,24 @@ pub(super) fn handle(
                         } else {
                             let _ = writeln!(out, "{mark}   {item}");
                         }
+                    }
+                }
+                // Список сравнения (FM-107): строки с отметками и курсором строк.
+                if matches!(dialog.kind, tn_core::dialog::DialogKind::CompareTransfer) {
+                    for (index, line) in dialog.compare_lines().iter().enumerate() {
+                        let mark = if index == dialog.row_cursor() {
+                            ">"
+                        } else {
+                            " "
+                        };
+                        let glyph = if !line.selectable {
+                            "    "
+                        } else if line.checked {
+                            "[x] "
+                        } else {
+                            "[ ] "
+                        };
+                        let _ = writeln!(out, "{mark}{glyph}{}", line.text);
                     }
                 }
                 // Карточка свойств: таблица `свойство / значение` с группами,

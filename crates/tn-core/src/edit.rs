@@ -1779,7 +1779,7 @@ mod tests {
         let mut buffer = Buffer::from_text("one\ntwo\n");
         buffer.select_word_at(0, 100);
         assert_eq!(buffer.selected_text().as_deref(), Some("one"));
-        assert!(buffer.select_word_at(2, 0) == false, "пустая строка — не выделение");
+        assert!(!buffer.select_word_at(2, 0), "пустая строка — не выделение");
     }
 
     #[test]

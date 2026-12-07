@@ -11,35 +11,80 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+/// Состояние снятия отпечатка. Ошибка чтения — отдельный исход, а не
+/// «пустой каталог»: раньше `NotFound`, отказ доступа и битый путь сходились
+/// в один нулевой отпечаток, и панель перечитывалась (или молчала) не по той
+/// причине (R11).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StampState {
+    Ready {
+        modified: Option<SystemTime>,
+        length: u64,
+        /// На Windows время изменения каталога не отражает появление и исчезновение
+        /// имён, поэтому в отпечаток входит их число. На Unix хватает одного `stat`.
+        #[cfg(windows)]
+        entries: Option<u64>,
+    },
+    Missing,
+    Failed,
+}
+
+/// Предел подсчёта имён на Windows: отпечаток различает «стало больше», точное
+/// число не нужно, а каталог на миллион имён не должен стоить полного обхода
+/// на каждый опрос вотчера (R8).
+#[cfg(windows)]
+const WATCH_ENTRY_CAP: u64 = 10_000;
+
 /// Отпечаток каталога: меняется, когда в нём появляются или исчезают имена.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirStamp {
     path: PathBuf,
-    modified: Option<SystemTime>,
-    length: u64,
-    /// На Windows время изменения каталога не отражает появление и исчезновение
-    /// имён, поэтому в отпечаток входит их число. На Unix хватает одного `stat`.
-    #[cfg(windows)]
-    entries: Option<u64>,
+    state: StampState,
+}
+
+#[cfg(windows)]
+fn ready_state(metadata: &std::fs::Metadata, path: &Path) -> StampState {
+    let mut count = 0u64;
+    match std::fs::read_dir(path) {
+        Ok(read) => {
+            for entry in read {
+                if entry.is_ok() {
+                    count += 1;
+                    if count >= WATCH_ENTRY_CAP {
+                        break;
+                    }
+                }
+            }
+            StampState::Ready {
+                modified: metadata.modified().ok(),
+                length: metadata.len(),
+                entries: Some(count),
+            }
+        }
+        Err(_) => StampState::Failed,
+    }
+}
+
+#[cfg(not(windows))]
+fn ready_state(metadata: &std::fs::Metadata, _path: &Path) -> StampState {
+    StampState::Ready {
+        modified: metadata.modified().ok(),
+        length: metadata.len(),
+    }
 }
 
 impl DirStamp {
-    /// Снять отпечаток. Каталога нет — отпечаток «пустой»: появление каталога
-    /// изменит его, и панель перечитается.
+    /// Снять отпечаток. Каталога нет — `Missing`: появление каталога изменит
+    /// состояние, и панель перечитается. Ошибка чтения — `Failed`, не ноль.
     pub fn take(path: &Path) -> Self {
-        let metadata = std::fs::symlink_metadata(path).ok();
-        let modified = metadata.as_ref().and_then(|meta| meta.modified().ok());
-        let length = metadata.as_ref().map(|meta| meta.len()).unwrap_or(0);
-        #[cfg(windows)]
-        let entries = std::fs::read_dir(path)
-            .ok()
-            .map(|read| read.flatten().count() as u64);
+        let state = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => ready_state(&metadata, path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => StampState::Missing,
+            Err(_) => StampState::Failed,
+        };
         Self {
             path: path.to_path_buf(),
-            modified,
-            length,
-            #[cfg(windows)]
-            entries,
+            state,
         }
     }
 
@@ -54,23 +99,27 @@ impl DirStamp {
 
     /// Отличается ли от другого снимка. Сравнение двух готовых отпечатков, без
     /// диска: так проверяет зонд, снявший снимок в стороне от потока интерфейса.
+    /// Свежий `Failed` изменением не считается (иначе недоступный каталог
+    /// перечитывал бы панель на каждый опрос), а восстановившееся чтение
+    /// против сохранённого `Failed` — считается.
     pub fn differs(&self, other: &Self) -> bool {
-        #[cfg(windows)]
-        {
-            self.modified != other.modified
-                || self.length != other.length
-                || self.entries != other.entries
-        }
-        #[cfg(not(windows))]
-        {
-            self.modified != other.modified || self.length != other.length
+        match (&self.state, &other.state) {
+            (StampState::Failed, _) => false,
+            (_, StampState::Failed) => true,
+            (StampState::Ready { .. }, StampState::Ready { .. }) => self.state != other.state,
+            (StampState::Missing, StampState::Missing) => false,
+            _ => true,
         }
     }
 
     /// Переснять отпечаток после перечитывания: иначе одно и то же изменение
-    /// заставило бы перечитывать панель каждый кадр.
+    /// заставило бы перечитывать панель каждый кадр. Неудавшееся снятие
+    /// прежний отпечаток не затирает: он честнее ошибки.
     pub fn refresh(&mut self) {
-        *self = Self::take(&self.path);
+        let fresh = Self::take(&self.path);
+        if fresh.state != StampState::Failed {
+            *self = fresh;
+        }
     }
 }
 
@@ -181,6 +230,27 @@ mod tests {
         assert!(stamp.changed());
         stamp.refresh();
         assert!(!stamp.changed(), "после перечитывания тот же отпечаток");
+    }
+
+    #[test]
+    fn an_unreadable_stamp_is_not_a_change_and_refresh_keeps_the_last_good_one() {
+        // Путь сквозь обычный файл: stat даёт ошибку не-NotFound — это Failed,
+        // а не «каталог пуст». Ошибка сама по себе панель не дёргает, refresh
+        // хороший отпечаток не затирает, а вернувшееся чтение видно (R11).
+        let dir = dir("unreadable");
+        let file = dir.join("plain.txt");
+        std::fs::write(&file, b"x").expect("файл");
+        let failed = DirStamp::take(&file.join("sub"));
+        assert!(!failed.changed(), "нечитаемый отпечаток — не изменение");
+        let ready = DirStamp::take(&dir);
+        assert!(ready.differs(&failed), "восстановившееся чтение видно");
+        assert!(!failed.differs(&ready), "ошибка сама по себе панель не дёргает");
+        let mut stamp = DirStamp::take(&dir);
+        let before = stamp.state.clone();
+        stamp.path = file.join("sub");
+        stamp.refresh();
+        assert_eq!(stamp.state, before, "refresh не затирает отпечаток ошибкой");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

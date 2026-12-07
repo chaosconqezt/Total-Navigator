@@ -64,6 +64,16 @@ pub enum ConfirmAction {
     RecoveryDismiss,
     /// Заменить сохранённый запрос с тем же именем «тихо перезаписал» — нет.
     QueryReplace,
+    /// Сборка файла из частей: вопрос называет собранный файл до записи.
+    JoinFiles,
+    /// Возврат записи корзины на место: вопрос называет исходный путь до перемещения.
+    TrashRestore,
+    /// Вставка из буфера (`Ctrl+V`): вопрос называет источники и каталог назначения.
+    /// Свой конструктор (`Dialog::paste`): назначение живёт в `context`.
+    Paste,
+    /// Создание ярлыка: вопрос называет будущий ярлык и его цель.
+    /// Свой конструктор (`Dialog::shortcut`): каталог назначения живёт в `context`.
+    Shortcut,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,6 +132,31 @@ pub enum DialogKind {
     /// `Enter` ведёт окно к выбранному заголовку. Заголовки приходят из разбора (`markdown::outline`),
     /// поэтому текст в списке — уже без решёток и маркеров.
     Outline,
+    /// Список сравнения источника с назначением (FM-107): строки лежат в
+    /// `compare_lines`, курсор — общий `row_cursor`, отметки переключает `Space`.
+    /// Кнопки: «Копировать выбранное» и «Отмена» (назад в диалог передачи).
+    CompareTransfer,
+}
+
+impl DialogKind {
+    /// Модален ли вид: вопрос, который что-то теряет (`Confirm`, конфликт перезаписи),
+    /// забирает клавиши всегда; инструмент — только когда он в фокусе, иначе клавиши
+    /// идут окну под ним, а сам он остаётся открытым.
+    pub fn is_modal(&self) -> bool {
+        matches!(self, DialogKind::Confirm(_) | DialogKind::Conflict)
+    }
+
+    /// Отдельное окно ОС (шаг 3 FM-095): немодальный инструмент, которому не место
+    /// слоем в чужом окне. Inline-вводы (`Filter`, `FindText`, `GotoLine`) остаются
+    /// слоями своих окон: они печатаются в панель/окно под ними и реагируют на
+    /// каждый символ.
+    pub fn is_tool_window(&self) -> bool {
+        !self.is_modal()
+            && !matches!(
+                self,
+                DialogKind::Filter | DialogKind::FindText | DialogKind::GotoLine
+            )
+    }
 }
 
 /// Кнопка диалога. Один и тот же набор для мыши, клавиши и протокола.
@@ -159,6 +194,11 @@ pub enum Choice {
     Copy,
     /// «Переместить» в диалоге передачи (`F6`).
     Move,
+    /// «Сравнить» в диалоге копирования (`F5`, FM-107): запустить сравнение
+    /// источника с назначением вместо немедленного копирования.
+    Compare,
+    /// «Копировать выбранное» в списке сравнения (FM-107).
+    CopySelected,
 }
 
 impl Choice {
@@ -182,6 +222,8 @@ impl Choice {
             Choice::KeepAsIs => "keep-as-is",
             Choice::Copy => "copy",
             Choice::Move => "move",
+            Choice::Compare => "compare",
+            Choice::CopySelected => "copy-selected",
         }
     }
 
@@ -205,6 +247,8 @@ impl Choice {
             Choice::KeepAsIs,
             Choice::Copy,
             Choice::Move,
+            Choice::Compare,
+            Choice::CopySelected,
         ]
         .into_iter()
         .find(|choice| choice.id() == id)
@@ -230,12 +274,22 @@ impl Choice {
             Choice::KeepAsIs => "Оставить как было",
             Choice::Copy => "Копировать",
             Choice::Move => "Переместить",
+            Choice::Compare => "Сравнить",
+            Choice::CopySelected => "Копировать выбранное",
         }
     }
 
     /// Кнопка по умолчанию для `Enter`: у подтверждения — «Да», у остальных «Ок».
     pub fn is_default(self) -> bool {
-        matches!(self, Choice::Ok | Choice::Yes | Choice::Save | Choice::Copy | Choice::Move)
+        matches!(
+            self,
+            Choice::Ok
+                | Choice::Yes
+                | Choice::Save
+                | Choice::Copy
+                | Choice::Move
+                | Choice::CopySelected
+        )
     }
 }
 
@@ -440,6 +494,17 @@ impl CheckRow {
     }
 }
 
+/// Одна строка списка сравнения (FM-107): путь, готовый текст строки, отметка
+/// и право её менять. `id` — относительный путь от каталога назначения: по нему
+/// оболочка находит строку отчёта движка.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompareLine {
+    pub id: String,
+    pub text: String,
+    pub checked: bool,
+    pub selectable: bool,
+}
+
 /// Открытый диалог: заголовок, вопрос, содержимое поля и кнопки.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Dialog {
@@ -473,6 +538,17 @@ pub struct Dialog {
     row_cursor: usize,
     /// Выбранная политика конфликтов в диалоге передачи (`0..4`).
     transfer_policy: usize,
+    /// Выбранный режим проверки копии в диалоге передачи (`0..4`): действует только
+    /// на эту передачу, сессионный режим (`Ctrl+Alt+V`) не трогается (I.7/A3).
+    transfer_verify: usize,
+    /// Удалять ли исходник после успешного разрезания (A14): выбор этого диалога,
+    /// по умолчанию выключен — разрезание само по себе исходник не трогает.
+    split_delete_source: bool,
+    /// Режим сравнения в диалоге передачи (FM-107): `false` — размер и время,
+    /// `true` — по содержимому. Действует только на кнопку «Сравнить».
+    transfer_compare_content: bool,
+    /// Строки списка сравнения (`DialogKind::CompareTransfer`); пусто у остальных.
+    compare_lines: Vec<CompareLine>,
 }
 
 fn utf8_boundary(text: &str, offset: usize) -> usize {
@@ -517,6 +593,10 @@ impl Dialog {
             rows: Vec::new(),
             row_cursor: 0,
             transfer_policy: 0,
+            transfer_verify: 0,
+            split_delete_source: false,
+            transfer_compare_content: false,
+            compare_lines: Vec::new(),
         };
         dialog.caret = dialog.text.len();
         // Поле с готовым текстом открывается с выделением: иначе набор дописал бы
@@ -554,6 +634,7 @@ impl Dialog {
                 | DialogKind::EditorSaveWarning
                 | DialogKind::Pick
                 | DialogKind::Outline
+                | DialogKind::CompareTransfer
                 | DialogKind::MassRename => {}
             }
         }
@@ -579,19 +660,44 @@ impl Dialog {
     }
 
     /// Диалог копирования (`F5`) или перемещения (`F6`) в назначение с политикой конфликтов.
-    pub fn transfer(moving: bool, count: usize, destination: &str) -> Self {
+    /// Вопрос называет, **что** переносится (полные пути источников — первые пять и `…`),
+    /// а назначение — поле под вопросом: подтверждение без «что и куда» не бывает.
+    pub fn transfer(moving: bool, sources: &[String], destination: &str) -> Self {
         let (title, verb, action) = if moving {
             ("Переместить", "Переместить", Choice::Move)
         } else {
             ("Копировать", "Копировать", Choice::Copy)
         };
-        let prompt = format!("{verb} элементов ({count}) в:");
+        let prompt = match sources {
+            [] => format!("{verb} элементов (0 шт.) в каталог:"),
+            [only] => format!("{verb} «{only}» в каталог:"),
+            _ => {
+                let mut text = format!("{verb} элементов ({} шт.):", sources.len());
+                for name in sources.iter().take(5) {
+                    text.push('\n');
+                    text.push_str(name);
+                }
+                if sources.len() > 5 {
+                    text.push_str("\n…");
+                }
+                text.push_str("\nВ каталог:");
+                text
+            }
+        };
+        // «Сравнить» есть только у копирования (FM-107): у перемещения
+        // сравнение не запускается — источник после него не должен исчезать
+        // по списку, который составляли для копирования.
+        let choices = if moving {
+            vec![action, Choice::Cancel]
+        } else {
+            vec![action, Choice::Compare, Choice::Cancel]
+        };
         Self::build(
             DialogKind::Transfer { moving },
             title,
             prompt,
             destination.to_string(),
-            vec![action, Choice::Cancel],
+            choices,
             None,
         )
     }
@@ -629,6 +735,146 @@ impl Dialog {
     /// Установить политику конфликтов по индексу (`0..4`).
     pub fn set_transfer_policy(&mut self, index: usize) {
         self.transfer_policy = index % 4;
+    }
+
+    /// Индекс выбранного режима проверки копии в диалоге передачи (`0..4`).
+    pub fn transfer_verify_index(&self) -> usize {
+        self.transfer_verify % 4
+    }
+
+    /// Идентификатор режима проверки: одна грамматика с `VerifyMode::parse` в `tn-fs`.
+    pub fn transfer_verify_id(&self) -> &'static str {
+        match self.transfer_verify_index() {
+            1 => "size",
+            2 => "size-crc32",
+            3 => "size-sha256",
+            _ => "off",
+        }
+    }
+
+    /// Человеческая подпись режима проверки для окна.
+    pub fn transfer_verify_label(&self) -> &'static str {
+        match self.transfer_verify_index() {
+            1 => "Размер",
+            2 => "Размер и CRC-32",
+            3 => "Размер и SHA-256",
+            _ => "Не проверять",
+        }
+    }
+
+    /// Переключить режим проверки копии по кругу.
+    pub fn cycle_transfer_verify(&mut self) {
+        self.transfer_verify = (self.transfer_verify + 1) % 4;
+    }
+
+    /// Установить режим проверки копии по индексу (`0..4`).
+    pub fn set_transfer_verify(&mut self, index: usize) {
+        self.transfer_verify = index % 4;
+    }
+
+    /// Режим сравнения FM-107 из диалога передачи: `true` — по содержимому.
+    pub fn transfer_compare_content(&self) -> bool {
+        self.transfer_compare_content
+    }
+
+    /// Идентификатор режима сравнения для протокола `state.dialog.compare_mode`.
+    pub fn transfer_compare_mode_id(&self) -> &'static str {
+        if self.transfer_compare_content {
+            "content"
+        } else {
+            "fast"
+        }
+    }
+
+    /// Человеческая подпись режима сравнения для окна.
+    pub fn transfer_compare_mode_label(&self) -> &'static str {
+        if self.transfer_compare_content {
+            "По содержимому"
+        } else {
+            "Размер и дата"
+        }
+    }
+
+    /// Переключить режим сравнения по кругу (их два).
+    pub fn cycle_transfer_compare_mode(&mut self) {
+        self.transfer_compare_content = !self.transfer_compare_content;
+    }
+
+    /// Установить режим сравнения напрямую (возврат из списка сравнения).
+    pub fn set_transfer_compare_content(&mut self, content: bool) {
+        self.transfer_compare_content = content;
+    }
+
+    /// Список сравнения источника с назначением (FM-107). `prompt` называет
+    /// итог и оговорки; строки уже содержат отметки по умолчанию.
+    pub fn compare_copy(lines: Vec<CompareLine>, prompt: &str) -> Self {
+        let mut dialog = Self::build(
+            DialogKind::CompareTransfer,
+            "Сравнение с назначением",
+            prompt.to_string(),
+            String::new(),
+            vec![Choice::CopySelected, Choice::Cancel],
+            None,
+        );
+        dialog.compare_lines = lines;
+        dialog
+    }
+
+    /// Строки списка сравнения; пусто у остальных диалогов.
+    pub fn compare_lines(&self) -> &[CompareLine] {
+        &self.compare_lines
+    }
+
+    /// Есть ли что показывать списком сравнения.
+    pub fn has_compare_lines(&self) -> bool {
+        matches!(self.kind, DialogKind::CompareTransfer) && !self.compare_lines.is_empty()
+    }
+
+    /// Относительные пути отмеченных строк — то, что уйдёт в копирование.
+    pub fn compare_checked_ids(&self) -> Vec<String> {
+        self.compare_lines
+            .iter()
+            .filter(|line| line.selectable && line.checked)
+            .map(|line| line.id.clone())
+            .collect()
+    }
+
+    /// Переключить отметку строки под курсором. Неотмечаемая строка не меняется.
+    pub fn toggle_compare_row(&mut self) -> bool {
+        match self.compare_lines.get_mut(self.row_cursor) {
+            Some(line) if line.selectable => {
+                line.checked = !line.checked;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Переключить отметку конкретной строки (клик по галочке в окне).
+    pub fn toggle_compare_row_at(&mut self, index: usize) -> bool {
+        if !self.focus_row(index) {
+            return false;
+        }
+        self.toggle_compare_row()
+    }
+
+    /// Удалять ли исходник после успешного разрезания (диалог `Split`, A14).
+    pub fn split_delete_source(&self) -> bool {
+        self.split_delete_source
+    }
+
+    /// Подпись выбора для строки диалога разрезания.
+    pub fn split_delete_source_label(&self) -> &'static str {
+        if self.split_delete_source {
+            "Удалить"
+        } else {
+            "Оставить"
+        }
+    }
+
+    /// Переключить удаление исходника после разрезания.
+    pub fn cycle_split_delete_source(&mut self) {
+        self.split_delete_source = !self.split_delete_source;
     }
 
     /// Диалог замены цвета: поле открыто с текущим HEX, выделенным целиком.
@@ -728,6 +974,17 @@ impl Dialog {
                 "Заменить запрос?",
                 Self::confirm_prompt("Запрос с таким именем уже есть — заменить", items),
             ),
+            ConfirmAction::JoinFiles => (
+                "Собрать файлы",
+                Self::confirm_prompt("Собрать части в файл", items),
+            ),
+            ConfirmAction::TrashRestore => (
+                "Вернуть из корзины",
+                Self::confirm_prompt("Вернуть на место", items),
+            ),
+            // У вставки и ярлыка свои конструкторы (`paste`/`shortcut`): здесь они не строятся.
+            ConfirmAction::Paste => ("Вставить из буфера", String::new()),
+            ConfirmAction::Shortcut => ("Создать ярлык", String::new()),
             ConfirmAction::EditorMixedEol => ("Концы строк разные", String::new()),
         };
         let mut dialog = Self::build(
@@ -745,6 +1002,53 @@ impl Dialog {
             dialog.selected = dialog.choices.iter().position(|choice| *choice == Choice::Cancel).unwrap_or(0);
         }
         dialog
+    }
+
+    /// Вопрос о вставке из буфера (`Ctrl+V`): источники и назначение — в тексте вопроса,
+    /// каталог назначения дублируется в `context`, откуда его берёт ответ.
+    pub fn paste(moving: bool, sources: &[String], destination: &str) -> Self {
+        let (title, verb) = if moving {
+            ("Переместить из буфера", "Переместить")
+        } else {
+            ("Вставить из буфера", "Вставить")
+        };
+        let prompt = match sources {
+            [] => format!("{verb} в каталог: {destination}"),
+            [only] => format!("{verb} «{only}» в каталог: {destination}"),
+            _ => {
+                let mut text = format!("{verb} элементов ({} шт.):", sources.len());
+                for name in sources.iter().take(5) {
+                    text.push('\n');
+                    text.push_str(name);
+                }
+                if sources.len() > 5 {
+                    text.push_str("\n…");
+                }
+                text.push_str(&format!("\nВ каталог: {destination}"));
+                text
+            }
+        };
+        Self::build(
+            DialogKind::Confirm(ConfirmAction::Paste),
+            title,
+            prompt,
+            String::new(),
+            vec![Choice::Yes, Choice::No, Choice::Cancel],
+            Some(destination.to_string()),
+        )
+    }
+
+    /// Вопрос о создании ярлыка: будущий ярлык и его цель названы, каталог назначения
+    /// продублирован в `context`, откуда его берёт ответ.
+    pub fn shortcut(target: &str, link: &str, destination: &str) -> Self {
+        Self::build(
+            DialogKind::Confirm(ConfirmAction::Shortcut),
+            "Создать ярлык",
+            format!("Создать ярлык «{link}»\nна «{target}»\nВ каталог: {destination}?"),
+            String::new(),
+            vec![Choice::Yes, Choice::No, Choice::Cancel],
+            Some(destination.to_string()),
+        )
     }
 
     /// Предупреждение перед копированием/переносом, когда на целевом томе свободно меньше байт,
@@ -1419,6 +1723,16 @@ impl Dialog {
         )
     }
 
+    /// См. `DialogKind::is_modal`.
+    pub fn is_modal(&self) -> bool {
+        self.kind.is_modal()
+    }
+
+    /// См. `DialogKind::is_tool_window`.
+    pub fn is_tool_window(&self) -> bool {
+        self.kind.is_tool_window()
+    }
+
     /// У диалога несколько полей (форма), а не одно.
     pub fn is_form(&self) -> bool {
         // У списка выбора `fields` — это строки списка, а не поля формы;
@@ -1449,6 +1763,16 @@ impl Dialog {
     /// Ходить по строкам: `+1` — вниз, `-1` — вверх. Курсор сведений тоже ходит —
     /// иначе `Space` на пустой строке выглядел бы поломкой.
     pub fn step_row(&mut self, delta: isize) {
+        // Список сравнения ходит тем же курсором, но по своим строкам.
+        if matches!(self.kind, DialogKind::CompareTransfer) {
+            if self.compare_lines.is_empty() {
+                return;
+            }
+            let last = self.compare_lines.len() - 1;
+            let next = self.row_cursor as isize + delta;
+            self.row_cursor = next.clamp(0, last as isize) as usize;
+            return;
+        }
         if self.rows.is_empty() {
             return;
         }
@@ -1459,7 +1783,12 @@ impl Dialog {
 
     /// Поставить курсор на конкретную строку таблицы свойств (клик мышью по контролу).
     pub fn focus_row(&mut self, index: usize) -> bool {
-        if index < self.rows.len() {
+        let len = if matches!(self.kind, DialogKind::CompareTransfer) {
+            self.compare_lines.len()
+        } else {
+            self.rows.len()
+        };
+        if index < len {
             self.row_cursor = index;
             true
         } else {
@@ -1692,6 +2021,31 @@ mod tests {
         assert_eq!(dialog.selected_choice(), Some(Choice::Cancel));
         dialog.move_choice(1);
         assert_eq!(dialog.selected_choice(), Some(Choice::Ok), "выбор идёт по кругу");
+    }
+
+    #[test]
+    fn transfer_question_names_sources_and_keeps_destination_in_the_field() {
+        let one = Dialog::transfer(false, &["/from/a.txt".to_string()], "/to");
+        assert!(one.prompt.contains("/from/a.txt"), "{}", one.prompt);
+        assert_eq!(one.text, "/to", "назначение — поле под вопросом");
+
+        let many: Vec<String> = (1..=6).map(|n| format!("/from/f{n}.txt")).collect();
+        let prompt = Dialog::transfer(true, &many, "/to").prompt;
+        assert!(prompt.contains("6 шт."), "{prompt}");
+        assert!(prompt.contains("/from/f5.txt"), "{prompt}");
+        assert!(!prompt.contains("f6"), "шестой источник скрыт за многоточием: {prompt}");
+        assert!(prompt.contains("В каталог:"), "{prompt}");
+    }
+
+    #[test]
+    fn join_and_trash_restore_questions_name_their_targets() {
+        let join = Dialog::confirm(ConfirmAction::JoinFiles, &["/dir/a.bin".to_string()]);
+        assert!(join.prompt.contains("Собрать части в файл"), "{}", join.prompt);
+        assert!(join.prompt.contains("/dir/a.bin"), "{}", join.prompt);
+
+        let back = Dialog::confirm(ConfirmAction::TrashRestore, &["/orig/a.txt".to_string()]);
+        assert!(back.prompt.contains("Вернуть на место"), "{}", back.prompt);
+        assert!(back.prompt.contains("/orig/a.txt"), "{}", back.prompt);
     }
 
     #[test]

@@ -320,10 +320,11 @@ fn the_viewer_cursor_and_selection_are_the_same_shape_as_the_editors() {
     );
 }
 
-/// Каретка просмотра двигается теми же клавишами, что в правке (`Shift` тянет выделение),
-/// и `Esc` снимает выделение прежде, чем выключить каретку и закрыть окно.
+/// Каретка просмотра двигается теми же клавишами, что в правке (`Shift` тянет выделение).
+/// `Esc` — выход сразу, как `Ctrl+W` и у Lister в TC: выделение и каретка живут только
+/// в этом окне и умирают вместе с ним (человек: первый `Esc` прыгал окном в начало файла).
 #[test]
-fn shift_arrows_extend_the_viewer_selection_and_escape_takes_it_back_step_by_step() {
+fn shift_arrows_extend_the_viewer_selection_and_escape_closes_the_window() {
     let f = Fixture::new();
     f.write("left/file.txt", b"alpha beta\ngamma delta\n");
     let mut script = OPEN.to_vec();
@@ -331,13 +332,12 @@ fn shift_arrows_extend_the_viewer_selection_and_escape_takes_it_back_step_by_ste
         "view cursor on",
         "key @viewer shift-right",
         "state",
-        // `Esc` №1 — только выделение: окно и каретка на месте.
+        // `Esc` №1 — окно закрыто сразу: выделение и каретка умирают вместе с ним.
         "key escape",
         "state",
-        // `Esc` №2 — каретка выключена.
+        // `Esc` №2 и №3 — уже без окна: отвечают `ok`, ничего не ломают.
         "key escape",
         "state",
-        // `Esc` №3 — окно закрыто.
         "key escape",
         "state",
         "quit",
@@ -352,16 +352,16 @@ fn shift_arrows_extend_the_viewer_selection_and_escape_takes_it_back_step_by_ste
     );
     assert!(shifted.contains("\"cursor\":{\"row\":0,\"col\":1}"), "{shifted}");
     assert_eq!(replies[5], "ok");
-    let cleared = &replies[6];
-    assert!(cleared.contains("\"selection\":null"), "выделение снято: {cleared}");
-    assert!(cleared.contains("\"cursor\":{\"row\":0,\"col\":1}"), "каретка осталась: {cleared}");
-    assert_eq!(replies[7], "ok");
-    assert!(replies[8].contains("\"cursor\":null"), "каретка выключена: {}", replies[8]);
+    let closed = &replies[6];
     assert!(
-        replies[10].contains("\"viewer\":null"),
-        "третий `Esc` закрывает окно: {}",
-        replies[10]
+        closed.contains("\"viewer\":null"),
+        "`Esc` закрывает окно сразу: выделение и каретка умирают вместе с ним: {closed}"
     );
+    // Повторные `Esc` без окна ничего не ломают.
+    assert_eq!(replies[7], "ok");
+    assert!(replies[8].contains("\"viewer\":null"), "{}", replies[8]);
+    assert_eq!(replies[9], "ok");
+    assert!(replies[10].contains("\"viewer\":null"), "{}", replies[10]);
 }
 
 /// **Паритет окна и протокола.**

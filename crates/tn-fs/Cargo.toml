@@ -37,3 +37,7 @@ winreg = "=0.56.0"
 # `FileId` на Windows: том и файловый индекс из дескриптора, а не путь.
 # Безопасный API: снимок переживает переименование в резерв и обратно.
 file-id = "=0.2.3"
+# Чувствительность регистра каталога (`caseprobe`, FM-105): `GetFileInformationByHandleEx`
+# с `FileCaseSensitiveInfo` — единственный API на Windows. Вызов обёрнут в отдельный
+# модуль с точечным `allow(unsafe_code)` (прецедент — `tn-platform::disk`/`time`).
+windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

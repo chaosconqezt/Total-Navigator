@@ -1163,3 +1163,93 @@ fn the_text_windows_open_a_context_menu_from_the_model() {
         "прокрутка включается только когда меню не влезает в окно: {layer}"
     );
 }
+
+/// Плотность диалога и окон чтения — один компактный шаг (`FM-108`).
+///
+/// Повод: карточка диалога стояла на `px_3`/`py_2`/`gap_1p5`, подложка — на `p_4`, колонка
+/// чтения — на `px_6`/`py_4`: диалог и `F3` дышали как страница, а панели жили на 4–8 px.
+/// Правило: числа плотности живут константами (`dialog.rs`, `windows/mod.rs`), вёрстка берёт их,
+/// а не литералы; ни одно значение не выходит за шаг «как у панелей».
+#[test]
+fn the_dialog_and_reading_density_stay_one_compact_step() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let dialog = fs::read_to_string(root.join("dialog.rs")).expect("dialog.rs читается");
+    let windows = root.join("windows");
+    let viewer = fs::read_to_string(windows.join("viewer.rs")).expect("viewer.rs читается");
+    let editor = fs::read_to_string(windows.join("editor.rs")).expect("editor.rs читается");
+    let windows_mod = fs::read_to_string(windows.join("mod.rs")).expect("mod.rs читается");
+
+    let value = |source: &str, name: &str| -> f32 {
+        let at = source
+            .find(&format!("const {name}: f32 = "))
+            .unwrap_or_else(|| panic!("{name}: нет константы плотности"));
+        source[at..]
+            .split('=')
+            .nth(1)
+            .unwrap_or_default()
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .parse::<f32>()
+            .unwrap_or_else(|_| panic!("{name}: значение не число"))
+    };
+
+    for (name, step) in [
+        ("DIALOG_PAD_X", value(&dialog, "DIALOG_PAD_X")),
+        ("DIALOG_PAD_Y", value(&dialog, "DIALOG_PAD_Y")),
+        ("DIALOG_GAP", value(&dialog, "DIALOG_GAP")),
+        ("OVERLAY_PAD", value(&dialog, "OVERLAY_PAD")),
+    ] {
+        assert!(
+            (1.0..=8.0).contains(&step),
+            "{name} = {step}: плотность диалога — шаг 4–8 px, как у панелей, а не воздух страницы"
+        );
+    }
+    for (name, limit, step) in [
+        (
+            "READING_SIDE_PADDING",
+            12.0,
+            value(&windows_mod, "READING_SIDE_PADDING"),
+        ),
+        (
+            "READING_VERTICAL_PADDING",
+            16.0,
+            value(&windows_mod, "READING_VERTICAL_PADDING"),
+        ),
+    ] {
+        assert!(
+            (1.0..=limit).contains(&step),
+            "{name} = {step}: колонка чтения стоит не шире {limit} px"
+        );
+    }
+
+    // Тело карточки, шапка, палитра, экран клавиш и прогресс берут одну плотность константами:
+    // литерал в этих местах снова разводит экраны по разным отступам.
+    let pad_x_sites = dialog.matches(".px(px(DIALOG_PAD_X))").count();
+    assert!(
+        pad_x_sites >= 5,
+        "боковой отступ диалога взят константой только {pad_x_sites} раз(а): шапка, тело, палитра, клавиши и прогресс живут одной плотностью"
+    );
+    for literal in [".p_4()", ".px_3()", ".py_2p5()"] {
+        assert!(
+            !dialog.contains(literal),
+            "`{literal}` в `dialog.rs`: отступ вернулся в вёрстку мимо `DIALOG_PAD_*`/`OVERLAY_PAD`"
+        );
+    }
+
+    for (file, source) in [("viewer.rs", &viewer), ("editor.rs", &editor)] {
+        assert!(
+            source.contains("px(px(READING_SIDE_PADDING))"),
+            "{file}: боковой воздух колонки чтения — из `READING_SIDE_PADDING`"
+        );
+        assert!(
+            source.contains("py(px(READING_VERTICAL_PADDING / 2.0))"),
+            "{file}: вертикальный воздух — половина `READING_VERTICAL_PADDING`, иначе видимые строки расходятся с моделью"
+        );
+        assert!(
+            !source.contains(".px_6()") && !source.contains(".py_4()"),
+            "{file}: колонка чтения снова на `px_6`/`py_4`"
+        );
+    }
+}

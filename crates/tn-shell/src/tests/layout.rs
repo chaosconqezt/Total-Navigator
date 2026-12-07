@@ -274,7 +274,18 @@ fn the_shortcut_lands_in_the_other_pane() {
     shell.navigate(Side::Right, &right);
     shell.settle_scans();
     cursor_to(&mut shell, "report.txt");
-    let outcome = shell.dispatch(Command::Shortcut);
+    // Сначала вопрос, называет будущий ярлык; задача — по «да».
+    assert!(matches!(
+        shell.dispatch(Command::Shortcut),
+        Outcome::Question(_)
+    ));
+    let dialog = shell.dialog().cloned().expect("вопрос о ярлыке открыт");
+    assert!(
+        dialog.prompt.contains("report - ярлык.txt"),
+        "вопрос называет будущий ярлык: {}",
+        dialog.prompt
+    );
+    let outcome = shell.dialog_accept();
     if cfg!(unix) {
         assert_eq!(outcome, Outcome::Done, "{outcome:?}");
         let link = right.join("report - ярлык.txt");
@@ -282,6 +293,32 @@ fn the_shortcut_lands_in_the_other_pane() {
     } else {
         assert!(matches!(outcome, Outcome::Error(_)), "на Windows — отказ");
     }
+    let _ = std::fs::remove_dir_all(&left);
+    let _ = std::fs::remove_dir_all(&right);
+}
+
+#[test]
+fn a_cancelled_shortcut_question_writes_nothing() {
+    let left = work_dir("link-cancel-left");
+    let right = work_dir("link-cancel-right");
+    std::fs::write(left.join("report.txt"), b"x").expect("файл");
+    let mut shell = Shell::new(&left).expect("оболочка");
+    shell.settle_scans();
+    shell.navigate(Side::Right, &right);
+    shell.settle_scans();
+    cursor_to(&mut shell, "report.txt");
+    assert!(matches!(
+        shell.dispatch(Command::Shortcut),
+        Outcome::Question(_)
+    ));
+    let _ = shell.dialog_cancel();
+    assert!(
+        right
+            .join("report - ярлык.txt")
+            .symlink_metadata()
+            .is_err(),
+        "отмена вопроса — и ярлыка нет"
+    );
     let _ = std::fs::remove_dir_all(&left);
     let _ = std::fs::remove_dir_all(&right);
 }

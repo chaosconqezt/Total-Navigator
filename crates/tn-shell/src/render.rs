@@ -60,7 +60,7 @@ impl Shell {
         // Внутри рамки: `│ ` … ` │` — столбец на границу и отступ с двух сторон.
         let inner = width.saturating_sub(4);
         let mut body: Vec<String> = Vec::new();
-        if let Some(dialog) = self.dialog.as_ref() {
+        if let Some(dialog) = self.dialog() {
             // Диалог не длиннее окна: список свойств бывает выше экрана, и раньше
             // полоса кнопок уезжала за нижнюю границу — обещание «кнопки последние»
             // держалось только на коротких вопросах.
@@ -283,7 +283,7 @@ impl Shell {
     /// закончена», и статус обязан видеть и то, и другое (раньше здесь стоял литерал `0`, то есть
     /// строка состояния врала).
     pub fn open_jobs(&self) -> usize {
-        self.jobs.open() + usize::from(self.pending_op.is_some())
+        self.jobs.open() + usize::from(self.pending_op_waiting())
     }
 
     /// Есть ли запрошенные, но ещё не применённые чтения каталогов.

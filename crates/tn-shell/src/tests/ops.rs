@@ -1225,6 +1225,76 @@ fn a_search_result_waits_for_an_existing_conflict_question() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn a_conflict_question_rises_above_an_open_tool_form_instead_of_waiting_for_it() {
+    let dir = work_dir("conflict-over-tool");
+    let left = dir.join("left");
+    let right = dir.join("right");
+    std::fs::create_dir_all(&left).expect("источник");
+    std::fs::create_dir_all(&right).expect("назначение");
+    let source = left.join("a.txt");
+    std::fs::write(&source, b"source").expect("файл");
+    std::fs::write(right.join("a.txt"), b"occupied").expect("конфликт");
+    let mut shell = Shell::with_scans(&left, &right, ScanPool::default()).expect("оболочка");
+    shell.settle_scans();
+    shell.pause_jobs();
+    // Форма нового каталога — инструмент (окно ОС), а не модальный вопрос:
+    // итог задачи обязан встать поверх неё, а не ждать её закрытия.
+    assert!(matches!(
+        shell.dispatch(Command::CreateDir),
+        Outcome::Question(_)
+    ));
+    assert!(
+        shell.dialog().is_some_and(|dialog| dialog.is_tool_window()),
+        "форма каталога — инструмент: {:?}",
+        shell.dialog().map(|dialog| dialog.prompt.clone())
+    );
+    assert!(matches!(
+        shell.transfer(
+            "copy",
+            &[source.clone()],
+            &right,
+            tn_fs::ops::ConflictPolicy::Ask,
+            false
+        ),
+        Outcome::Queued(_)
+    ));
+    shell.resume_jobs();
+
+    // `wait_jobs` не годится: он выходит, едва увидев открытый диалог, а форма
+    // инструмента открыта с самого начала. Доводим очередь сами до вопроса.
+    let start = std::time::Instant::now();
+    while !shell
+        .dialog()
+        .is_some_and(|dialog| matches!(dialog.kind, DialogKind::Conflict))
+        && start.elapsed() < std::time::Duration::from_secs(30)
+    {
+        let _ = shell.drain_jobs();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(
+        shell.held_results.is_empty(),
+        "итог не ждёт закрытия инструмента — вопрос встал поверх него"
+    );
+    assert!(
+        shell
+            .dialog()
+            .is_some_and(|dialog| matches!(&dialog.kind, DialogKind::Conflict)),
+        "поверх формы — вопрос о конфликте: {:?}",
+        shell.dialog().map(|dialog| dialog.prompt.clone())
+    );
+    assert_eq!(shell.dialogs.len(), 2, "форма и вопрос живут слотами");
+
+    // Ответ на конфликт возвращает к форме инструмента — она не потеряна.
+    let _ = shell.dialog_choose(Choice::Skip);
+    assert!(
+        shell.dialog().is_some_and(|dialog| dialog.is_tool_window()),
+        "после ответа снова форма инструмента"
+    );
+    let _ = shell.dialog_cancel();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(unix)]
 #[test]
 fn mass_rename_applies_the_rule_to_the_bytes_of_a_name_that_is_not_utf8() {
@@ -1247,7 +1317,11 @@ fn mass_rename_applies_the_rule_to_the_bytes_of_a_name_that_is_not_utf8() {
         String::new(),
         String::new(),
     ];
-    let applied = shell.apply_mass_rename(&fields);
+    let input = match &mut shell.dialogs.last_mut().expect("форма").pending {
+        PendingAction::MassRename(input) => input.take(),
+        _ => None,
+    };
+    let applied = shell.apply_mass_rename(&fields, input);
     assert!(matches!(applied, Outcome::Done), "{applied:?}");
 
     let names: Vec<Vec<u8>> = std::fs::read_dir(&dir)
@@ -1329,9 +1403,10 @@ fn continuing_after_the_low_space_question_checks_the_selected_element() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn mass_rename_marks_unknown_case_sensitivity_and_uses_no_replace() {
-    // unknown preview must warn instead of inheriting `cfg!(windows)`; on the
-    // case-sensitive Linux test filesystem the target is free and is applied without replacement.
+fn mass_rename_detects_case_sensitivity_of_the_directory() {
+    // Preview берёт чувствительность из API каталога, а не из `cfg!(windows)`: на обычном
+    // Linux-томе ответ Sensitive — предупреждения нет; где API молчит (Unknown),
+    // предупреждение обязано остаться, а не выдаваться за подтверждённое правило.
     let dir = work_dir("mass-rename-case");
     std::fs::write(dir.join("Readme.txt"), b"neighbour").expect("сосед");
     std::fs::write(dir.join("notes.txt"), b"mine").expect("свой");
@@ -1343,14 +1418,23 @@ fn mass_rename_marks_unknown_case_sensitivity_and_uses_no_replace() {
     shell.pane_mut(Side::Left).set_cursor_to_path(&target);
     assert_eq!(shell.dispatch(Command::MarkFiles), Outcome::Done);
     assert!(matches!(shell.open_mass_rename(), Outcome::Question(_)));
-    assert!(
-        shell
-            .dialog()
-            .expect("диалог переименования")
-            .prompt
-            .contains("Регистр тома неизвестен"),
-        "превью не приписывает каталогу правило ОС"
-    );
+    let detected = tn_fs::massrename::case_sensitivity_of(&dir);
+    let prompt = shell
+        .dialog()
+        .expect("диалог переименования")
+        .prompt
+        .clone();
+    if detected == tn_fs::massrename::CaseSensitivity::Unknown {
+        assert!(
+            prompt.contains("Регистр тома неизвестен"),
+            "нет ответа API — preview предупреждает: {prompt}"
+        );
+    } else {
+        assert!(
+            !prompt.contains("Регистр тома неизвестен"),
+            "API ответил ({detected:?}) — предупреждения нет: {prompt}"
+        );
+    }
     let fields = [
         String::new(),
         String::new(),
@@ -1358,7 +1442,11 @@ fn mass_rename_marks_unknown_case_sensitivity_and_uses_no_replace() {
         "README".to_string(),
         String::new(),
     ];
-    let applied = shell.apply_mass_rename(&fields);
+    let input = match &mut shell.dialogs.last_mut().expect("форма").pending {
+        PendingAction::MassRename(input) => input.take(),
+        _ => None,
+    };
+    let applied = shell.apply_mass_rename(&fields, input);
     assert!(matches!(applied, Outcome::Done), "{applied:?}");
 
     assert!(

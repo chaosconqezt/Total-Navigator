@@ -318,14 +318,13 @@ impl Shell {
 
     /// Клик по кнопке диалога: то же, что `answer <id>`, но с проверкой id.
     pub fn click_choice(&mut self, id: &str) -> Outcome {
-        if self.dialog.is_none() {
+        if self.dialog().is_none() {
             return Outcome::Error("no-dialog".to_string());
         }
         match Choice::from_id(id) {
             Some(choice) => {
                 if self
-                    .dialog
-                    .as_ref()
+                    .dialog()
                     .map(|dialog| dialog.choices.contains(&choice))
                     .unwrap_or(false)
                 {
@@ -452,7 +451,7 @@ impl Shell {
         destination: &Path,
         copy: bool,
     ) -> Outcome {
-        if self.dialog.is_some() {
+        if self.dialog_blocks() {
             return Outcome::Error("dialog-open".to_string());
         }
         let Some(entry) = self.pane(source).rows().get(row) else {
@@ -464,7 +463,7 @@ impl Shell {
         self.dispatch_switch(source);
         self.pane_mut(source).set_cursor(row);
         let outcome = self.ask_transfer(!copy);
-        if self.dialog.is_some() {
+        if self.dialog().is_some() {
             let path = destination.to_string_lossy().into_owned();
             let _ = self.dialog_type(&path);
         }
@@ -492,7 +491,7 @@ impl Shell {
     /// Показать кандидатов на уборку в обеих панелях; префикс не доказывает их происхождение.
     /// Окончательное удаление начинается только после отдельного подтверждения списка.
     pub fn clean_parts(&mut self) -> Outcome {
-        if self.dialog.is_some() {
+        if self.dialog_blocks() {
             return Outcome::Error("dialog-already-open".to_string());
         }
         let mut parts: Vec<PathBuf> = [Side::Left, Side::Right]

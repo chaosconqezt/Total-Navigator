@@ -19,7 +19,7 @@
 //! нужен список с курсором: он выбирает строку и жмёт `Enter`. Оба вида рисуются из одного
 //! состояния: строки собираются здесь и из них же строится текст отчёта.
 
-use tn_core::dialog::Dialog;
+use tn_core::dialog::{ConfirmAction, Dialog};
 use tn_fs::trashcan::TrashedItem;
 
 use crate::{Outcome, PickAction, Shell};
@@ -63,7 +63,14 @@ impl Shell {
             return Outcome::Error("trash-restore-selection-changed".to_string());
         }
         let target = tn_fs::trashcan::RestoreTarget::Id(matches[0].id.clone());
-        self.queue_trash_restore_selected(&[target], true)
+        // Возврат — запись на диск: сначала вопрос с исходным путём, задача — по «да».
+        // Протокольная дверь (`queue_trash_restore_selected`) остаётся без вопроса:
+        // там выбор уже сделал вызывающий явно.
+        self.pending_trash_restore = Some(vec![target]);
+        self.dialog_open(Dialog::confirm(
+            ConfirmAction::TrashRestore,
+            &[matches[0].original.display().to_string()],
+        ))
     }
 
     /// **Остатки прерванных операций**: `.tn-part` в обеих панелях.

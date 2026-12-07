@@ -143,8 +143,10 @@ pub fn root_of(path: &Path, drives: &[PathBuf]) -> Option<usize> {
 }
 
 /// Корень тома, которому принадлежит путь: `/mnt/data` для `/mnt/data/photos`.
-/// Одна дверь к правилу «какой диск у этого пути»: по ней спрашивают свободное место
-/// (`tn_platform::disk`). Если ни один диск не подошёл, возвращается сам путь — подставлять `/`
+/// Одна дверь к правилу «какой диск у этого пути» для навигации. Свободное место по этому
+/// приближению не спрашивают: корень обязан быть настоящим томом пути, а список дисков
+/// приближён (см. `same_volume`). Если ни один диск не подошёл, возвращается сам путь —
+/// подставлять `/`
 /// нельзя, это был бы чужой том.
 pub fn volume_root(path: &Path) -> PathBuf {
     let all = drives();
@@ -152,6 +154,84 @@ pub fn volume_root(path: &Path) -> PathBuf {
         Some(index) => all[index].clone(),
         None => path.to_path_buf(),
     }
+}
+
+/// Ближайший существующий предок пути (сам путь, если он существует).
+/// По нему спрашивают свободное место и устройство тома: `statvfs`
+/// несуществующего пути отвечает ошибкой, а ближайший существующий предок уже
+/// на том томе, куда путь собирается лечь, — точка монтирования не бывает
+/// несуществующей.
+pub fn existing_ancestor(path: &Path) -> PathBuf {
+    let mut current = path.to_path_buf();
+    loop {
+        if current.exists() {
+            return current;
+        }
+        match current.parent() {
+            Some(parent) => current = parent.to_path_buf(),
+            None => return path.to_path_buf(),
+        }
+    }
+}
+
+/// Префикс тома в нижнем регистре: `c:` у локального диска, `\\server\share` у сети.
+#[cfg(windows)]
+fn volume_key(path: &Path) -> Option<String> {
+    use std::path::Component;
+    match path.components().next()? {
+        Component::Prefix(prefix) => {
+            Some(prefix.as_os_str().to_string_lossy().to_lowercase())
+        }
+        _ => None,
+    }
+}
+
+/// Серийный номер тома ближайшего существующего предка. Открытие по пути
+/// проходит junction и симлинки до цели, поэтому номер — целевого тома:
+/// буква диска в пути про настоящий том врёт.
+#[cfg(windows)]
+fn volume_serial(path: &Path) -> Option<u64> {
+    match file_id::get_file_id(existing_ancestor(path)) {
+        Ok(file_id::FileId::HighRes {
+            volume_serial_number,
+            ..
+        }) => Some(volume_serial_number),
+        Ok(file_id::FileId::LowRes {
+            volume_serial_number,
+            ..
+        }) => Some(u64::from(volume_serial_number)),
+        Ok(file_id::FileId::Inode { device_id, .. }) => Some(device_id),
+        Err(_) => None,
+    }
+}
+
+/// Один ли это том у двух путей. Сравнение — по устройству (Unix) или серийному
+/// номеру тома (Windows), а не по списку дисков: список — приближение для меню, а здесь
+/// ошибка означает неверную оценку свободного места. Узнать не удалось —
+/// откат к равенству корней из списка.
+pub fn same_volume(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let device = |path: &Path| {
+            std::fs::metadata(existing_ancestor(path))
+                .ok()
+                .map(|meta| meta.dev())
+        };
+        if let (Some(left), Some(right)) = (device(a), device(b)) {
+            return left == right;
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let (Some(left), Some(right)) = (volume_serial(a), volume_serial(b)) {
+            return left == right;
+        }
+        if let (Some(left), Some(right)) = (volume_key(a), volume_key(b)) {
+            return left == right;
+        }
+    }
+    volume_root(a) == volume_root(b)
 }
 
 #[cfg(test)]
@@ -233,6 +313,37 @@ mod tests {
             root_of(Path::new("/nope"), &[]),
             None,
             "списка нет — нет корня"
+        );
+    }
+
+    #[test]
+    fn an_existing_ancestor_is_the_path_or_an_existing_parent() {
+        let dir = std::env::temp_dir();
+        assert_eq!(existing_ancestor(&dir), dir);
+        let missing = dir.join("tn-no-such-directory-xyz").join("deep");
+        assert_eq!(existing_ancestor(&missing), dir);
+    }
+
+    #[test]
+    fn the_same_volume_agrees_with_itself_and_its_children() {
+        let dir = std::env::temp_dir();
+        assert!(same_volume(&dir, &dir.join("sub")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn volume_keys_compare_drives_and_shares_case_insensitively() {
+        assert_eq!(
+            volume_key(Path::new(r"C:\a")),
+            volume_key(Path::new(r"c:\b"))
+        );
+        assert_ne!(
+            volume_key(Path::new(r"C:\a")),
+            volume_key(Path::new(r"D:\a"))
+        );
+        assert_eq!(
+            volume_key(Path::new(r"\\Srv\Share\a")),
+            volume_key(Path::new(r"\\srv\share\b"))
         );
     }
 

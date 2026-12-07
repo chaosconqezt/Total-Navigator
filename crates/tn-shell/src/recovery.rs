@@ -176,7 +176,7 @@ impl Shell {
     /// «Убрать временные файлы»: сначала вопрос со списком, потом удаление. Молча не удаляется
     /// ничего — это правило `FS-SAFETY.md` §1.5.
     pub fn recovery_clean(&mut self) -> Outcome {
-        if self.dialog.is_some() {
+        if self.dialog_blocks() {
             return Outcome::Error("dialog-already-open".to_string());
         }
         let items = match self.recovery_items() {
@@ -206,7 +206,7 @@ impl Shell {
         parts: Vec<PathBuf>,
         empty_error: &'static str,
     ) -> Outcome {
-        if self.dialog.is_some() {
+        if self.dialog_blocks() {
             return Outcome::Error("dialog-already-open".to_string());
         }
         if parts.is_empty() {
@@ -237,16 +237,12 @@ impl Shell {
             });
         }
         let names: Vec<String> = parts.iter().map(|path| format!("{path:?}")).collect();
-        let outcome = self.dialog_open(Dialog::confirm(ConfirmAction::RecoveryClean, &names));
-        if self.dialog.is_some() {
-            self.recovery_pending_parts = confirmed;
-        }
-        outcome
+        self.recovery_pending_parts = confirmed;
+        self.dialog_open(Dialog::confirm(ConfirmAction::RecoveryClean, &names))
     }
 
     /// Ответ «да» на вопрос об остатках: удаление окончательное, поэтому список был показан заранее.
-    pub(crate) fn recovery_clean_now(&mut self) -> Outcome {
-        let parts = std::mem::take(&mut self.recovery_pending_parts);
+    pub(crate) fn recovery_clean_now(&mut self, parts: Vec<tn_fs::Confirmed>) -> Outcome {
         if parts.is_empty() {
             return Outcome::Error("recovery-nothing-to-clean".to_string());
         }
@@ -260,7 +256,7 @@ impl Shell {
     /// Явно скрыть одно намерение по трём показанным числам, затем спросить человека.
     /// Это действие не доказывает, что другой процесс уже завершился.
     pub fn recovery_dismiss(&mut self, id: u64, pid: u32, at: u64) -> Outcome {
-        if self.dialog.is_some() {
+        if self.dialog_blocks() {
             return Outcome::Error("dialog-already-open".to_string());
         }
         let (items, shown) = match self.journal.dismiss_view() {
@@ -295,8 +291,11 @@ impl Shell {
         self.dialog_open(Dialog::confirm(ConfirmAction::RecoveryDismiss, &details))
     }
 
-    pub(crate) fn recovery_dismiss_now(&mut self) -> Outcome {
-        let Some((item, shown)) = self.recovery_pending_dismiss.take() else {
+    pub(crate) fn recovery_dismiss_now(
+        &mut self,
+        pending: Option<(journal::Intent, String)>,
+    ) -> Outcome {
+        let Some((item, shown)) = pending else {
             return Outcome::Error("recovery-no-dismiss-selection".to_string());
         };
         match self.journal.dismiss(&item, &shown) {

@@ -24,13 +24,14 @@ Copirust, 7ruzt). Он на английском, потому что живёт
 | §14, §16, §17, §18 | §17, §18 | запреты, частые поломки, откуда взято, проверка |
 
 Правило без проверки — пожелание. Поэтому у каждого раздела стоит, **как это ловится**: `ui_rules`
-(`crates/tn-ui/tests/ui_rules.rs`), `docs` (`crates/tn-tui/tests/docs.rs`), `protocol`
+(`crates/tn-ui/tests/ui_rules.rs`), `protocol`
 (`crates/tn-tui/tests/protocol.rs`), инвариант или «смотрит человек» с тем, что именно смотреть.
 
 ## 1. Один кегль, один шрифт, одна плотность
 
 Кегль окна и строк — токены семейной темы (`TEXT`, `ROW_HEIGHT`), кегль окон просмотра и правки
-считается от моноширинного кегля темы; семейство — `theme.mono_font_family`/`MONO_FAMILY`. Цвета —
+считается от того же `TEXT` (при зуме 100 % текст равен панельному); семейство — моноширинное
+`theme.mono_font_family`/`MONO_FAMILY`. Цвета —
 только из палитры темы, hex-литералов нет (I15). Числа — только именами токенов: `ROW_HEIGHT`,
 `CONTROL_SIZE`, `TOOLBAR_CONTROL`, `RADIUS_CONTROL`.
 
@@ -44,7 +45,12 @@ Copirust, 7ruzt). Он на английском, потому что живёт
 
 Шаг сетки — 4, отступы — из шкалы темы, масштаб — из rem-базы (UI-шрифт Windows и
 `UISettings::TextScaleFactor`). Плотно, одна сетка на всё окно, у каждого списка свой регион
-прокрутки, листается по строкам целиком, цель клика не мельче строки.
+прокрутки, листается по строкам целиком, цель клика не мельче строки. Плотность диалога равна
+плотности панелей: отступы карточки и подложки модального слоя — константы
+`DIALOG_PAD_X`/`DIALOG_PAD_Y`/`DIALOG_GAP`/`OVERLAY_PAD` (`dialog.rs`), воздух колонки чтения —
+`READING_SIDE_PADDING`/`READING_VERTICAL_PADDING` (`windows/mod.rs`); сторож —
+`ui_rules::the_dialog_and_reading_density_stay_one_compact_step`. Строка панели — 18 px, кегль
+интерфейса — 12 px: токены темы `ROW_HEIGHT`/`TEXT` стоят на плотном шаге (FM-108, второй шаг).
 
 **У нас:** меню живёт по сетке панелей; прокрутка списка — `Pane`, окна просмотра — `Viewer`
 (`viewer_scroll`, `viewer_shift_horizontal`), правки — `Editor` (`editor_scroll`).
@@ -63,6 +69,8 @@ WSL, — через `start_window_move()` на движении мыши). Theme
 и значок приложения; TN добавляет меню окна и имя из модели. В заголовке разделы идут слева
 подряд: `RIGHT_SECTIONS` не прижимаются вправо — там кнопки окна (на Linux по системной раскладке).
 У `F3`/`F4` та же полоса: меню окна — внутри неё, в середине — имя файла из модели.
+Диалоги несут ту же полосу шапкой (`title_bar_look`/`TITLE_BAR_HEIGHT` в слое, полоса
+окна — в окне инструмента): своя шапка на `palette.chrome` вырезана, двойных заголовков нет.
 
 **Проверка:** `ui_rules::the_menu_lives_on_the_panel_grid` (сетка — на `dropdown.rs`),
 `ui_rules::the_window_menus_are_the_same_dropdown_as_the_panels`; смотрит человек — рядом
@@ -115,12 +123,15 @@ touched_rows}`; дверь `answer apply` отвечает `error: nothing-to-ap
 
 **У нас про центр:** модальный диалог центрируется раскладкой — `dialog_layer` в
 `crates/tn-ui/src/dialog.rs` (слой `theme.overlay` на всё окно, карточка посередине), ширина — одна
-константа `DIALOG_WIDTH`, не авто-размер от содержимого. Опциональный текст (`изм.`, длинное имя)
+константа `DIALOG_WIDTH`, не авто-размер от содержимого. Отступы карточки — константы плотности
+`DIALOG_PAD_X` (6), `DIALOG_PAD_Y` (4), `DIALOG_GAP` (3), подложка модального слоя — `OVERLAY_PAD`
+(4): диалог дышит как панель, а не как страница (FM-108, второй шаг). Опциональный текст (`изм.`, длинное имя)
 занимает заранее отведённое место (`MARKER_WIDTH`) и обрезается внутри, поэтому соседние контролы
 и футер не сдвигаются. Отдельные окна `F3`/`F4` центрируются
 по прямоугольнику и монитору родительского окна — `ParentWindow::of` + `view::centered_in_parent` в
 `crates/tn-ui/src/windows/mod.rs` (`open_options`), с поджатием к рамке родителя, если он меньше
-`CHILD_WINDOW_WIDTH`×`CHILD_WINDOW_HEIGHT`, и передачей `display_id` в `WindowOptions`.
+`CHILD_WINDOW_WIDTH`×`CHILD_WINDOW_HEIGHT`, и передачей `display_id` в `WindowOptions`. Инструменты (шаг 3 FM-095) живут своими окнами ОС
+по тому же `open_options`; внутри — тот же `dialog_layer`, карточка центрируется окном инструмента.
 
 **Проверка:** `ui_rules::child_windows_center_on_parent_not_primary_display`,
 `view::tests::child_window_rect_centers_on_parent_and_clamps_inside_smaller_parent`,
@@ -437,7 +448,6 @@ touched_rows}`; дверь `answer apply` отвечает `error: nothing-to-ap
 | Что | Кем |
 |---|---|
 | кегль, шрифт, английские кнопки, hex-литералы | `cargo test -p tn-ui` (`ui_rules`) |
-| документ на месте и назван в карте | `cargo test -p tn-tui --test docs` |
 | скилл не обзавёлся нашими путями, шапка на месте | `scripts/check-skills.sh` |
 | плотность, сетка, полосы, полоса кнопок | человек по чек-листу в `GUI.md` |
 | геометрия окна в символах: ширина, полоса кнопок, столбец значений | `tn-tui`: `frame <колонок>` + правила `protocol` |

@@ -142,7 +142,6 @@ fn take_with_reader(
                 Ok(entry) => entry,
                 Err(_) => {
                     // Ошибка итерации — неизвестная часть дерева, а не отсутствие записи.
-                    // Не выдаём снимок за полный.
                     snapshot.incomplete = true;
                     continue;
                 }
@@ -184,6 +183,10 @@ fn take_with_reader(
                 size: if is_file { metadata.len() } else { 0 },
                 modified_ms: modified_ms(metadata.modified().ok()),
             });
+            control.add_file();
+            if is_file {
+                control.add_bytes(metadata.len());
+            }
             if snapshot.entries.len() >= SNAPSHOT_LIMIT {
                 snapshot.truncated = true;
                 return Ok(snapshot);
@@ -337,6 +340,10 @@ pub fn compare(
             match entry.metadata() {
                 Ok(metadata) => {
                     let is_file = kind.is_file();
+                    control.add_file();
+                    if is_file {
+                        control.add_bytes(metadata.len());
+                    }
                     current.insert(
                         relative.to_path_buf(),
                         (
@@ -469,6 +476,53 @@ pub fn load(path: &Path) -> Result<Option<DirSnapshot>, String> {
 
 /// JSON без зависимостей от serde-структур: тот же вид, что у файла запросов, — версия и список.
 /// Поля названы по-русски в отчёте, а в файле — по-английски: файл читает машина, отчёт человек.
+/// Путь в снимок: валидный UTF-8 — строкой как есть (файлы v1 читаются без
+/// изменений), не-UTF-8 на Unix — префикс `\u{1}hex:` и hex байтов, иначе
+/// `to_string_lossy` схлопывал разные имена в одну строку с `�` и round-trip
+/// врал про added/removed (R15). На Windows `to_str` отказывает лишь на
+/// непарных суррогатах, которых в именах ФС не бывает, — там прежний lossy.
+#[cfg(unix)]
+fn path_to_json(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    match path.to_str() {
+        Some(text) => text.to_string(),
+        None => {
+            let mut out = String::from("\u{1}hex:");
+            for byte in path.as_os_str().as_bytes() {
+                out.push_str(&format!("{byte:02x}"));
+            }
+            out
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn path_to_json(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// Обратная сторона `path_to_json`. Битый hex — не ошибка: такая строка
+/// не могла прийти из нашего кодировщика, читаем её буквально.
+#[cfg(unix)]
+fn path_from_json(text: &str) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    if let Some(hex) = text.strip_prefix("\u{1}hex:") {
+        let bytes: Option<Vec<u8>> = (0..hex.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(hex.get(index..index + 2)?, 16).ok())
+            .collect();
+        if let Some(bytes) = bytes {
+            return PathBuf::from(std::ffi::OsStr::from_bytes(&bytes));
+        }
+    }
+    PathBuf::from(text)
+}
+
+#[cfg(not(unix))]
+fn path_from_json(text: &str) -> PathBuf {
+    PathBuf::from(text)
+}
+
 pub fn to_json(snapshot: &DirSnapshot) -> String {
     use serde_json::json;
     let entries: Vec<serde_json::Value> = snapshot
@@ -476,7 +530,7 @@ pub fn to_json(snapshot: &DirSnapshot) -> String {
         .iter()
         .map(|entry| {
             json!({
-                "path": entry.path.to_string_lossy(),
+                "path": path_to_json(&entry.path),
                 "file": entry.is_file,
                 "size": entry.size,
                 "modified": entry.modified_ms,
@@ -485,7 +539,7 @@ pub fn to_json(snapshot: &DirSnapshot) -> String {
         .collect();
     let mut text = serde_json::to_string_pretty(&json!({
         "version": 1,
-        "root": snapshot.root.to_string_lossy(),
+        "root": path_to_json(&snapshot.root),
         "taken_at": snapshot.taken_at,
         "truncated": snapshot.truncated,
         "incomplete": snapshot.incomplete,
@@ -550,14 +604,14 @@ pub fn from_json(text: &str) -> Result<DirSnapshot, String> {
             None => return Err(format!("запись {index}: нет времени изменения")),
         };
         out.push(SnapshotEntry {
-            path: PathBuf::from(path),
+            path: path_from_json(path),
             is_file,
             size,
             modified_ms,
         });
     }
     Ok(DirSnapshot {
-        root: PathBuf::from(root),
+        root: path_from_json(root),
         taken_at,
         entries: out,
         truncated,
@@ -763,6 +817,24 @@ mod tests {
         assert_eq!(back, snapshot, "снимок пережил запись и чтение");
         assert_eq!(back.taken_at, 1234);
         assert!(!text.is_empty() && text.ends_with('\n'));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_snapshot_round_trips_non_utf8_names_without_colliding() {
+        use std::os::unix::ffi::OsStringExt;
+        // Два имени, отличающиеся только невалидными байтами: lossy-кодировка
+        // схлопывала их в одну строку, и сравнение видело «без изменений».
+        let dir = work_dir("non-utf8");
+        for bytes in [b"bad\xffname".as_slice(), b"bad\xfename"] {
+            let name = std::ffi::OsString::from_vec(bytes.to_vec());
+            write(&dir.join(name), 3);
+        }
+        let snapshot = take(&dir, 7, &NeverCancel).expect("снимок");
+        assert_eq!(snapshot.entries.len(), 2);
+        let back = from_json(&to_json(&snapshot)).expect("разбор");
+        assert_eq!(back, snapshot, "не-UTF8 имена пережили round-trip");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

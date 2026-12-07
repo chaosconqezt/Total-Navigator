@@ -81,6 +81,8 @@ pub fn compare_files_with(
         .metadata()
         .map_err(|error| FsError::from_io(&error, right))?
         .len();
+    // Пара файлов — один «текущий файл» для прогресса: сумма размеров обеих сторон.
+    control.start_file(left, left_size + right_size);
     let mut buffer_a = vec![0u8; CHUNK];
     let mut buffer_b = vec![0u8; CHUNK];
     let mut offset = 0u64;
@@ -113,6 +115,7 @@ pub fn compare_files_with(
         if read_a == 0 {
             break;
         }
+        control.add_bytes((read_a + read_b) as u64);
         offset += read_a as u64;
     }
     Ok(CompareReport {
@@ -303,8 +306,33 @@ pub fn compare_dirs(
     recursive: bool,
     hide_same: bool,
 ) -> Result<Vec<DirDiffRow>, FsError> {
+    compare_dirs_with(
+        left,
+        right,
+        recursive,
+        hide_same,
+        &crate::ops::CancelToken::new(),
+    )
+}
+
+/// То же с отменой и репортом: имена сопоставляются по ходу, каждый файл — в счётчик.
+pub fn compare_dirs_with(
+    left: &Path,
+    right: &Path,
+    recursive: bool,
+    hide_same: bool,
+    control: &dyn crate::ops::Control,
+) -> Result<Vec<DirDiffRow>, FsError> {
     let mut rows = Vec::new();
-    compare_level(left, right, Path::new(""), recursive, hide_same, &mut rows)?;
+    compare_level(
+        left,
+        right,
+        Path::new(""),
+        recursive,
+        hide_same,
+        &mut rows,
+        control,
+    )?;
     rows.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(rows)
 }
@@ -337,6 +365,7 @@ fn compare_level(
     recursive: bool,
     hide_same: bool,
     rows: &mut Vec<DirDiffRow>,
+    control: &dyn crate::ops::Control,
 ) -> Result<(), FsError> {
     let left_names = read_names(left)?;
     let right_names = read_names(right)?;
@@ -344,6 +373,9 @@ fn compare_level(
     keys.sort();
     keys.dedup();
     for key in keys {
+        if control.is_cancelled() {
+            return Err(FsError::Canceled);
+        }
         // Имя берём у той стороны, где запись есть: путь строится от `OsString`, а не от
         // строки с заменителем.
         let Some(named) = left_names.get(key).or_else(|| right_names.get(key)) else {
@@ -376,12 +408,14 @@ fn compare_level(
                             recursive,
                             hide_same,
                             &mut nested,
+                            control,
                         )?;
                         rows.extend(nested);
                     }
                     continue;
                 }
-                let report = compare_files(&left_path, &right_path)?;
+                let report = compare_files_with(&left_path, &right_path, control)?;
+                control.add_file();
                 if report.same {
                     if !hide_same {
                         rows.push(DirDiffRow {

@@ -19,6 +19,11 @@ tn-platform.workspace = true
 # его фиксируют тесты `tn-tui` и примеры в `docs/HEADLESS.md`. `indexmap` уже
 # был в замке транзитивно, новых пакетов не появляется.
 serde_json = { workspace = true, features = ["preserve_order"] }
+# Ширина и графемы для рамы и обрезки путей: CJK и emoji занимают две колонки,
+# обрезка по `char` сдвигала правую границу и рвала графемы (R16/R17).
+# Обе уже в замке транзитивно — новых пакетов не появляется.
+unicode-width = "0.2"
+unicode-segmentation = "1"
 
 [dev-dependencies]
 # Эскизы в тестах: настоящий PNG нужен, чтобы декодер отработал по-настоящему.

@@ -131,9 +131,13 @@ impl Shell {
 
     /// Блок `dialog` контракта `state`.
     fn dialog_state_json(&self) -> Value {
-        match &self.dialog {
-            Some(dialog) => json!({
+        match self.dialogs.last() {
+            Some(slot) => {
+                let dialog = &slot.dialog;
+                json!({
                 "kind": dialog_kind_id(dialog.kind),
+                "modal": dialog.is_modal(),
+                "focused": slot.focused,
                 "title": dialog.title,
                 "prompt": dialog.prompt,
                 "text": dialog.text,
@@ -171,11 +175,37 @@ impl Shell {
                 "dirty": dialog.dirty(),
                 "policy": matches!(dialog.kind, tn_core::dialog::DialogKind::Transfer { .. })
                     .then(|| dialog.transfer_policy_id()),
+                "verify": matches!(dialog.kind, tn_core::dialog::DialogKind::Transfer { .. })
+                    .then(|| dialog.transfer_verify_id()),
+                "compare_mode": matches!(dialog.kind, tn_core::dialog::DialogKind::Transfer { .. })
+                    .then(|| dialog.transfer_compare_mode_id()),
+                // Список сравнения FM-107: строки с отметками целиком; пусто у остальных.
+                "compare": dialog
+                    .compare_lines()
+                    .iter()
+                    .map(|line| json!({
+                        "id": line.id,
+                        "text": line.text,
+                        "checked": line.checked,
+                        "selectable": line.selectable,
+                    }))
+                    .collect::<Vec<_>>(),
                 // Сколько объектов в окне: галочка «разное» имеет смысл только
                 // когда их больше одного (`UI.md` §5).
-                "objects": self.properties_targets.len(),
+                "objects": match &slot.pending {
+                    PendingAction::Properties { targets, .. } => targets.len(),
+                    _ => 0,
+                },
                 "context": dialog.context,
-            }),
+                "id": slot.id,
+                "owner": match slot.owner {
+                    DialogOwner::Main => "main",
+                    DialogOwner::Window(tn_core::winmenu::WindowKind::Editor) => "editor",
+                    DialogOwner::Window(tn_core::winmenu::WindowKind::Viewer) => "viewer",
+                },
+                "count": self.dialogs.len(),
+                })
+            },
             None => Value::Null,
         }
     }
@@ -458,6 +488,8 @@ impl Shell {
                 "current_file": job.current_file,
                 "file_done": job.file_done,
                 "file_total": job.file_total,
+                "detail": job.detail,
+                "trash": job.trash,
             }),
             None => Value::Null,
         }

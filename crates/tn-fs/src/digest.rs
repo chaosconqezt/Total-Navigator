@@ -56,6 +56,8 @@ pub fn checksums_with(
 ) -> Result<Checksums, FsError> {
     let path = path.as_ref();
     let file = crate::ops::open_regular_for_copy(path)?;
+    let size = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+    control.start_file(path, size);
     checksums_from_reader(file, path, control)
 }
 
@@ -82,6 +84,7 @@ pub(crate) fn checksums_from_reader(
             break;
         }
         size += read as u64;
+        control.add_bytes(read as u64);
         crc.update(&buffer[..read]);
         md5.update(&buffer[..read]);
         sha.update(&buffer[..read]);
@@ -103,6 +106,8 @@ pub fn sha256_with(
 ) -> Result<String, FsError> {
     let path = path.as_ref();
     let file = crate::ops::open_regular_for_copy(path)?;
+    let size = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+    control.start_file(path, size);
     let mut reader = BufReader::new(file);
     let mut sha = Sha256::new();
     let mut buffer = vec![0u8; CHUNK];
@@ -116,6 +121,7 @@ pub fn sha256_with(
         if read == 0 {
             break;
         }
+        control.add_bytes(read as u64);
         sha.update(&buffer[..read]);
     }
     Ok(hex(&sha.finalize()))
@@ -313,6 +319,7 @@ pub fn verify_sfv_with(
         match checksums_sfv_file(&resolved, control) {
             Err(FsError::Canceled) => return Err(FsError::Canceled),
             Ok(actual) => {
+                control.add_file();
                 let problem = (actual.crc32 != entry.crc32).then_some("bad");
                 rows.push(VerifyRow {
                     name: entry.name,
@@ -541,6 +548,48 @@ mod tests {
 
     /// Отмена спрашивается между кусками: файл в несколько кусков, «Отменить» после первого —
     /// и сумма не считается, а не доходит до конца. Раньше отмена была только между файлами.
+    #[test]
+    fn checksums_report_the_file_size_and_every_byte_read() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct Counting {
+            bytes: AtomicU64,
+            started: AtomicU64,
+        }
+        impl crate::ops::Control for Counting {
+            fn is_cancelled(&self) -> bool {
+                false
+            }
+            fn add_bytes(&self, bytes: u64) {
+                self.bytes.fetch_add(bytes, Ordering::SeqCst);
+            }
+            fn start_file(&self, _path: &std::path::Path, size: u64) {
+                self.started.store(size, Ordering::SeqCst);
+            }
+        }
+
+        let dir = dir("report");
+        let path = dir.join("data.bin");
+        std::fs::write(&path, vec![3u8; 12345]).expect("файл");
+        let control = Counting {
+            bytes: AtomicU64::new(0),
+            started: AtomicU64::new(0),
+        };
+        let sums = checksums_with(&path, &control).expect("суммы");
+        assert_eq!(sums.size, 12345);
+        assert_eq!(
+            control.started.load(Ordering::SeqCst),
+            12345,
+            "размер файла назван в начале"
+        );
+        assert_eq!(
+            control.bytes.load(Ordering::SeqCst),
+            12345,
+            "каждый прочитанный байт доложен"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn cancellation_is_heard_between_chunks_not_after_the_whole_file() {
         use std::sync::atomic::{AtomicUsize, Ordering};

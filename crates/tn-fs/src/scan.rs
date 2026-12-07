@@ -272,23 +272,23 @@ fn walk_branch(
         };
         let name = entry.name().to_string_lossy().into_owned();
         let child = relative.join(&name);
-        if entry.is_dir() {
-            // Каталожные ссылки не раскрываем — иначе обход может уйти наружу или зациклиться.
-            if item.file_type().is_ok_and(|kind| kind.is_dir()) {
-                walk_branch(
-                    &item.path(),
-                    &child,
-                    depth + 1,
-                    out,
-                    failure_details,
-                    visited,
-                    entry_limit,
-                    false,
-                    control,
-                )?;
-                if out.truncated {
-                    return Ok(());
-                }
+        if entry.is_dir() && item.file_type().is_ok_and(|kind| kind.is_dir()) {
+            // Настоящий каталог: раскрываем. Каталожные ссылки сюда не попадают:
+            // обход по ним может уйти наружу или зациклиться. Они показываются
+            // элементом ветки ниже — в обычной панели видны, прятать их нельзя.
+            walk_branch(
+                &item.path(),
+                &child,
+                depth + 1,
+                out,
+                failure_details,
+                visited,
+                entry_limit,
+                false,
+                control,
+            )?;
+            if out.truncated {
+                return Ok(());
             }
             continue;
         }
@@ -309,6 +309,8 @@ fn walk_branch(
             entry.size(),
             entry.modified(),
         ));
+        control.add_file();
+        control.add_bytes(entry.size());
     }
     Ok(())
 }
@@ -467,6 +469,30 @@ mod tests {
             scan_branch_with_control(&path, &control, 10),
             Err(FsError::Canceled)
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn branch_shows_a_directory_symlink_without_descending_into_it() {
+        let path = dir("branch-link", 0);
+        let inside = path.join("inside");
+        std::fs::create_dir(&inside).expect("каталог");
+        std::fs::write(inside.join("hidden.txt"), b"x").expect("файл");
+        std::os::unix::fs::symlink(&inside, path.join("linkdir")).expect("ссылка");
+        let report = scan_branch(&path).expect("branch scan");
+        let names: Vec<String> = report
+            .entries
+            .iter()
+            .map(|entry| entry.display().to_string())
+            .collect();
+        assert!(
+            names.iter().any(|name| name.ends_with("linkdir")),
+            "ссылка-каталог видна в ветке: {names:?}"
+        );
+        assert!(
+            !names.iter().any(|name| name.contains("hidden.txt")),
+            "внутрь ссылки обход не идёт: {names:?}"
+        );
     }
 
     #[test]

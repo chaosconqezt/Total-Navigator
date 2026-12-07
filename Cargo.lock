@@ -7288,6 +7288,7 @@ dependencies = [
  "sha2 0.10.9",
  "tn-core",
  "trash",
+ "windows-sys 0.60.2",
  "winreg",
 ]
 
@@ -7321,6 +7322,8 @@ dependencies = [
  "tn-core",
  "tn-fs",
  "tn-platform",
+ "unicode-segmentation",
+ "unicode-width",
 ]
 
 [[package]]

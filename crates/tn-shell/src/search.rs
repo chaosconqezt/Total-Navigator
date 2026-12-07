@@ -91,7 +91,7 @@ impl Shell {
             return Outcome::Error("no-search-query".to_string());
         };
         let side = self.active;
-        self.dialog = None;
+        self.dialogs.pop();
         self.pending_pick = None;
         let rows = Self::panel_rows(&report, &query.root);
         let hits = rows.len();
@@ -334,14 +334,14 @@ impl Shell {
             return;
         }
         self.pending_pick = None;
-        self.dialog = None;
+        self.dialogs.pop();
         if self.saved_queries.is_empty() {
             let note = self.queries_note.clone().unwrap_or_default();
             let mut text = "нет сохранённых запросов".to_string();
             if !note.is_empty() {
                 text.push_str(&format!(" · {note}"));
             }
-            self.dialog = Some(Dialog::report("Сохранённые запросы", text, None));
+            let _ = self.dialog_open(Dialog::report("Сохранённые запросы", text, None));
             return;
         }
         self.pending_pick = Some(PickAction::SavedQuery);
@@ -350,7 +350,7 @@ impl Shell {
             "запросов: {} · Enter — запустить, Delete — удалить, Shift+F6 — переименовать",
             items.len()
         );
-        self.dialog = Some(Dialog::pick("Сохранённые запросы", items, Some(summary)));
+        let _ = self.dialog_open(Dialog::pick("Сохранённые запросы", items, Some(summary)));
     }
 
     /// Строка в списке → номер запроса. Сравнение по строке, а не по номеру строки: список
@@ -393,7 +393,7 @@ impl Shell {
         else {
             return Outcome::Error(format!("saved-query-unknown: {name}"));
         };
-        self.dialog = None;
+        self.dialogs.pop();
         self.pending_pick = None;
         // «Текущая панель» — это каталог. Список попаданий — не каталог: запуск
         // с него искал бы не там, где человек думает, и молча.

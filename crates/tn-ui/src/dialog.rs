@@ -4,7 +4,7 @@
 //! никаких самодельных `div`-кнопок, символьных `[ ]`/`[x]`/`>` из текстового протокола и угловых
 //! плашек `top(24)/left(24)`. Любой диалог главного окна, просмотра (`F3`) и правки (`F4`) рисуется
 //! этим модулем: затемнение `theme.overlay`, поверхность `palette.panel` с `theme.radius_lg`,
-//! шапка `DialogHeader` на ступени `palette.chrome`, контролы `Checkbox`, поля ввода с рамкой
+//! шапка `DialogHeader` в цветах и на высоте семейной полосы заголовка (`title_bar_look`/`TITLE_BAR_HEIGHT`), контролы `Checkbox`, поля ввода с рамкой
 //! `theme.input`/`palette.accent` и полоса `DialogFooter` с кнопками `Button` размера `CONTROL_SIZE`.
 
 use std::rc::Rc;
@@ -18,10 +18,10 @@ use gpui_kit::component::theme::ActiveTheme as _;
 use gpui_kit::component::{Disableable as _, Icon, IconName, Selectable as _, Sizable as _};
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, Entity, Focusable as _, IntoElement, MouseButton, MouseDownEvent, SharedString, Window, div, px};
-use gpui_kit_theme::roles::hover_background;
+use gpui_kit_theme::roles::{hover_background, title_bar_look};
 use gpui_kit_theme::{
-    CONTROL_SIZE, Palette, RADIUS_CONTROL, RADIUS_SURFACE, ROW_HEIGHT, TEXT, TOOLBAR_CONTROL,
-    TextToken as _,
+    CONTROL_SIZE, Palette, RADIUS_CONTROL, RADIUS_SURFACE, ROW_HEIGHT, TEXT, TITLE_BAR_HEIGHT,
+    TOOLBAR_CONTROL, TextToken as _,
 };
 
 use tn_core::dialog::{CheckValue, Choice, ConfirmAction, Dialog, DialogKind, RowValue};
@@ -31,14 +31,24 @@ use crate::gui::{SOFT_ACCENT_FILL, fade};
 
 /// Одна ширина карточки диалога: содержимое не может её раздвинуть. Иначе появление
 /// `изм.`, длинного имени или новой кнопки заставляло бы окно прыгать.
-pub(crate) const DIALOG_WIDTH: f32 = 560.0;
+pub(crate) const DIALOG_WIDTH: f32 = 480.0;
 /// Место под отметку `изм.` в строке свойств: занято всегда, поэтому дата и кнопка
 /// «Текущие» не сдвигаются, когда правка появляется.
 const MARKER_WIDTH: f32 = 32.0;
 /// Предел высоты тела диалога: шапка и полоса кнопок всегда остаются в окне.
-const DIALOG_BODY_MAX_HEIGHT: f32 = 460.0;
+const DIALOG_BODY_MAX_HEIGHT: f32 = 420.0;
 /// Высота однострочного поля ввода — в один шаг с компактными контролами темы.
-const INPUT_HEIGHT: f32 = 26.0;
+const INPUT_HEIGHT: f32 = 24.0;
+/// Плотность карточки: она дышит как панель, а не как страница (`family-ui` §4). Боковой отступ —
+/// шаг шкалы 6, вертикальный — 4, между строками — 3: после FM-108 диалог уплотнён ещё одним
+/// шагом, до ритма TC (FM-108, второй шаг). Числа живут здесь, а не в вёрстке: тело диалога, палитра,
+/// экран клавиш и прогресс берут одни и те же значения, иначе плотность снова разъедется по экранам.
+const DIALOG_PAD_X: f32 = 6.0;
+const DIALOG_PAD_Y: f32 = 4.0;
+const DIALOG_GAP: f32 = 3.0;
+/// Отступ модального слоя от края окна: карточка не липнет к рамке, но и не поджимается до
+/// «диалога на подложке».
+const OVERLAY_PAD: f32 = 4.0;
 
 /// Действие пользователя в диалоге, передаваемое владельцу модели (`tn-shell`).
 #[derive(Clone, Debug)]
@@ -70,7 +80,7 @@ pub(crate) enum DialogAction {
 /// Фиксированная ширина всех штатных текстовых кнопок (шаг сетки 4: `32 × 4 = 128`).
 /// Текст центрируется внутри кнопки, а если не влезает — обрезается многоточием внутри
 /// `gpui-kit::Button` и никогда не расширяет кнопку.
-pub(crate) const BUTTON_WIDTH: f32 = 128.0;
+pub(crate) const BUTTON_WIDTH: f32 = 112.0;
 
 /// Штатная текстовая кнопка фиксированной ширины из `gpui-kit` и `gpui-kit-theme`:
 /// все кнопки действий диалогов и панелей строго одной ширины (`BUTTON_WIDTH`), текст по центру,
@@ -160,51 +170,68 @@ pub(crate) fn theme_flex_button(
         .label(label)
 }
 
-/// Модальная подложка во всё окно (`theme.overlay`) с центрированной карточкой диалога.
+/// Карточка диалога по центру окна. Подложка (`theme.overlay`, перехват указателя)
+/// — только у модального: инструмент не закрывает панели ни от клавиш, ни от мыши,
+/// клик мимо его карточки уходит панели под ним.
 fn modal_shell(
     palette: Palette,
     overlay: gpui_kit::Hsla,
     radius_surface: gpui_kit::Pixels,
+    modal: bool,
+    fill: bool,
     header: DialogHeader,
     body: impl IntoElement,
     footer: Option<DialogFooter>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let mut card = div()
-        .w(px(DIALOG_WIDTH))
-        // Сохраняем штатную ширину, но разрешаем карточке сжиматься внутри viewport
-        // (padding overlay уже вычтен flex-контейнером).
-        .min_w(px(0.))
-        .max_w(px(DIALOG_WIDTH))
         .flex()
         .flex_col()
         .text_body()
         .overflow_hidden()
-        .rounded(radius_surface)
         .bg(palette.panel)
-        .border_1()
-        .border_color(palette.border)
         // Клик внутри карточки не уходит в список панелей под диалогом.
         .occlude()
         .child(header)
         .child(body);
+    if fill {
+        // Окно инструмента: карточка — во всю площадь окна, рамку даёт само окно.
+        // Было: фиксированная карточка по центру пустого окна — «диалог на
+        // огромной подложке» (человек с живой машины).
+        card = card.w_full().h_full();
+    } else {
+        card = card
+            .w(px(DIALOG_WIDTH))
+            // Сохраняем штатную ширину, но разрешаем карточке сжиматься внутри viewport
+            // (padding overlay уже вычтен flex-контейнером).
+            .min_w(px(0.))
+            .max_w(px(DIALOG_WIDTH))
+            .rounded(radius_surface)
+            .border_1()
+            .border_color(palette.border);
+    }
     if let Some(footer) = footer {
         card = card.child(footer);
     }
-    div()
+    let mut shell_div = div()
         .id("modal-overlay")
         .absolute()
         .inset_0()
         .flex()
         .items_center()
-        .justify_center()
-        .p_4()
-        .bg(overlay)
+        .justify_center();
+    if !fill {
+        shell_div = shell_div.p(px(OVERLAY_PAD));
+    }
+    if modal {
         // Вся модальная подложка, а не только карточка, закрывает панели от указателя.
-        .occlude()
-        .on_scroll(|_, _, cx| {
-            cx.stop_propagation();
-        })
-        .child(card)
+        shell_div = shell_div
+            .bg(overlay)
+            .occlude()
+            .on_scroll(|_, _, cx| {
+                cx.stop_propagation();
+            });
+    }
+    shell_div.child(card)
 }
 
 type CloseCallback<V> = Rc<dyn Fn(&mut V, &mut Context<V>)>;
@@ -213,6 +240,7 @@ type ActionCallback<V> = Rc<dyn Fn(&mut V, DialogAction, &mut Context<V>)>;
 struct DialogInputState {
     input: Entity<InputState>,
     was_active: bool,
+    syncing: Rc<std::cell::Cell<bool>>,
     _subscription: gpui_kit::Subscription,
 }
 
@@ -223,7 +251,7 @@ fn dialog_input<V: 'static>(
     cx: &mut Context<V>,
     key: String,
     value: String,
-    caret: usize,
+    caret: Option<usize>,
     selection: Option<(usize, usize)>,
     target: DialogInputTarget,
     focus_on_mount: bool,
@@ -237,17 +265,25 @@ fn dialog_input<V: 'static>(
         SharedString::from(key),
         cx,
         move |window, cx| {
+            let syncing = Rc::new(std::cell::Cell::new(false));
+            let syncing_sub = Rc::clone(&syncing);
             let input = cx.new(|cx| InputState::new(window, cx).default_value(initial.clone()));
-            let start_end = selection.unwrap_or((caret, caret));
+            let pos = caret.unwrap_or_else(|| initial.len());
+            let start_end = selection.unwrap_or((pos, pos));
+            syncing.set(true);
             input.update(cx, |state, cx| {
                 state.set_selected_range(start_end.0.min(start_end.1)..start_end.0.max(start_end.1), cx);
                 if focus_on_mount {
                     state.focus_handle(cx).focus(window, cx);
                 }
             });
+            syncing.set(false);
             let weak_root = weak_root.clone();
             let act = Rc::clone(&input_action);
             let subscription = cx.subscribe(&input, move |_, input, event: &InputEvent, cx| {
+                if syncing_sub.get() {
+                    return;
+                }
                 let action = match event {
                     InputEvent::Change => {
                         let state = input.read(cx);
@@ -268,34 +304,43 @@ fn dialog_input<V: 'static>(
             DialogInputState {
                 input,
                 was_active: focus_on_mount,
+                syncing,
                 _subscription: subscription,
             }
         },
     );
 
     state.update(cx, |holder, cx| {
+        holder.syncing.set(true);
         if focus_on_mount && !holder.was_active {
             holder.input.read(cx).focus_handle(cx).focus(window, cx);
         }
         holder.was_active = focus_on_mount;
         let value_changed = holder.input.read(cx).value().as_ref() != value.as_str();
-        let range = selection.unwrap_or((caret, caret));
-        let expected_start = range.0.min(range.1);
-        let expected_end = range.0.max(range.1);
-        let selection_changed = {
+        let selection_changed = caret.map(|pos| {
+            let range = selection.unwrap_or((pos, pos));
+            let expected_start = range.0.min(range.1);
+            let expected_end = range.0.max(range.1);
             let state = holder.input.read(cx);
             let current = state.selected_range();
-            current.start != expected_start || current.end != expected_end
-        };
-        if value_changed || selection_changed {
+            (
+                expected_start,
+                expected_end,
+                current.start != expected_start || current.end != expected_end,
+            )
+        });
+        if value_changed || selection_changed.is_some_and(|(_, _, changed)| changed) {
             let value = value.clone();
             holder.input.update(cx, |state, cx| {
                 if value_changed {
                     state.set_value(value, window, cx);
                 }
-                state.set_selected_range(expected_start..expected_end, cx);
+                if let Some((expected_start, expected_end, _)) = selection_changed {
+                    state.set_selected_range(expected_start..expected_end, cx);
+                }
             });
         }
+        holder.syncing.set(false);
     });
     let input = state.read(cx).input.clone();
     Input::new(&input)
@@ -306,13 +351,18 @@ fn dialog_input<V: 'static>(
         .w_full()
 }
 
-/// Шапка модального окна: ступень `palette.chrome`, заголовок и штатная кнопка закрытия.
+/// Шапка диалога — семейная полоса заголовка: цвета `title_bar_look` и высота
+/// `TITLE_BAR_HEIGHT`, как у полосы главного окна; кнопка закрытия — штатная
+/// иконочная, подсказка — из модели. В окне инструмента шапку не рисуем: там
+/// заголовок — полоса окна (компонент темы в `ToolWindow`), а не карточки.
 fn header_bar<V: 'static>(
     title: String,
     palette: Palette,
+    window: &Window,
     on_close: Option<CloseCallback<V>>,
     cx: &mut Context<V>,
 ) -> DialogHeader {
+    let look = title_bar_look(&palette, window.is_window_active());
     let mut row = div()
         .flex()
         .flex_row()
@@ -320,13 +370,14 @@ fn header_bar<V: 'static>(
         .justify_between()
         .gap_2()
         .w_full()
+        .h_full()
         .child(
             div()
                 .flex_1()
                 .min_w(px(0.))
                 .overflow_hidden()
                 .whitespace_nowrap()
-                .text_color(palette.text)
+                .text_color(look.foreground)
                 .child(title),
         );
     if let Some(close) = on_close {
@@ -342,9 +393,9 @@ fn header_bar<V: 'static>(
         );
     }
     DialogHeader::new()
-        .px_3()
-        .py_1p5()
-        .bg(palette.chrome)
+        .h(TITLE_BAR_HEIGHT)
+        .px(px(DIALOG_PAD_X))
+        .bg(look.background)
         .border_b_1()
         .border_color(palette.border)
         .child(row)
@@ -413,7 +464,7 @@ pub(crate) fn inline_path_input<V: 'static>(
         cx,
         format!("inline-path-{dialog_gen}"),
         dialog.text.clone(),
-        dialog.caret(),
+        Some(dialog.caret()),
         dialog.selection(),
         DialogInputTarget::Text,
         true,
@@ -447,6 +498,7 @@ pub(crate) fn dialog_layer<V: 'static>(
     palette: Palette,
     window: &mut Window,
     cx: &mut Context<V>,
+    fill: bool,
     on_action: impl Fn(&mut V, DialogAction, &mut Context<V>) + 'static,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let theme = cx.theme();
@@ -457,28 +509,44 @@ pub(crate) fn dialog_layer<V: 'static>(
 
     let act: ActionCallback<V> = Rc::new(on_action);
     let close_act = Rc::clone(&act);
-    let header = header_bar(
-        dialog.title.clone(),
-        palette,
-        Some(Rc::new(move |this, cx| {
-            close_act(this, DialogAction::Cancel, cx);
-        })),
-        cx,
-    );
+    let header = if fill {
+        // В окне инструмента заголовок — полоса окна (компонент темы в `ToolWindow`):
+        // карточке своя шапка не нужна, двойной заголовок хуже одного.
+        DialogHeader::new()
+    } else {
+        header_bar(
+            dialog.title.clone(),
+            palette,
+            window,
+            Some(Rc::new(move |this, cx| {
+                close_act(this, DialogAction::Cancel, cx);
+            })),
+            cx,
+        )
+    };
 
     let mut body = div()
-        .max_h(px(DIALOG_BODY_MAX_HEIGHT))
         .overflow_y_scrollbar()
-        .px_3()
-        .py_2p5()
+        .px(px(DIALOG_PAD_X))
+        .py(px(DIALOG_PAD_Y))
         .flex()
         .flex_col()
-        .gap_2();
+        .gap(px(DIALOG_GAP));
+    if fill {
+        // В окне инструмента высота — окно: тело тянется и скроллится внутри него,
+        // а не упирается в потолочный максимум карточки слоя.
+        body = body.flex_1().min_h(px(0.));
+    } else {
+        body = body.max_h(px(DIALOG_BODY_MAX_HEIGHT));
+    }
 
     let has_controls = dialog.is_form()
         || dialog.has_input()
         || dialog.has_rows()
-        || matches!(dialog.kind, DialogKind::Pick | DialogKind::Outline);
+        || matches!(
+            dialog.kind,
+            DialogKind::Pick | DialogKind::Outline | DialogKind::CompareTransfer
+        );
     let preview_below = matches!(dialog.kind, DialogKind::MassRename);
     if !preview_below {
         for text in dialog.prompt.split('\n').filter(|line| !line.is_empty()) {
@@ -500,7 +568,7 @@ pub(crate) fn dialog_layer<V: 'static>(
             let active = index == dialog.active_field();
             let focus_act = Rc::clone(&act);
             let selection = active.then(|| dialog.selection()).flatten();
-            let caret = if active { dialog.caret() } else { value.len() };
+            let caret = if active { Some(dialog.caret()) } else { None };
             let control = dialog_input(
                 window,
                 cx,
@@ -517,7 +585,7 @@ pub(crate) fn dialog_layer<V: 'static>(
                     .id(SharedString::from(format!("dialog-field-{index}")))
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap_0p5()
                     .w_full()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -573,7 +641,7 @@ pub(crate) fn dialog_layer<V: 'static>(
                 dialog.context.as_deref().unwrap_or("")
             ),
             dialog.text.clone(),
-            dialog.caret(),
+            Some(dialog.caret()),
             dialog.selection(),
             DialogInputTarget::Text,
             true,
@@ -619,6 +687,127 @@ pub(crate) fn dialog_layer<V: 'static>(
                             .gap_1p5()
                             .text_color(palette.text)
                             .child(dialog.transfer_policy_label())
+                            .child(
+                                Icon::new(gpui_kit::assets::IconName::ChevronsUpDown)
+                                    .size(TEXT)
+                                    .text_color(palette.text_muted),
+                            ),
+                    ),
+            );
+            let verify_act = Rc::clone(&act);
+            let verify_hover = hover_background(&palette);
+            body = body.child(
+                div()
+                    .id("transfer-verify-row")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .min_h(ROW_HEIGHT)
+                    .px_2()
+                    .rounded(radius_control)
+                    .border_1()
+                    .border_color(palette.border)
+                    .hover(move |this| this.bg(verify_hover))
+                    .on_click(cx.listener(move |this, _, _w, cx| {
+                        verify_act(this, DialogAction::ToggleRow(1), cx);
+                    }))
+                    .child(
+                        div()
+                            .text_color(palette.text_muted)
+                            .child("Проверка копии:"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .text_color(palette.text)
+                            .child(dialog.transfer_verify_label())
+                            .child(
+                                Icon::new(gpui_kit::assets::IconName::ChevronsUpDown)
+                                    .size(TEXT)
+                                    .text_color(palette.text_muted),
+                            ),
+                    ),
+            );
+            if matches!(dialog.kind, DialogKind::Transfer { moving: false }) {
+                let compare_act = Rc::clone(&act);
+                let compare_hover = hover_background(&palette);
+                body = body.child(
+                    div()
+                        .id("transfer-compare-row")
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .min_h(ROW_HEIGHT)
+                        .px_2()
+                        .rounded(radius_control)
+                        .border_1()
+                        .border_color(palette.border)
+                        .hover(move |this| this.bg(compare_hover))
+                        .on_click(cx.listener(move |this, _, _w, cx| {
+                            compare_act(this, DialogAction::ToggleRow(2), cx);
+                        }))
+                        .child(
+                            div()
+                                .text_color(palette.text_muted)
+                                .child("Сравнение:"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .text_color(palette.text)
+                                .child(dialog.transfer_compare_mode_label())
+                                .child(
+                                    Icon::new(gpui_kit::assets::IconName::ChevronsUpDown)
+                                        .size(TEXT)
+                                        .text_color(palette.text_muted),
+                                ),
+                        ),
+                );
+            }
+        }
+        if matches!(dialog.kind, DialogKind::Split) {
+            let split_act = Rc::clone(&act);
+            let split_hover = hover_background(&palette);
+            body = body.child(
+                div()
+                    .id("split-source-row")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .min_h(ROW_HEIGHT)
+                    .px_2()
+                    .rounded(radius_control)
+                    .border_1()
+                    .border_color(palette.border)
+                    .hover(move |this| this.bg(split_hover))
+                    .on_click(cx.listener(move |this, _, _w, cx| {
+                        split_act(this, DialogAction::ToggleRow(0), cx);
+                    }))
+                    .child(
+                        div()
+                            .text_color(palette.text_muted)
+                            .child("Исходник после разрезания:"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .text_color(palette.text)
+                            .child(dialog.split_delete_source_label())
                             .child(
                                 Icon::new(gpui_kit::assets::IconName::ChevronsUpDown)
                                     .size(TEXT)
@@ -684,6 +873,68 @@ pub(crate) fn dialog_layer<V: 'static>(
                             .child(item.clone()),
                     ),
             );
+        }
+        body = body.child(list);
+    }
+
+    if matches!(dialog.kind, DialogKind::CompareTransfer) {
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .rounded(radius_control)
+            .bg(palette.content)
+            .border_1()
+            .border_color(input_border)
+            .overflow_hidden();
+        for (index, line) in dialog.compare_lines().iter().enumerate() {
+            let current = index == dialog.row_cursor();
+            let toggle_act = Rc::clone(&act);
+            let focus_act = Rc::clone(&act);
+            let mut row = div()
+                .id(SharedString::from(format!("dialog-compare-{index}")))
+                .flex()
+                .flex_row()
+                .items_center()
+                .w_full()
+                .min_h(ROW_HEIGHT)
+                .px_2()
+                .gap_2()
+                .text_color(if !line.selectable {
+                    palette.text_muted
+                } else if current {
+                    palette.accent
+                } else {
+                    palette.text
+                })
+                .when(current, |this| {
+                    this.bg(fade(palette.accent, SOFT_ACCENT_FILL))
+                })
+                .hover(move |this| this.bg(palette.row_hover));
+            if line.selectable {
+                row = row.child(
+                    Checkbox::new(SharedString::from(format!("compare-check-{index}")))
+                        .checked(line.checked)
+                        .on_change(cx.listener(move |this, _checked, _window, cx| {
+                            toggle_act(this, DialogAction::ToggleRow(index), cx);
+                        })),
+                );
+            }
+            row = row.child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                            focus_act(this, DialogAction::FocusRow(index), cx);
+                        }),
+                    )
+                    .child(line.text.clone()),
+            );
+            list = list.child(row);
         }
         body = body.child(list);
     }
@@ -754,7 +1005,7 @@ pub(crate) fn dialog_layer<V: 'static>(
                         cx,
                         format!("dialog-property-date-{}-{dialog_gen}", row.id),
                         text.clone(),
-                        text.len(),
+                        None,
                         None,
                         DialogInputTarget::DateRow { index, id: row.id.clone() },
                         cursor,
@@ -882,8 +1133,8 @@ pub(crate) fn dialog_layer<V: 'static>(
         .collect();
 
     let footer = DialogFooter::new()
-        .px_3()
-        .py_2()
+        .px(px(DIALOG_PAD_X))
+        .py_1()
         .bg(palette.chrome)
         .border_t_1()
         .border_color(palette.border)
@@ -892,13 +1143,14 @@ pub(crate) fn dialog_layer<V: 'static>(
         .gap_2()
         .children(buttons);
 
-    modal_shell(palette, overlay, radius_surface, header, body, Some(footer))
+    modal_shell(palette, overlay, radius_surface, dialog.is_modal(), fill, header, body, Some(footer))
 }
 
 /// Модальная палитра команд (`Ctrl+Shift+P`) — та же поверхность и `overlay`, без угловых `px(24)`.
 pub(crate) fn palette_layer<V: 'static>(
     shell: &Shell,
     palette: Palette,
+    window: &Window,
     cx: &mut Context<V>,
     on_close: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_pick: impl Fn(&mut V, tn_core::command::Command, &mut Context<V>) + 'static,
@@ -910,15 +1162,15 @@ pub(crate) fn palette_layer<V: 'static>(
     let radius_control = px(RADIUS_CONTROL);
     let radius_surface = px(RADIUS_SURFACE);
 
-    let header = header_bar("Палитра команд".to_string(), palette, Some(Rc::new(on_close)), cx);
+    let header = header_bar("Палитра команд".to_string(), palette, window, Some(Rc::new(on_close)), cx);
     let mut body = div()
         .max_h(px(DIALOG_BODY_MAX_HEIGHT))
         .overflow_y_scrollbar()
-        .px_3()
-        .py_2p5()
+        .px(px(DIALOG_PAD_X))
+        .py(px(DIALOG_PAD_Y))
         .flex()
         .flex_col()
-        .gap_2()
+        .gap(px(DIALOG_GAP))
         .child(framed_input(
             palette,
             input_border,
@@ -988,6 +1240,8 @@ pub(crate) fn palette_layer<V: 'static>(
         palette,
         overlay,
         radius_surface,
+        true,
+        false,
         header,
         body,
         None,
@@ -998,6 +1252,7 @@ pub(crate) fn palette_layer<V: 'static>(
 pub(crate) fn keys_layer<V: 'static>(
     shell: &Shell,
     palette: Palette,
+    window: &Window,
     cx: &mut Context<V>,
     on_close: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_select: impl Fn(&mut V, isize, &mut Context<V>) + 'static,
@@ -1009,7 +1264,7 @@ pub(crate) fn keys_layer<V: 'static>(
     let radius_control = px(RADIUS_CONTROL);
     let radius_surface = px(RADIUS_SURFACE);
 
-    let header = header_bar("Горячие клавиши".to_string(), palette, Some(Rc::new(on_close)), cx);
+    let header = header_bar("Горячие клавиши".to_string(), palette, window, Some(Rc::new(on_close)), cx);
     let prompt_muted = state.capturing;
     let prompt_el = if state.capturing {
         div()
@@ -1026,11 +1281,11 @@ pub(crate) fn keys_layer<V: 'static>(
     let mut body = div()
         .max_h(px(DIALOG_BODY_MAX_HEIGHT))
         .overflow_y_scrollbar()
-        .px_3()
-        .py_2p5()
+        .px(px(DIALOG_PAD_X))
+        .py(px(DIALOG_PAD_Y))
         .flex()
         .flex_col()
-        .gap_2()
+        .gap(px(DIALOG_GAP))
         .child(
             framed_input(
                 palette,
@@ -1114,6 +1369,8 @@ pub(crate) fn keys_layer<V: 'static>(
         palette,
         overlay,
         radius_surface,
+        true,
+        false,
         header,
         body,
         None,
@@ -1153,6 +1410,7 @@ fn progress_bar_track(
 pub(crate) fn progress_layer<V: 'static>(
     job: &tn_shell::Current,
     palette: Palette,
+    window: &Window,
     cx: &mut Context<V>,
     on_stop: impl Fn(&mut V, u64, &mut Context<V>) + 'static,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
@@ -1161,30 +1419,69 @@ pub(crate) fn progress_layer<V: 'static>(
     let radius_control = px(RADIUS_CONTROL);
     let radius_surface = px(RADIUS_SURFACE);
 
-    let title = if job.moving {
-        "Перемещение"
-    } else {
-        "Копирование"
+    let title = match job.kind {
+        "copy" => "Копирование",
+        "move" => "Перемещение",
+        "delete" => {
+            if job.trash {
+                "Удаление в корзину"
+            } else {
+                "Удаление навсегда"
+            }
+        }
+        "split" => "Разрезать файл",
+        "join" => "Собрать файлы",
+        "search" => "Поиск",
+        "size" => "Размер каталога",
+        "dupes" => "Поиск дубликатов",
+        "checksums" => "Контрольные суммы",
+        "compare" => "Сравнение по содержанию",
+        "compare-dirs" => "Сравнение каталогов",
+        "verify" => "Проверка копии",
+        "trash-restore" => "Возврат из корзины",
+        "snapshot-take" => "Снимок каталога",
+        "snapshot-compare" => "Сравнение снимков",
+        "editor-open" => "Открыть в правке",
+        "copy-paste" => "Вставить из буфера",
+        "cut-paste" => "Переместить из буфера",
+        "branch-selected" => "Ветка по отмеченным",
+        "load-selection" => "Загрузить отметки",
+        "columns-save" | "save-selection" => "Записать список",
+        _ => "Операция",
     };
-    let header = header_bar(title.to_string(), palette, None, cx);
+    let header = header_bar(title.to_string(), palette, window, None, cx);
 
     let file_name = job.current_file.as_deref().unwrap_or("подсчёт…").to_string();
     let file_pct = crate::gui::percent_of(job.file_done, job.file_total).unwrap_or(0);
-    let total_pct = crate::gui::percent_of(job.bytes_done, job.bytes_total)
-        .or_else(|| crate::gui::percent_of(job.files_done as u64, job.files_total as u64))
-        .unwrap_or(0);
-    let (overall_done, overall_total) = if job.bytes_total > 0 {
+    // Байты — мера только пока движок их считает: удаление и обратные операции
+    // байты не двигают, и процент по байтам навсегда остался бы нулём.
+    let total_pct = if job.bytes_done > 0 {
+        crate::gui::percent_of(job.bytes_done, job.bytes_total).unwrap_or(0)
+    } else {
+        crate::gui::percent_of(job.files_done as u64, job.files_total as u64).unwrap_or(0)
+    };
+    let (overall_done, overall_total) = if job.bytes_total > 0 && job.bytes_done > 0 {
         (job.bytes_done, job.bytes_total)
     } else {
         (job.files_done as u64, job.files_total as u64)
     };
 
     let body = div()
-        .px_3()
-        .py_2p5()
+        .px(px(DIALOG_PAD_X))
+        .py(px(DIALOG_PAD_Y))
         .flex()
         .flex_col()
-        .gap_2()
+        .gap(px(DIALOG_GAP))
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_color(palette.text_muted)
+                .child(job.detail.clone()),
+        )
         .child(
             div()
                 .w_full()
@@ -1240,8 +1537,8 @@ pub(crate) fn progress_layer<V: 'static>(
 
     let job_id = job.id;
     let footer = DialogFooter::new()
-        .px_3()
-        .py_2()
+        .px(px(DIALOG_PAD_X))
+        .py_1()
         .bg(palette.chrome)
         .border_t_1()
         .border_color(palette.border)
@@ -1259,6 +1556,8 @@ pub(crate) fn progress_layer<V: 'static>(
         palette,
         overlay,
         radius_surface,
+        true,
+        false,
         header,
         body,
         Some(footer),

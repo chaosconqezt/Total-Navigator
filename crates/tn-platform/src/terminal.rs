@@ -76,17 +76,107 @@ pub fn terminal_available() -> bool {
 }
 
 /// Найти программу в `PATH` (без новых зависимостей).
+///
+/// Проверка зеркалит разрешение запуска: на Unix нужен бит исполняемости
+/// (execvp неисполняемые файлы пропускает и идёт дальше по `PATH`), на Windows
+/// расширение отбирается по `PATHEXT`. Иначе `terminal_available` говорил бы
+/// «есть», а `spawn` этого кандидата пропускал бы. Сам запуск по-прежнему
+/// идёт голым именем: `PATH` — окружение пользователя (R9).
 fn which(program: &str) -> bool {
     let Some(path) = std::env::var_os("PATH") else {
         return false;
     };
-    std::env::split_paths(&path).any(|dir| {
-        let candidate = dir.join(program);
-        candidate.is_file()
-            || std::path::Path::new(&format!("{}.exe", candidate.display())).is_file()
+    let pathext =
+        std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+    find_in_path(program, &path, &pathext)
+}
+
+#[allow(unused_variables)]
+fn find_in_path(program: &str, path: &std::ffi::OsStr, pathext: &str) -> bool {
+    std::env::split_paths(path).any(|dir| {
+        if executable_file(&dir.join(program)) {
+            return true;
+        }
+        #[cfg(windows)]
+        let by_ext = pathext.split(';').any(|ext| {
+            let ext = ext.trim();
+            !ext.is_empty() && executable_file(&dir.join(format!("{program}{ext}")))
+        });
+        #[cfg(not(windows))]
+        let by_ext = false;
+        by_ext
     })
 }
 
+/// Обычный исполняемый файл по этому пути. На Unix исполняемость — бит в правах;
+/// на Windows расширение уже отобрано вызывающим (`PATHEXT`), достаточно файла.
+fn executable_file(candidate: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(candidate) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    let executable = {
+        use std::os::unix::fs::PermissionsExt as _;
+        metadata.permissions().mode() & 0o111 != 0
+    };
+    #[cfg(not(unix))]
+    let executable = true;
+    executable
+}
+
+
+#[cfg(test)]
+mod find_tests {
+    use super::find_in_path;
+    use std::path::PathBuf;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tn-terminal-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("временный каталог");
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_executable_namesake_in_path_does_not_count() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = temp_dir("unix");
+        let fake = dir.join("x-terminal-emulator");
+        std::fs::write(&fake, b"#!/bin/sh\n").expect("подложный терминал");
+        assert!(
+            !find_in_path("x-terminal-emulator", dir.as_os_str(), ""),
+            "без бита исполняемости spawn кандидата пропустит"
+        );
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+        assert!(
+            find_in_path("x-terminal-emulator", dir.as_os_str(), ""),
+            "исполняемый кандидат найден"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pathext_extension_counts_on_windows() {
+        let dir = temp_dir("windows");
+        std::fs::write(dir.join("cmd.exe"), b"fake").expect("подложный cmd");
+        assert!(
+            find_in_path("cmd", dir.as_os_str(), ".COM;.EXE;.CMD"),
+            "cmd.exe находится по PATHEXT"
+        );
+        assert!(
+            !find_in_path("cmd", dir.as_os_str(), ".BAT"),
+            "расширения вне PATHEXT не считаются"
+        );
+        assert!(!find_in_path("missing", dir.as_os_str(), ".EXE"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
 
 #[cfg(all(test, windows))]
 mod windows_tests {

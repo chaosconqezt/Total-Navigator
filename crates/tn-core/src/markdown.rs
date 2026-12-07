@@ -219,8 +219,11 @@ pub fn parse(lines: &[String]) -> Vec<MarkdownLine> {
     parsed
 }
 
-/// Конец таблицы (не включая): шапка, линия под ней и строки с тем же числом
-/// колонок. `None` — обычный текст, даже если в строке есть `|`.
+/// Конец таблицы (не включая): шапка, линия под ней и строки с `|` подряд.
+/// Число ячеек у строк тела может отличаться от шапки (как в GFM): короткая
+/// строка дополняется пустыми ячейками, лишнее сливается в последнюю —
+/// одна строка с неэкранированным `|` в прозе больше не обрывает таблицу
+/// и не оставляет её хвост сырым текстом. `None` — обычный текст.
 fn table_end(lines: &[String], start: usize) -> Option<usize> {
     let header = table_cells(lines.get(start)?)?;
     let separator = lines.get(start + 1)?;
@@ -235,10 +238,7 @@ fn table_end(lines: &[String], start: usize) -> Option<usize> {
         if is_table_separator(line) {
             break;
         }
-        let Some(cells) = table_cells(line) else {
-            break;
-        };
-        if cells.len() != header.len() {
+        if table_cells(line).is_none() {
             break;
         }
         end += 1;
@@ -255,25 +255,29 @@ fn push_table(block: &[String], parsed: &mut Vec<MarkdownLine>) {
         parsed.extend(block.iter().map(|line| parse_line(line)));
         return;
     };
-    let mut rows: Vec<Vec<String>> = vec![header.iter().map(|cell| plain_inline(cell)).collect()];
+    let columns = header.len();
+    let mut rows: Vec<Vec<String>> = vec![fit_cells(
+        header.iter().map(|cell| plain_inline(cell)).collect(),
+        columns,
+    )];
     for line in block.iter().skip(2) {
         if let Some(cells) = table_cells(line) {
-            rows.push(cells.iter().map(|cell| plain_inline(cell)).collect());
+            rows.push(fit_cells(
+                cells.iter().map(|cell| plain_inline(cell)).collect(),
+                columns,
+            ));
         }
     }
-    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
     let mut widths = vec![0usize; columns];
     for row in &rows {
         for (index, cell) in row.iter().enumerate() {
             widths[index] = widths[index].max(cell.chars().count());
         }
     }
-    // Ширина 45 знаков из README (cargo run …) делала таблицу 116 знаков — окно 900px резало её.
-    // Ограничиваем колонку 32 знаками: `render_table_row` обрежет ячейку под эту ширину
-    // с «…» (полный текст — в исходном виде по `F6`), иначе строка не совпадёт с линией.
-    for w in &mut widths {
-        *w = (*w).min(32);
-    }
+    // Ширины — настоящие максимумы ячеек, без потолка: обрезка «…» здесь теряла текст
+    // безвозвратно и в окне, и в протоколе. Под ширину окна таблицу пересобирает
+    // показ (`render_table_row_fit`): колонки сжимаются пропорционально, а текст
+    // ячеек переносится внутри своих колонок — таблица не режется поперёк.
     let table_rule = MarkdownLine {
         kind: MarkdownKind::TableRule {
             widths: widths.clone(),
@@ -295,6 +299,23 @@ fn push_table(block: &[String], parsed: &mut Vec<MarkdownLine>) {
             parsed.push(table_rule.clone());
         }
     }
+}
+
+/// Строка таблицы под число колонок шапки: недостающие ячейки — пустые,
+/// лишние сливаются в последнюю через ` | ` — текст не теряется, а таблица
+/// не разваливается на первой же строке с неэкранированным `|` в прозе.
+fn fit_cells(mut cells: Vec<String>, columns: usize) -> Vec<String> {
+    if columns == 0 {
+        return Vec::new();
+    }
+    if cells.len() > columns {
+        let tail = cells.split_off(columns - 1);
+        cells.push(tail.join(" | "));
+    }
+    while cells.len() < columns {
+        cells.push(String::new());
+    }
+    cells
 }
 
 /// Ячейки строки таблицы: без крайних `|`, с обрезанными пробелами.
@@ -798,8 +819,9 @@ fn render_table_row(cells: &[String], widths: &[usize], header: bool) -> Rendere
     for (index, width) in widths.iter().enumerate() {
         let cell = cells.get(index).map(String::as_str).unwrap_or("");
         let length = cell.chars().count();
-        // Ячейка длиннее ширины (потолок 32 в `push_table`) обрезается с «…»:
-        // раньше она печаталась целиком, и строка таблицы была шире своей линии.
+        // Ячейка длиннее своей ширины обрезается с «…»: из `push_table` ширина всегда
+        // не меньше самой длинной ячейки, так что ветка — страховка для ручных линий,
+        // иначе строка таблицы была бы шире своей линии-разделителя.
         let mut text = if length > *width {
             if *width == 0 {
                 String::new()
@@ -856,6 +878,151 @@ fn render_table_rule(widths: &[usize]) -> RenderedLine {
         }],
         text,
     }
+}
+
+/// Ширины колонок под бюджет знаков окна — «водяной» уровень: колонки уже
+/// своей доли бюджета сохраняют естественную ширину, остаток бюджета делят
+/// широкие. Чистая пропорция здесь плоха: узкая колонка команд (`state`)
+/// получала 3 знака и рвалась по буквам, пока проза забирала всё остальное.
+fn fit_widths(widths: &[usize], cols: usize) -> Vec<usize> {
+    let cols = cols.max(1);
+    let count = widths.len();
+    if count == 0 {
+        return Vec::new();
+    }
+    // Границы `│ ячейка │`: левый край, разделители между колонками, правый край.
+    let overhead = 3 * count + 1;
+    let avail = cols.saturating_sub(overhead);
+    let total: usize = widths.iter().sum();
+    if total <= avail || avail == 0 {
+        return widths.to_vec();
+    }
+    let mut fitted = vec![0usize; count];
+    let mut pool: Vec<usize> = (0..count).collect();
+    let mut budget = avail;
+    while !pool.is_empty() {
+        let fair = budget / pool.len();
+        let small: Vec<usize> = pool
+            .iter()
+            .copied()
+            .filter(|index| widths[*index] <= fair)
+            .collect();
+        if small.is_empty() {
+            // Все шире своей доли: делим поровну, остаток — самым широким.
+            let share = budget / pool.len();
+            for index in &pool {
+                fitted[*index] = share;
+            }
+            let mut leftover = budget - share * pool.len();
+            let mut by_width = pool.clone();
+            by_width.sort_by_key(|index| std::cmp::Reverse(widths[*index]));
+            for index in by_width {
+                if leftover == 0 {
+                    break;
+                }
+                fitted[index] += 1;
+                leftover -= 1;
+            }
+            break;
+        }
+        for index in &small {
+            fitted[*index] = widths[*index];
+            budget -= widths[*index];
+        }
+        pool.retain(|index| !small.contains(index));
+    }
+    // Бюджет меньше числа колонок — окно уже таблицы физически: по одному
+    // знаку каждой непустой колонке, чтобы ни одна не исчезла совсем.
+    for (index, width) in fitted.iter_mut().enumerate() {
+        if *width == 0 && widths[index] > 0 {
+            *width = 1;
+        }
+    }
+    fitted
+}
+
+/// Ячейка, перенесённая по словам под ширину колонки; слово длиннее колонки
+/// режется по знакам. Пустая ячейка — одна пустая строка, чтобы у строки
+/// таблицы всегда была хотя бы одна подстрока.
+fn wrap_cell(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        if word.chars().count() > width {
+            if !current.is_empty() {
+                lines.push(std::mem::take(&mut current));
+            }
+            let chars: Vec<char> = word.chars().collect();
+            for chunk in chars.chunks(width) {
+                let piece: String = chunk.iter().collect();
+                if piece.chars().count() == width {
+                    lines.push(piece);
+                } else {
+                    current = piece;
+                }
+            }
+            continue;
+        }
+        let needed = if current.is_empty() {
+            word.chars().count()
+        } else {
+            current.chars().count() + 1 + word.chars().count()
+        };
+        if needed > width {
+            lines.push(std::mem::take(&mut current));
+            current = word.to_string();
+        } else {
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(word);
+        }
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+/// Строка таблицы под бюджет знаков окна (`cols`): колонки у́же естественных,
+/// текст ячеек перенесён внутри своих колонок. Строк столько, сколько нужно
+/// самой высокой ячейке; остальные в строке пустые, но границы на месте.
+/// Это показ окну; `render` без бюджета остаётся полным — по нему копируют.
+pub fn render_table_row_fit(
+    cells: &[String],
+    widths: &[usize],
+    header: bool,
+    cols: usize,
+) -> Vec<RenderedLine> {
+    let fitted = fit_widths(widths, cols);
+    let mut wrapped: Vec<Vec<String>> = cells
+        .iter()
+        .enumerate()
+        .map(|(index, cell)| {
+            let width = fitted.get(index).copied().unwrap_or(0);
+            wrap_cell(cell, width)
+        })
+        .collect();
+    while wrapped.len() < fitted.len() {
+        wrapped.push(vec![String::new()]);
+    }
+    let height = wrapped.iter().map(Vec::len).max().unwrap_or(1);
+    (0..height)
+        .map(|line_index| {
+            let slice: Vec<String> = wrapped
+                .iter()
+                .map(|cell| cell.get(line_index).cloned().unwrap_or_default())
+                .collect();
+            render_table_row(&slice, &fitted, header)
+        })
+        .collect()
+}
+
+/// Линия-разделитель таблицы под тот же бюджет, что и строки (`render_table_row_fit`):
+/// иначе линия была бы шире строк и колонки разъезжались бы именно на ней.
+pub fn render_table_rule_fit(widths: &[usize], cols: usize) -> RenderedLine {
+    render_table_rule(&fit_widths(widths, cols))
 }
 
 /// Тон строки для просмотрщика: разметка решает, как строка выглядит в `F3`. Тон отдаётся
@@ -1134,11 +1301,11 @@ mod tests {
     }
 
     #[test]
-    fn a_cell_longer_than_the_width_cap_is_truncated_to_the_line() {
+    fn a_long_cell_is_shown_in_full_and_the_rule_matches_it() {
         use super::{MarkdownKind, render};
 
-        // Потолок ширины колонки (32) режет только `widths`: ячейка длиннее
-        // обязана обрезаться в показе, иначе строка шире своей линии-разделителя.
+        // Длинная ячейка показывается целиком: ширина колонки — настоящий максимум,
+        // а строку и линию-разделитель держит равной та же ширина, не обрезка текста.
         let long = "a".repeat(45);
         let lines: Vec<String> = vec![
             "| Name | Value |".to_string(),
@@ -1158,8 +1325,82 @@ mod tests {
             rule.chars().count(),
             "строка и линия одной ширины: {row:?} / {rule:?}"
         );
-        assert!(row.contains('…'), "обрезка названа многоточием: {row}");
-        assert!(!row.contains(&long), "длинная ячейка обрезана: {row}");
+        assert!(row.contains(&long), "длинная ячейка показана целиком: {row}");
+        assert!(!row.contains('…'), "текст не обрезан: {row}");
+    }
+
+    #[test]
+    fn a_ragged_row_does_not_end_the_table() {
+        use super::{MarkdownKind, parse};
+        // Строки с чужим числом ячеек — обычное дело в живой прозе (`|` в тексте
+        // вне кода): таблица продолжается, лишнее сливается в последнюю ячейку,
+        // недостающее дополняется пустыми. Раньше первая же такая строка
+        // обрывала таблицу, и хвост файла печатался сырым исходником.
+        let document = parse(&lines(
+            "| A | B |\n| --- | --- |\n| 1 | x | y |\n| 2 |\n| 3 | z |\n",
+        ));
+        assert_eq!(document.len(), 6, "номер строки — по файлу: {document:?}");
+        for row in [&document[2], &document[3], &document[4]] {
+            assert!(
+                matches!(row.kind, MarkdownKind::TableRow { header: false, .. }),
+                "строка таблицы: {row:?}"
+            );
+        }
+        assert!(
+            matches!(&document[2].kind, MarkdownKind::TableRow { cells, .. } if cells == &vec!["1".to_string(), "x | y".to_string()]),
+            "лишнее слито в последнюю ячейку: {:?}",
+            document[2].kind
+        );
+        assert!(
+            matches!(&document[3].kind, MarkdownKind::TableRow { cells, .. } if cells == &vec!["2".to_string(), String::new()]),
+            "недостающее дополнено пустой ячейкой: {:?}",
+            document[3].kind
+        );
+    }
+
+    #[test]
+    fn fitted_table_rows_stay_inside_the_window_budget() {
+        use super::{MarkdownKind, parse, render_table_row_fit, render_table_rule_fit};
+        let document = parse(&lines(
+            "| Короткая | Длинный заголовок колонки |\n| --- | --- |\n| текст ячейки подлиннее одной строки | 2 |\n",
+        ));
+        let MarkdownKind::TableRow {
+            cells,
+            widths,
+            header,
+        } = &document[2].kind
+        else {
+            panic!("строка таблицы: {:?}", document[2].kind);
+        };
+        let fitted = render_table_row_fit(cells, widths, *header, 40);
+        assert!(
+            fitted.len() > 1,
+            "ячейка перенесена внутри колонки: {fitted:?}"
+        );
+        assert!(
+            fitted
+                .iter()
+                .all(|line| line.text.chars().count() <= 40),
+            "строка в бюджете окна: {:?}",
+            fitted.iter().map(|line| line.text.clone()).collect::<Vec<_>>()
+        );
+        assert!(
+            fitted
+                .iter()
+                .all(|line| line.text.starts_with('│') && line.text.ends_with('│')),
+            "границы на месте у каждой части: {fitted:?}"
+        );
+        let MarkdownKind::TableRule { widths } = &document[1].kind else {
+            panic!("линия таблицы: {:?}", document[1].kind);
+        };
+        let rule = render_table_rule_fit(widths, 40);
+        assert_eq!(
+            rule.text.chars().count(),
+            fitted[0].text.chars().count(),
+            "линия и строка одной ширины: {} / {}",
+            rule.text,
+            fitted[0].text
+        );
     }
 
     fn lines(text: &str) -> Vec<String> {

@@ -63,11 +63,6 @@ pub struct Editor {
     /// как у просмотра (`Shell::viewer_encoding`). Держится отдельно от `window.encoding()`:
     /// там всегда лежит то, чем файл декодирован сейчас.
     encoding_choice: Option<tn_fs::TextEncoding>,
-    /// Совпадения последнего поиска — вхождения `(строка, колонка)` с нуля, тот же смысл,
-    /// что у замены и у `Buffer::find_matches`. Просмотр листает их же (`textwin`).
-    matches: Vec<(usize, usize)>,
-    /// Где мы внутри `matches`: `None` — поиска не было или он не нашёл ничего.
-    current: Option<usize>,
     /// Режим «только чтение»: `F2` и смена концов строк отказывают.
     pub(super) readonly: bool,
     /// Когда текст проверялся в прошлый раз: разбор идёт не на каждую букву.
@@ -76,15 +71,9 @@ pub struct Editor {
     problem_return: Option<(usize, usize)>,
     /// Пустой новый буфер («Без имени»), ещё не привязанный к файлу на диске.
     unnamed: bool,
-    /// Слово под выделением и его вхождения: футеру — счётчик, тексту — подсветка.
-    word: Option<String>,
-    word_matches: Vec<(usize, usize)>,
     /// Пара скобок под кареткой. Ищется только когда каретка рядом со скобкой: иначе весь
     /// текст собирался бы на каждое движение.
     bracket: Option<tn_core::brackets::BracketMatch>,
-    /// Тянем выделение мышью — тот же флаг, что у просмотра: автопрокрутка без него не знает,
-    /// чья это протяжка.
-    dragging: bool,
 }
 
 /// Кнопка полосы окна правки `F4`, обогащённая состоянием модели.
@@ -135,19 +124,17 @@ impl Editor {
 
     /// Сколько совпадений нашёл последний поиск (вхождения, а не строки).
     pub fn matches(&self) -> usize {
-        self.matches.len()
+        self.window.matches_count()
     }
 
     /// Текущее совпадение с единицы — как `Viewer::current_match`.
     pub fn current_match(&self) -> Option<usize> {
-        self.current.map(|index| index + 1)
+        self.window.current_match()
     }
 
     /// Строка текущего совпадения с единицы — как `Viewer::hit`.
     pub fn hit(&self) -> Option<usize> {
-        self.current
-            .and_then(|index| self.matches.get(index).copied())
-            .map(|(row, _)| row + 1)
+        self.window.hit()
     }
 
     pub fn line_ending(&self) -> tn_fs::LineEnding {
@@ -207,24 +194,24 @@ impl Editor {
 
     /// Слово под выделением: только если выделено ровно слово.
     pub fn selected_word(&self) -> Option<&str> {
-        self.word.as_deref()
+        self.window.selected_word()
     }
 
     /// Вхождения этого слова в буфер — `(строка, колонка)` с нуля.
     pub fn word_matches(&self) -> &[(usize, usize)] {
-        &self.word_matches
+        self.window.word_matches()
     }
 
     /// Подпись счётчика для футера: `слово foo: 3`.
     pub fn word_label(&self) -> Option<String> {
-        let word = self.word.as_deref()?;
-        Some(tn_core::textwin::word_label(word, self.word_matches.len()))
+        let word = self.window.word.as_deref()?;
+        Some(tn_core::textwin::word_label(word, self.window.word_matches.len()))
     }
 
     /// Строки для рисок на треке: совпадения поиска без повторов. Строку ошибки проверки
     /// окно берёт у `error_line` — это разные вещи, и на треке они разного цвета.
     pub fn track_lines(&self) -> Vec<usize> {
-        tn_core::textwin::track_lines(&self.matches)
+        tn_core::textwin::track_lines(&self.window.matches)
     }
 
     /// Уровни вложенности видимых строк — направляющие в поле текста.
@@ -259,14 +246,10 @@ impl Editor {
             .as_deref()
             .and_then(tn_core::textwin::selected_word)
             .map(str::to_string);
-        if word == self.word {
+        if word == self.window.word {
             return;
         }
-        self.word_matches = match word.as_deref() {
-            Some(word) => tn_core::textwin::match_positions(self.buffer.lines(), word),
-            None => Vec::new(),
-        };
-        self.word = word;
+        self.window.refresh_word(word, self.buffer.lines());
     }
 
     /// Пересчитать пару скобок: весь текст собирается только если каретка стоит рядом
@@ -294,18 +277,15 @@ impl Editor {
 
     /// Нажатие в тексте начинает протяжку.
     pub fn begin_drag(&mut self) {
-        self.dragging = true;
+        self.window.begin_drag();
     }
 
     /// Кнопка отпущена — протяжка кончилась. `true` — она была.
     pub fn end_drag(&mut self) -> bool {
-        let was = self.dragging;
-        self.dragging = false;
-        was
+        self.window.end_drag()
     }
-
     pub fn dragging(&self) -> bool {
-        self.dragging
+        self.window.is_dragging()
     }
 
     /// Протяжка ушла за верхний (`direction < 0`) или нижний край: окно едет на строку,
@@ -317,7 +297,7 @@ impl Editor {
         visible: usize,
         granularity: tn_core::edit::Granularity,
     ) -> bool {
-        if !self.dragging {
+        if !self.window.dragging {
             return false;
         }
         let visible = visible.max(1);
@@ -445,9 +425,7 @@ impl Editor {
 
     /// Снять запрос, совпадения и текущую подсветку.
     pub fn clear_search(&mut self) {
-        self.window.set_query("");
-        self.matches.clear();
-        self.current = None;
+        self.window.clear_search();
     }
 
     /// Найти `query` и встать на первое совпадение; возвращает их число.
@@ -455,16 +433,17 @@ impl Editor {
     /// переезжает — иначе человек искал бы глазами то, что уже найдено.
     pub fn search(&mut self, query: &str, visible: usize) -> usize {
         self.window.set_query(query);
-        self.matches = self.buffer.find_matches(self.window.query());
-        match self.matches.first().copied() {
+        let found = self.buffer.find_matches(self.window.query());
+        self.window.replace_matches(found);
+        match self.window.first_match() {
             Some((row, col)) => {
-                self.current = Some(0);
+                self.window.current = Some(0);
                 self.buffer.set_cursor(row, col);
                 self.follow_cursor(visible);
             }
-            None => self.current = None,
+            None => self.window.current = None,
         }
-        self.matches.len()
+        self.window.matches.len()
     }
 
     /// Следующее (`F3`, `delta = 1`) или предыдущее (`Shift+F3`) совпадение.
@@ -474,26 +453,26 @@ impl Editor {
         // Источник истины — буфер: между поиском и `F3` текст мог измениться, а список
         // совпадений обязан говорить о том, что видно сейчас. Модель его запоминает, чтобы
         // `state`, подсказка и окно считали по одному числу.
-        self.matches = self.buffer.find_matches(self.window.query());
-        if self.matches.is_empty() {
-            self.current = None;
+        self.window.matches = self.buffer.find_matches(self.window.query());
+        if self.window.matches.is_empty() {
+            self.window.current = None;
             return None;
         }
-        let total = self.matches.len();
+        let total = self.window.matches.len();
         let cursor = self.buffer.cursor();
         let index = if delta >= 0 {
-            self.matches
+            self.window.matches
                 .iter()
                 .position(|(row, col)| (*row, *col) > cursor)
                 .unwrap_or(0)
         } else {
-            self.matches
+            self.window.matches
                 .iter()
                 .rposition(|(row, col)| (*row, *col) < cursor)
                 .unwrap_or(total - 1)
         };
-        let (row, col) = self.matches[index];
-        self.current = Some(index);
+        let (row, col) = self.window.matches[index];
+        self.window.current = Some(index);
         self.buffer.set_cursor(row, col);
         self.follow_cursor(visible);
         Some((row, col, total))
@@ -503,16 +482,16 @@ impl Editor {
     /// Так поиск переживает то, что текст пересобрали (смена кодировки, `F5`):
     /// «найдено 3/7» не пропадает из подсказки, а указывает на то, что под кареткой.
     fn refresh_matches(&mut self) {
-        self.matches = self.buffer.find_matches(self.window.query());
+        self.window.matches = self.buffer.find_matches(self.window.query());
         let cursor = self.buffer.cursor();
-        self.current = if self.matches.is_empty() {
+        self.window.current = if self.window.matches.is_empty() {
             None
         } else {
             Some(
-                self.matches
+                self.window.matches
                     .iter()
                     .position(|position| *position >= cursor)
-                    .unwrap_or(self.matches.len() - 1),
+                    .unwrap_or(self.window.matches.len() - 1),
             )
         };
     }
@@ -889,16 +868,11 @@ impl Shell {
             content_hash: tn_fs::content_hash(&file.bytes),
             bytes: file.bytes.clone(),
             encoding_choice: None,
-            matches: Vec::new(),
-            current: None,
             readonly,
             last_check: Instant::now(),
             problem_return: None,
             unnamed: false,
-            word: None,
-            word_matches: Vec::new(),
             bracket: None,
-            dragging: false,
         });
         self.refresh_editor_check();
         self.refresh_editor_colors();
@@ -1866,17 +1840,12 @@ impl Shell {
                     content_hash: tn_fs::content_hash(&file.bytes),
                     bytes: file.bytes,
                     encoding_choice: choice,
-                    matches: Vec::new(),
-                    current: None,
                     // Файл, выросший за предел, тоже открыт не весь: печатать в него нельзя.
                     readonly: file.truncated || readonly,
                     last_check: Instant::now(),
                     problem_return: None,
                     unnamed: false,
-                    word: None,
-                    word_matches: Vec::new(),
                     bracket: None,
-                    dragging: false,
                 });
                 if let Some(editor) = self.editor.as_mut() {
                     editor.buffer.set_cursor(cursor.0, cursor.1);
@@ -2391,16 +2360,11 @@ impl Shell {
             content_hash: 0,
             bytes: Vec::new(),
             encoding_choice: None,
-            matches: Vec::new(),
-            current: None,
             readonly: false,
             last_check: Instant::now(),
             problem_return: None,
             unnamed: true,
-            word: None,
-            word_matches: Vec::new(),
             bracket: None,
-            dragging: false,
         });
         Outcome::Done
     }
@@ -3391,7 +3355,7 @@ mod tests {
             "отмена ничего не удалила"
         );
 
-        // `F8` спрашивает и для корзины (решение 06.12): до «да» файл на месте, после — в
+        // `F8` спрашивает и для корзины: до «да» файл на месте, после — в
         // корзине. На Windows настоящий вызов попал бы в Recycle Bin текущего пользователя;
         // его изолированно проверяет Windows-тест tn-fs, поэтому здесь — только preflight.
         #[cfg(unix)]

@@ -32,6 +32,63 @@ pub enum DialogOwner {
     Main,
     Window(tn_core::winmenu::WindowKind),
 }
+
+/// Один открытый диалог: сам диалог, его владелец, фокус и намерение, ради
+/// которого он открыт. Намерение живёт в слоте, а не в полях оболочки: два
+/// открытых диалога не делят одно `pending_*` (шаг 2 FM-095).
+struct DialogSlot {
+    /// Порядковый номер: `state.dialog.id`, растёт с каждым открытием.
+    id: u64,
+    owner: DialogOwner,
+    dialog: Dialog,
+    pending: PendingAction,
+    /// Фокус сейчас в этом диалоге (ставит окно по фактическому фокусу GPUI).
+    focused: bool,
+}
+
+/// Что открыватель положил в оболочку ради этого диалога. Сеттеры по-прежнему
+/// пишут staging-поля `Shell` ДО `dialog_open`; слот забирает своё в момент
+/// открытия — прежние точки записи не меняются.
+/// Намерение сравнения FM-107: задача сравнения, её источники и назначение,
+/// строки диалога передачи (политика, проверка, режим сравнения) и — после
+/// завершения задачи — отчёт движка. Живёт в слоте списка сравнения; `Esc`
+/// оттуда возвращает в диалог передачи по этим же данным.
+#[derive(Clone)]
+struct PendingCompare {
+    job_id: u64,
+    sources: Vec<PathBuf>,
+    destination: PathBuf,
+    policy_index: usize,
+    verify_index: usize,
+    content: bool,
+    report: Option<tn_fs::treecompare::TreeCompareReport>,
+}
+
+enum PendingAction {
+    None,
+    Pick(Option<PickAction>),
+    QueryEdit(Option<QueryEdit>),
+    Op(Option<PendingOp>),
+    Delete(Option<Vec<tn_fs::Confirmed>>),
+    Transfer(Option<Vec<PathBuf>>),
+    QuerySave(Option<tn_fs::search::SavedQuery>),
+    Editor(Option<EditorIntent>),
+    Rename(Option<tn_fs::ops::Snapshot>),
+    Split(Option<tn_fs::ops::Snapshot>),
+    Join(Option<tn_fs::ops::Snapshot>),
+    TrashRestore(Option<Vec<tn_fs::trashcan::RestoreTarget>>),
+    Paste(Option<(Vec<tn_fs::Confirmed>, bool)>),
+    Shortcut(Option<tn_fs::ops::Snapshot>),
+    Attributes(Option<tn_fs::ops::Snapshot>),
+    Properties {
+        targets: Vec<PathBuf>,
+        snapshots: Vec<tn_fs::ops::Snapshot>,
+    },
+    MassRename(Option<MassRenameInput>),
+    Compare(Option<PendingCompare>),
+    RecoveryParts(Vec<tn_fs::Confirmed>),
+    RecoveryDismiss(Option<(journal::Intent, String)>),
+}
 mod history;
 mod layout;
 mod menus;
@@ -75,8 +132,8 @@ use thumbs::{Stamp, ThumbCache};
 use tn_core::clipboard::{NullClipboard, SystemClipboard, unc_text};
 use tn_core::command::Command;
 use tn_core::dialog::{
-    CheckRow, CheckValue, Choice, ConfirmAction, Dialog, DialogKind, MaskAction, NameAction,
-    RowGroup,
+    CheckRow, CheckValue, Choice, CompareLine, ConfirmAction, Dialog, DialogKind, MaskAction,
+    NameAction, RowGroup,
 };
 use tn_core::entry::EntryKind;
 use tn_core::key_settings::{KeyRow, KeySettings};
@@ -478,6 +535,9 @@ struct PendingOp {
     confirmed: Option<Vec<tn_fs::Confirmed>>,
     destination: PathBuf,
     policy: ConflictPolicy,
+    /// Режим проверки копии исходной задачи: продолжение после конфликта или
+    /// предупреждения о месте сверяется так же, как было поставлено.
+    verify: tn_fs::ops::VerifyMode,
     /// Что человек видел в диалоге: ответ относится к этому снимку, а не к тому, что по пути сейчас
     seen: Option<tn_fs::ops::Snapshot>,
 }
@@ -496,6 +556,8 @@ struct PendingRest {
     confirmed: Option<Vec<tn_fs::Confirmed>>,
     destination: PathBuf,
     policy: ConflictPolicy,
+    /// Режим проверки копии первого шага: остаток сверяется так же, как он.
+    verify: tn_fs::ops::VerifyMode,
 }
 
 /// Открытое меню: какой раздел и какой пункт подсвечен.
@@ -687,8 +749,11 @@ struct MassRenameInput {
     sources: Vec<tn_fs::massrename::RenameSource>,
     /// Идентичность показанных записей; план не даёт права переименовывать подмены.
     snapshots: Vec<tn_fs::ops::Snapshot>,
-    /// Имена соседей в нижнем регистре, включая сами выбранные элементы.
+    /// Имена соседей как есть, включая сами выбранные элементы: складывает уже план.
     existing: std::collections::HashSet<String>,
+    /// Чувствительность регистра каталога по API места назначения (`FM-105`):
+    /// снята один раз при открытии формы; preview и применение используют её же.
+    sensitivity: tn_fs::massrename::CaseSensitivity,
 }
 
 /// Короткий отчёт об операции для `state` и протокола.
@@ -740,13 +805,13 @@ pub struct Shell {
     quick: QuickState,
     /// Кэш эскизов: миниатюры, посчитанные потоком задач.
     thumbs: ThumbCache,
-    /// Свободное место томов: корень тома → `(когда ответили, байты)`.
-    /// `None` внутри — «спросили, ответа нет» (нет прав, нет утилиты, чужой том):
-    /// ноль сюда не попадает никогда, иначе он читался бы как «места нет».
+    /// Свободное место по пути панели: путь → `(когда ответили, байты)`.
+    /// `None` внутри — «спросили, ответа нет» (нет прав, том не отвечает):
+    /// ноль вместо «не знаю» не подставляется, иначе он читался бы как «места нет».
     free_cache: HashMap<PathBuf, (Instant, Option<u64>)>,
-    /// Путь панели → `(корень тома, когда спрашивали)`. Корень ищет поток: список
-    /// томов читается из `/proc/mounts`, и на каждый кадр это лишняя работа.
-    free_paths: HashMap<PathBuf, (PathBuf, Instant)>,
+    /// Путь панели → когда спрашивали последний раз: пока ответа нет, повторный
+    /// вопрос не чаще `FREE_EVERY`, иначе кадр завалил бы поток запросами.
+    free_asked: HashMap<PathBuf, Instant>,
     /// Поток, который спрашивает систему: `df` на сетевом томе висит секундами,
     /// а кадр ждать не обязан (I24 — тяжёлое не в потоке интерфейса).
     free_probe: Option<FreeSpaceProbe>,
@@ -756,7 +821,11 @@ pub struct Shell {
     thumbs_failed: HashMap<PathBuf, String>,
     menu: Option<MenuState>,
     palette: Option<PaletteState>,
-    dialog: Option<Dialog>,
+    /// Открытые диалоги (шаг 2 FM-095): активный — последний. Пока живёт прежняя
+    /// семантика «открытие поверх — замена», стек глубже одного не бывает;
+    /// окна инструментов (шаг 3) смогут держать несколько.
+    dialogs: Vec<DialogSlot>,
+    next_dialog_id: u64,
     /// Экран настройки клавиш (`KEYS.md` §8): открыт — значит клавиши идут ему.
     keys: Option<KeySettings>,
     pending_op: Option<PendingOp>,
@@ -813,6 +882,12 @@ pub struct Shell {
     rename_target: Option<tn_fs::ops::Snapshot>,
     /// Исходник, показанный в форме разбиения.
     split_target: Option<tn_fs::ops::Snapshot>,
+    /// Часть, для которой открыт вопрос о сборке (`JoinFiles`).
+    join_target: Option<tn_fs::ops::Snapshot>,
+    /// Элемент, для которого открыт вопрос о создании ярлыка (`Shortcut`).
+    shortcut_target: Option<tn_fs::ops::Snapshot>,
+    /// Записи корзины, для которых открыт вопрос о возврате (`TrashRestore`).
+    pending_trash_restore: Option<Vec<tn_fs::trashcan::RestoreTarget>>,
     /// Исходник, показанный в форме атрибутов.
     attributes_target: Option<tn_fs::ops::Snapshot>,
     /// Начало прерванной конфликтом операции: её отчёт ещё не полон, но план
@@ -847,7 +922,6 @@ pub struct Shell {
     /// Окно, которому принадлежит следующая клавиша: `viewer` или `editor`.
     /// Его ставят `view open`, `edit open` и `key @viewer …`, читает `state.text.focus`.
     text_focus: Option<tn_core::winmenu::WindowKind>,
-    dialog_owner: DialogOwner,
     dialog_owner_hint: DialogOwner,
     /// Как тянется выделение мышью в текстовом окне: ставится нажатием, читается протяжкой
     /// (`1` клик — по знакам, `2` — по словам, `3` — по строкам). Одно поле на `F3` и `F4`:
@@ -993,6 +1067,10 @@ pub struct Shell {
     pending_delete: Option<Vec<tn_fs::Confirmed>>,
     /// Выбранные пути для диалога передачи (`F5`/`F6`).
     pending_transfer: Option<Vec<PathBuf>>,
+    /// Идёт или готово сравнение FM-107: staging до открытия списка сравнения.
+    pending_compare: Option<PendingCompare>,
+    /// Снимки буфера и режим «вырезать» для вопроса о вставке (`Ctrl+V`).
+    pending_paste: Option<(Vec<tn_fs::Confirmed>, bool)>,
     /// Те же часы для просмотра: своя частота, свой файл.
     last_viewer_watch: Instant,
 }
@@ -1002,21 +1080,23 @@ pub struct Shell {
 /// Не общий пул задач: у вопроса нет ни отмены, ни прогресса — только «сколько осталось».
 struct FreeSpaceProbe {
     ask: std::sync::mpsc::Sender<PathBuf>,
-    answers: std::sync::mpsc::Receiver<(PathBuf, PathBuf, Option<u64>)>,
+    answers: std::sync::mpsc::Receiver<(PathBuf, Option<u64>)>,
 }
 
 impl FreeSpaceProbe {
     /// Один поток на оболочку; он живёт, пока жива оболочка (канал закрывается —
-    /// поток выходит из цикла). Ответ несёт и путь, и корень тома: корень нужен
-    /// кэшу, а путь — тому, кто спрашивал.
+    /// поток выходит из цикла). Ответ несёт путь вопроса: по нему оболочка
+    /// кладёт байты в кэш. Спрашивают по самому пути через ближайшего существующего
+    /// предка: `statvfs`/`GetDiskFreeSpaceExW` сами находят том, а приближённый корень
+    /// из списка дисков мог указать на чужой.
     fn start() -> Self {
         let (ask, requests) = std::sync::mpsc::channel::<PathBuf>();
         let (answers_tx, answers) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             while let Ok(path) = requests.recv() {
-                let root = tn_fs::drives::volume_root(&path);
-                let bytes = tn_platform::disk::free_space(&root);
-                if answers_tx.send((path, root, bytes)).is_err() {
+                let at = tn_fs::drives::existing_ancestor(&path);
+                let bytes = tn_platform::disk::free_space(&at);
+                if answers_tx.send((path, bytes)).is_err() {
                     break;
                 }
             }
@@ -1026,13 +1106,19 @@ impl FreeSpaceProbe {
 }
 
 impl Shell {
-    /// Окно-владелец открытого модального диалога.
+    /// Окно-владелец открытого модального диалога (`Main`, когда диалога нет).
     pub fn dialog_owner(&self) -> DialogOwner {
-        self.dialog_owner
+        self.dialogs
+            .last()
+            .map(|slot| slot.owner)
+            .unwrap_or(DialogOwner::Main)
     }
 
     pub fn set_dialog_owner(&mut self, owner: DialogOwner) {
-        self.dialog_owner = owner;
+        match self.dialogs.last_mut() {
+            Some(slot) => slot.owner = owner,
+            None => self.dialog_owner_hint = owner,
+        }
     }
 
     pub(crate) fn with_dialog_owner<R>(
@@ -1078,40 +1164,84 @@ fn frame_text(text: &str, inner: usize) -> String {
     format!("│ {} │\n", fit(text, inner))
 }
 
-/// Влезть ровно в `width`: короткое — добить пробелами, длинное — порезать с `…`. Молча
-/// обрезанная строка выглядела бы полной, поэтому обрезка всегда видна (`UI.md` §7).
+/// Ширина одной графемы в терминальных колонках: шире всего её знака
+/// (ZWJ-последовательность из emoji терминал рисует одной картинкой в две
+/// колонки, а сумма ширин дала бы больше).
+fn grapheme_width(grapheme: &str) -> usize {
+    use unicode_width::UnicodeWidthChar;
+    grapheme
+        .chars()
+        .filter_map(|character| character.width())
+        .max()
+        .unwrap_or(0)
+}
+
+/// Отображаемая ширина текста в терминальных колонках: CJK и emoji — две,
+/// combining-знаки — ноль (R16). Для чистого ASCII равна числу знаков.
+fn display_width(text: &str) -> usize {
+    use unicode_segmentation::UnicodeSegmentation;
+    text.graphemes(true).map(grapheme_width).sum()
+}
+
+/// Влезть ровно в `width` колонок: короткое — добить пробелами, длинное —
+/// порезать с `…`. Молча обрезанная строка выглядела бы полной, поэтому
+/// обрезка всегда видна (`UI.md` §7). Режется по границам графем (R17).
 fn fit(text: &str, width: usize) -> String {
-    let count = text.chars().count();
-    if count <= width {
+    use unicode_segmentation::UnicodeSegmentation;
+    let text_width = display_width(text);
+    if text_width <= width {
         let mut out = text.to_string();
-        out.push_str(&" ".repeat(width - count));
+        out.push_str(&" ".repeat(width - text_width));
         return out;
     }
     let keep = width.saturating_sub(1);
-    let mut out: String = text.chars().take(keep).collect();
+    let mut used = 0usize;
+    let mut out = String::new();
+    for grapheme in text.graphemes(true) {
+        let grapheme_width = grapheme_width(grapheme);
+        if used + grapheme_width > keep {
+            break;
+        }
+        used += grapheme_width;
+        out.push_str(grapheme);
+    }
     out.push('…');
     out
 }
 
 /// Прижать к правому краю: полоса кнопок стоит там, где её ищет рука (`UI.md` §8).
 fn pad_start(text: &str, width: usize) -> String {
-    let count = text.chars().count();
-    if count >= width {
+    let text_width = display_width(text);
+    if text_width >= width {
         return fit(text, width);
     }
-    format!("{}{text}", " ".repeat(width - count))
+    format!("{}{text}", " ".repeat(width - text_width))
 }
 
 /// Длинный путь режется **с начала**: хвост важнее, по нему ищут файл (`UI.md` §7).
+/// Срез — по границам графем: базовая буква не отрывается от combining-знака,
+/// а emoji-последовательность не рвётся пополам (R17).
 pub fn fit_path_tail(text: &str, width: usize) -> String {
-    let count = text.chars().count();
-    if count <= width {
+    use unicode_segmentation::UnicodeSegmentation;
+    if display_width(text) <= width {
         return text.to_string();
     }
     let keep = width.saturating_sub(1);
-    let skip = count - keep;
+    let graphemes: Vec<&str> = text.graphemes(true).collect();
+    let mut used = 0usize;
+    let mut start = graphemes.len();
+    for (index, grapheme) in graphemes.iter().enumerate().rev() {
+        let grapheme_width = grapheme_width(grapheme);
+        if used + grapheme_width > keep {
+            break;
+        }
+        used += grapheme_width;
+        start = index;
+    }
     let mut out = String::from("…");
-    out.extend(text.chars().skip(skip));
+    for grapheme in &graphemes[start..] {
+        out.push_str(grapheme);
+    }
     out
 }
 
@@ -1205,6 +1335,18 @@ fn frame_dialog(dialog: &Dialog, inner: usize) -> Vec<String> {
             }
         }
     }
+    if matches!(dialog.kind, tn_core::dialog::DialogKind::CompareTransfer) {
+        for line in dialog.compare_lines() {
+            let glyph = if !line.selectable {
+                "    "
+            } else if line.checked {
+                "[x] "
+            } else {
+                "[ ] "
+            };
+            lines.push(fit(&format!("{glyph}{}", line.text), inner));
+        }
+    }
     // Полоса кнопок — последняя строка тела. Недоступная кнопка в круглых скобках:
     // в окне её тоже не нажать, и в тексте это видно, а не угадывается.
     let buttons: Vec<String> = dialog
@@ -1285,6 +1427,10 @@ fn dialog_kind_id(kind: DialogKind) -> &'static str {
         DialogKind::Confirm(ConfirmAction::EditorMixedEol) => "confirm-editor-mixed-eol",
         DialogKind::Confirm(ConfirmAction::RecoveryClean) => "confirm-recovery-clean",
         DialogKind::Confirm(ConfirmAction::RecoveryDismiss) => "confirm-recovery-dismiss",
+        DialogKind::Confirm(ConfirmAction::JoinFiles) => "confirm-join",
+        DialogKind::Confirm(ConfirmAction::TrashRestore) => "confirm-trash-restore",
+        DialogKind::Confirm(ConfirmAction::Paste) => "confirm-paste",
+        DialogKind::Confirm(ConfirmAction::Shortcut) => "confirm-shortcut",
         DialogKind::Conflict => "conflict",
         DialogKind::Filter => "filter",
         DialogKind::Properties => "properties",
@@ -1305,6 +1451,7 @@ fn dialog_kind_id(kind: DialogKind) -> &'static str {
         DialogKind::ReplaceText => "replace-text",
         DialogKind::Transfer { moving: false } => "transfer-copy",
         DialogKind::Transfer { moving: true } => "transfer-move",
+        DialogKind::CompareTransfer => "compare-transfer",
     }
 }
 

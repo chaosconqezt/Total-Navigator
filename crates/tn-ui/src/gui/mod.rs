@@ -24,7 +24,7 @@ use crate::dialog::{
     DialogAction, DialogInputTarget, dialog_layer, inline_path_input, keys_layer, palette_layer,
     progress_layer, theme_flex_button, theme_icon_button, theme_tab_button,
 };
-use crate::dropdown::{dropdown, dropdown_layer, menu_bar};
+use crate::dropdown::{dropdown, dropdown_height, dropdown_layer, dropdown_row_px, menu_bar};
 use crate::input::{Press, layered_key_text};
 use crate::roles::{Background, DIM_OPACITY, NameColor};
 use crate::titlebar::title_bar;
@@ -44,8 +44,8 @@ fn row_px(window: &Window) -> f32 {
     f32::from(ROW_HEIGHT.to_pixels(window.rem_size()))
 }
 
-/// Плотная высота строки файловой панели (~1.35 rem): меньше воздуха между строками,
-/// больше файлов помещается на экран при сохранении читаемости.
+/// Плотная высота строки файловой панели: доля токена `ROW_HEIGHT` с полом 18 px —
+/// при плотном токене темы (22 px) строка панели становится 18 px, ритм TC (FM-108, второй шаг).
 fn panel_row_px(window: &Window) -> f32 {
     (row_px(window) * 0.78).round().max(18.0)
 }
@@ -797,9 +797,12 @@ fn job_progress_text(shell: &tn_shell::Shell) -> Option<String> {
     let job = shell.current_job()?;
     // Байты, если очередь их знает; иначе файлы (пустые файлы байтов не дают);
     // иначе ноль — деления на ноль здесь быть не может.
-    let percent = percent_of(job.bytes_done, job.bytes_total)
-        .or_else(|| percent_of(job.files_done as u64, job.files_total as u64))
-        .unwrap_or(0);
+    // Как в окне прогресса: байты только пока они двигаются, иначе — файлы.
+    let percent = if job.bytes_done > 0 {
+        percent_of(job.bytes_done, job.bytes_total).unwrap_or(0)
+    } else {
+        percent_of(job.files_done as u64, job.files_total as u64).unwrap_or(0)
+    };
     Some(format!(
         "{} {}/{} · {}%",
         job.kind, job.files_done, job.files_total, percent
@@ -896,6 +899,12 @@ pub struct NavigatorRoot {
     /// Отложенный эффект окон уже поставлен: `render` только замечает
     /// расхождение, а открывает/закрывает окна один `defer` за раз.
     windows_queued: bool,
+    /// Окна инструментов (шаг 3 FM-095): `(id слота, ручка окна)` — по одному
+    /// на немодальный слот-инструмент. Живут ровно столько, сколько слот в модели.
+    tool_windows: Vec<(u64, gpui_kit::AnyWindowHandle)>,
+    /// Слоты, которым платформа отказала в окне: не стучимся каждый кадр.
+    /// Запись сбрасывается, когда слот закрыт, — следующее открытие попробует снова.
+    tool_windows_failed: Vec<u64>,
     /// Подписка на перехват `Tab`. Держать её обязательно: `Subscription::drop`
     /// отписывает, и выроненная подписка молча возвращает баг «`Tab` не работает».
     _tab_interceptor: gpui_kit::Subscription,
@@ -927,73 +936,6 @@ pub struct NavigatorRoot {
 
 impl NavigatorRoot {
 
-/// Выпадающее меню панелей: строки — из модели (`menu_view`), позиция — под своим разделом
-/// (позиция раздела измерена отрисовкой, работает и для мыши, и для `F9`; клик — запасной путь),
-/// наведение ставит выбор, клик запускает. Рисует его общий компонент `dropdown` — тот же, что меню
-/// окон `F3`/`F4`.
-fn menu_panel(
-    &self,
-    palette: Palette,
-    viewport_width: f32,
-    viewport_height: f32,
-    window: &Window,
-    cx: &mut Context<Self>,
-) -> Option<gpui_kit::Div> {
-    self.shell.menu()?;
-    // Полоса меню живёт в заголовке темы: попап начинается под ним, а не под
-    // строкой панели. Строки внутри попапа остаются высотой `ROW_HEIGHT`.
-    let menu_bar_height = f32::from(TITLE_BAR_HEIGHT);
-    let row_height = row_px(window);
-    let lines: Vec<menu::MenuLine> = self.shell.menu_view();
-    let open_section = self.shell.menu().map(|state| state.section);
-    let measured = open_section.and_then(|index| {
-        self.section_x
-            .borrow()
-            .iter()
-            .find(|(slot, _)| *slot == index)
-            .map(|(_, x)| *x)
-    });
-    let anchor = measured
-        .unwrap_or(self.menu_anchor)
-        .min((viewport_width - MENU_MIN_WIDTH).max(0.0));
-    let max_h = (viewport_height - menu_bar_height).max(0.0);
-    let need_scroll = crate::dropdown::dropdown_height(&lines, row_height) > max_h;
-    let menu = dropdown(
-        lines,
-        anchor,
-        menu_bar_height,
-        palette,
-        cx,
-        // Только если меню открыто и выбор ещё не здесь: иначе каждый кадр
-        // перерисовывал бы одно и то же.
-        |this, item, cx| {
-            let current = this.shell.menu().map(|state| state.item);
-            if current != Some(item) {
-                let _ = this.shell.menu_select(item);
-                cx.notify();
-            }
-        },
-        |this, item, _window, cx| {
-            let _ = this.shell.menu_select(item);
-            let outcome = this.shell.menu_run_main();
-            this.status = status_text(&outcome);
-            cx.notify();
-        },
-    );
-    // Раздел «Файлы» длинный: прокрутка включается только если меню не влезает в окно.
-    let content: gpui_kit::AnyElement = if need_scroll {
-        menu.max_h(px(max_h))
-            .overflow_y_scrollbar()
-            .into_any_element()
-    } else {
-        menu.into_any_element()
-    };
-    Some(dropdown_layer(0.0, menu_bar_height, content, cx, |this, cx| {
-        let outcome = this.shell.menu_close();
-        this.status = status_text(&outcome);
-        cx.notify();
-    }))
-}
     pub fn new(shell: Shell, cx: &mut Context<Self>) -> Self {
         // `Tab` перехватывается **до привязок**, а не в `on_key_down`.
         // `Root` из `gpui-base` вешает `tab`/`shift-tab` на переход фокуса, и событие, которое разобрала
@@ -1004,20 +946,25 @@ fn menu_panel(
         let tab_interceptor = cx.intercept_keystrokes(move |event, window, cx| {
             let modifiers = event.keystroke.modifiers;
             let key_lower = event.keystroke.key.trim().to_lowercase();
-            let main_focused = weak
-                .update(cx, |this: &mut Self, _cx| this.focus.is_focused(window))
-                .unwrap_or(false);
-            if !main_focused {
+            let (in_main_window, root_focused, context_menu_open) = weak
+                .update(cx, |this: &mut Self, cx| {
+                    let in_main = this.focus.contains_focused(window, cx);
+                    let root = this.focus.is_focused(window);
+                    if in_main {
+                        this.shell.set_dialog_focused(!root);
+                    }
+                    (in_main, root, this.context_menu.is_some())
+                })
+                .unwrap_or((false, false, false));
+            if !in_main_window {
                 return;
             }
-            let context_menu_open = weak
-                .update(cx, |this: &mut Self, _cx| this.context_menu.is_some())
-                .unwrap_or(false);
             // Контекстное меню получает клавиши в on_key_down; не перехватываем Tab,
             // стрелки формы пути или переключение панели под открытым меню.
             if context_menu_open {
                 return;
             }
+            let _ = root_focused;
             let path_nav = !modifiers.control && !modifiers.alt && !modifiers.platform
                 && matches!(key_lower.as_str(), "tab" | "up" | "arrowup" | "down" | "arrowdown" | "enter");
             if path_nav {
@@ -1185,6 +1132,8 @@ fn menu_panel(
             viewer_window_failed: false,
             editor_window_failed: false,
             windows_queued: false,
+            tool_windows: Vec::new(),
+            tool_windows_failed: Vec::new(),
             tick_more: false,
             dialog_gen: std::cell::Cell::new(0),
             dialog_open_seen: std::cell::Cell::new(false),
@@ -1898,6 +1847,39 @@ fn menu_panel(
         self.status = status_text(&outcome);
     }
 
+    /// Действие из окна инструмента: сначала его слот становится верхним (окно в
+    /// фокусе), иначе действие ушло бы верхнему диалогу. Модальный слот выше
+    /// не пускает — действие отбрасывается, окно перерисуется из модели.
+    pub(crate) fn apply_tool_dialog_action(&mut self, slot_id: u64, action: DialogAction) {
+        if self.focus_tool_slot(slot_id) {
+            self.apply_dialog_action(action);
+        }
+    }
+
+    pub(crate) fn focus_tool_slot(&mut self, slot_id: u64) -> bool {
+        matches!(self.shell.dialog_focus_slot(slot_id), Outcome::Done)
+    }
+
+    pub(crate) fn close_tool_slot(&mut self, slot_id: u64) {
+        let outcome = self.shell.dialog_cancel_slot(slot_id);
+        self.status = status_text(&outcome);
+    }
+
+    /// Наведение на строку выпадающего меню главного окна: выбор ставит модель.
+    pub(crate) fn menu_hover_main(&mut self, item: usize) {
+        let current = self.shell.menu().map(|state| state.item);
+        if current != Some(item) {
+            let _ = self.shell.menu_select(item);
+        }
+    }
+
+    /// Запуск строки выпадающего меню главного окна.
+    pub(crate) fn menu_run_main_item(&mut self, item: usize) {
+        let _ = self.shell.menu_select(item);
+        let outcome = self.shell.menu_run_main();
+        self.status = status_text(&outcome);
+    }
+
     /// Тулбар с кнопками-иконками из `gpui-kit` под строкой меню.
     fn toolbar(&self, palette: Palette, window: &Window, cx: &mut Context<Self>) -> gpui_kit::Div {
         use tn_core::command::Command;
@@ -1929,6 +1911,7 @@ fn menu_panel(
             .px_2()
             .gap_1()
             .bg(palette.chrome)
+            .border_t_1()
             .border_b_1()
             .border_color(palette.border);
 
@@ -2101,6 +2084,71 @@ fn menu_panel(
         }
     }
 
+    /// Выпадающее меню разделов главного окна: слой в этом же окне, как у `F3`/`F4`.
+    /// Высота больше окна — прокрутка. Строки и выбор — из модели; подложка под полосой
+    /// разделов закрывает меню кликом мимо.
+    fn main_menu_panel(
+        &self,
+        palette: Palette,
+        viewport_width: f32,
+        viewport_height: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::Div> {
+        let menu = self.shell.menu()?;
+        let lines = self.shell.menu_view();
+        let anchor = self
+            .section_x
+            .borrow()
+            .iter()
+            .find(|(slot, _)| *slot == menu.section)
+            .map(|(_, x)| *x)
+            .unwrap_or(self.menu_anchor)
+            .min((viewport_width - MENU_MIN_WIDTH).max(0.0));
+        let top = f32::from(TITLE_BAR_HEIGHT) - 5.0;
+        let max_h = (viewport_height - top - 8.0).max(0.0);
+        let row_height = dropdown_row_px(f32::from(window.rem_size()));
+        let need_scroll = dropdown_height(&lines, row_height) > max_h;
+        let menu_el = dropdown(
+            lines,
+            anchor,
+            top,
+            palette,
+            None,
+            cx,
+            |this: &mut Self, item, cx| {
+                this.menu_hover_main(item);
+                cx.notify();
+            },
+            |this: &mut Self, item, _window, cx| {
+                this.menu_run_main_item(item);
+                cx.notify();
+            },
+        );
+        let content: gpui_kit::AnyElement = if need_scroll {
+            menu_el
+                .h(px(max_h))
+                .max_h(px(max_h))
+                .overflow_y_scrollbar()
+                .into_any_element()
+        } else {
+            menu_el.into_any_element()
+        };
+        Some(dropdown_layer(
+            0.0,
+            f32::from(TITLE_BAR_HEIGHT),
+            content,
+            cx,
+            |this: &mut Self, cx| {
+                if this.shell.menu().is_some() {
+                    let outcome = this.shell.menu_close();
+                    this.status = status_text(&outcome);
+                }
+                cx.notify();
+            },
+        ))
+    }
+
     fn context_menu_panel(
         &self,
         palette: Palette,
@@ -2140,9 +2188,9 @@ fn menu_panel(
             .collect();
         let anchor_x = menu.x.min((viewport_width - MENU_MIN_WIDTH).max(0.0));
         // Высота попапа — по его строкам (`dropdown_height` считает разделитель ниже строки),
-        // а не прикидкой «строки × ROW_HEIGHT + 12»: прикидка занижала высоту, и низ меню
-        // уезжал под нижнюю полосу окна.
-        let row_height = row_px(window);
+        // а не прикидкой «строки × высота строки»: прикидка занижала высоту, и низ меню
+        // уезжал под нижнюю полосу окна. Строка выпадашки плотнее панельной (`dropdown_row_px`).
+        let row_height = crate::dropdown::dropdown_row_px(f32::from(window.rem_size()));
         let height = crate::dropdown::dropdown_height(&lines, row_height);
         let max_height = (viewport_height - 16.0).max(0.0);
         // Место под мышью есть — меню идёт вниз, как в Windows; нет — вверх от щелчка, чтобы
@@ -2159,6 +2207,7 @@ fn menu_panel(
             anchor_x,
             anchor_y,
             palette,
+            None,
             cx,
             |this, item, cx| {
                 if let Some(cm) = this.context_menu.as_mut()
@@ -2182,6 +2231,7 @@ fn menu_panel(
         // «меню тянутся до низа» на меню из четырёх пунктов.
         let content: gpui_kit::AnyElement = if height > max_height {
             menu_el
+                .h(px(max_height))
                 .max_h(px(max_height))
                 .overflow_y_scrollbar()
                 .into_any_element()
@@ -2225,12 +2275,13 @@ fn menu_panel(
             return None;
         }
         let dialog = self.shell.dialog()?;
-        if dialog.kind == tn_core::dialog::DialogKind::Path {
+        if dialog.kind == tn_core::dialog::DialogKind::Path || dialog.is_tool_window() {
+            // `Path` рисуется в шапке панели, инструмент — своим окном ОС (шаг 3).
             let _ = self.dialog_gen();
             return None;
         }
         let dialog_gen = self.dialog_gen();
-        Some(dialog_layer(dialog, dialog_gen, palette, window, cx, |this, action, cx| {
+        Some(dialog_layer(dialog, dialog_gen, palette, window, cx, false, |this, action, cx| {
             this.apply_dialog_action(action);
             cx.notify();
         }))
@@ -2468,6 +2519,12 @@ fn menu_panel(
         self.status = status_text(&outcome);
     }
 
+    /// Фокус диалога сообщает окно `F3`/`F4` перед своей клавишей: один флаг на
+    /// оболочку, а фактический фокус у каждого окна свой.
+    pub(crate) fn set_dialog_focused(&mut self, focused: bool) {
+        self.shell.set_dialog_focused(focused);
+    }
+
     /// Нажатие из другого окна: тот же путь, что у главного окна и протокола.
     pub(crate) fn send_key(&mut self, text: &str) -> String {
         let outcome = self.shell.press_main(text);
@@ -2514,6 +2571,13 @@ fn menu_panel(
 
     /// Крестик окна просмотра закрывает сам просмотр, а не верхний слой главного
     /// окна (меню/диалог), который случайно оказался открыт.
+    /// «Остановить» из окна прогресса в F3/F4: та же отмена, что кнопка главного окна.
+    pub(crate) fn cancel_job_from_window(&mut self, id: u64, cx: &mut Context<Self>) {
+        let outcome = self.shell.cancel_job(id);
+        self.status = status_text(&outcome);
+        cx.notify();
+    }
+
     pub(crate) fn close_viewer(&mut self) {
         let _ = self.shell.viewer_close();
     }
@@ -2555,7 +2619,24 @@ fn menu_panel(
             (true, false) => self.editor_window_failed,
             (false, true) => false,
         };
-        if (viewer_matches && editor_matches) || self.windows_queued {
+        let desired_tools: Vec<u64> = self
+            .shell
+            .tool_dialogs()
+            .into_iter()
+            .map(|(id, _title)| id)
+            .collect();
+        self.tool_windows_failed
+            .retain(|id| desired_tools.contains(id));
+        let tools_match = desired_tools.iter().all(|id| {
+            self.tool_windows.iter().any(|(open_id, _)| open_id == id)
+                || self.tool_windows_failed.contains(id)
+        }) && self
+            .tool_windows
+            .iter()
+            .all(|(open_id, _)| desired_tools.contains(open_id));
+        if (viewer_matches && editor_matches && tools_match)
+            || self.windows_queued
+        {
             return;
         }
         self.windows_queued = true;
@@ -2618,6 +2699,9 @@ fn apply_windows(
         mut editor_window,
         mut viewer_failed,
         mut editor_failed,
+        mut tool_windows,
+        mut tool_failed,
+        desired_tools,
     ) = {
         let this = root.read(cx);
         (
@@ -2627,6 +2711,9 @@ fn apply_windows(
             this.editor_window,
             this.viewer_window_failed,
             this.editor_window_failed,
+            this.tool_windows.clone(),
+            this.tool_windows_failed.clone(),
+            this.shell.tool_dialogs(),
         )
     };
     let mut status: Option<String> = None;
@@ -2664,11 +2751,34 @@ fn apply_windows(
             status = Some("окно правки не открылось".to_string());
         }
     }
+    // Окна инструментов: недостающие открыть, лишние (слот уже закрыт) убрать.
+    tool_windows.retain(|(id, handle)| {
+        if desired_tools.iter().any(|(desired_id, _)| desired_id == id) {
+            true
+        } else {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+            false
+        }
+    });
+    for (id, title) in &desired_tools {
+        let have = tool_windows.iter().any(|(open_id, _)| open_id == id);
+        if !have && !tool_failed.contains(id) {
+            match crate::windows::open_tool(cx, root.clone(), parent, *id, title) {
+                Some(handle) => tool_windows.push((*id, handle)),
+                None => {
+                    tool_failed.push(*id);
+                    status = Some("окно инструмента не открылось".to_string());
+                }
+            }
+        }
+    }
     root.update(cx, move |this, cx| {
         this.viewer_window = viewer_window;
         this.editor_window = editor_window;
         this.viewer_window_failed = viewer_failed;
         this.editor_window_failed = editor_failed;
+        this.tool_windows = tool_windows;
+        this.tool_windows_failed = tool_failed;
         if let Some(status) = status {
             this.status = status;
         }
@@ -2712,7 +2822,22 @@ impl Render for NavigatorRoot {
         let modal_open = self.shell.dialog().is_some()
             || self.shell.palette().is_some()
             || self.shell.keys_screen().is_some();
-        if crate::input::should_focus_root(self.focus.is_focused(window), self.focus_initialized, modal_open) {
+        let properties_on_non_date = self.shell.dialog_owner() == tn_shell::DialogOwner::Main
+            && self.shell.dialog().is_some_and(|dialog| {
+                dialog.kind == tn_core::dialog::DialogKind::Properties
+                    && !matches!(
+                        dialog.rows().get(dialog.row_cursor()).map(|r| &r.value),
+                        Some(tn_core::dialog::RowValue::Date { .. })
+                    )
+            })
+            && window.has_focused_input(cx);
+        if properties_on_non_date
+            || crate::input::should_focus_root(
+                self.focus.is_focused(window),
+                self.focus_initialized,
+                modal_open,
+            )
+        {
             window.focus(&self.focus, cx);
         }
         self.focus_initialized |= self.focus.is_focused(window);
@@ -2944,10 +3069,12 @@ impl Render for NavigatorRoot {
         // слева, а кнопки окна заняли правый край. В корне остаются
         // `toolbar → panes`, как и было.
         let menu = self.menu_bar(palette, window, cx);
+        // В кастомной полосе — короткое имя с версией; путь активной панели остаётся
+        // только в OS-заголовке окна (`window_title`): два заголовка не дублируют друг друга.
         let titlebar = title_bar(
             palette,
             window,
-            self.title.clone(),
+            format!("TN {}", env!("CARGO_PKG_VERSION")),
             Some(menu.into_any_element()),
         );
         let toolbar = self.toolbar(palette, window, cx);
@@ -2995,14 +3122,15 @@ impl Render for NavigatorRoot {
             status.clear();
         }
         let status_error = status.starts_with("ошибка:");
-        // Сводка панелей — как в TC: под каждой панелью её собственный счёт, половинки выровнены по тому же
-        // разделителю, что и панели. Ветка помечается словом «ветка», иначе непонятно, почему в каталоге
+        // Сводка панелей — как в TC: под каждой панелью её собственный счёт. Половинки сводки повторяют
+        // геометрию самих панелей (ширина панели со скроллбаром, шестипиксельная зона разделителя между
+        // ними), а текст счёта стоит по центру своей половины — иначе «прибитая» к разделителю строка
+        // читалась не под своей панелью. Ветка помечается словом «ветка», иначе непонятно, почему в каталоге
         // видны файлы из вложенных папок.
-        let summary_left = (left_width - 8.0).max(0.0);
-        let summary_right = (right_width - 8.0).max(0.0);
         let summary_label = |side: Side| {
             div()
                 .flex()
+                .justify_center()
                 .w_full()
                 .min_w(px(0.))
                 .overflow_hidden()
@@ -3036,29 +3164,33 @@ impl Render for NavigatorRoot {
                 .flex_row()
                 .items_center()
                 .w_full()
-                .px_2()
                 .py_1()
                 .text_color(palette.text_muted)
                 .child(
                     div()
-                        .flex()
                         .flex_none()
-                        .w(px(summary_left))
+                        .w(px(left_width + PANEL_SCROLLBAR_WIDTH))
                         .min_w(px(0.))
                         .overflow_hidden()
-                        .pr_2()
+                        .px_2()
                         .child(summary_label(Side::Left)),
                 )
-                .child(div().w(px(1.)).h(px(14.)).bg(palette.border))
+                // Та же шестипиксельная зона, что у `split_divider` панелей: черта сводки
+                // встаёт ровно под черту между панелями, а не левее неё.
                 .child(
                     div()
+                        .w(px(6.))
                         .flex()
+                        .justify_center()
+                        .child(div().w(px(1.)).h(px(14.)).bg(palette.border)),
+                )
+                .child(
+                    div()
                         .flex_none()
-                        .w(px(summary_right))
+                        .w(px(right_width + PANEL_SCROLLBAR_WIDTH))
                         .min_w(px(0.))
                         .overflow_hidden()
-                        .pl_2()
-                        .justify_end()
+                        .px_2()
                         .child(summary_label(Side::Right)),
                 )
         };
@@ -3076,7 +3208,6 @@ impl Render for NavigatorRoot {
                 });
             });
         }
-        let menu_open = self.menu_panel(palette, viewport, viewport_height, window, cx);
         let path_completions_open = self
             .shell
             .dialog()
@@ -3137,10 +3268,12 @@ impl Render for NavigatorRoot {
                         })),
                 )
             });
+        let main_menu = self.main_menu_panel(palette, viewport, viewport_height, window, cx);
         let context_open = self.context_menu_panel(palette, viewport, viewport_height, window, cx);
         let palette_open = palette_layer(
             &self.shell,
             palette,
+            window,
             cx,
             |this, cx| {
                 this.send_key("escape");
@@ -3156,6 +3289,7 @@ impl Render for NavigatorRoot {
         let keys_open = keys_layer(
             &self.shell,
             palette,
+            window,
             cx,
             |this, cx| {
                 let outcome = this.shell.keys_close();
@@ -3168,23 +3302,20 @@ impl Render for NavigatorRoot {
             },
         );
         let dialog_open = self.dialog_panel(palette, window, cx);
-        let progress_open = if dialog_open.is_none()
-            && self.viewer_window.is_none()
-            && self.editor_window.is_none()
-        {
-            self.shell
-                .current_job()
-                .filter(|job| matches!(job.kind, "copy" | "move"))
-                .map(|job| {
-                    progress_layer(&job, palette, cx, |this, id, cx| {
-                        let outcome = this.shell.cancel_job(id);
-                        this.status = status_text(&outcome);
-                        cx.notify();
-                    })
+        // Прогресс рисуется всегда, когда задача идёт: под модальным вопросом
+        // (порядок слоёв ниже — диалог поверх) и под окнами F3/F4 в главном окне
+        // он просто перекрыт физически, а свои слои те окна рисуют сами.
+        let progress_open = self
+            .shell
+            .current_job()
+            .filter(|job| job.shows_progress())
+            .map(|job| {
+                progress_layer(&job, palette, window, cx, |this, id, cx| {
+                    let outcome = this.shell.cancel_job(id);
+                    this.status = status_text(&outcome);
+                    cx.notify();
                 })
-        } else {
-            None
-        };
+            });
 
         let window_border = cx.theme().window_border;
         div()
@@ -3199,6 +3330,8 @@ impl Render for NavigatorRoot {
             .text_body()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                this.shell
+                    .set_dialog_focused(!this.focus.is_focused(window));
                 if let Some(menu) = this.context_menu {
                     let key = event.keystroke.key.to_lowercase();
                     match key.as_str() {
@@ -3300,7 +3433,7 @@ impl Render for NavigatorRoot {
                     .flex_row()
                     .items_center()
                     .w_full()
-                    .py_1()
+                    .py_0p5()
                     .bg(palette.chrome)
                     .border_t_1()
                     .border_color(palette.border)
@@ -3310,7 +3443,7 @@ impl Render for NavigatorRoot {
             // Просмотр лежит под меню и диалогами: `Esc` сначала закрывает
             // верхний слой, и это порядок модели, а не рисования.
             .children(path_completions_open)
-            .children(menu_open)
+            .children(main_menu)
             .children(context_open)
             .children(palette_open)
             .children(keys_open)

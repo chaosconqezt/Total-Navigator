@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::names::check_name;
 
@@ -180,6 +180,14 @@ impl RenamePlan {
 /// предупреждение, что возможны case-fold коллизии; применение использует no-replace.
 pub fn plan(sources: &[RenameSource], existing: &HashSet<String>, rule: &RenameRule) -> RenamePlan {
     plan_for(sources, existing, CaseSensitivity::Unknown, rule)
+}
+
+/// Чувствительность регистра каталога `dir` по API места назначения (`FM-105`):
+/// Windows — `FileCaseSensitiveInfo`, Linux — флаг casefold у ext4/f2fs; где API
+/// не отвечает — `Unknown`. Спрашивать при открытии формы переименования, а не на
+/// каждое нажатие: ответ не меняется, пока каталог тот же.
+pub fn case_sensitivity_of(dir: &Path) -> CaseSensitivity {
+    crate::caseprobe::probe(dir)
 }
 
 /// Строит превью с явным знанием о чувствительности регистра каталога. Вызывающий должен передать

@@ -393,33 +393,84 @@ pub(super) fn handle(
     Some(Control::Continue)
 }
 
+/// Пределы разбора целей восстановления: строка протокола уже ограничена
+/// (`MAX_LINE_BYTES` в `main`), но миллион однобуквенных путей в мегабайте
+/// всё равно собирался бы в очередь целиком — здесь потолки по смыслу (R10).
+const MAX_RESTORE_TARGETS: usize = 10_000;
+const MAX_RESTORE_TARGET_CHARS: usize = 4096;
+
+fn check_restore_target(text: &str) -> Result<(), String> {
+    if text.chars().count() > MAX_RESTORE_TARGET_CHARS {
+        return Err(format!(
+            "цель восстановления длиннее {MAX_RESTORE_TARGET_CHARS} знаков"
+        ));
+    }
+    Ok(())
+}
+
 /// Разбор старой whitespace-формы и обратимой JSON-формы: `[...]` содержит строки путей
 /// или объекты `{"id":"…"}` для выбора конкретных записей.
 fn trash_restore_targets(rest: &str) -> Result<Vec<tn_fs::trashcan::RestoreTarget>, String> {
     let rest = rest.trim();
-    if rest.starts_with('[') {
+    let targets: Vec<tn_fs::trashcan::RestoreTarget> = if rest.starts_with('[') {
         let value: serde_json::Value =
             serde_json::from_str(rest).map_err(|error| error.to_string())?;
         let values = value
             .as_array()
             .ok_or_else(|| "ожидался JSON-массив".to_string())?;
-        return values
+        if values.len() > MAX_RESTORE_TARGETS {
+            return Err(format!(
+                "слишком много целей восстановления: {} (предел {MAX_RESTORE_TARGETS})",
+                values.len()
+            ));
+        }
+        values
             .iter()
             .map(|value| {
                 if let Some(path) = value.as_str() {
+                    check_restore_target(path)?;
                     return Ok(tn_fs::trashcan::RestoreTarget::Path(path.into()));
                 }
                 if let Some(id) = value.get("id").and_then(serde_json::Value::as_str) {
                     if value.as_object().is_some_and(|object| object.len() == 1) {
+                        check_restore_target(id)?;
                         return Ok(tn_fs::trashcan::RestoreTarget::Id(id.to_string()));
                     }
                 }
                 Err("элемент должен быть JSON-строкой пути или объектом {\"id\":…}".to_string())
             })
-            .collect();
+            .collect::<Result<Vec<_>, String>>()?
+    } else {
+        rest.split_whitespace()
+            .map(|path| {
+                check_restore_target(path)?;
+                Ok(tn_fs::trashcan::RestoreTarget::Path(path.into()))
+            })
+            .collect::<Result<Vec<_>, String>>()?
+    };
+    if targets.len() > MAX_RESTORE_TARGETS {
+        return Err(format!(
+            "слишком много целей восстановления: {} (предел {MAX_RESTORE_TARGETS})",
+            targets.len()
+        ));
     }
-    Ok(rest
-        .split_whitespace()
-        .map(|path| tn_fs::trashcan::RestoreTarget::Path(path.into()))
-        .collect())
+    Ok(targets)
+}
+
+#[cfg(test)]
+mod restore_target_tests {
+    use super::trash_restore_targets;
+
+    #[test]
+    fn restore_targets_refuse_huge_lists_and_paths() {
+        let many = format!("[{}]", vec!["\"x\""; 10_001].join(","));
+        let error = trash_restore_targets(&many).expect_err("предел числа целей");
+        assert!(error.contains("предел"), "{error}");
+        let long_path = format!("[\"{} \"]", "a".repeat(4097)).replace(" ", "");
+        let error = trash_restore_targets(&long_path).expect_err("предел длины пути");
+        assert!(error.contains("длиннее"), "{error}");
+        // Обычная форма по-прежнему разбирается.
+        assert_eq!(trash_restore_targets("[\"a\", \"b\"]").expect("две цели").len(), 2);
+        assert_eq!(trash_restore_targets("a b").expect("whitespace-форма").len(), 2);
+    }
 }

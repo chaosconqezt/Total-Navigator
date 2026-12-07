@@ -199,9 +199,11 @@ fn split_into_checked(
         // Пока часть не дописана, она — остаток на диске; если запись сорвётся, отчёт назовёт её,
         // а не промолчит.
         report.parts_left.push(part.clone());
+        control.start_file(&part, part_bytes);
         target
             .write_all(&buffer[..first_read])
             .map_err(|error| FsError::from_io(&error, &part))?;
+        control.add_bytes(first_read as u64);
         let mut written = first_read as u64;
         while written < part_bytes {
             if control.is_cancelled() {
@@ -219,6 +221,7 @@ fn split_into_checked(
             target
                 .write_all(&buffer[..read])
                 .map_err(|error| FsError::from_io(&error, &part))?;
+            control.add_bytes(read as u64);
             written += read as u64;
         }
         // Имя могли заменить, пока запись шла через открытый дескриптор. Не объявляем
@@ -414,6 +417,7 @@ fn join_into_checked(
         if index == start && expected.is_some_and(|expected| !expected.same_element(&shot)) {
             return Err(FsError::ElementChanged { path: part });
         }
+        control.start_file(&part, shot.size);
         before_open(&part);
         #[cfg(target_os = "linux")]
         let mut source = match crate::ops::open_regular_snapshot_read(&shot) {
@@ -457,6 +461,7 @@ fn join_into_checked(
             target
                 .write_all(&buffer[..read])
                 .map_err(|error| FsError::from_io(&error, &base))?;
+            control.add_bytes(read as u64);
             written += read as u64;
             remaining -= read as u64;
         }
@@ -468,6 +473,7 @@ fn join_into_checked(
         {
             return Err(FsError::ElementChanged { path: part });
         }
+        control.add_file();
         read_parts.push(shot);
         if index == last {
             break;

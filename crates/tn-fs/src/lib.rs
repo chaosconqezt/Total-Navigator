@@ -23,6 +23,7 @@ pub mod error;
 pub mod image;
 pub mod link;
 pub mod massrename;
+mod caseprobe;
 pub mod names;
 pub mod ops;
 pub mod paged;
@@ -35,10 +36,13 @@ pub mod textfile;
 pub mod thumb;
 pub mod trashbin;
 pub mod trashcan;
+pub mod treecompare;
 pub mod watch;
 
 pub use busy::{BUSY_NOTE, busy_note};
-pub use compare::{CompareReport, DirDiffRow, compare_dirs, compare_files};
+pub use compare::{
+    CompareReport, DirDiffRow, compare_dirs, compare_dirs_with, compare_files, compare_files_with,
+};
 pub use digest::{
     Checksums, SfvList, SfvSkip, VerifyReport, VerifyRow, checksums, checksums_with, parse_sfv,
     parse_sfv_detailed, verify_sfv,
@@ -49,9 +53,9 @@ pub use image::{ImageInfo, image_info, info_of, probe_image};
 pub use link::{Perms, create_shortcut, permissions, set_permissions, shortcut_name};
 pub use names::{NameProblem, check_name, check_windows_name};
 pub use ops::{
-    CancelToken, Confirmed, ConflictPolicy, Control, DeleteMode, MEASURE_INCOMPLETE_NOTE, Measured,
-    NameRules, OpReport, OpState, Snapshot, confirm, copy_file_as, measure, measure_with,
-    regular_file, remove_exact, snapshot,
+    CancelToken, Confirmed, ConflictPolicy, Control, CopyPair, DeleteMode, MEASURE_INCOMPLETE_NOTE,
+    Measured, NameRules, OpReport, OpState, PairExpect, Snapshot, confirm, copy_file_as,
+    copy_pairs, measure, measure_with, regular_file, remove_exact, snapshot,
 };
 pub use paged::{PREVIEW_PAGE_LINES, PagedFile};
 pub use scan::{
@@ -60,10 +64,14 @@ pub use scan::{
     scan_dir_batched,
 };
 pub use split::{DEFAULT_PART_SIZE, base_of_part, join_parts, part_index, part_path, split_file};
+pub use treecompare::{
+    CompareMode, CompareRow, CompareStatus, TreeCompareReport, compare_trees,
+};
 pub use textfile::{
     FileStamp, LineEnding, TEXT_LIMIT, TextEncoding, TextFile, WrittenText, content_hash,
     decode_file_bytes, decode_file_bytes_strict, detect_encoding, file_content_hash, file_stamp,
-    read_text_file, read_text_file_as, read_text_file_forced, write_text_file,
+    read_text_file, read_text_file_as, read_text_file_controlled, read_text_file_forced,
+    write_text_file,
     write_text_file_checked, write_text_file_keeping_eols, write_text_file_new,
     write_text_file_new_keeping_eols,
 };

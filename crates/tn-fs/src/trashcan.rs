@@ -210,6 +210,9 @@ fn restore_selected_using(
                 RestoreTarget::Id(id) => item.id.to_string_lossy() == id.as_str(),
             })
             .collect();
+        if matches.len() == 1 {
+            control.start_file(&target, 0);
+        }
         let outcome = match matches.len() {
             0 => Err(RestoreProblem::Missing),
             _ if matches.len() > 1 => Err(RestoreProblem::Twice),
@@ -223,7 +226,10 @@ fn restore_selected_using(
             },
         };
         match outcome {
-            Ok(()) => report.restored.push(target.clone()),
+            Ok(()) => {
+                control.add_file();
+                report.restored.push(target.clone())
+            }
             Err(problem) => report.failed.push(RestoreFailure {
                 path: target,
                 problem,

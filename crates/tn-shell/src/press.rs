@@ -50,7 +50,7 @@ impl Shell {
 
     /// Слои над окнами: диалог, настройка клавиш, меню, палитра — по порядку.
     pub(crate) fn press_over_windows(&mut self, text: &str, main: bool) -> Option<Outcome> {
-        if self.dialog.is_some() {
+        if self.dialog_blocks() {
             // Модальный слой забирает и неизвестные клавиши: иначе Delete/F5/F6
             // с открытым списком управляли файлами скрытой панели.
             return Some(
@@ -71,11 +71,9 @@ impl Shell {
     }
 
     pub(crate) fn press_in_dialog(&mut self, text: &str) -> Option<Outcome> {
-        let has_input = self.dialog.as_ref().map(Dialog::has_input).unwrap_or(false);
-        let is_form = self.dialog.as_ref().map(Dialog::is_form).unwrap_or(false);
-        let is_pick = self
-            .dialog
-            .as_ref()
+        let has_input = self.dialog().map(Dialog::has_input).unwrap_or(false);
+        let is_form = self.dialog().map(Dialog::is_form).unwrap_or(false);
+        let is_pick = self.dialog()
             .map(|dialog| {
                 matches!(
                     dialog.kind,
@@ -83,39 +81,39 @@ impl Shell {
                 )
             })
             .unwrap_or(false);
+        // Список сравнения (FM-107): строки с отметками, как свойства, но без дат.
+        let is_compare = self.dialog()
+            .map(|dialog| {
+                dialog.kind == tn_core::dialog::DialogKind::CompareTransfer
+                    && dialog.has_compare_lines()
+            })
+            .unwrap_or(false);
         // Карточка свойств: таблица строк, а не поле и не кнопки.
-        let is_properties = self
-            .dialog
-            .as_ref()
+        let is_properties = self.dialog()
             .map(|dialog| dialog.kind == DialogKind::Properties && dialog.has_rows())
             .unwrap_or(false);
         let is_date_row = is_properties
-            && self
-                .dialog
-                .as_ref()
+            && self.dialog()
                 .and_then(|dialog| dialog.rows().get(dialog.row_cursor()))
                 .is_some_and(tn_core::dialog::CheckRow::is_date);
         let date_needs_space = is_date_row
-            && self
-                .dialog
-                .as_ref()
+            && self.dialog()
                 .and_then(|dialog| dialog.rows().get(dialog.row_cursor()))
                 .and_then(tn_core::dialog::CheckRow::date_text)
                 .is_some_and(|date| !date.is_empty() && !date.contains(' ') && date.len() < 16);
-        let has_changes = self
-            .dialog
-            .as_ref()
+        let has_changes = self.dialog()
             .map(|dialog| dialog.dirty())
             .unwrap_or(false);
         // Переименование: второй `Shift+F6` не открывает диалог заново, а прыгает выделением.
         // Список сохранённых запросов: `Delete` и `Shift+F6` здесь про запросы, а не про файлы
         // панели. Иначе клавиша ушла бы в общий диспетчер и тронула файлы под списком.
-        let is_queries = self.pending_pick == Some(crate::PickAction::SavedQuery)
-            && self
-                .dialog
-                .as_ref()
-                .is_some_and(|dialog| dialog.kind == tn_core::dialog::DialogKind::Pick);
-        let is_rename = self.dialog.as_ref().is_some_and(|dialog| {
+        let is_queries = self.dialogs.last().is_some_and(|slot| {
+            matches!(
+                slot.pending,
+                PendingAction::Pick(Some(crate::PickAction::SavedQuery))
+            ) && slot.dialog.kind == tn_core::dialog::DialogKind::Pick
+        });
+        let is_rename = self.dialog().is_some_and(|dialog| {
             dialog.kind == DialogKind::Name(tn_core::dialog::NameAction::Rename)
         });
         match text {
@@ -131,20 +129,23 @@ impl Shell {
             "up" if is_properties => Some(self.dialog_row_step(-1)),
             "down" if is_properties => Some(self.dialog_row_step(1)),
             "space" if date_needs_space => {
-                if let Some(dialog) = self.dialog.as_mut() {
+                if let Some(dialog) = self.dialog_mut() {
                     dialog.append_row_date(' ');
                 }
                 Some(Outcome::Done)
             }
             "space" if is_properties => Some(self.dialog_toggle_row()),
+            "up" if is_compare => Some(self.dialog_row_step(-1)),
+            "down" if is_compare => Some(self.dialog_row_step(1)),
+            "space" if is_compare => Some(self.dialog_toggle_row()),
             "backspace" if is_date_row => {
-                if let Some(dialog) = self.dialog.as_mut() {
+                if let Some(dialog) = self.dialog_mut() {
                     dialog.backspace_row_date();
                 }
                 Some(Outcome::Done)
             }
             "ctrl-a" | "ctrl-shift-a" if is_date_row => {
-                if let Some(dialog) = self.dialog.as_mut() {
+                if let Some(dialog) = self.dialog_mut() {
                     dialog.clear_row_date();
                 }
                 Some(Outcome::Done)
@@ -162,6 +163,8 @@ impl Shell {
             // до них, чтобы вернуться на строку, — лишний круг.
             "tab" if is_properties => Some(self.dialog_row_step(1)),
             "shift-tab" if is_properties => Some(self.dialog_row_step(-1)),
+            "tab" if is_compare => Some(self.dialog_row_step(1)),
+            "shift-tab" if is_compare => Some(self.dialog_row_step(-1)),
             // У формы `Tab` идёт по полям правила, а не по кнопкам: кнопок две,
             // и добежавшая до них каретка «Ок» вместо «Заменить» — частая опечатка.
             "tab" if is_form => Some(self.dialog_step_field(1)),
@@ -176,8 +179,8 @@ impl Shell {
                 Some(self.dialog_move_choice(if text == "tab" { 1 } else { -1 }))
             }
             "up" if !has_input => Some(self.dialog_move_choice(-1)),
-            "right" if !has_input && !is_pick && !is_properties => Some(self.dialog_move_choice(1)),
-            "left" if !has_input && !is_pick && !is_properties => Some(self.dialog_move_choice(-1)),
+            "right" if !has_input && !is_pick && !is_properties && !is_compare => Some(self.dialog_move_choice(1)),
+            "left" if !has_input && !is_pick && !is_properties && !is_compare => Some(self.dialog_move_choice(-1)),
             "backspace" if has_input => Some(self.dialog_backspace()),
             // В поле стрелки двигают каретку, а не курсор в панели: открытый диалог
             // забирает ввод целиком (I20).
@@ -189,13 +192,13 @@ impl Shell {
                 if is_date_row {
                     match other {
                         "-" | "num-" => {
-                            if let Some(dialog) = self.dialog.as_mut() {
+                            if let Some(dialog) = self.dialog_mut() {
                                 dialog.append_row_date('-');
                             }
                             return Some(Outcome::Done);
                         }
                         ":" | "shift-:" | "shift-;" => {
-                            if let Some(dialog) = self.dialog.as_mut() {
+                            if let Some(dialog) = self.dialog_mut() {
                                 dialog.append_row_date(':');
                             }
                             return Some(Outcome::Done);
@@ -221,7 +224,7 @@ impl Shell {
                             && !chord.alt
                             && (ch.is_ascii_digit() || matches!(ch, '-' | ':')) =>
                     {
-                        if let Some(dialog) = self.dialog.as_mut() {
+                        if let Some(dialog) = self.dialog_mut() {
                             dialog.append_row_date(ch);
                         }
                         Some(Outcome::Done)
@@ -247,7 +250,7 @@ impl Shell {
 
     /// Выделение в поле переименования: основа ↔ всё имя (`Shift+F6`).
     fn dialog_toggle_rename_selection(&mut self) -> Outcome {
-        let Some(dialog) = self.dialog.as_mut() else {
+        let Some(dialog) = self.dialog_mut() else {
             return Outcome::Error("no-dialog".to_string());
         };
         if dialog.toggle_rename_selection() {
@@ -322,6 +325,14 @@ impl Shell {
     }
 
     pub(crate) fn press_global(&mut self, text: &str) -> Outcome {
+        // Тот же `Esc`-стоп, что в главном окне: сюда доходит только когда окно
+        // текста клавишу не забрало себе.
+        if (text.eq_ignore_ascii_case("escape") || text.eq_ignore_ascii_case("esc"))
+            && self.pane(self.active).filter().is_empty()
+            && let Some(job) = self.current_job()
+        {
+            return self.cancel_job(job.id);
+        }
         if text.eq_ignore_ascii_case("alt-f10") || text.eq_ignore_ascii_case("alt+f10") {
             if self.editor.is_some() || self.viewer.is_some() {
                 self.stats.errors += 1;
@@ -356,6 +367,14 @@ impl Shell {
         if text.eq_ignore_ascii_case("alt-f10") || text.eq_ignore_ascii_case("alt+f10") {
             return self.toggle_directory_tree(self.active);
         }
+        // `Esc` на пустом фильтре останавливает идущую задачу: стоп только кнопкой
+        // и протоколом означал, что с клавиатуры большую операцию не остановить.
+        if (text.eq_ignore_ascii_case("escape") || text.eq_ignore_ascii_case("esc"))
+            && self.pane(self.active).filter().is_empty()
+            && let Some(job) = self.current_job()
+        {
+            return self.cancel_job(job.id);
+        }
         let Some(chord) = Chord::parse(text) else {
             self.stats.errors += 1;
             return Outcome::Error(format!("unknown-key: {text}"));
@@ -371,7 +390,7 @@ impl Shell {
 
     pub fn dispatch_main(&mut self, command: Command) -> Outcome {
         let _ = self.drain_jobs();
-        if self.dialog.is_some() {
+        if self.dialog_blocks() {
             return Outcome::Error("dialog-open".to_string());
         }
         let outcome = self.with_dialog_owner(DialogOwner::Main, |this| {
@@ -389,7 +408,7 @@ impl Shell {
         // законченную работу, а не ту, что была закончена до неё.
         let _ = self.drain_jobs();
         // Протокольная команда также не должна обходить открытый модальный вопрос.
-        if self.dialog.is_some() {
+        if self.dialog_blocks() {
             return Outcome::Error("dialog-open".to_string());
         }
         let outcome = self.dispatch_command(command);

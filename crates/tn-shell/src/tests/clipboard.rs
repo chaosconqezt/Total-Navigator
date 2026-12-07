@@ -137,6 +137,41 @@ fn columns_save_ansi_writes_crlf_and_ascii_only() {
 }
 
 #[test]
+fn paste_from_the_window_asks_naming_destination_and_cancel_writes_nothing() {
+    let left = work_dir("paste-ask-left");
+    let right = work_dir("paste-ask-right");
+    std::fs::write(left.join("a.txt"), b"a").expect("источник");
+    let mut shell = Shell::with_scans(&left, &right, ScanPool::default()).expect("оболочка");
+    shell.settle_scans();
+    shell
+        .pane_mut(Side::Left)
+        .set_cursor_to_path(&left.join("a.txt"));
+    assert_eq!(shell.clipboard_set(false), Outcome::Done);
+    assert_eq!(shell.dispatch(Command::SwitchPane), Outcome::Done);
+
+    assert!(matches!(
+        shell.dispatch(Command::Paste),
+        Outcome::Question(_)
+    ));
+    let dialog = shell.dialog().cloned().expect("вопрос о вставке открыт");
+    assert!(
+        dialog.prompt.contains(&right.display().to_string()),
+        "вопрос называет каталог назначения: {}",
+        dialog.prompt
+    );
+    assert!(
+        dialog.prompt.contains("a.txt"),
+        "вопрос называет источник: {}",
+        dialog.prompt
+    );
+    let _ = shell.dialog_cancel();
+    assert!(shell.dialog().is_none(), "вопрос закрыт отменой");
+    assert!(!right.join("a.txt").exists(), "отмена — и файл не вставлен");
+    let _ = std::fs::remove_dir_all(&left);
+    let _ = std::fs::remove_dir_all(&right);
+}
+
+#[test]
 fn cut_paste_conflict_keeps_only_the_unmoved_remainder_in_the_clipboard() {
     let left = work_dir("cut-paste-partial-left");
     let right = work_dir("cut-paste-partial-right");
@@ -153,7 +188,12 @@ fn cut_paste_conflict_keeps_only_the_unmoved_remainder_in_the_clipboard() {
     }
     assert_eq!(shell.clipboard_set(true), Outcome::Done);
     assert_eq!(shell.dispatch(Command::SwitchPane), Outcome::Done);
-    assert!(matches!(shell.dispatch(Command::Paste), Outcome::Queued(_)));
+    // Вставка из окна сначала спрашивает; задача — по «да».
+    assert!(matches!(
+        shell.dispatch(Command::Paste),
+        Outcome::Question(_)
+    ));
+    assert!(matches!(shell.dialog_accept(), Outcome::Queued(_)));
     let _ = shell.wait_jobs(std::time::Duration::from_secs(30));
     assert_eq!(
         shell.dialog().map(|dialog| dialog.kind),
@@ -224,7 +264,11 @@ fn finishing_a_paste_does_not_clear_a_clipboard_that_changed_meanwhile() {
     shell.pause_jobs();
     assert_eq!(shell.dispatch(Command::SwitchPane), Outcome::Done);
     assert!(
-        matches!(shell.dispatch(Command::Paste), Outcome::Queued(_)),
+        matches!(shell.dispatch(Command::Paste), Outcome::Question(_)),
+        "вставка сначала спрашивает"
+    );
+    assert!(
+        matches!(shell.dialog_accept(), Outcome::Queued(_)),
         "вставка встала в очередь"
     );
 

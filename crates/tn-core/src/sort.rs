@@ -102,21 +102,30 @@ pub fn extension_of(display: &str) -> Option<&str> {
 }
 
 /// Натуральное сравнение: числовые куски — по величине, остальное — по символам.
+/// Числа сравниваются по значимым цифрам без целого: кусок длиннее `u128`
+/// не насыщается в «равенство», а `02` против `2` различает первое же
+/// расхождение длины записи (короче — меньше), если остальное равно.
 pub fn natural_cmp(a: &str, b: &str, case_sensitive: bool) -> Ordering {
     let mut left = a.chars().peekable();
     let mut right = b.chars().peekable();
+    let mut zero_tiebreak: Option<Ordering> = None;
 
     loop {
         match (left.peek().copied(), right.peek().copied()) {
-            (None, None) => return Ordering::Equal,
+            (None, None) => return zero_tiebreak.unwrap_or(Ordering::Equal),
             (None, Some(_)) => return Ordering::Less,
             (Some(_), None) => return Ordering::Greater,
             (Some(lc), Some(rc)) => {
                 if lc.is_ascii_digit() && rc.is_ascii_digit() {
-                    let lnum = take_digits(&mut left);
-                    let rnum = take_digits(&mut right);
-                    match lnum.cmp(&rnum) {
-                        Ordering::Equal => continue,
+                    let lrun = take_digit_run(&mut left);
+                    let rrun = take_digit_run(&mut right);
+                    match cmp_digit_runs(&lrun, &rrun) {
+                        Ordering::Equal => {
+                            if zero_tiebreak.is_none() && lrun.len() != rrun.len() {
+                                zero_tiebreak = Some(lrun.len().cmp(&rrun.len()));
+                            }
+                            continue;
+                        }
                         other => return other,
                     }
                 }
@@ -132,16 +141,27 @@ pub fn natural_cmp(a: &str, b: &str, case_sensitive: bool) -> Ordering {
     }
 }
 
-fn take_digits(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> u128 {
-    let mut value: u128 = 0;
+fn take_digit_run(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+    let mut run = String::new();
     while let Some(c) = chars.peek().copied() {
         if !c.is_ascii_digit() {
             break;
         }
         chars.next();
-        value = value.saturating_mul(10).saturating_add((c as u8 - b'0') as u128);
+        run.push(c);
     }
-    value
+    run
+}
+
+/// Величина числового куска без целого: сначала длина значимой части
+/// (после ведущих нулей), затем сами цифры по порядку.
+fn cmp_digit_runs(a: &str, b: &str) -> Ordering {
+    let significant_a = a.trim_start_matches('0');
+    let significant_b = b.trim_start_matches('0');
+    match significant_a.len().cmp(&significant_b.len()) {
+        Ordering::Equal => significant_a.cmp(significant_b),
+        other => other,
+    }
 }
 
 fn fold(c: char, case_sensitive: bool) -> char {
@@ -268,6 +288,26 @@ mod tests {
             "натуральный порядок: 9 раньше 10"
         );
         assert_eq!(natural_cmp("a2b", "a10b", true), Ordering::Less);
+    }
+
+    #[test]
+    fn natural_order_handles_numbers_beyond_u128_and_leading_zeroes() {
+        use std::cmp::Ordering;
+        // Оба числа длиннее u128 и различаются последней цифрой: насыщение
+        // в целое делало их равными и порядок отдавало порядку обнаружения.
+        let low = format!("f{}0", "9".repeat(40));
+        let high = format!("f{}1", "9".repeat(40));
+        assert_eq!(natural_cmp(&low, &high, true), Ordering::Less);
+        assert_eq!(natural_cmp(&high, &low, true), Ordering::Greater);
+        // Ведущие нули: числа равны — решает длина записи, короче меньше.
+        assert_eq!(natural_cmp("a2", "a02", true), Ordering::Less);
+        assert_eq!(natural_cmp("a02", "a002", true), Ordering::Less);
+        assert_eq!(natural_cmp("a02", "a02", true), Ordering::Equal);
+        // Различие нулей не перекрывает более позднее настоящее различие.
+        assert_eq!(natural_cmp("a02b", "a2c", true), Ordering::Less);
+        assert_eq!(natural_cmp("a2c", "a02b", true), Ordering::Greater);
+        // Нули целиком: 0 против 00 — то же правило длины.
+        assert_eq!(natural_cmp("x0", "x00", true), Ordering::Less);
     }
 
     #[test]

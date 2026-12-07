@@ -148,11 +148,15 @@ impl Shell {
     }
 
     /// Что делать с выбранной строкой списка.
-    pub(crate) fn apply_pick(&mut self, dialog: &Dialog) -> Outcome {
+    pub(crate) fn apply_pick(
+        &mut self,
+        dialog: &Dialog,
+        action: Option<PickAction>,
+    ) -> Outcome {
         let Some(chosen) = dialog.picked().map(str::to_string) else {
             return Outcome::Error("pick-empty".to_string());
         };
-        let action = self.pending_pick.take().unwrap_or(PickAction::GoTo);
+        let action = action.unwrap_or(PickAction::GoTo);
         match action {
             PickAction::GoTo => {
                 // Первая строка избранного — команда, а не путь.
@@ -282,7 +286,7 @@ impl Shell {
     ) -> Outcome {
         // Новый поиск заменяет прошлый список: висящий диалог закрывается, иначе
         // `wait` считал бы, что ответ уже пришёл, и отчёт не дошёл бы до `state`.
-        self.dialog = None;
+        self.dialogs.pop();
         self.pending_pick = None;
         let root = self.pane(self.active).location().to_path_buf();
         let mask = match mask.trim() {
@@ -311,7 +315,7 @@ impl Shell {
     /// Запуск готового запроса: окно поиска и сохранённый запрос идут **одним** путём —
     /// очередь, прогресс, отмена, `state.search`. Второго механизма нет.
     pub fn search_run(&mut self, query: SearchQuery) -> Outcome {
-        self.dialog = None;
+        self.dialogs.pop();
         self.pending_pick = None;
         let state = SearchState {
             root: query.root.clone(),
@@ -344,14 +348,12 @@ impl Shell {
 
     /// Закрыть список попаданий (`Esc` в списке). Сам поиск уже закончен.
     pub fn search_close(&mut self) -> Outcome {
-        let results_open = self.pending_pick == Some(PickAction::SearchHit)
-            && self
-                .dialog
-                .as_ref()
-                .is_some_and(|dialog| dialog.kind == tn_core::dialog::DialogKind::Pick);
+        let results_open = self.dialogs.last().is_some_and(|slot| {
+            matches!(slot.pending, PendingAction::Pick(Some(PickAction::SearchHit)))
+                && slot.dialog.kind == tn_core::dialog::DialogKind::Pick
+        });
         if results_open {
-            self.pending_pick = None;
-            self.dialog = None;
+            self.dialogs.pop();
             Outcome::Done
         } else {
             Outcome::Error("no-search-results".to_string())

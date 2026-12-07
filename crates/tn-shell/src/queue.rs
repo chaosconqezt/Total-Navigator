@@ -39,6 +39,20 @@ impl Shell {
         policy: ConflictPolicy,
         moving: bool,
     ) -> Outcome {
+        self.transfer_with_verify(kind, sources, destination, policy, moving, self.verify)
+    }
+
+    /// Та же передача, но с явным режимом проверки копии: диалог передачи задаёт
+    /// его только для этой передачи, сессионный режим не трогается (I.7/A3).
+    pub(crate) fn transfer_with_verify(
+        &mut self,
+        kind: &'static str,
+        sources: &[PathBuf],
+        destination: &Path,
+        policy: ConflictPolicy,
+        moving: bool,
+        verify: tn_fs::ops::VerifyMode,
+    ) -> Outcome {
         if sources.is_empty() {
             return Outcome::Error("nothing-selected".to_string());
         }
@@ -60,6 +74,7 @@ impl Shell {
             policy,
             false,
             None,
+            verify,
         )
     }
 
@@ -74,6 +89,7 @@ impl Shell {
         policy: ConflictPolicy,
         ignore_space: bool,
         seen: Option<tn_fs::ops::Snapshot>,
+        verify: tn_fs::ops::VerifyMode,
     ) -> Outcome {
         let sources: Vec<PathBuf> = confirmed.iter().map(|given| given.path.clone()).collect();
         let entry = self.journal_intent(kind, &sources, Some(&destination), false);
@@ -85,6 +101,7 @@ impl Shell {
             policy,
             ignore_space,
             seen,
+            verify,
         );
         self.link_journal(id, entry);
         Outcome::Queued(id)
@@ -103,6 +120,7 @@ impl Shell {
         policy: ConflictPolicy,
         moving: bool,
         ignore_space: bool,
+        verify: tn_fs::ops::VerifyMode,
     ) -> Outcome {
         self.run_transfer_seen(
             kind,
@@ -112,6 +130,7 @@ impl Shell {
             moving,
             ignore_space,
             None,
+            verify,
         )
     }
 
@@ -126,6 +145,7 @@ impl Shell {
         moving: bool,
         ignore_space: bool,
         seen: Option<tn_fs::ops::Snapshot>,
+        verify: tn_fs::ops::VerifyMode,
     ) -> Outcome {
         // Запись намерения предшествует запуску рабочего потока.
         let entry = self.journal_intent(kind, sources, Some(destination), false);
@@ -137,6 +157,7 @@ impl Shell {
             policy,
             ignore_space,
             seen,
+            verify,
         );
         self.link_journal(id, entry);
         self.stats.scans += 0;
@@ -399,6 +420,34 @@ impl Shell {
                 },
             });
         }
+        if finished.kind == "compare-transfer" {
+            // FM-107: итог сравнения нужен только если задача всё ещё та самая,
+            // которую ждали; устаревший или потерявший намерение итог молча уходит.
+            let pending = self.pending_compare.take();
+            let Some(pc) = pending.filter(|pc| pc.job_id == finished.id) else {
+                return Some(Outcome::Done);
+            };
+            if self.modal_dialog_open() {
+                return Some(Outcome::Done);
+            }
+            return Some(match finished.compare {
+                Some(done) => {
+                    let mut pc = pc;
+                    pc.report = Some(done.report);
+                    self.open_compare_dialog(pc)
+                }
+                None => match finished.result {
+                    Ok(_) => Outcome::Done,
+                    // Отмена сравнения возвращает в диалог передачи: источники
+                    // и строки там не теряются.
+                    Err(FsError::Canceled) => self.reopen_transfer_dialog(&pc),
+                    Err(error) => {
+                        self.stats.errors += 1;
+                        Outcome::Error(error.wire())
+                    }
+                },
+            });
+        }
         if finished.kind == "branch-selected" {
             let side = [Side::Left, Side::Right]
                 .into_iter()
@@ -453,7 +502,7 @@ impl Shell {
                     .iter()
                     .flatten()
                     .any(|panel| panel.job == Some(finished.id));
-            if self.dialog.is_some() && (search_dialog || result_wants_a_dialog(&finished)) {
+            if self.modal_dialog_open() && (search_dialog || result_wants_a_dialog(&finished)) {
                 self.held_results.push_back(finished);
                 return None;
             }
@@ -630,6 +679,7 @@ impl Shell {
                         confirmed: finished.confirmed.clone(),
                         destination: finished.destination.clone(),
                         policy: finished.policy,
+                        verify: finished.verify,
                         seen: None,
                     });
                     let root = tn_fs::drives::volume_root(&finished.destination);
@@ -700,6 +750,7 @@ impl Shell {
                                     .filter(|slice| !slice.is_empty()),
                                 destination: finished.destination.clone(),
                                 policy: ConflictPolicy::Ask,
+                                verify: finished.verify,
                                 seen: pending.seen.clone(),
                             });
                             let dialog = Dialog::conflict(
@@ -725,9 +776,17 @@ impl Shell {
         }
     }
 
+    /// Есть ли открытый модальный вопрос: инструменты (окна ОС) итогу не мешают —
+    /// вопрос ляжет слотом поверх них, а не станет ждать их закрытия.
+    fn modal_dialog_open(&self) -> bool {
+        self.dialogs
+            .iter()
+            .any(|slot| slot.dialog.kind.is_modal())
+    }
+
     /// Показать следующий отложенный итог — после того как диалог закрыт ответом.
     pub(crate) fn resume_held_results(&mut self) -> Option<Outcome> {
-        if self.dialog.is_some() {
+        if self.modal_dialog_open() {
             return None;
         }
         let finished = self.held_results.pop_front()?;
@@ -759,6 +818,7 @@ impl Shell {
                         rest.policy,
                         true,
                         None,
+                        rest.verify,
                     );
                 }
                 None => {
@@ -770,6 +830,7 @@ impl Shell {
                         rest.moving,
                         true,
                         None,
+                        rest.verify,
                     );
                 }
             }
@@ -790,7 +851,7 @@ impl Shell {
         loop {
             let _ = self.drain_jobs();
             // Диалог обрывает ожидание: ответ придёт следующей командой, а не от себя.
-            if self.dialog.is_some() || self.jobs.open() == 0 {
+            if self.dialog().is_some() || self.jobs.open() == 0 {
                 return self.take_last_job();
             }
             if start.elapsed() >= timeout {
@@ -881,8 +942,12 @@ impl Shell {
         Outcome::Done
     }
 
-    pub(crate) fn resolve_conflict(&mut self, choice: Choice) -> Outcome {
-        let Some(pending) = self.pending_op.take() else {
+    pub(crate) fn resolve_conflict(
+        &mut self,
+        choice: Choice,
+        pending: Option<PendingOp>,
+    ) -> Outcome {
+        let Some(pending) = pending else {
             return Outcome::Error("no-pending-operation".to_string());
         };
         let (policy, apply_all) = match choice {
@@ -925,6 +990,7 @@ impl Shell {
                 policy,
                 true,
                 seen,
+                pending.verify,
             ),
             None => self.run_transfer_seen(
                 pending.kind,
@@ -934,6 +1000,7 @@ impl Shell {
                 pending.moving,
                 true,
                 seen,
+                pending.verify,
             ),
         };
         if rest.is_empty() {
@@ -954,6 +1021,7 @@ impl Shell {
                 } else {
                     ConflictPolicy::Ask
                 },
+                verify: pending.verify,
             });
         }
         first
@@ -961,8 +1029,8 @@ impl Shell {
 
     /// Человек ответил «Да» на предупреждение о нехватке места: запускаем ту же передачу с
     /// `ignore_space = true`.
-    pub(crate) fn continue_low_space(&mut self) -> Outcome {
-        let Some(pending) = self.pending_op.take() else {
+    pub(crate) fn continue_low_space(&mut self, pending: Option<PendingOp>) -> Outcome {
+        let Some(pending) = pending else {
             return Outcome::Error("no-pending-operation".to_string());
         };
         // Продолжение идёт по тем же снимкам выбора, что и сама операция: пока человек отвечал на
@@ -978,6 +1046,7 @@ impl Shell {
                 pending.policy,
                 true,
                 None,
+                pending.verify,
             );
         }
         self.run_transfer_opts(
@@ -987,6 +1056,7 @@ impl Shell {
             pending.policy,
             pending.moving,
             true,
+            pending.verify,
         )
     }
 

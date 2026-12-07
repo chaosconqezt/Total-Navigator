@@ -301,6 +301,23 @@ fn the_frame_fits_text_into_its_width() {
     assert_eq!(fit("abcdef", 5), "abcd…");
     assert_eq!(fit_path_tail("/tmp/a.txt", 40), "/tmp/a.txt");
     let cut = fit_path_tail("/very/long/way/to/the/file.txt", 12);
+    // Графемы неделимы: срез по знакам начинался бы с combining-знака,
+    // по графемам — с целой буквы (keep=3: `éyz` целиком).
+    let combined = format!("{}e\u{301}yz", "x".repeat(18));
+    let cut_combined = fit_path_tail(&combined, 4);
+    assert_eq!(cut_combined, "…e\u{301}yz", "combining-знак остался при базе: {cut_combined:?}");
+    // ZWJ-последовательность: одна графема шириной 2, не рвётся и не считается по кускам.
+    let family = "👨‍👩‍👧";
+    let cut_family = fit_path_tail(&format!("/tmp/{family}/file.txt"), 16);
+    assert!(
+        cut_family.contains(family),
+        "ZWJ-последовательность уцелела целиком: {cut_family:?}"
+    );
+    // Ширина рамки — в терминальных колонках: CJK не сдвигает правую границу.
+    let wide = fit("日本語タイトル", 10);
+    assert_eq!(wide.chars().filter(|c| *c == ' ').count(), 0, "CJK режется, а не добивается: {wide:?}");
+    let wide_fit = fit("日本語", 10);
+    assert_eq!(wide_fit.matches(' ').count(), 4, "3 иероглифа × 2 колонки + 4 пробела: {wide_fit:?}");
     assert_eq!(cut.chars().count(), 12, "{cut}");
     assert!(cut.starts_with('…'), "{cut}");
     assert!(cut.ends_with("file.txt"), "хвост пути важнее начала: {cut}");

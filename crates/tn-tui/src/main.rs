@@ -17,6 +17,80 @@ use protocol::Control;
 
 
 
+/// Предел одной строки протокола в байтах (включая перевод строки): команды
+/// с путями и JSON-массивы целей укладываются с запасом, а строка на сотни
+/// мегабайт не превращается в память процесса до всякого разбора (R10).
+const MAX_LINE_BYTES: usize = 1024 * 1024;
+
+/// Прочитать одну строку с потолком.
+/// `None` — конец ввода или ошибка чтения/UTF-8 (прежняя семантика `lines()`:
+/// цикл завершается); `Some(Err(()))` — строка длиннее `cap`, её остаток
+/// вычитан до перевода строки, чтобы хвост не стал «следующей командой».
+fn read_capped_line(reader: &mut impl BufRead, cap: usize) -> Option<Result<String, ()>> {
+    let mut bytes = Vec::new();
+    let mut limited = std::io::Read::take(&mut *reader, cap as u64 + 1);
+    let read = limited.read_until(b'\n', &mut bytes).ok()?;
+    if read == 0 {
+        return None;
+    }
+    if bytes.len() > cap {
+        // Хвост строки вычитывается, только если её перевод строки не попал в
+        // прочитанные `cap + 1` байт: иначе следующий `\n` принадлежит уже
+        // следующей команде, и вычитывать до него значило бы её съесть.
+        if bytes.last() != Some(&b'\n') {
+            // `fill_buf`/`consume` двигают ровно до `\n`: `read` по 8 КиБ
+            // захватил бы и начало следующей команды.
+            loop {
+                let chunk = match reader.fill_buf() {
+                    Ok(chunk) => chunk,
+                    Err(_) => break,
+                };
+                if chunk.is_empty() {
+                    break;
+                }
+                match chunk.iter().position(|byte| *byte == b'\n') {
+                    Some(index) => {
+                        let take = index + 1;
+                        reader.consume(take);
+                        break;
+                    }
+                    None => {
+                        let len = chunk.len();
+                        reader.consume(len);
+                    }
+                }
+            }
+        }
+        return Some(Err(()));
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => Some(Ok(text)),
+        Err(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod line_tests {
+    use super::read_capped_line;
+    use std::io::Cursor;
+
+    #[test]
+    fn a_line_at_the_cap_is_read_and_one_over_is_refused_and_drained() {
+        let mut reader = Cursor::new("12345678\n123456789\nnext\n".to_string());
+        assert_eq!(
+            read_capped_line(&mut reader, 9),
+            Some(Ok("12345678\n".to_string()))
+        );
+        assert_eq!(read_capped_line(&mut reader, 9), Some(Err(())));
+        // Хвост длинной строки вычитан: следующая команда читается с начала.
+        assert_eq!(
+            read_capped_line(&mut reader, 9),
+            Some(Ok("next\n".to_string()))
+        );
+        assert_eq!(read_capped_line(&mut reader, 9), None);
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut left = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -59,9 +133,19 @@ fn main() {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = stdout.lock();
+    let mut input = stdin.lock();
 
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
+    loop {
+        let line = match read_capped_line(&mut input, MAX_LINE_BYTES) {
+            None => break,
+            Some(Err(())) => {
+                let _ = writeln!(out, "error: line-too-long");
+                let _ = writeln!(out, ".");
+                let _ = out.flush();
+                continue;
+            }
+            Some(Ok(line)) => line,
+        };
         let line = line.trim();
         if line.is_empty() {
             continue;

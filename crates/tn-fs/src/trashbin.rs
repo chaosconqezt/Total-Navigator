@@ -147,6 +147,9 @@ pub fn put_in(
                     report.moved.push((path.clone(), destination));
                 }
                 control.add_file();
+                if !shot.is_dir {
+                    control.add_bytes(shot.size);
+                }
             }
             Err(failure) => return finish(report, path, failure),
         }
@@ -186,6 +189,24 @@ pub fn put_exact_in(
                     report.moved.push((given.path.clone(), destination));
                 }
                 control.add_file();
+                // Байты дерева — из снимков подтверждения: у каталога размер свой
+                // не несёт веса вложенного.
+                let tree_bytes: u64 = given
+                    .tree
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter(|shot| !shot.is_dir)
+                    .map(|shot| shot.size)
+                    .sum();
+                control.add_bytes(
+                    tree_bytes
+                        + if given.shot.is_dir {
+                            0
+                        } else {
+                            given.shot.size
+                        },
+                );
             }
             Err(failure) => return finish(report, &given.path, failure),
         }

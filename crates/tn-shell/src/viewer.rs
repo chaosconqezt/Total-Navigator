@@ -40,12 +40,6 @@ pub struct Viewer {
     image: Option<tn_fs::ImageInfo>,
     /// Двоичный файл: окно читается байтами, а не строками.
     paged: Option<tn_fs::PagedFile>,
-    /// Совпадения поиска — вхождения `(строка, колонка)` с нуля, как `Buffer::find_matches`:
-    /// «3 совпадения» у `foo foo` — это два `foo` в первой строке и один в третьей, а не две
-    /// строки. Один смысл на оба окна (`F4-13`); по строке вхождения окно и прокручивается.
-    matches: Vec<(usize, usize)>,
-    /// Где мы внутри `matches`.
-    current: Option<usize>,
     /// На какой строке (с нуля) остановился `F8`: повтор ищет за ней, `Shift+F8` — перед ней.
     /// Сбрасывается вместе с окном: `F5` и смена вида строят новый `Viewer` (`F3-22`).
     last_problem: Option<usize>,
@@ -79,12 +73,6 @@ pub struct Viewer {
     anchor: Option<(usize, usize)>,
     /// Исходный диапазон клика для обратной протяжки целыми словами/строками.
     pointer_origin: Option<((usize, usize), (usize, usize))>,
-    /// Слово под выделением и его вхождения в файл: футеру — счётчик, тексту —
-    /// мягкая подсветка. Пересчитываются при смене слова, а не в каждом кадре.
-    word: Option<String>,
-    word_matches: Vec<(usize, usize)>,
-    /// Тянем выделение мышью: без этого флага автопрокрутка не знает, чья это протяжка.
-    dragging: bool,
     /// Справка вместо файла (`F1`): строки собраны в памяти, диска нет.
     /// `F5` собирает её заново, `Ctrl+N`/`Ctrl+P` и follow честно отказывают.
     builtin: Option<tn_core::help::Sheet>,
@@ -130,6 +118,30 @@ pub enum ViewerMode {
     Image,
     /// «HTML (без показа тегов)»: текст без тегов (`tn_core::html`).
     Html,
+}
+
+/// Куски `runs` для диапазона знаков `[start, end)` одной строки: перенос режет
+/// строку на части, и стили разметки обязаны доехать до своей части.
+fn slice_runs(
+    runs: &[tn_core::markdown::Run],
+    start: usize,
+    end: usize,
+) -> Vec<tn_core::markdown::Run> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    for run in runs {
+        let run_end = pos + run.text.chars().count();
+        let lo = start.max(pos);
+        let hi = end.min(run_end);
+        if lo < hi {
+            out.push(tn_core::markdown::Run {
+                text: run.text.chars().skip(lo - pos).take(hi - lo).collect(),
+                style: run.style,
+            });
+        }
+        pos = run_end;
+    }
+    out
 }
 
 impl ViewerMode {
@@ -283,12 +295,7 @@ impl ViewerData {
             binary: self.binary,
             image: self.image,
             paged,
-            matches: Vec::new(),
-            current: None,
             last_problem: None,
-            word: None,
-            word_matches: Vec::new(),
-            dragging: false,
             stamp: self.stamp,
             mode: self.mode,
             trailing_newline: self.trailing_newline,
@@ -329,12 +336,7 @@ impl Viewer {
             binary: false,
             image: None,
             paged: None,
-            matches: Vec::new(),
-            current: None,
             last_problem: None,
-            word: None,
-            word_matches: Vec::new(),
-            dragging: false,
             stamp: None,
             mode: ViewerMode::Auto,
             trailing_newline: false,
@@ -595,23 +597,23 @@ impl Viewer {
 
     /// Слово под выделением: только если выделено ровно слово.
     pub fn selected_word(&self) -> Option<&str> {
-        self.word.as_deref()
+        self.window.selected_word()
     }
 
     /// Вхождения этого слова в показанном тексте — `(строка, колонка)` с нуля.
     pub fn word_matches(&self) -> &[(usize, usize)] {
-        &self.word_matches
+        self.window.word_matches()
     }
 
     /// Подпись счётчика для футера: `слово foo: 3`. `None` — слово не выделено.
     pub fn word_label(&self) -> Option<String> {
-        let word = self.word.as_deref()?;
-        Some(tn_core::textwin::word_label(word, self.word_matches.len()))
+        let word = self.window.word.as_deref()?;
+        Some(tn_core::textwin::word_label(word, self.window.word_matches.len()))
     }
 
     /// Строки (с нуля) для рисок на треке полосы: совпадения поиска, без повторов.
     pub fn track_lines(&self) -> Vec<usize> {
-        tn_core::textwin::track_lines(&self.matches)
+        tn_core::textwin::track_lines(&self.window.matches)
     }
 
     /// Пересчитать слово и его вхождения. Дорого только при смене слова: протяжка внутри
@@ -622,34 +624,25 @@ impl Viewer {
             .as_deref()
             .and_then(tn_core::textwin::selected_word)
             .map(str::to_string);
-        if word == self.word {
+        if word.as_deref() == self.window.selected_word() {
             return;
         }
-        self.word_matches = match word.as_deref() {
-            Some(word) => {
-                let last = self.line_count().saturating_sub(1);
-                let lines = self.shown_lines(0, last).unwrap_or_default();
-                tn_core::textwin::match_positions(&lines, word)
-            }
-            None => Vec::new(),
-        };
-        self.word = word;
+        let last = self.line_count().saturating_sub(1);
+        let lines = self.shown_lines(0, last).unwrap_or_default();
+        self.window.refresh_word(word, &lines);
     }
 
     /// Нажатие в тексте начинает протяжку: с этого места автопрокрутка за краем законна.
     pub fn begin_drag(&mut self) {
-        self.dragging = true;
+        self.window.begin_drag();
     }
 
     /// Кнопка отпущена — протяжка кончилась. `true` — она была.
     pub fn end_drag(&mut self) -> bool {
-        let was = self.dragging;
-        self.dragging = false;
-        was
+        self.window.end_drag()
     }
-
     pub fn dragging(&self) -> bool {
-        self.dragging
+        self.window.is_dragging()
     }
 
     /// Протяжка ушла за верхний (`direction < 0`) или нижний край: окно едет на строку,
@@ -661,7 +654,7 @@ impl Viewer {
         visible: usize,
         granularity: tn_core::edit::Granularity,
     ) -> bool {
-        if !self.dragging || !self.cursor || !self.can_have_cursor() {
+        if !self.window.dragging || !self.cursor || !self.can_have_cursor() {
             return false;
         }
         let visible = visible.max(1);
@@ -706,7 +699,7 @@ impl Viewer {
         granularity: tn_core::edit::Granularity,
     ) -> bool {
         // Нажатие — начало протяжки: автопрокрутка за краем опирается на это.
-        self.dragging = true;
+        self.window.dragging = true;
         if !self.can_have_cursor() {
             return false;
         }
@@ -939,18 +932,15 @@ impl Viewer {
 
     /// Сколько совпадений нашлось и какое из них текущее (с единицы).
     pub fn matches(&self) -> usize {
-        self.matches.len()
+        self.window.matches_count()
     }
-
     pub fn current_match(&self) -> Option<usize> {
-        self.current.map(|index| index + 1)
+        self.window.current_match()
     }
 
     /// Номер текущей найденной строки с единицы.
     pub fn hit(&self) -> Option<usize> {
-        self.current
-            .and_then(|index| self.matches.get(index).copied())
-            .map(|(row, _)| row + 1)
+        self.window.hit()
     }
 
     /// Строка (с единицы), на которой остановился `F8`. `None` — ещё не искали или файл перечитан.
@@ -961,8 +951,8 @@ impl Viewer {
 
     /// Строка и колонка текущего совпадения с нуля.
     pub fn hit_position(&self) -> Option<(usize, usize)> {
-        self.current
-            .and_then(|index| self.matches.get(index).copied())
+        self.window.current
+            .and_then(|index| self.window.matches.get(index).copied())
     }
 
     /// Видимые строки — **как их видно**: при переносе логическая строка ломается по
@@ -1019,23 +1009,71 @@ impl Viewer {
                     ),
                 };
                 let class = self.classes.get(index).copied().unwrap_or_default();
+                // Таблица перерисовывается под ширину окна целиком (`cols` известно
+                // и без переноса): колонки ужимаются под бюджет, текст ячеек
+                // переносится внутри своих колонок. Резать готовую строку поперёк
+                // (`fold`) или листать её горизонтальным сдвигом — значит показать
+                // таблицу битой: правый край уезжает за окно, колонки «пляшут».
+                if let Some(markup) = self.markup.as_ref().filter(|_| !self.raw)
+                    && let Some(line) = markup.get(index)
+                {
+                    let fitted: Option<Vec<tn_core::markdown::RenderedLine>> =
+                        match &line.kind {
+                            tn_core::markdown::MarkdownKind::TableRow {
+                                cells,
+                                widths,
+                                header,
+                            } => Some(tn_core::markdown::render_table_row_fit(
+                                cells, widths, *header, cols,
+                            )),
+                            tn_core::markdown::MarkdownKind::TableRule { widths } => {
+                                Some(vec![tn_core::markdown::render_table_rule_fit(
+                                    widths, cols,
+                                )])
+                            }
+                            _ => None,
+                        };
+                    if let Some(fitted) = fitted {
+                        return fitted
+                            .into_iter()
+                            .enumerate()
+                            .map(|(part_index, rendered)| ViewerRow {
+                                number: if part_index == 0 {
+                                    format!("{:>6}", index + 1)
+                                } else {
+                                    String::new()
+                                },
+                                text: rendered.text,
+                                class,
+                                runs: rendered.runs,
+                            })
+                            .collect();
+                    }
+                }
                 // Один источник строк для окна и протокола: перенос ломает строку по
                 // ширине окна, сдвиг срезает начало. Номер строки — только у первого куска:
                 // продолжение принадлежит той же строке файла.
                 if wrap {
                     let mut folded = tn_core::textwin::fold(&text, cols);
                     let mut parts = Vec::with_capacity(folded.len());
+                    // `fold` режет строку подряд кусками по `cols` знаков, поэтому диапазон
+                    // каждой части известен: куски разметки нарезаются по тем же границам и
+                    // доезжают до своей части. Раньше здесь стояло `runs: Vec::new()` — и в
+                    // режиме переноса разметка ехала в окно голым текстом, таблицы в том числе.
+                    let mut start = 0usize;
                     for (part_index, part) in folded.drain(..).enumerate() {
+                        let end = start + part.chars().count();
                         parts.push(ViewerRow {
                             number: if part_index == 0 {
                                 format!("{:>6}", index + 1)
                             } else {
                                 String::new()
                             },
+                            runs: slice_runs(&runs, start, end),
                             text: part,
                             class,
-                            runs: Vec::new(),
                         });
+                        start = end;
                     }
                     parts
                 } else {
@@ -1153,9 +1191,7 @@ impl Viewer {
 
     /// Снять запрос и старые подсветки, когда строка поиска очищена или открыта заново.
     pub fn clear_search(&mut self) {
-        self.window.set_query("");
-        self.matches.clear();
-        self.current = None;
+        self.window.clear_search();
     }
 
     /// Ищет все совпадения и встаёт на первое. `None` — не нашлось.
@@ -1174,23 +1210,15 @@ impl Viewer {
             Vec::new()
         };
         let lines: &[String] = if markup_shown { &shown } else { &self.lines };
-        self.matches = tn_core::textwin::match_positions(lines, query);
-        if self.matches.is_empty() {
-            self.current = None;
-            return None;
-        }
-        self.current = Some(0);
-        let count = self.matches.len();
-        Some(count)
+        self.window
+            .store_matches(tn_core::textwin::match_positions(lines, query))
     }
 
     /// Следующее/предыдущее совпадение — `n`/`N` в просмотре. Шаг идёт по списку
     /// вхождений (`textwin::step_index`), окно центрируется на строке вхождения.
     fn step_match(&mut self, delta: isize, visible: usize) -> Option<usize> {
-        let count = self.matches.len();
-        let index = tn_core::textwin::step_index(self.current, delta, count)?;
-        self.current = Some(index);
-        let line = self.matches[index].0 + 1;
+        let index = self.window.step_index_in(delta)?;
+        let line = self.window.match_at(index)?.0 + 1;
         self.scroll_to(line, visible);
         Some(line)
     }
@@ -2154,20 +2182,13 @@ impl Shell {
     /// `Esc` в просмотре: сперва снимает выделение, потом выключает каретку и только
     /// третьим нажатием закрывает окно — как в правке, где выделение старше закрытия.
     fn viewer_escape(&mut self) -> Outcome {
-        if self
-            .viewer
-            .as_ref()
-            .is_some_and(|viewer| viewer.has_selection())
-        {
-            return self.viewer_clear_selection();
-        }
-        if self
-            .viewer
-            .as_ref()
-            .is_some_and(|viewer| viewer.cursor_on())
-        {
-            return self.viewer_toggle_cursor();
-        }
+        // `Esc` в просмотре — выход сразу, как `Ctrl+W` и как у Lister в TC.
+        // Было в три шага (выделение → каретка → окно): в GUI окно открывается
+        // с кареткой, поэтому первый `Esc` всегда умирал на ней, окно прыгало
+        // к ней в начало файла, а выход требовал второго нажатия (человек с
+        // живой машины). Выделение и каретка живут только в этом окне и умирают
+        // вместе с ним; внутренние слои (`F1`-шпарка внутри `viewer_close`,
+        // диалоги, меню, полоса поиска) по-прежнему забирают клавишу раньше.
         self.viewer_close()
     }
 
@@ -2483,7 +2504,7 @@ impl Shell {
         }
         match viewer.search(query) {
             Some(_) => {
-                if let Some(line) = viewer.matches.first().map(|(row, _)| row + 1) {
+                if let Some(line) = viewer.window.first_match().map(|(row, _)| row + 1) {
                     viewer.scroll_to(line, visible);
                 }
                 Outcome::Done
@@ -2661,7 +2682,7 @@ impl Shell {
         let ansi_touched = viewer.ansi_touched;
         let raw = viewer.raw();
         let query = viewer.query().to_string();
-        let current = viewer.current;
+        let current = viewer.window.current;
         let existing_rows = self.text_rows[tn_core::winmenu::WindowKind::Viewer.index()];
         let outcome = self.open_view_path(&path);
         if !matches!(outcome, Outcome::Done) {
@@ -2680,8 +2701,8 @@ impl Shell {
             }
             if !query.is_empty() {
                 viewer.search(&query);
-                if let (Some(index), Some(last)) = (current, viewer.matches.len().checked_sub(1)) {
-                    viewer.current = Some(index.min(last));
+                if let (Some(index), Some(last)) = (current, viewer.window.matches.len().checked_sub(1)) {
+                    viewer.window.current = Some(index.min(last));
                 }
             }
             // Место чтения — это смещение, а не номер строки: `scroll_to`
@@ -3309,7 +3330,42 @@ mod tests {
     fn a_search_for_spaces_is_not_treated_as_an_empty_query() {
         let (mut shell, _) = shell_with_viewer("viewer-space-search", b"left right\n");
         assert_eq!(shell.viewer_search(" "), Outcome::Done);
-        assert_eq!(shell.viewer().expect("просмотр").matches.len(), 1);
+        assert_eq!(shell.viewer().expect("просмотр").matches(), 1);
+    }
+
+    #[test]
+    fn wrapped_markdown_rows_keep_their_styles() {
+        // Перенос режет строку на части: куски разметки обязаны доехать до своей части
+        // (`slice_runs`), иначе в режиме переноса разметка ехала в окно голым текстом.
+        let dir = work_dir("viewer-wrap-runs");
+        let path = dir.join("note.md");
+        std::fs::write(
+            &path,
+            "# Заголовок\n\n| A | B |\n| --- | --- |\n| **жир** | текст |\n",
+        )
+        .expect("файл");
+        let mut shell = Shell::new(&dir).expect("оболочка");
+        assert_eq!(shell.open_view_path(&path), Outcome::Done);
+        let viewer = shell.viewer().expect("просмотр");
+        let rows = viewer.rows(20, true, 10);
+        assert!(rows.len() > 5, "перенос нарезал строки: {}", rows.len());
+        assert!(
+            rows.iter()
+                .filter(|row| !row.text.is_empty())
+                .all(|row| !row.runs.is_empty()),
+            "у каждой непустой части переноса есть стили: {:?}",
+            rows.iter().map(|row| row.text.clone()).collect::<Vec<_>>()
+        );
+        let joined: String = rows.iter().map(|row| row.text.as_str()).collect();
+        assert!(joined.contains("Заголовок"), "заголовок цел после переноса: {joined}");
+        // Таблица при ширине окна 10 знаков перерисовывается под него: части
+        // строки таблицы — с границами на месте, а не куски готовой строки.
+        assert!(
+            rows.iter()
+                .any(|row| row.text.starts_with('│') && row.text.ends_with('│')),
+            "таблица подогнана под окно: {joined}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4248,12 +4304,15 @@ mod tests {
         assert_eq!(shell.press("ctrl-c"), Outcome::Done);
         assert_eq!(shell.last_clipboard(), Some("one two\n"));
 
-        // `Esc` старше закрытия: сначала снимает выделение, потом гасит каретку.
+        // `Esc` — выход сразу: выделение и каретка умирают вместе с окном
+        // (человек: первый `Esc` прыгал окном в начало файла, выход — со второго).
         assert_eq!(shell.press("escape"), Outcome::Done);
-        assert_eq!(shell.text_selection(WindowKind::Viewer), None);
-        assert_eq!(shell.press("escape"), Outcome::Done);
-        assert_eq!(shell.viewer_cursor(), None);
-        assert!(shell.viewer().is_some(), "окно ещё открыто");
+        assert!(shell.viewer().is_none(), "окно закрыто первым Esc");
+        assert_eq!(
+            shell.open_view_path(&dir.join("a.txt")),
+            Outcome::Done,
+            "переоткрыли для дверей каретки ниже"
+        );
 
         // Окно `F3` открывается с кареткой через эту дверь (`apply_windows`), и это не
         // нажатие `F6` за человека: повторный вызов ничего не гасит.

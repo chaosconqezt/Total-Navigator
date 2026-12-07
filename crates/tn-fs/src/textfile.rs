@@ -240,13 +240,23 @@ fn read_is_truncated(read: usize, before: u64, after: u64, limit: u64) -> bool {
     read > limit || before > limit || before > read || after > read
 }
 
+/// То же чтение, но с отменой и репортом прогресса: нужно открытию правки в очереди,
+/// где «Остановить» обязан прерывать чтение, а не обещать и не делать.
+pub fn read_text_file_controlled(
+    path: impl AsRef<Path>,
+    limit: u64,
+    control: &dyn crate::ops::Control,
+) -> Result<TextFile, FsError> {
+    read_text_impl_with(path.as_ref(), limit, None, false, Some(control), || {})
+}
+
 fn read_text_impl(
     path: impl AsRef<Path>,
     limit: u64,
     chosen: Option<TextEncoding>,
     force: bool,
 ) -> Result<TextFile, FsError> {
-    read_text_impl_with(path.as_ref(), limit, chosen, force, || {})
+    read_text_impl_with(path.as_ref(), limit, chosen, force, None, || {})
 }
 
 fn read_text_impl_with(
@@ -254,6 +264,7 @@ fn read_text_impl_with(
     limit: u64,
     chosen: Option<TextEncoding>,
     force: bool,
+    control: Option<&dyn crate::ops::Control>,
     after_read: impl FnOnce(),
 ) -> Result<TextFile, FsError> {
     let path = path.to_path_buf();
@@ -264,15 +275,36 @@ fn read_text_impl_with(
         .metadata()
         .map_err(|error| FsError::from_io(&error, &path))?;
     let before = crate::ops::snapshot_from_metadata(&path, &metadata);
+    if let Some(control) = control {
+        control.start_file(&path, metadata.len());
+    }
     let mut bytes = Vec::new();
     // Читаем на байт больше предела: иначе «усечено» решается только по метаданным, снятым
     // **до** чтения. Файл, выросший в этом промежутке, давал полный по виду буфер, в котором
     // лежало начало, — и «Сохранить как…» делал неполную копию, ничего не сказав.
     // `&File` тоже читается: файл нужен после чтения, чтобы спросить его размер.
-    (&file)
-        .take(limit.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|error| FsError::from_io(&error, &path))?;
+    // Чтение — кусками: с контролем отмена и прогресс видны внутри файла, а не только после.
+    {
+        let mut limited = (&file).take(limit.saturating_add(1));
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            if let Some(control) = control {
+                if control.is_cancelled() {
+                    return Err(FsError::Canceled);
+                }
+            }
+            let read = limited
+                .read(&mut chunk)
+                .map_err(|error| FsError::from_io(&error, &path))?;
+            if read == 0 {
+                break;
+            }
+            if let Some(control) = control {
+                control.add_bytes(read as u64);
+            }
+            bytes.extend_from_slice(&chunk[..read]);
+        }
+    }
     after_read();
     let after = file
         .metadata()
@@ -1445,7 +1477,7 @@ mod tests {
         let path = temp_file("read-substituted", b"original");
         let dir = path.parent().unwrap();
         let saved = dir.join("saved.txt");
-        let result = super::read_text_impl_with(&path, 1024, None, false, || {
+        let result = super::read_text_impl_with(&path, 1024, None, false, None, || {
             std::fs::rename(&path, &saved).unwrap();
             std::fs::write(&path, b"different content").unwrap();
         });
@@ -1453,6 +1485,45 @@ mod tests {
         assert_eq!(std::fs::read(&saved).unwrap(), b"original");
         assert_eq!(std::fs::read(&path).unwrap(), b"different content");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn controlled_read_reports_bytes_and_honours_cancellation_inside_the_file() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        struct Gate {
+            cancelled: AtomicBool,
+            bytes: AtomicU64,
+        }
+        impl crate::ops::Control for Gate {
+            fn is_cancelled(&self) -> bool {
+                self.cancelled.load(Ordering::SeqCst)
+            }
+            fn add_bytes(&self, bytes: u64) {
+                self.bytes.fetch_add(bytes, Ordering::SeqCst);
+            }
+        }
+
+        let path = temp_file("controlled", b"hello controlled world");
+        let dir = path.parent().unwrap().to_path_buf();
+        let gate = Gate {
+            cancelled: AtomicBool::new(false),
+            bytes: AtomicU64::new(0),
+        };
+        let file = super::read_text_file_controlled(&path, 1024, &gate).expect("чтение");
+        assert!(file.text.contains("hello controlled world"));
+        assert_eq!(
+            gate.bytes.load(Ordering::SeqCst),
+            22,
+            "прочитанные байты доложены пульту"
+        );
+        gate.cancelled.store(true, Ordering::SeqCst);
+        let stopped = super::read_text_file_controlled(&path, 1024, &gate);
+        assert!(
+            matches!(stopped, Err(crate::FsError::Canceled)),
+            "отмена внутри чтения названа: {stopped:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

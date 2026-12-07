@@ -486,6 +486,9 @@ fn search_with_budgets(
     let mut directories_queued = 1usize;
     let mut since_check = 0usize;
     let mut result_bytes = 0usize;
+    // Лимит набран: следующее совпадение (если есть) доказывает усечение,
+    // без него «ровно лимит» — полный результат, а не «показано начало».
+    let mut limit_reached = false;
 
     while let Some(directory) = stack.pop() {
         if control.is_cancelled() {
@@ -543,6 +546,11 @@ fn search_with_budgets(
             };
             let is_dir = kind.is_dir();
             let is_link = kind.is_symlink();
+            if !is_dir {
+                // Посещённый файл — в счётчик: знаменатель прогресса (пред-замер корня)
+                // считает те же файлы, включая пропущенные фильтром.
+                control.add_file();
+            }
             let hidden = path
                 .file_name()
                 .map(|name| name.to_string_lossy().starts_with('.'))
@@ -584,6 +592,7 @@ fn search_with_budgets(
                 }
             };
 
+            control.start_file(&path, size);
             let hit = match pattern.as_ref() {
                 None => Some(SearchHit {
                     path,
@@ -620,6 +629,10 @@ fn search_with_budgets(
                 }
             };
             if let Some(hit) = hit {
+                if limit_reached {
+                    report.truncated = true;
+                    return report;
+                }
                 let size = hit
                     .path
                     .to_string_lossy()
@@ -632,8 +645,7 @@ fn search_with_budgets(
                 result_bytes += size;
                 report.hits.push(hit);
                 if report.hits.len() >= hit_limit {
-                    report.truncated = true;
-                    return report;
+                    limit_reached = true;
                 }
             }
         }
@@ -1017,6 +1029,29 @@ mod tests {
         assert!(report.budget_exhausted);
         assert!(!report.truncated, "это не предел совпадений");
         assert!(report.summary().contains("бюджет обхода"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_at_exactly_the_hit_limit_is_not_truncated() {
+        // Ровно `limit` совпадений — результат полный: усечение доказывает
+        // только следующее совпадение, которого здесь нет.
+        let dir = work_dir("exact-limit");
+        for index in 0..3 {
+            write(&dir.join(format!("f{index}.txt")), "needle\n");
+        }
+        let mut query = SearchQuery::new(&dir, "*.txt");
+        query.limit = 3;
+        let report = search_with_budgets(&query, &NeverCancel, SearchBudgets::default());
+        assert_eq!(report.hits.len(), 3);
+        assert!(!report.truncated, "ровно лимит — не усечение: {report:?}");
+        assert!(!report.budget_exhausted);
+
+        // limit+1 совпадения: следующее существует — усечение честное.
+        write(&dir.join("f3.txt"), "needle\n");
+        let report = search_with_budgets(&query, &NeverCancel, SearchBudgets::default());
+        assert_eq!(report.hits.len(), 3);
+        assert!(report.truncated, "есть следующее совпадение: {report:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

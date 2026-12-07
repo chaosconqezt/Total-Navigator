@@ -599,6 +599,8 @@ pub fn default_bindings() -> Vec<(Chord, Command)> {
     bind("f6", Command::Move);
     bind("f7", Command::CreateDir);
     bind("f8", Command::Delete);
+    // `Delete` — тот же вопрос, что `F8` (в корзину): клавиша в TC удаляет, а не висит в воздухе.
+    bind("delete", Command::Delete);
     // В просмотре та же дверь, что у кнопки: переключатель разметки/исходника.
     bind("ctrl-shift-m", Command::ToggleViewerRaw);
     // Текст в окнах `F3`/`F4`: поиск, замена, переход к строке и кегль. Клавиши
@@ -788,6 +790,21 @@ mod tests {
             map.chords_for(Command::Edit),
             Vec::new(),
             "у отобранной команды не осталось чужих привязок"
+        );
+    }
+
+    #[test]
+    fn delete_key_is_bound_to_the_same_command_as_f8() {
+        let map = KeyMap::default_map();
+        assert_eq!(
+            map.command_for(&Chord::parse("delete").unwrap()),
+            Some(Command::Delete),
+            "plain Delete в панелях — тот же вопрос, что F8"
+        );
+        assert_eq!(
+            map.primary_label(Command::Delete).as_deref(),
+            Some("F8"),
+            "главной подписью остаётся F8"
         );
     }
 

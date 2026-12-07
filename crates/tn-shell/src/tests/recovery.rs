@@ -264,7 +264,9 @@ fn split_and_join_journal_the_actual_outcome() {
     shell.refresh_both();
     shell.settle_scans();
     shell.pane_mut(Side::Left).set_cursor_to_path(&first);
-    assert!(matches!(shell.join_parts_here(), Outcome::Queued(_)));
+    // Сборка теперь спрашивает (называет собранный файл), задача — по «да».
+    assert!(matches!(shell.join_parts_here(), Outcome::Question(_)));
+    assert!(matches!(shell.dialog_accept(), Outcome::Queued(_)));
     shell.wait_jobs(std::time::Duration::from_secs(30));
     let entries = lines(&journal_path);
     assert_eq!(entries[4]["op"], "join");
@@ -612,7 +614,14 @@ fn another_open_dialog_cannot_be_replaced_by_clean_parts() {
         Outcome::Error("dialog-already-open".into())
     );
     assert_eq!(shell.dialog().unwrap().prompt, original);
-    assert_eq!(shell.recovery_pending_parts.len(), 1);
+    // Части ждут ответа в слоте диалога: staging-поле забрал `dialog_open`.
+    assert!(
+        matches!(
+            shell.dialogs.last().map(|slot| &slot.pending),
+            Some(PendingAction::RecoveryParts(parts)) if parts.len() == 1
+        ),
+        "части на месте в слоте диалога"
+    );
     assert_eq!(shell.dialog_choose(Choice::No), Outcome::Done);
     assert_eq!(std::fs::read(&part).unwrap(), b"important");
     let _ = std::fs::remove_dir_all(dir);

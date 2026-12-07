@@ -6,6 +6,12 @@
 //! кодировка, концы строк и «файл прочитан не весь» — это и есть `TextWindow`; своё
 //! наполнение каждое держит при себе. Прокрутка считается здесь же: одна арифметика на
 //! два окна (правило то же, что в `tn_core::textwin`).
+//!
+//! Сессия текста — тоже здесь: совпадения поиска и текущее из них, слово под
+//! выделением с его вхождениями, флаг протяжки. Каретка правки при этом остаётся
+//! в `Buffer`, а возможности окон (hex, разметка и ANSI у просмотра; проверка,
+//! скобки и HEX-палитра у правки) — при своих структурах: един движок навигации
+//! по тексту, а не один тип окна.
 
 use super::*;
 
@@ -19,6 +25,17 @@ pub(crate) struct TextWindow {
     hscroll: usize,
     /// Запрос поиска: им же заполняется форма, его повторяют `F3` и `n`.
     query: String,
+    /// Совпадения последнего поиска: вхождения `(строка, колонка)` с нуля.
+    /// Один смысл на оба окна — по этим вхождениям листают и просмотр, и правка.
+    pub(super) matches: Vec<(usize, usize)>,
+    /// Где мы внутри `matches`: `None` — поиска не было или он ничего не нашёл.
+    pub(super) current: Option<usize>,
+    /// Слово под выделением и его вхождения в показанный текст: футеру — счётчик,
+    /// тексту — мягкая подсветка. Пересчитываются при смене слова, а не в каждом кадре.
+    pub(super) word: Option<String>,
+    pub(super) word_matches: Vec<(usize, usize)>,
+    /// Тянем выделение мышью: без этого флага автопрокрутка не знает, чья это протяжка.
+    pub(super) dragging: bool,
     encoding: tn_fs::TextEncoding,
     line_ending: tn_fs::LineEnding,
     /// В файле концы строк разные (`CRLF` и `LF` вперемешку): показываем `CRLF+LF`, а запись
@@ -329,6 +346,11 @@ impl TextWindow {
             scroll: 0,
             hscroll: 0,
             query: String::new(),
+            matches: Vec::new(),
+            current: None,
+            word: None,
+            word_matches: Vec::new(),
+            dragging: false,
             encoding,
             line_ending,
             mixed: false,
@@ -479,5 +501,103 @@ impl TextWindow {
             self.scroll = row + 1 - visible;
         }
         self.scroll = self.scroll.min(last);
+    }
+
+    /// Совпадения поиска одним числом — как их называет `state` и футер.
+    pub(crate) fn matches_count(&self) -> usize {
+        self.matches.len()
+    }
+
+    /// Текущее совпадение с единицы: `None` — поиска не было или он ничего не нашёл.
+    pub(crate) fn current_match(&self) -> Option<usize> {
+        self.current.map(|index| index + 1)
+    }
+
+    /// Строка текущего совпадения с единицы — куда смотрит окно после шага.
+    pub(crate) fn hit(&self) -> Option<usize> {
+        self.current
+            .and_then(|index| self.matches.get(index).copied())
+            .map(|(row, _)| row + 1)
+    }
+
+    /// Первое совпадение — точка, куда встаёт каретка правки после поиска.
+    pub(crate) fn first_match(&self) -> Option<(usize, usize)> {
+        self.matches.first().copied()
+    }
+
+    /// Совпадение по индексу списка.
+    pub(crate) fn match_at(&self, index: usize) -> Option<(usize, usize)> {
+        self.matches.get(index).copied()
+    }
+
+    /// Поиск окончен: запрос пуст, совпадений нет, текущего нет.
+    pub(crate) fn clear_search(&mut self) {
+        self.query.clear();
+        self.matches.clear();
+        self.current = None;
+    }
+
+    /// Положить новый список совпадений и встать на первое. `Some(count)` — сколько
+    /// нашлось, `None` — ничего: вызывающий решает, что показать человеку.
+    pub(crate) fn store_matches(&mut self, matches: Vec<(usize, usize)>) -> Option<usize> {
+        let count = matches.len();
+        self.current = if count == 0 { None } else { Some(0) };
+        self.matches = matches;
+        (count != 0).then_some(count)
+    }
+
+    /// Заменить список совпадений, не трогая текущее: правка пересчитывает их на
+    /// каждый шаг от каретки, а не от индекса.
+    pub(crate) fn replace_matches(&mut self, matches: Vec<(usize, usize)>) {
+        self.matches = matches;
+    }
+
+    /// Шаг по списку совпадений по кругу (`n`/`N`): индекс через `textwin::step_index`,
+    /// окно центрирует вызывающий — ему нужна строка вхождения.
+    pub(crate) fn step_index_in(&mut self, delta: isize) -> Option<usize> {
+        let index = tn_core::textwin::step_index(self.current, delta, self.matches.len())?;
+        self.current = Some(index);
+        Some(index)
+    }
+
+    /// Слово под выделением: `None` — выделения нет или в нём нет слова.
+    pub(crate) fn selected_word(&self) -> Option<&str> {
+        self.word.as_deref()
+    }
+
+    /// Вхождения слова под выделением в показанный текст — `(строка, колонка)` с нуля.
+    pub(crate) fn word_matches(&self) -> &[(usize, usize)] {
+        &self.word_matches
+    }
+
+    /// Пересчитать вхождения слова: дорого только при смене слова, протяжка внутри
+    /// одного слова текст не перечитывает. Строки даёт вызывающий — у просмотра это
+    /// показанный текст, у правки строки буфера.
+    pub(crate) fn refresh_word(&mut self, word: Option<String>, lines: &[String]) {
+        if word == self.word {
+            return;
+        }
+        self.word_matches = match word.as_deref() {
+            Some(word) => tn_core::textwin::match_positions(lines, word),
+            None => Vec::new(),
+        };
+        self.word = word;
+    }
+
+    /// Нажатие в тексте начинает протяжку: с этого места автопрокрутка за краем законна.
+    pub(crate) fn begin_drag(&mut self) {
+        self.dragging = true;
+    }
+
+    /// Кнопку отпустили — протяжка кончилась. `true` — она была.
+    pub(crate) fn end_drag(&mut self) -> bool {
+        let was = self.dragging;
+        self.dragging = false;
+        was
+    }
+
+    /// Тянем выделение мышью прямо сейчас.
+    pub(crate) fn is_dragging(&self) -> bool {
+        self.dragging
     }
 }

@@ -615,12 +615,13 @@ impl Render for ViewerWindow {
                 chrome_bar(palette)
                     .children(reading.then(|| chrome_title(palette, title, false)))
                     .child(
-                        theme_toggle_button(
-                            "viewer-reading",
-                            if reading { "Выйти (F11)" } else { "Читать (F11)" },
+                        toggle_look(
+                            toolbar_button(
+                                "viewer-reading",
+                                if reading { "Выйти (F11)" } else { "Читать (F11)" },
+                            ),
+                            reading,
                         )
-                        .ghost()
-                        .selected(reading)
                         .tooltip(tn_core::menu::tooltip("Режим чтения", Some("F11")))
                         .on_click(cx.listener(|this, _, _window, cx| {
                             this.root.update(cx, |root, cx| {
@@ -632,7 +633,7 @@ impl Render for ViewerWindow {
                     )
                     // Бумага: подпись — тот же текст, что у пункта меню и `state.text.paper`.
                     .child(
-                        theme_toggle_button("viewer-paper", format!("Бумага: {}", paper.label()))
+                        toolbar_button("viewer-paper", format!("Бумага: {}", paper.label()))
                             .ghost()
                             .tooltip(tn_core::menu::tooltip(
                                 tn_core::menu::title(Command::CycleTextPaper),
@@ -653,7 +654,7 @@ impl Render for ViewerWindow {
                             .child(
                                 chrome_actions()
                                     .children(backend.is_text().then(|| {
-                                        theme_icon_button("viewer-search", IconName::Search)
+                                        icon_button("viewer-search", IconName::Search)
                                             .ghost()
                                             .tooltip(tn_core::menu::tooltip(
                                                 "Найти",
@@ -672,32 +673,34 @@ impl Render for ViewerWindow {
                             // где заголовки вообще есть. Флаг ставит модель — та же дверь, что
                             // у протокола `view outline-column`.
                             .children(has_outline.then(|| {
-                                theme_icon_button("viewer-outline", IconName::BookOpen)
-                                    .ghost()
-                                    .selected(outline_column)
-                                    .tooltip(tn_core::menu::tooltip(
-                                        if outline_column {
-                                            "Оглавление колонкой включено"
-                                        } else {
-                                            "Оглавление колонкой"
-                                        },
-                                        None,
-                                    ))
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.root.update(cx, |root, cx| {
-                                            root.viewer_outline_toggle();
-                                            cx.notify();
-                                        });
+                                toggle_look(
+                                    icon_button("viewer-outline", IconName::BookOpen),
+                                    outline_column,
+                                )
+                                .tooltip(tn_core::menu::tooltip(
+                                    if outline_column {
+                                        "Оглавление колонкой включено"
+                                    } else {
+                                        "Оглавление колонкой"
+                                    },
+                                    None,
+                                ))
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.root.update(cx, |root, cx| {
+                                        root.viewer_outline_toggle();
                                         cx.notify();
-                                    }))
+                                    });
+                                    cx.notify();
+                                }))
                             }))
                             .children(has_markup.then(|| {
-                                theme_toggle_button(
-                                    "viewer-raw",
-                                    tn_core::menu::bottom_title(Command::ToggleViewerRaw),
+                                toggle_look(
+                                    toolbar_button(
+                                        "viewer-raw",
+                                        tn_core::menu::bottom_title(Command::ToggleViewerRaw),
+                                    ),
+                                    raw,
                                 )
-                                .ghost()
-                                .selected(raw)
                                 .tooltip(tn_core::menu::tooltip(
                                     "Исходник",
                                     shell
@@ -713,9 +716,7 @@ impl Render for ViewerWindow {
                                 }))
                             }))
                             .child(
-                                theme_toggle_button("viewer-wrap", "Перенос")
-                                    .ghost()
-                                    .selected(wrap)
+                                toggle_look(toolbar_button("viewer-wrap", "Перенос"), wrap)
                                     .tooltip(tn_core::menu::tooltip(
                                         "Перенос строк",
                                         shell.shortcut_label(Command::ToggleWrap).as_deref(),
@@ -725,9 +726,7 @@ impl Render for ViewerWindow {
                                     })),
                             )
                             .children(has_ansi.then(|| {
-                                theme_toggle_button("viewer-ansi", "ANSI")
-                                    .ghost()
-                                    .selected(ansi)
+                                toggle_look(toolbar_button("viewer-ansi", "ANSI"), ansi)
                                     .tooltip(tn_core::menu::tooltip(
                                         if ansi {
                                             "Цвета файла включены"
@@ -751,7 +750,7 @@ impl Render for ViewerWindow {
                             .child(chrome_muted(palette, mode))
                     })
                     .children(reading.then(|| {
-                        theme_icon_button("viewer-close-reading", IconName::Close)
+                        icon_button("viewer-close-reading", IconName::Close)
                             .ghost()
                             .tooltip(tn_core::menu::tooltip("Закрыть", Some(tn_core::menu::CLOSE_KEY)))
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -769,7 +768,7 @@ impl Render for ViewerWindow {
             // Файл изменили снаружи: показываем это до `F5`, а не после.
             .children(external.then(|| {
                 external_banner(palette).child(
-                    theme_button("viewer-reload", "Перечитать")
+                    dialog_button("viewer-reload", "Перечитать")
                         .outline()
                         .tooltip(tn_core::menu::tooltip(
                             "Перечитать с диска",

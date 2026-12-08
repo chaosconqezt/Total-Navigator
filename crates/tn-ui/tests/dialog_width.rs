@@ -19,20 +19,23 @@ fn the_card_has_one_fixed_width_and_the_changed_marker_slot_is_reserved() {
     let source = dialog_source();
 
     assert!(
-        source.contains("pub(crate) const DIALOG_WIDTH: f32 ="),
-        "у карточки должна быть одна фиксированная ширина"
+        source.contains("DIALOG_WIDTH")
+            && source.contains("use gpui_kit_theme::")
+            && !source.contains("pub(crate) const DIALOG_WIDTH"),
+        "ширина карточки должна приходить из кита (`gpui_kit_theme::DIALOG_WIDTH`), а не жить своей константой"
+    );
+    assert!(
+        source.contains("theme_dialog::card(&palette, DIALOG_WIDTH, header)"),
+        "карточка обязана строиться общей функцией кита, которая держит одну ширину"
     );
     assert!(
         !source.contains("DIALOG_MIN_WIDTH") && !source.contains("DIALOG_MAX_WIDTH"),
         "диапазон ширины снова разрешает авто-размер"
     );
-    for form in [
-        ".w(px(DIALOG_WIDTH))",
-        ".min_w(px(0.))",
-        ".max_w(px(DIALOG_WIDTH))",
-    ] {
-        assert!(source.contains(form), "карточка не закреплена: {form}");
-    }
+    assert!(
+        !source.contains(".w(px(DIALOG_WIDTH))") && !source.contains(".max_w(px(DIALOG_WIDTH))"),
+        "вьюха снова закрепляет ширину сама вместо `gpui_kit_theme::dialog::card`"
+    );
 
     assert!(
         source.contains("const MARKER_WIDTH: f32 ="),

@@ -249,7 +249,7 @@ pub fn open_tool(
         let r = root.read(cx);
         tool_window_size(r.shell().dialog_by_id(slot_id))
     };
-    let options = open_options(parent, width, height, (380.0, 160.0), title, cx);
+    let options = open_options(parent, width, height, (380.0, 160.0), 16.0, title, cx);
     gpui_kit::open_window(options, cx, move |window, cx| {
         cx.new(|cx| ToolWindow::new(root.clone(), slot_id, window, cx))
     })

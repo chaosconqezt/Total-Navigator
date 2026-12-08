@@ -94,10 +94,15 @@ fn main() {
             // поверхности, а `watch` ведёт тему за ОС без перезапуска. Выбор берётся из модели —
             // оболочка прочитала его из `theme.conf` и сверила со списком кита; неизвестный id
             // откатывается на `System`.
-            let preference = gpui_kit_theme::ThemePreference::from_id(shell.theme_id())
-                .unwrap_or_default();
+            let preference =
+                gpui_kit_theme::ThemePreference::from_id_or_default(shell.theme_id());
             let overrides = gpui_kit_theme::Overrides::default();
-            match family_documents(shell.theme_path()) {
+            match family_documents(shell.theme_path())
+                .or_else(|error| {
+                    eprintln!("tn: пользовательская тема отклонена, откат к встроенной: {error}");
+                    gpui_kit_theme::embedded_documents()
+                })
+            {
                 Ok(documents) => {
                     if let Err(error) = gpui_kit_theme::apply(
                         preference,
@@ -184,9 +189,5 @@ fn main() {
 fn family_documents(
     theme_path: &std::path::Path,
 ) -> Result<gpui_kit_theme::ThemeDocuments, String> {
-    let documents = gpui_kit_theme::embedded_documents()?;
-    match gpui_kit_theme::ThemeOverlay::load(&theme_path.with_file_name("custom-theme.json"))? {
-        Some(overlay) => documents.with_overlay(&overlay),
-        None => Ok(documents),
-    }
+    gpui_kit_theme::ThemeDocuments::load_with_optional_overlay(theme_path)
 }

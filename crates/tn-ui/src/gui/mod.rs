@@ -12,7 +12,7 @@ use std::time::Instant;
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::theme::ActiveTheme as _;
-use gpui_kit::component::{Disableable as _, Icon, IconName, Selectable as _};
+use gpui_kit::component::{Disableable as _, Icon, IconName};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{Hsla, IntoElement, Keystroke, ObjectFit, SharedString, Window, div, img, px};
@@ -22,21 +22,23 @@ use tn_shell::{Outcome, Shell, Side};
 
 use crate::dialog::{
     DialogAction, DialogInputTarget, dialog_layer, inline_path_input, keys_layer, palette_layer,
-    progress_layer, theme_flex_button, theme_icon_button, theme_tab_button,
+    progress_layer,
 };
 use crate::dropdown::{dropdown, dropdown_height, dropdown_layer, dropdown_row_px, menu_bar};
 use crate::input::{Press, layered_key_text};
 use crate::roles::{Background, DIM_OPACITY, NameColor};
 use crate::titlebar::title_bar;
 use crate::view::{Pane, Row, pane_of};
-use gpui_kit_theme::roles::{RowLook, hover_background, pane_header_underline, title_bar_look};
-use gpui_kit_theme::{
-    PANE_UNDERLINE, ROW_HEIGHT, TITLE_BAR_HEIGHT, TOOLBAR_CONTROL, TextToken as _,
+use gpui_kit_theme::controls::{bar_flex_button, icon_button, text_button, toggle_look};
+use gpui_kit_theme::list;
+use gpui_kit_theme::roles::{
+    RowLook, file_icon, folder_icon, hover_background, pane_header_underline,
+    soft_accent_background, title_bar_look,
 };
-
-/// Ширина полосы прокрутки панели: та же, что у полос окон `F3`/`F4` (`SCROLLBAR_WIDTH`
-/// в `windows.rs`), чтобы полосы одного окна были одного вида.
-pub(crate) const PANEL_SCROLLBAR_WIDTH: f32 = 10.0;
+use gpui_kit_theme::{
+    MENU_MIN_WIDTH, PANE_UNDERLINE, ROW_HEIGHT, SCROLLBAR_WIDTH as PANEL_SCROLLBAR_WIDTH,
+    TITLE_BAR_HEIGHT, TOOLBAR_CONTROL, TextToken as _,
+};
 
 /// Высота строки в пикселях — из токена темы и текущего `rem` окна. Одно число на отрисовку
 /// и на попадание мыши: строка под курсором и строка под мышью не могут разойтись.
@@ -54,13 +56,6 @@ fn panel_row_px(window: &Window) -> f32 {
 fn toolbar_px(window: &Window) -> f32 {
     f32::from(TOOLBAR_CONTROL.to_pixels(window.rem_size()))
 }
-
-/// Наименьшая ширина выпадающего меню.
-/// Раньше ширину задавало полотно (`viewport / 2` — полокна): короткое меню «Инструменты»
-/// растягивалось на 600 px и читалось как пустая панель. Теперь ширина по содержимому, а нижняя
-/// граница — столько, чтобы длинные подписи TC («Декодировать (MIME, UUE, XXE, BinHex, yEnc)…»)
-/// не переносились.
-pub(crate) const MENU_MIN_WIDTH: f32 = 200.0;
 
 /// Сколько строк панели видно в окне такой высоты. Хром считается из токенов темы и `rem`
 /// окна, а не из литерала: при смене системного кегля строки и полосы растут вместе.
@@ -161,16 +156,6 @@ pub(crate) fn wheel_rows_accumulated(
     }
 }
 
-/// Заливка курсора активной панели: мягкий акцент без рамки слева,
-/// чтобы таблица не сдвигалась, а текст любого цвета оставался читаемым.
-const CURSOR_FILL: f32 = 0.25;
-/// Курсор неактивной панели: нейтраль от текста — не спорит с активной панелью.
-const CURSOR_FILL_IDLE: f32 = 0.08;
-/// Ховер строки: лёгкая нейтраль от текста, слабее неактивного курсора.
-const HOVER_TEXT: f32 = 0.05;
-/// Мягкий акцент: ховер пункта меню и текущая строка в списке выбора.
-pub(crate) const SOFT_ACCENT_FILL: f32 = 0.35;
-
 /// Клик по строке или ячейке с учётом модификаторов (`Shift` — диапазон,
 /// `Ctrl` — точечное переключение отметки). Возвращает `(Outcome, allow_double_click)`.
 fn click_row_with_modifiers(
@@ -199,8 +184,6 @@ fn row_element(
     row_height: f32,
     id: String,
 ) -> gpui_kit::AnyElement {
-    // Один и тот же `RowLook` решает фон и цвет: курсор — акцентная плашка, отметка — имя и
-    // полоска в своём слоте, бледность скрытого файла — множитель сверху.
     let look = RowLook {
         cursor: row.style.background == Background::Cursor,
         marked: row.style.name == NameColor::Marked,
@@ -210,17 +193,22 @@ fn row_element(
     let name = if row.style.name == NameColor::Parent && !look.cursor {
         palette.text_muted
     } else {
-        look.name_foreground(&palette)
+        list::row_name_foreground(look, &palette)
     };
     let name = if row.style.dim {
         fade(name, DIM_OPACITY)
     } else {
         name
     };
-    let body = if row.style.dim {
-        fade(palette.text_muted, DIM_OPACITY)
+    let secondary = if look.cursor {
+        list::row_foreground(look, &palette)
     } else {
         palette.text_muted
+    };
+    let body = if row.style.dim {
+        fade(secondary, DIM_OPACITY)
+    } else {
+        secondary
     };
     // `id` нужен интерактивности (`hover`), поэтому он есть у каждой строки —
     // иначе тип элемента менялся бы на середине цепочки.
@@ -233,14 +221,13 @@ fn row_element(
         .px_1()
         .items_center();
     if look.cursor {
-        // Активная панель — полный акцент, неактивная — еле заметная заливка (твоё требование: курсо
-        // неактивной должен быть виден, но не спорить с активным).
-        let bg = look.background(&palette);
-        let bg = if active { bg } else { fade(bg, 0.35) };
-        row_div = row_div.bg(bg);
+        row_div = row_div.bg(list::row_background(look, &palette));
     } else {
-        // Ховер — нейтраль темы; у строки под курсором своя заливка, на неё он не накладывается.
-        let hover = hover_background(&palette);
+        let hover_look = RowLook {
+            hover: true,
+            ..look
+        };
+        let hover = list::row_background(hover_look, &palette);
         row_div = row_div.hover(move |this| this.bg(hover));
     }
     // Эскизы: миниатюра слева от имени. Рисуем только там, где модель уже
@@ -260,12 +247,12 @@ fn row_element(
         );
     } else {
         let (icon, base) = match row.kind {
-            tn_core::entry::EntryKind::Parent => (IconName::ArrowUp, palette.text_muted),
-            tn_core::entry::EntryKind::Dir => (IconName::Folder, palette.folder),
-            tn_core::entry::EntryKind::File => (IconName::File, palette.text_muted),
+            tn_core::entry::EntryKind::Parent => (IconName::ArrowUp, file_icon(&palette)),
+            tn_core::entry::EntryKind::Dir => (IconName::Folder, folder_icon(&palette)),
+            tn_core::entry::EntryKind::File => (IconName::File, file_icon(&palette)),
         };
         let icon_color = if look.cursor {
-            let c = look.name_foreground(&palette);
+            let c = list::row_foreground(look, &palette);
             if row.style.dim {
                 fade(c, DIM_OPACITY)
             } else {
@@ -382,6 +369,7 @@ fn pane_columns(
         } else {
             ""
         };
+        let hover_bg = hover_background(&palette);
         let side_for_click = side;
         let mut column = div()
             .flex()
@@ -392,8 +380,8 @@ fn pane_columns(
             .overflow_hidden()
             .whitespace_nowrap()
             .text_color(if active { palette.accent } else { palette.text_muted })
-            .when(active, |this| this.bg(fade(palette.accent, 0.14)))
-            .hover(|this| this.bg(fade(palette.accent, HOVER_TEXT)))
+            .when(active, |this| this.bg(soft_accent_background(&palette)))
+            .hover(move |this| this.bg(hover_bg))
             .child(div().overflow_hidden().whitespace_nowrap().child(label))
             .child(
                 div()
@@ -478,7 +466,7 @@ fn pane_tabs(
             .unwrap_or_else(|| "Вкладка".to_string());
         let side_select = side;
         let selected = index == active;
-        let button = theme_tab_button(format!("tab-{}-{index}", side.id()), label)
+        let button = text_button(format!("tab-{}-{index}", side.id()), label).flex_none()
             .ghost()
             .text_color(if selected { palette.text } else { palette.text_muted })
             .tooltip(tabs.path_at(index).map(|path| path.display().to_string()).unwrap_or_default())
@@ -556,7 +544,7 @@ fn pane_tabs(
     }
     let side_new = side;
     bar.child(
-        theme_tab_button(format!("tab-new-{}", side.id()), "+")
+        text_button(format!("tab-new-{}", side.id()), "+").flex_none()
             .ghost()
             .tooltip("Новая вкладка")
             .on_click(cx.listener(move |this: &mut NavigatorRoot, _, _window, cx| {
@@ -600,7 +588,7 @@ fn pane_breadcrumbs(side: Side, path: &str, palette: Palette, cx: &mut Context<N
         items.drain(1..tail_start);
         items.insert(1, ("…".to_string(), target));
     }
-    let hover_bg = fade(palette.accent, SOFT_ACCENT_FILL * 0.6);
+    let hover_bg = hover_background(&palette);
     let sep = std::path::MAIN_SEPARATOR_STR;
     let mut bar = div()
         .id(format!("breadcrumbs-bar-{}", side.id()))
@@ -731,7 +719,7 @@ fn pane_header(
             fade(palette.accent, 0.0)
         })
         .children((!editing_here).then(|| {
-            theme_tab_button(format!("drive-{}", side.id()), drive_label)
+            text_button(format!("drive-{}", side.id()), drive_label).flex_none()
                 .ghost()
                 .border_r_1()
                 .border_color(palette.border)
@@ -1489,6 +1477,12 @@ impl NavigatorRoot {
                     let expandable = row.expandable;
                     let path = row.path.clone();
                     let side_for_toggle = side;
+                    let tree_look = RowLook {
+                        cursor: selected,
+                        marked: false,
+                        hover: false,
+                        active: model.active,
+                    };
                     let mut line = div()
                         .id(format!("{side:?}-tree-row-{index}"))
                         .flex()
@@ -1498,18 +1492,34 @@ impl NavigatorRoot {
                         .h(px(row_height))
                         .px_1();
                     if selected {
-                        line = line.bg(if model.active {
-                            fade(palette.accent, CURSOR_FILL)
-                        } else {
-                            fade(palette.text, CURSOR_FILL_IDLE)
-                        });
+                        line = line.bg(list::row_background(tree_look, &palette));
                     } else {
-                        let hover = fade(palette.text, HOVER_TEXT);
+                        let hover = list::row_background(
+                            RowLook {
+                                hover: true,
+                                ..tree_look
+                            },
+                            &palette,
+                        );
                         line = line.hover(move |this| this.bg(hover));
                     }
                     let twisty = if !expandable { " " } else if row.expanded { "▾" } else { "▸" };
                     let label = row.path.file_name().unwrap_or(row.path.as_os_str()).to_string_lossy().into_owned();
                     let toggle_path = path.clone();
+                    let toggle_color = if selected {
+                        list::row_foreground(tree_look, &palette)
+                    } else if expandable {
+                        palette.accent
+                    } else {
+                        palette.text_muted
+                    };
+                    let label_color = if selected {
+                        list::row_foreground(tree_look, &palette)
+                    } else if row.current {
+                        palette.accent
+                    } else {
+                        palette.text
+                    };
                     let toggle = div()
                         .flex_none()
                         .w(px(20.))
@@ -1517,7 +1527,7 @@ impl NavigatorRoot {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_color(if expandable { palette.accent } else { palette.text_muted })
+                        .text_color(toggle_color)
                         .child(twisty)
                         .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |this: &mut Self, _, _window, cx| {
                             if expandable {
@@ -1538,7 +1548,7 @@ impl NavigatorRoot {
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_ellipsis()
-                                    .text_color(if row.current { palette.accent } else { palette.text })
+                                    .text_color(label_color)
                                     .child(label),
                             )
                             .into_any_element(),
@@ -1612,7 +1622,7 @@ impl NavigatorRoot {
                     .text_color(palette.text_muted)
                     .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(label))
                     .child(
-                        theme_icon_button(format!("filter-clear-{}", side.id()), IconName::Close)
+                        icon_button(format!("filter-clear-{}", side.id()), IconName::Close)
                             .ghost()
                             .tooltip("Сбросить фильтр")
                             .on_click(cx.listener(move |this: &mut Self, _, _window, cx| {
@@ -1967,11 +1977,12 @@ impl NavigatorRoot {
                 menu::title(command),
                 self.shell.shortcut_label(command).as_deref(),
             );
-            let mut button = theme_icon_button(format!("toolbar-{index}"), icon.clone())
-                .ghost()
-                .selected(toggled)
-                .disabled(!enabled)
-                .tooltip(tooltip);
+            let mut button = toggle_look(
+                icon_button(format!("toolbar-{index}"), icon.clone()),
+                toggled,
+            )
+            .disabled(!enabled)
+            .tooltip(tooltip);
             if enabled {
                 button = button.on_click(cx.listener(move |this: &mut Self, _, _w, cx| {
                     let outcome = this.shell.dispatch_main(command);
@@ -2806,12 +2817,18 @@ impl NavigatorRoot {
 /// подписка на ОС пересоздаётся с новым выбором, иначе старая перекрыла бы
 /// ручной выбор при следующей смене системной темы.
 fn apply_theme(root: &gpui_kit::Entity<NavigatorRoot>, cx: &mut gpui_kit::App) {
-    let (id, handle) = {
+    let (id, theme_path, handle) = {
         let this = root.read(cx);
-        (this.shell.theme_id().to_string(), this.main_window)
+        (
+            this.shell.theme_id().to_string(),
+            this.shell.theme_path().to_path_buf(),
+            this.main_window,
+        )
     };
-    let preference = gpui_kit_theme::ThemePreference::from_id(&id).unwrap_or_default();
-    let documents = match gpui_kit_theme::embedded_documents() {
+    let preference = gpui_kit_theme::ThemePreference::from_id_or_default(&id);
+    let documents = match gpui_kit_theme::ThemeDocuments::load_with_optional_overlay(&theme_path)
+        .or_else(|_| gpui_kit_theme::embedded_documents())
+    {
         Ok(documents) => documents,
         Err(_) => {
             // Документы кита не читаются: помечаем тему применённой, иначе
@@ -3264,7 +3281,7 @@ impl Render for NavigatorRoot {
             .zip(menu::bottom_bar_commands().iter().copied())
             .enumerate()
             .map(|(index, (hint, command))| {
-                theme_flex_button(format!("fbar-{index}"), hint)
+                bar_flex_button(format!("fbar-{index}"), hint)
                     .when(index + 1 < bottom_count, |this| {
                         this.border_r_1().border_color(palette.border)
                     })
@@ -3397,7 +3414,7 @@ impl Render for NavigatorRoot {
                 }
                 let selected_comp = self.path_comp_index.get();
                 let radius_surface = cx.theme().radius_lg;
-                let hover_bg = fade(palette.accent, SOFT_ACCENT_FILL * 0.6);
+                let hover_bg = hover_background(&palette);
                 let side_id = self.shell.active().id();
                 Some(
                     div()
@@ -3429,7 +3446,7 @@ impl Render for NavigatorRoot {
                                 .whitespace_nowrap()
                                 .text_ellipsis()
                                 .text_color(if active { palette.accent } else { palette.text })
-                                .when(active, |this| this.bg(fade(palette.accent, SOFT_ACCENT_FILL)))
+                                .when(active, |this| this.bg(soft_accent_background(&palette)))
                                 .when(!active, |this| this.hover(move |this| this.bg(hover_bg)))
                                 .on_click(cx.listener(move |this: &mut NavigatorRoot, _, _w, cx| {
                                     this.apply_dialog_action(DialogAction::InputChanged {

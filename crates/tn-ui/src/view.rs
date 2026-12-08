@@ -130,32 +130,6 @@ pub fn counts(rows: &[Row]) -> (usize, usize) {
     (files, dirs)
 }
 
-/// Прямоугольник окна в экранных координатах (без привязки к типам GPUI).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct WindowRect {
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
-}
-
-/// Позиция дочернего окна (`F3`/`F4`) строго по центру родителя с прижатием к его рамке,
-/// если родитель меньше запрошенного размера (`.agents/skills/ui/SKILL.md` §5).
-pub fn centered_in_parent(
-    parent: WindowRect,
-    desired_width: f32,
-    desired_height: f32,
-) -> WindowRect {
-    let width = desired_width.min(parent.width);
-    let height = desired_height.min(parent.height);
-    WindowRect {
-        x: parent.x + (parent.width - width) * 0.5,
-        y: parent.y + (parent.height - height) * 0.5,
-        width,
-        height,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,38 +275,5 @@ mod tests {
 
         let small = pane_of(&pane(vec![row("a", EntryKind::File, false, false, false)]));
         assert_eq!(small.window(6), 0..1, "короткий список рисуется целиком");
-    }
-
-    #[test]
-    fn child_window_rect_centers_on_parent_and_clamps_inside_smaller_parent() {
-        // Родительское окно на втором мониторе (x = 2100): дочернее встаёт ровно по его центру,
-        // а не улетает в (0, 0) основного дисплея.
-        let second_monitor_parent = WindowRect {
-            x: 2100.0,
-            y: 140.0,
-            width: 1180.0,
-            height: 760.0,
-        };
-        let child = centered_in_parent(second_monitor_parent, 900.0, 620.0);
-        assert_eq!(
-            child,
-            WindowRect {
-                x: 2240.0,
-                y: 210.0,
-                width: 900.0,
-                height: 620.0,
-            }
-        );
-
-        // Компактный родитель меньше 900×620: дочернее окно поджимается к рамке родителя
-        // и не вывешивается ни за один край.
-        let compact_parent = WindowRect {
-            x: 320.0,
-            y: 180.0,
-            width: 720.0,
-            height: 500.0,
-        };
-        let clamped = centered_in_parent(compact_parent, 900.0, 620.0);
-        assert_eq!(clamped, compact_parent);
     }
 }

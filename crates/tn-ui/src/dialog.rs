@@ -3,52 +3,36 @@
 //! Правило проекта (`AGENTS.md` §5, `.agents/skills/ui/SKILL.md` §3, §5, §6, §8, `docs/UI.md` §4–§8):
 //! никаких самодельных `div`-кнопок, символьных `[ ]`/`[x]`/`>` из текстового протокола и угловых
 //! плашек `top(24)/left(24)`. Любой диалог главного окна, просмотра (`F3`) и правки (`F4`) рисуется
-//! этим модулем: затемнение `theme.overlay`, поверхность `palette.panel` с `theme.radius_lg`,
-//! шапка `DialogHeader` в цветах и на высоте семейной полосы заголовка (`title_bar_look`/`TITLE_BAR_HEIGHT`), контролы `Checkbox`, поля ввода с рамкой
-//! `theme.input`/`palette.accent` и полоса `DialogFooter` с кнопками `Button` размера `CONTROL_SIZE`.
+//! этим модулем: затемнение `theme.overlay`, карточка и полосы из `gpui_kit_theme::dialog`,
+//! поля ввода через `gpui_kit_theme::controls::field_frame`, кнопки — `controls::dialog_button`
+//! и `controls::icon_button` на токенах кита.
 
 use std::rc::Rc;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::dialog::{DialogFooter, DialogHeader};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::theme::ActiveTheme as _;
-use gpui_kit::component::{Disableable as _, Icon, IconName, Selectable as _, Sizable as _};
+use gpui_kit::component::{Disableable as _, Icon, IconName, Selectable as _};
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, Entity, Focusable as _, IntoElement, MouseButton, MouseDownEvent, SharedString, Window, div, px};
-use gpui_kit_theme::roles::{hover_background, title_bar_background, title_bar_look};
+use gpui_kit_theme::controls::{
+    caret, dialog_button, field_frame, frameless_input, icon_button,
+};
+use gpui_kit_theme::dialog as theme_dialog;
+use gpui_kit_theme::roles::{hover_background, soft_accent_background};
 use gpui_kit_theme::{
-    CONTROL_SIZE, Palette, RADIUS_CONTROL, RADIUS_SURFACE, ROW_HEIGHT, TEXT, TITLE_BAR_HEIGHT,
-    TOOLBAR_CONTROL, TextToken as _,
+    DIALOG_BODY_MAX_HEIGHT, DIALOG_GAP, DIALOG_OVERLAY_PAD, DIALOG_PAD_X, DIALOG_PAD_Y,
+    DIALOG_WIDTH, Palette, RADIUS_CONTROL, ROW_HEIGHT, TEXT, TextToken as _,
 };
 
 use tn_core::dialog::{CheckValue, Choice, ConfirmAction, Dialog, DialogKind, RowValue};
 use tn_shell::Shell;
 
-use crate::gui::{SOFT_ACCENT_FILL, fade};
-
-/// Одна ширина карточки диалога: содержимое не может её раздвинуть. Иначе появление
-/// `изм.`, длинного имени или новой кнопки заставляло бы окно прыгать.
-pub(crate) const DIALOG_WIDTH: f32 = 480.0;
 /// Место под отметку `изм.` в строке свойств: занято всегда, поэтому дата и кнопка
 /// «Текущие» не сдвигаются, когда правка появляется.
 const MARKER_WIDTH: f32 = 32.0;
-/// Предел высоты тела диалога: шапка и полоса кнопок всегда остаются в окне.
-const DIALOG_BODY_MAX_HEIGHT: f32 = 420.0;
-/// Высота однострочного поля ввода — в один шаг с компактными контролами темы.
-const INPUT_HEIGHT: f32 = 24.0;
-/// Плотность карточки: она дышит как панель, а не как страница (`family-ui` §4). Боковой отступ —
-/// шаг шкалы 6, вертикальный — 4, между строками — 3: диалог уплотнён до ритма TC. Числа живут
-/// здесь, а не в вёрстке: тело диалога, палитра,
-/// экран клавиш и прогресс берут одни и те же значения, иначе плотность снова разъедется по экранам.
-const DIALOG_PAD_X: f32 = 6.0;
-const DIALOG_PAD_Y: f32 = 4.0;
-const DIALOG_GAP: f32 = 3.0;
-/// Отступ модального слоя от края окна: карточка не липнет к рамке, но и не поджимается до
-/// «диалога на подложке».
-const OVERLAY_PAD: f32 = 4.0;
 
 /// Действие пользователя в диалоге, передаваемое владельцу модели (`tn-shell`).
 #[derive(Clone, Debug)]
@@ -77,66 +61,6 @@ pub(crate) enum DialogAction {
     PickAccept(usize),
 }
 
-/// Фиксированная ширина всех штатных текстовых кнопок (шаг сетки 4: `32 × 4 = 128`).
-/// Текст центрируется внутри кнопки, а если не влезает — обрезается многоточием внутри
-/// `gpui-kit::Button` и никогда не расширяет кнопку.
-pub(crate) const BUTTON_WIDTH: f32 = 112.0;
-
-/// Штатная текстовая кнопка фиксированной ширины из `gpui-kit` и `gpui-kit-theme`:
-/// все кнопки действий диалогов и панелей строго одной ширины (`BUTTON_WIDTH`), текст по центру,
-/// переполнение режется внутри без расширения кнопки.
-pub(crate) fn theme_button(
-    id: impl Into<SharedString>,
-    label: impl Into<SharedString>,
-) -> Button {
-    Button::new(id.into())
-        .with_size(CONTROL_SIZE)
-        .w(px(BUTTON_WIDTH))
-        .min_w(px(BUTTON_WIDTH))
-        .max_w(px(BUTTON_WIDTH))
-        .flex_none()
-        .overflow_hidden()
-        .justify_center()
-        .label(label)
-}
-
-/// Штатная иконочная кнопка размера `TOOLBAR_CONTROL` из `gpui-kit` и `gpui-kit-theme`.
-pub(crate) fn theme_icon_button(id: impl Into<SharedString>, icon: impl Into<Icon>) -> Button {
-    Button::new(id.into())
-        .with_size(CONTROL_SIZE)
-        .w(TOOLBAR_CONTROL)
-        .min_w(TOOLBAR_CONTROL)
-        .max_w(TOOLBAR_CONTROL)
-        .h(TOOLBAR_CONTROL)
-        .flex_none()
-        .overflow_hidden()
-        .justify_center()
-        .icon(icon.into())
-}
-
-/// Кнопка вкладки по содержимому: фиксированной ширины нет, подпись не сжимается и не режется.
-pub(crate) fn theme_tab_button(
-    id: impl Into<SharedString>,
-    label: impl Into<SharedString>,
-) -> Button {
-    Button::new(id.into())
-        .with_size(CONTROL_SIZE)
-        .flex_none()
-        .label(label)
-}
-
-/// Кнопка-тумблер шапок/режимов (RO/RW, Перенос, UTF-8, LF, Читать, Бумага) по ширине подписи.
-pub(crate) fn theme_toggle_button(
-    id: impl Into<SharedString>,
-    label: impl Into<SharedString>,
-) -> Button {
-    Button::new(id.into())
-        .with_size(CONTROL_SIZE)
-        .h(TOOLBAR_CONTROL)
-        .flex_none()
-        .label(label)
-}
-
 /// Обрезка длинного пути с начала (`…tail`), чтобы имя файла и конечный каталог всегда читались.
 pub(crate) fn clip_path_start(path: &str, max_chars: usize) -> String {
     let count = path.chars().count();
@@ -148,90 +72,31 @@ pub(crate) fn clip_path_start(path: &str, max_chars: usize) -> String {
     format!("…{tail}")
 }
 
-/// Тонкая прямоугольная каретка шириной 1.5 px вместо текстового символа `▏`.
-fn accent_caret(palette: Palette) -> gpui_kit::Div {
-    div().w(px(1.5)).h(TEXT).flex_none().bg(palette.accent)
-}
-
-/// Штатная flex-кнопка исключительно для нижней панели функциональных клавиш `F1..F10`:
-/// тот же `gpui-kit::Button` с центрированным текстом и обрезкой, но с `.flex_1()`.
-pub(crate) fn theme_flex_button(
-    id: impl Into<SharedString>,
-    label: impl Into<SharedString>,
-) -> Button {
-    Button::new(id.into())
-        .with_size(CONTROL_SIZE)
-        .ghost()
-        .flex_1()
-        .min_w(px(0.))
-        .px_1()
-        .overflow_hidden()
-        .justify_center()
-        .label(label)
-}
-
-/// Карточка диалога по центру окна. Подложка (`theme.overlay`, перехват указателя)
-/// — только у модального: инструмент не закрывает панели ни от клавиш, ни от мыши,
-/// клик мимо его карточки уходит панели под ним.
+/// Карточка диалога по центру окна — вся геометрия, поверхности и подложка (`DIALOG_OVERLAY_PAD`
+/// и перехват прокрутки/кликов) идут из `gpui_kit_theme::dialog::{card, window_card, shell_layer}`.
 fn modal_shell(
     palette: Palette,
     overlay: gpui_kit::Hsla,
-    radius_surface: gpui_kit::Pixels,
     modal: bool,
     fill: bool,
-    header: DialogHeader,
+    header: gpui_kit::Div,
     body: impl IntoElement,
-    footer: Option<DialogFooter>,
+    footer: Option<gpui_kit::Div>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
-    let mut card = div()
-        .flex()
-        .flex_col()
-        .text_body()
-        .overflow_hidden()
-        .bg(palette.panel)
-        // Клик внутри карточки не уходит в список панелей под диалогом.
-        .occlude()
-        .child(header)
-        .child(body);
-    if fill {
-        // Окно инструмента: карточка — во всю площадь окна, рамку даёт само окно.
-        // Было: фиксированная карточка по центру пустого окна — «диалог на
-        // огромной подложке» (человек с живой машины).
-        card = card.w_full().h_full();
+    let _ = DIALOG_OVERLAY_PAD; // внешний отступ слоя живёт внутри `theme_dialog::shell_layer`
+    let mut card = if fill {
+        theme_dialog::window_card(&palette)
+            .child(header)
+            .child(body)
     } else {
-        card = card
-            .w(px(DIALOG_WIDTH))
-            // Сохраняем штатную ширину, но разрешаем карточке сжиматься внутри viewport
-            // (padding overlay уже вычтен flex-контейнером).
-            .min_w(px(0.))
-            .max_w(px(DIALOG_WIDTH))
-            .rounded(radius_surface)
-            .border_1()
-            .border_color(palette.border);
-    }
+        theme_dialog::card(&palette, DIALOG_WIDTH, header)
+            .text_body()
+            .child(body)
+    };
     if let Some(footer) = footer {
         card = card.child(footer);
     }
-    let mut shell_div = div()
-        .id("modal-overlay")
-        .absolute()
-        .inset_0()
-        .flex()
-        .items_center()
-        .justify_center();
-    if !fill {
-        shell_div = shell_div.p(px(OVERLAY_PAD));
-    }
-    if modal {
-        // Вся модальная подложка, а не только карточка, закрывает панели от указателя.
-        shell_div = shell_div
-            .bg(overlay)
-            .occlude()
-            .on_scroll(|_, _, cx| {
-                cx.stop_propagation();
-            });
-    }
-    shell_div.child(card)
+    theme_dialog::shell_layer("modal-overlay", overlay, modal, fill, card)
 }
 
 type CloseCallback<V> = Rc<dyn Fn(&mut V, &mut Context<V>)>;
@@ -343,16 +208,11 @@ fn dialog_input<V: 'static>(
         holder.syncing.set(false);
     });
     let input = state.read(cx).input.clone();
-    Input::new(&input)
-        .appearance(false)
-        .bordered(false)
-        .focus_bordered(false)
-        .h(px(INPUT_HEIGHT))
-        .w_full()
+    frameless_input(&input).h(ROW_HEIGHT)
 }
 
-/// Шапка диалога — семейная полоса заголовка: цвета `title_bar_look` и высота
-/// `TITLE_BAR_HEIGHT`, как у полосы главного окна; кнопка закрытия — штатная
+/// Шапка диалога — семейная полоса заголовка из `gpui_kit_theme::dialog`: цвета
+/// `title_bar_look` и высота `TITLE_BAR_HEIGHT`; кнопка закрытия — штатная
 /// иконочная, подсказка — из модели. В окне инструмента шапку не рисуем: там
 /// заголовок — полоса окна (компонент темы в `ToolWindow`), а не карточки.
 fn header_bar<V: 'static>(
@@ -361,70 +221,19 @@ fn header_bar<V: 'static>(
     window: &Window,
     on_close: Option<CloseCallback<V>>,
     cx: &mut Context<V>,
-) -> DialogHeader {
-    let look = title_bar_look(&palette, window.is_window_active());
-    let mut row = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .w_full()
-        .h_full()
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_color(look.foreground)
-                .child(title),
-        );
-    if let Some(close) = on_close {
-        row = row.child(
-            theme_icon_button("dialog-close", IconName::Close)
-                .ghost()
-                // Подсказка — из модели, как у кнопок тулбара и шапок: название действия и
-                // клавиша отмены. Литералов в окне нет.
-                .tooltip(tn_core::menu::tooltip("Закрыть", Some(tn_core::menu::CLOSE_KEY)))
-                .on_click(cx.listener(move |this, _, _window, cx| {
-                    close(this, cx);
-                })),
-        );
-    }
-    DialogHeader::new()
-        .h(TITLE_BAR_HEIGHT)
-        .px(px(DIALOG_PAD_X))
-        .bg(title_bar_background(&look))
-        .border_b_1()
-        .border_color(palette.border)
-        .child(row)
-}
-
-/// Однострочное поле ввода в рамке темы (`theme.input` в покое, `palette.accent` в фокусе).
-fn framed_input(
-    palette: Palette,
-    input_border: gpui_kit::Hsla,
-    radius_control: gpui_kit::Pixels,
-    text: impl IntoElement,
-    focused: bool,
 ) -> gpui_kit::Div {
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .w_full()
-        .min_h(px(INPUT_HEIGHT))
-        .px_2()
-        .py_0p5()
-        .rounded(radius_control)
-        .bg(palette.content)
-        .border_1()
-        .border_color(if focused { palette.accent } else { input_border })
-        .overflow_hidden()
-        .whitespace_nowrap()
-        .text_color(palette.text)
-        .child(text)
+    let close = on_close.map(|close| {
+        icon_button("dialog-close", IconName::Close)
+            .ghost()
+            // Подсказка — из модели, как у кнопок тулбара и шапок: название действия и
+            // клавиша отмены. Литералов в окне нет.
+            .tooltip(tn_core::menu::tooltip("Закрыть", Some(tn_core::menu::CLOSE_KEY)))
+            .on_click(cx.listener(move |this, _, _window, cx| {
+                close(this, cx);
+            }))
+            .into_any_element()
+    });
+    theme_dialog::header(&palette, window.is_window_active(), title, close)
 }
 
 /// Компактное однострочное поле ввода пути в шапке панели в стиле TC:
@@ -550,16 +359,14 @@ pub(crate) fn dialog_layer<V: 'static>(
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let theme = cx.theme();
     let overlay = theme.overlay;
-    let input_border = theme.input;
     let radius_control = px(RADIUS_CONTROL);
-    let radius_surface = px(RADIUS_SURFACE);
 
     let act: ActionCallback<V> = Rc::new(on_action);
     let close_act = Rc::clone(&act);
     let header = if fill {
         // В окне инструмента заголовок — полоса окна (компонент темы в `ToolWindow`):
         // карточке своя шапка не нужна, двойной заголовок хуже одного.
-        DialogHeader::new()
+        div()
     } else {
         header_bar(
             dialog.title.clone(),
@@ -574,17 +381,17 @@ pub(crate) fn dialog_layer<V: 'static>(
 
     let mut body = div()
         .overflow_y_scrollbar()
-        .px(px(DIALOG_PAD_X))
-        .py(px(DIALOG_PAD_Y))
+        .px(DIALOG_PAD_X)
+        .py(DIALOG_PAD_Y)
         .flex()
         .flex_col()
-        .gap(px(DIALOG_GAP));
+        .gap(DIALOG_GAP);
     if fill {
         // В окне инструмента высота — окно: тело тянется и скроллится внутри него,
         // а не упирается в потолочный максимум карточки слоя.
         body = body.flex_1().min_h(px(0.));
     } else {
-        body = body.max_h(px(DIALOG_BODY_MAX_HEIGHT));
+        body = body.max_h(DIALOG_BODY_MAX_HEIGHT);
     }
 
     let has_controls = dialog.is_form()
@@ -598,7 +405,7 @@ pub(crate) fn dialog_layer<V: 'static>(
     if !preview_below {
         for text in dialog.prompt.split('\n').filter(|line| !line.is_empty()) {
             body = body.child(
-                div()
+            div()
                     .text_color(if has_controls {
                         palette.text_muted
                     } else {
@@ -641,13 +448,7 @@ pub(crate) fn dialog_layer<V: 'static>(
                         }),
                     )
                     .child(div().text_color(palette.text_muted).child((*label).to_string()))
-                    .child(framed_input(
-                        palette,
-                        input_border,
-                        radius_control,
-                        control,
-                        active,
-                    )),
+                    .child(field_frame(&palette, active, false, control)),
             );
         }
         if preview_below && !dialog.prompt.is_empty() {
@@ -694,13 +495,7 @@ pub(crate) fn dialog_layer<V: 'static>(
             true,
             &act,
         );
-        body = body.child(framed_input(
-            palette,
-            input_border,
-            radius_control,
-            control,
-            true,
-        ));
+        body = body.child(field_frame(&palette, true, false, control));
         if matches!(dialog.kind, DialogKind::Transfer { .. }) {
             body = body.child(choice_row(
                 palette,
@@ -759,7 +554,7 @@ pub(crate) fn dialog_layer<V: 'static>(
             .rounded(radius_control)
             .bg(palette.content)
             .border_1()
-            .border_color(input_border)
+            .border_color(palette.input)
             .overflow_hidden();
         for (index, item) in dialog.pick_items().iter().enumerate() {
             let current = index == dialog.pick_index();
@@ -775,9 +570,7 @@ pub(crate) fn dialog_layer<V: 'static>(
                     .px_2()
                     .gap_2()
                     .text_color(if current { palette.accent } else { palette.text })
-                    .when(current, |this| {
-                        this.bg(fade(palette.accent, SOFT_ACCENT_FILL))
-                    })
+                    .when(current, |this| this.bg(soft_accent_background(&palette)))
                     .hover(move |this| this.bg(palette.row_hover))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -816,7 +609,7 @@ pub(crate) fn dialog_layer<V: 'static>(
             .rounded(radius_control)
             .bg(palette.content)
             .border_1()
-            .border_color(input_border)
+            .border_color(palette.input)
             .overflow_hidden();
         for (index, line) in dialog.compare_lines().iter().enumerate() {
             let current = index == dialog.row_cursor();
@@ -838,9 +631,7 @@ pub(crate) fn dialog_layer<V: 'static>(
                 } else {
                     palette.text
                 })
-                .when(current, |this| {
-                    this.bg(fade(palette.accent, SOFT_ACCENT_FILL))
-                })
+                .when(current, |this| this.bg(soft_accent_background(&palette)))
                 .hover(move |this| this.bg(palette.row_hover));
             if line.selectable {
                 row = row.child(
@@ -905,9 +696,7 @@ pub(crate) fn dialog_layer<V: 'static>(
                 .py_0p5()
                 .gap_3()
                 .rounded(radius_control)
-                .when(cursor, |this| {
-                    this.bg(fade(palette.accent, SOFT_ACCENT_FILL))
-                });
+                .when(cursor, |this| this.bg(soft_accent_background(&palette)));
 
             let rendered = match &row.value {
                 RowValue::Check { value, .. } => {
@@ -951,14 +740,8 @@ pub(crate) fn dialog_layer<V: 'static>(
                                 focus_act(this, DialogAction::FocusRow(index), cx);
                             }),
                         )
-                        .child(framed_input(
-                            palette,
-                            input_border,
-                            radius_control,
-                            control,
-                            cursor,
-                        ));
-                    let now_btn = theme_button(format!("prop-now-{}", row.id), "Текущие")
+                        .child(field_frame(&palette, cursor, false, control));
+                    let now_btn = dialog_button(format!("prop-now-{}", row.id), "Текущие")
                         .outline()
                         .on_click(cx.listener(move |this, _, _window, cx| {
                             now_act(this, DialogAction::DateNow(row_id.clone()), cx);
@@ -1032,7 +815,7 @@ pub(crate) fn dialog_layer<V: 'static>(
             let active = selected == Some(choice);
             let destructive = is_destructive_choice(dialog.kind, choice);
             let primary = !disabled && active && is_primary_choice(dialog.kind, choice);
-            let mut button = theme_button(
+            let mut button = dialog_button(
                 format!("dialog-choice-{}", choice.id()),
                 choice.title(),
             )
@@ -1063,18 +846,9 @@ pub(crate) fn dialog_layer<V: 'static>(
         })
         .collect();
 
-    let footer = DialogFooter::new()
-        .px(px(DIALOG_PAD_X))
-        .py_1()
-        .bg(palette.chrome)
-        .border_t_1()
-        .border_color(palette.border)
-        .flex_wrap()
-        .justify_end()
-        .gap_2()
-        .children(buttons);
+    let footer = theme_dialog::footer(&palette).children(buttons);
 
-    modal_shell(palette, overlay, radius_surface, dialog.is_modal(), fill, header, body, Some(footer))
+    modal_shell(palette, overlay, dialog.is_modal(), fill, header, body, Some(footer))
 }
 
 /// Модальная палитра команд (`Ctrl+Shift+P`) — та же поверхность и `overlay`, без угловых `px(24)`.
@@ -1089,30 +863,27 @@ pub(crate) fn palette_layer<V: 'static>(
     let state = shell.palette()?;
     let theme = cx.theme();
     let overlay = theme.overlay;
-    let input_border = theme.input;
     let radius_control = px(RADIUS_CONTROL);
-    let radius_surface = px(RADIUS_SURFACE);
 
     let header = header_bar("Палитра команд".to_string(), palette, window, Some(Rc::new(on_close)), cx);
     let mut body = div()
-        .max_h(px(DIALOG_BODY_MAX_HEIGHT))
+        .max_h(DIALOG_BODY_MAX_HEIGHT)
         .overflow_y_scrollbar()
-        .px(px(DIALOG_PAD_X))
-        .py(px(DIALOG_PAD_Y))
+        .px(DIALOG_PAD_X)
+        .py(DIALOG_PAD_Y)
         .flex()
         .flex_col()
-        .gap(px(DIALOG_GAP))
-        .child(framed_input(
-            palette,
-            input_border,
-            radius_control,
+        .gap(DIALOG_GAP)
+        .child(field_frame(
+            &palette,
+            true,
+            false,
             div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .child(state.query.clone())
-                .child(accent_caret(palette)),
-            true,
+                .child(caret(&palette)),
         ));
 
     let on_pick = Rc::new(on_pick);
@@ -1142,9 +913,7 @@ pub(crate) fn palette_layer<V: 'static>(
             .min_h(ROW_HEIGHT)
             .px_2()
             .rounded(radius_control)
-            .when(active, |this| {
-                this.bg(fade(palette.accent, SOFT_ACCENT_FILL))
-            })
+            .when(active, |this| this.bg(soft_accent_background(&palette)))
             .when(!active, |this| this.hover(move |this| this.bg(hover)))
             .text_color(if active { palette.text } else { palette.text_muted })
             .on_click(
@@ -1170,7 +939,6 @@ pub(crate) fn palette_layer<V: 'static>(
     Some(modal_shell(
         palette,
         overlay,
-        radius_surface,
         true,
         false,
         header,
@@ -1191,9 +959,7 @@ pub(crate) fn keys_layer<V: 'static>(
     let state = shell.keys_screen()?;
     let theme = cx.theme();
     let overlay = theme.overlay;
-    let input_border = theme.input;
     let radius_control = px(RADIUS_CONTROL);
-    let radius_surface = px(RADIUS_SURFACE);
 
     let header = header_bar("Горячие клавиши".to_string(), palette, window, Some(Rc::new(on_close)), cx);
     let prompt_muted = state.capturing;
@@ -1207,25 +973,19 @@ pub(crate) fn keys_layer<V: 'static>(
             .flex_row()
             .items_center()
             .child(state.query.clone())
-            .child(accent_caret(palette))
+            .child(caret(&palette))
     };
     let mut body = div()
-        .max_h(px(DIALOG_BODY_MAX_HEIGHT))
+        .max_h(DIALOG_BODY_MAX_HEIGHT)
         .overflow_y_scrollbar()
-        .px(px(DIALOG_PAD_X))
-        .py(px(DIALOG_PAD_Y))
+        .px(DIALOG_PAD_X)
+        .py(DIALOG_PAD_Y)
         .flex()
         .flex_col()
-        .gap(px(DIALOG_GAP))
+        .gap(DIALOG_GAP)
         .child(
-            framed_input(
-                palette,
-                input_border,
-                radius_control,
-                prompt_el,
-                true,
-            )
-            .when(prompt_muted, |this| this.text_color(palette.text_muted)),
+            field_frame(&palette, true, false, prompt_el)
+                .when(prompt_muted, |this| this.text_color(palette.text_muted)),
         );
 
     let on_select = Rc::new(on_select);
@@ -1263,9 +1023,7 @@ pub(crate) fn keys_layer<V: 'static>(
                 .min_h(ROW_HEIGHT)
                 .px_2()
                 .rounded(radius_control)
-                .when(active, |this| {
-                    this.bg(fade(palette.accent, SOFT_ACCENT_FILL))
-                })
+                .when(active, |this| this.bg(soft_accent_background(&palette)))
                 .when(!active, |this| this.hover(move |this| this.bg(hover)))
                 .on_click(
                     cx.listener(move |this: &mut V, _, _w, cx| {
@@ -1299,7 +1057,6 @@ pub(crate) fn keys_layer<V: 'static>(
     Some(modal_shell(
         palette,
         overlay,
-        radius_surface,
         true,
         false,
         header,
@@ -1308,33 +1065,13 @@ pub(crate) fn keys_layer<V: 'static>(
     ))
 }
 
-fn progress_bar_track(
-    palette: Palette,
-    radius_control: gpui_kit::Pixels,
-    done: u64,
-    total: u64,
-) -> gpui_kit::Div {
+fn progress_bar_track(palette: &Palette, done: u64, total: u64) -> gpui_kit::Div {
     let fraction = if total > 0 {
         (done as f64 / total as f64).clamp(0.0, 1.0) as f32
     } else {
         0.0
     };
-    let width_pct = (fraction * 100.0).round() as u8;
-    div()
-        .w_full()
-        .h(px(8.))
-        .rounded(radius_control)
-        .bg(palette.chrome)
-        .border_1()
-        .border_color(palette.border)
-        .overflow_hidden()
-        .child(
-            div()
-                .h_full()
-                .w(gpui_kit::relative(fraction))
-                .bg(palette.accent)
-                .id(format!("progress-{width_pct}")),
-        )
+    gpui_kit_theme::controls::progress_bar(palette, fraction)
 }
 
 /// Модальное окно хода операции: текущий файл, две полосы и кнопка «Остановить».
@@ -1347,8 +1084,6 @@ pub(crate) fn progress_layer<V: 'static>(
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let theme = cx.theme();
     let overlay = theme.overlay;
-    let radius_control = px(RADIUS_CONTROL);
-    let radius_surface = px(RADIUS_SURFACE);
 
     let title = match job.kind {
         "copy" => "Копирование",
@@ -1398,11 +1133,11 @@ pub(crate) fn progress_layer<V: 'static>(
     };
 
     let body = div()
-        .px(px(DIALOG_PAD_X))
-        .py(px(DIALOG_PAD_Y))
+        .px(DIALOG_PAD_X)
+        .py(DIALOG_PAD_Y)
         .flex()
         .flex_col()
-        .gap(px(DIALOG_GAP))
+        .gap(DIALOG_GAP)
         .child(
             div()
                 .w_full()
@@ -1438,8 +1173,7 @@ pub(crate) fn progress_layer<V: 'static>(
                         .child(format!("{file_pct}%")),
                 )
                 .child(progress_bar_track(
-                    palette,
-                    radius_control,
+                    &palette,
                     job.file_done,
                     job.file_total,
                 )),
@@ -1459,34 +1193,25 @@ pub(crate) fn progress_layer<V: 'static>(
                         .child(format!("{total_pct}%")),
                 )
                 .child(progress_bar_track(
-                    palette,
-                    radius_control,
+                    &palette,
                     overall_done,
                     overall_total,
                 )),
         );
 
     let job_id = job.id;
-    let footer = DialogFooter::new()
-        .px(px(DIALOG_PAD_X))
-        .py_1()
-        .bg(palette.chrome)
-        .border_t_1()
-        .border_color(palette.border)
-        .justify_end()
-        .child(
-            theme_button("job-stop", "Остановить")
-                .danger()
-                .outline()
-                .on_click(cx.listener(move |this, _, _w, cx| {
-                    on_stop(this, job_id, cx);
-                })),
-        );
+    let footer = theme_dialog::footer(&palette).child(
+        dialog_button("job-stop", "Остановить")
+            .danger()
+            .outline()
+            .on_click(cx.listener(move |this, _, _w, cx| {
+                on_stop(this, job_id, cx);
+            })),
+    );
 
     modal_shell(
         palette,
         overlay,
-        radius_surface,
         true,
         false,
         header,

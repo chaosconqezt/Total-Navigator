@@ -209,14 +209,14 @@ fn a_mark_is_only_the_name_colour_without_a_strip() {
         "маркер слева убран по требованию владельца — никаких MARK_BAR/MARK_SLOT"
     );
     assert!(
-        source.contains("look.name_foreground(&palette)"),
-        "имя отмеченной строки берёт цвет из `RowLook`, а не из литерала"
+        source.contains("list::row_name_foreground(look, &palette)"),
+        "имя отмеченной строки берёт цвет из `gpui_kit_theme::list::row_name_foreground`, а не из литерала"
     );
 }
 
 #[test]
 fn the_cursor_is_the_theme_row_look_not_a_manual_slab() {
-    // Курсор — роль `RowLook`: заливка и текст приходят из темы, а не собираются
+    // Курсор — роль `gpui_kit_theme::list`: заливка и текст приходят из темы, а не собираются
     // в вьюхе из акцента и прозрачности. Фокус панели показывает подчёркивание шапки.
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("gui/mod.rs");
     let source = fs::read_to_string(&path).expect("gui/mod.rs читается");
@@ -225,15 +225,16 @@ fn the_cursor_is_the_theme_row_look_not_a_manual_slab() {
         "cell = cell.bg(palette.accent)",
         "row_div.bg(color)",
         "cell.bg(color)",
+        "fade(bg, 0.35)",
     ] {
         assert!(
             !source.contains(slab),
-            "курсор снова заливается сплошным литералом (`{slab}`): это роль `RowLook`"
+            "курсор снова заливается вручную (`{slab}`): это роль `gpui_kit_theme::list`"
         );
     }
     assert!(
-        source.contains("look.background(&palette)") && source.contains("RowLook {"),
-        "фон и текст курсора обязаны приходить из `RowLook`"
+        source.contains("list::row_background(look, &palette)") && source.contains("RowLook {"),
+        "фон и текст курсора обязаны приходить из `gpui_kit_theme::list`"
     );
     assert!(
         source.contains("pane_header_underline(&palette)"),
@@ -261,43 +262,36 @@ fn the_menu_lives_on_the_panel_grid() {
     };
     let gui = source("gui/mod.rs");
 
-    // Полосу разделов и раскрывашку рисует один компонент на весь проект (`dropdown.rs`):
-    // меню панелей и меню окон `F3`/`F4`. Правила сетки — на нём.
+    // Полосу разделов и раскрывашку рисует один компонент из `gpui_kit_theme::menu`,
+    // а `dropdown.rs` служит тонким адаптером `MenuLine -> DropdownItem`.
     let dropdown = source("dropdown.rs");
     assert!(
-        dropdown.contains(".h(ROW_HEIGHT)"),
-        "строка меню должна быть высотой со строку панели (`h(ROW_HEIGHT)` из токена темы)"
-    );
-    // Именно вызов, иначе правило срабатывает на комментарий, где `h_full()`
-    // вспомянут как то, что убрали.
-    assert!(
-        !dropdown.contains(".h_full()"),
-        "панель меню снова растягивается на всё окно: высота — по содержимому"
+        dropdown.contains("gpui_kit_theme::menu")
+            && dropdown.contains("theme_menu::menu_bar(")
+            && dropdown.contains("theme_menu::dropdown(")
+            && dropdown.contains("dropdown_layer"),
+        "`dropdown.rs` обязан делегировать рендер и подложку в `gpui_kit_theme::menu`"
     );
     assert!(
-        dropdown.contains(".min_w(px(MENU_MIN_WIDTH))"),
-        "ширина меню задаётся MENU_MIN_WIDTH, а не полотном окна"
-    );
-    assert!(
-        dropdown.contains(".absolute()"),
-        "раскрывашка — плавающий слой поверх содержимого, а не строка в потоке"
+        !dropdown.contains("div()"),
+        "`dropdown.rs` не должен собирать собственную вёрстку вместо `gpui_kit_theme::menu`"
     );
     // Меню панелей: позиция и ширина — из констант полосы меню.
-    let panel = slice(&gui, "fn menu_panel(", "fn menu_bar(");
+    let panel = slice(&gui, "fn main_menu_panel(", "fn context_menu_panel(");
     assert!(
         panel.contains("dropdown("),
         "меню панелей должно рисоваться общим компонентом `dropdown`"
     );
     assert!(
-        panel.contains("MENU_MIN_WIDTH") && panel.contains("menu_bar_height"),
-        "ширина — MENU_MIN_WIDTH, верх — ровно под полосой меню (`menu_bar_height`)"
+        panel.contains("MENU_MIN_WIDTH") && panel.contains("TITLE_BAR_HEIGHT"),
+        "ширина — MENU_MIN_WIDTH, верх — ровно под полосой заголовка (`TITLE_BAR_HEIGHT`)"
     );
     assert!(
         !panel.contains(".h_full()"),
         "панель меню снова растягивается на всё окно: высота — по содержимому"
     );
 
-    let bar = slice(&gui, "fn menu_bar(", "fn dialog_panel(");
+    let bar = slice(&gui, "fn menu_bar(", "fn path_completions(");
     assert!(
         bar.contains("menu_bar("),
         "полоса меню панелей должна рисоваться общим компонентом `dropdown::menu_bar`"
@@ -389,15 +383,15 @@ fn the_title_bar_uses_the_theme_path() {
     );
 }
 
-/// Кнопки, чекбоксы, поля и диалоги — строго из `gpui-kit` и токенов `gpui-kit-theme`.
+/// Кнопки, чекбоксы, поля и диалоги — строго из `gpui-kit` и `gpui-kit-theme`.
 ///
 /// Скриншот с живой машины (`/home/user/uploads/image-7.png`): в окне свойств галочки были
 /// нарисованы символами протокола `> [ ]` / `[x]`, дата без рамки поля ввода, шапки и
 /// затемнения `overlay` не было, а кнопки «Применить»/«Отмена» собирались голыми `div`-ами.
 /// Тест сторожит три вещи одновременно:
-/// 1) все кнопки идут через `theme_button` (`Button::new(...).with_size(CONTROL_SIZE)`),
-///    все галочки — через `Checkbox::new(...)`, все диалоги — через `dialog.rs` (`DialogHeader`,
-///    `DialogFooter`, `theme.overlay`, `theme.input`, `theme.radius`, `theme.radius_lg`);
+/// 1) все кнопки идут через `gpui_kit_theme::controls` (`dialog_button`, `icon_button`,
+///    `toolbar_button`, `text_button`), все галочки — через `Checkbox::new(...)`, все диалоги —
+///    через `dialog.rs` и общий каркас `gpui_kit_theme::dialog` (`header`, `card`, `footer`);
 /// 2) нигде в `crates/tn-ui/src/*.rs` нет символьных суррогатов TUI (`.glyph()`, `"[ ]"`,
 ///    `"[x]"`, `"[-]"`, `if cursor { ">" }`), литеральных скруглений `.rounded(px(число))` и
 ///    самодельных `div`-кнопок (`chrome_action`, `chrome_toggle`, `let button = div(`);
@@ -463,8 +457,8 @@ fn dialogs_controls_and_buttons_come_strictly_from_gpui_kit_and_theme() {
         ("\"[x]\"", "символьная галочка TUI вместо `Checkbox` из `gpui-kit`"),
         ("\"[-]\"", "символьная галочка TUI вместо `Checkbox::indeterminate`"),
         ("if cursor { \">\" }", "текстовый маркер курсора `>` вместо подсветки строки темы"),
-        ("fn chrome_action(", "самодельная `div`-кнопка шапки вместо `theme_button`"),
-        ("fn chrome_toggle(", "самодельный `div`-тумблер шапки вместо `theme_button`"),
+        ("fn chrome_action(", "самодельная `div`-кнопка шапки вместо `dialog_button`"),
+        ("fn chrome_toggle(", "самодельный `div`-тумблер шапки вместо `toolbar_button`"),
         ("fn dialog_body(", "ручная вёрстка диалога мимо `dialog.rs`"),
         ("fn dialog_overlay(", "ручная карточка диалога мимо `dialog.rs`"),
         ("fn centered_dialog(", "центровка диалога без `theme.overlay` мимо `dialog.rs`"),
@@ -480,18 +474,21 @@ fn dialogs_controls_and_buttons_come_strictly_from_gpui_kit_and_theme() {
 
     let dialog = read("dialog.rs");
     for required in [
-        "pub(crate) fn theme_button(",
-        "pub(crate) fn theme_icon_button(",
-        "pub(crate) fn theme_flex_button(",
-        ".with_size(CONTROL_SIZE)",
+        "use gpui_kit_theme::controls::{",
+        "caret(",
+        "frameless_input(",
+        "use gpui_kit_theme::dialog as theme_dialog",
+        "dialog_button(",
+        "icon_button(",
+        "field_frame(",
+        "theme_dialog::header(",
+        "theme_dialog::card(",
+        "theme_dialog::window_card(",
+        "theme_dialog::shell_layer(",
+        "theme_dialog::footer(",
+        "DIALOG_WIDTH",
         "Checkbox::new(",
         ".indeterminate(",
-        "DialogHeader::new()",
-        "DialogFooter::new()",
-        "theme.overlay",
-        "theme.input",
-        "theme.radius",
-        "theme.radius_lg",
         ".primary()",
         ".outline()",
         ".danger()",
@@ -507,13 +504,14 @@ fn dialogs_controls_and_buttons_come_strictly_from_gpui_kit_and_theme() {
     let windows = [read("windows/mod.rs"), read("windows/viewer.rs"), read("windows/editor.rs")].join("\n");
     assert!(
         gui.contains("dialog_layer(")
-            && gui.contains("theme_icon_button(")
-            && gui.contains("theme_flex_button("),
-        "`gui/mod.rs` обязан рендерить диалоги через `dialog_layer` и кнопки через `theme_*_button`"
+            && gui.contains("icon_button(")
+            && gui.contains("text_button(")
+            && gui.contains("bar_flex_button("),
+        "`gui/mod.rs` обязан рендерить диалоги через `dialog_layer` и кнопки через `gpui_kit_theme::controls`"
     );
     assert!(
-        windows.contains("dialog_layer(") && windows.contains("theme_button("),
-        "окна `windows/` обязаны рендерить диалоги через `dialog_layer` и кнопки через `theme_button`"
+        windows.contains("dialog_layer(") && windows.contains("dialog_button("),
+        "окна `windows/` обязаны рендерить диалоги через `dialog_layer` и кнопки через `dialog_button`"
     );
 
     let mut violations: Vec<String> = Vec::new();
@@ -537,9 +535,9 @@ fn dialogs_controls_and_buttons_come_strictly_from_gpui_kit_and_theme() {
                     violations.push(format!("{at}: `{needle}` — {reason}"));
                 }
             }
-            if name != "dialog.rs" && line.contains("Button::new(") {
+            if line.contains("Button::new(") {
                 violations.push(format!(
-                    "{at}: прямой `Button::new(` вне `dialog.rs` — используйте `theme_button` (единый `CONTROL_SIZE`)"
+                    "{at}: прямой `Button::new(` — используйте `gpui_kit_theme::controls` (`dialog_button` / `icon_button` / `toolbar_button` / `text_button`)"
                 ));
             }
             if has_numeric_px_radius(line) {
@@ -552,8 +550,8 @@ fn dialogs_controls_and_buttons_come_strictly_from_gpui_kit_and_theme() {
 
         // Разрешённые `.on_mouse_down(` — только строки списков и холст текста (даже F1..F10 — `Button`).
         let allowed_mouse_downs = match name.as_str() {
-            "dialog.rs" => 3,   // фокус поля формы, строка Pick/Outline, фокус поля даты
-            "dropdown.rs" => 4, // раздел, строка меню и подложка закрытия по левому/правому клику
+            "dialog.rs" => 4,   // фокус поля формы, строки Pick/Outline, строки сравнения и поля даты
+            "dropdown.rs" => 0, // вся интерактивность уехала в `gpui_kit_theme::menu`
             // Список файлов, трек прокрутки, заголовки колонок и разделитель панелей.
             // Заголовки — семантические столбцы, разделитель — ручка размера; кнопок из div нет.
             "gui/mod.rs" => 5,
@@ -594,8 +592,8 @@ fn has_numeric_px_radius(line: &str) -> bool {
 
 #[test]
 fn child_windows_center_on_parent_not_primary_display() {
-    // `.agents/skills/ui/SKILL.md` §5 и карточка: отдельные окна `F3`/`F4` открываются
-    // строго над родительским окном на его мониторе (`ParentWindow`, `centered_in_parent`),
+    // `.agents/skills/ui/SKILL.md` §5: отдельные окна `F3`/`F4` открываются строго над
+    // родительским окном на его мониторе через `ParentWindow` и `gpui_kit_theme::window::child_placement`,
     // а не `Bounds::centered(None, …)` посередине основного монитора системы.
     for path in sources() {
         let source = fs::read_to_string(&path).expect("исходник окна читается");
@@ -608,8 +606,8 @@ fn child_windows_center_on_parent_not_primary_display() {
     }
     let windows = read_windows();
     assert!(
-        windows.contains("centered_in_parent(") && windows.contains("ParentWindow"),
-        "окна `windows/` обязаны считать место `F3`/`F4` от рамки и монитора родительского окна"
+        windows.contains("child_placement(") && windows.contains("ParentWindow"),
+        "окна `windows/` обязаны считать место `F3`/`F4` через `gpui_kit_theme::window::child_placement` и `ParentWindow`"
     );
 }
 
@@ -638,115 +636,39 @@ fn fn_body<'a>(source: &'a str, signature: &str) -> &'a str {
     panic!("незакрытое тело функции `{signature}`");
 }
 
-/// Все кнопки — штатные `Button` из семейного `gpui-kit`:
-/// - все кнопки диалогов и все текстовые кнопки строго одной фиксированной ширины (`BUTTON_WIDTH`),
-///   текст внутри центрирован (`.justify_center()`), а при нехватке места обрезается внутри кнопки
-///   (`.max_w(px(BUTTON_WIDTH))` + `.flex_none()` + `.overflow_hidden()`) и никогда её не расширяет;
-/// - иконочные кнопки фиксированы квадратом `ICON_BUTTON_SIZE`;
+/// Все кнопки — штатные контролы семейного кита:
+/// - диалоговые кнопки — `gpui_kit_theme::controls::dialog_button` (одна ширина, центр, обрезка);
+/// - иконочные — `icon_button` (квадрат `TOOLBAR_CONTROL`);
+/// - вкладки — `text_button(...).flex_none()`, тумблеры — `toolbar_button`;
 /// - `.flex_1()` разрешён исключительно кнопкам нижней панели функциональных клавиш `F1..F10`
-///   (`theme_flex_button` на `fbar-*` в `gui/mod.rs`).
+///   (`gpui_kit_theme::controls::bar_flex_button` на `fbar-*` в `gui/mod.rs`).
 #[test]
 fn all_buttons_have_strict_fixed_equal_width_centered_label_and_never_expand() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let dialog = fs::read_to_string(root.join("dialog.rs")).expect("dialog.rs читается");
 
-    // 1. Ровно пять конструкторов `Button::new(` на весь крейт — в `dialog.rs`.
-    let kit_new_calls = dialog
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("//"))
-        .map(|line| line.matches("Button::new(").count())
-        .sum::<usize>();
-    assert_eq!(
-        kit_new_calls, 5,
-        "в `dialog.rs` должно быть ровно 5 вызовов `Button::new(` (`theme_button`, `theme_icon_button`, `theme_tab_button`, `theme_toggle_button`, `theme_flex_button`), найдено {kit_new_calls}"
+    // 1. В `dialog.rs` нет прямого `Button::new(` и локальных обёрток над кнопками.
+    assert!(
+        !dialog.contains("Button::new("),
+        "`dialog.rs` снова собирает `Button::new(` руками; используйте `gpui_kit_theme::controls`"
     );
-
-    // 2. Текстовая кнопка (включая все кнопки всех диалогов): фиксированная ширина, центр, обрезка.
-    let text_btn = fn_body(&dialog, "pub(crate) fn theme_button(");
-    for required in [
-        "Button::new(",
-        ".with_size(CONTROL_SIZE)",
-        ".w(px(BUTTON_WIDTH))",
-        ".min_w(px(BUTTON_WIDTH))",
-        ".max_w(px(BUTTON_WIDTH))",
-        ".flex_none()",
-        ".overflow_hidden()",
-        ".justify_center()",
-        ".label(label)",
-    ] {
-        assert!(
-            text_btn.contains(required),
-            "`theme_button` обязан содержать `{required}`, чтобы все кнопки были одной ширины, с центрированным текстом и не расширялись от длинной подписи:\n{text_btn}"
-        );
-    }
-    for forbidden in [".flex_1(", ".flex_grow(", ".flex_auto(", ".w_full("] {
-        assert!(
-            !text_btn.contains(forbidden),
-            "`theme_button` не имеет права растягиваться (`{forbidden}`)"
-        );
-    }
-
-    // 3. Иконочная кнопка: фиксированный размер и центрирование.
-    let icon_btn = fn_body(&dialog, "pub(crate) fn theme_icon_button(");
-    for required in [
-        "Button::new(",
-        ".with_size(CONTROL_SIZE)",
-        ".w(TOOLBAR_CONTROL)",
-        ".min_w(TOOLBAR_CONTROL)",
-        ".max_w(TOOLBAR_CONTROL)",
-        ".h(TOOLBAR_CONTROL)",
-        ".flex_none()",
-        ".overflow_hidden()",
-        ".justify_center()",
-        ".icon(icon.into())",
-    ] {
-        assert!(
-            icon_btn.contains(required),
-            "`theme_icon_button` обязан содержать `{required}`:\n{icon_btn}"
-        );
-    }
-
-    // 3а. Вкладки и тумблеры — по содержимому: фиксированной ширины у них нет.
-    for name in [
+    for local in [
+        "pub(crate) fn theme_button(",
+        "pub(crate) fn theme_icon_button(",
         "pub(crate) fn theme_tab_button(",
         "pub(crate) fn theme_toggle_button(",
-    ] {
-        let body = fn_body(&dialog, name);
-        assert!(
-            body.contains("Button::new(") && body.contains(".label(label)"),
-            "`{name}` обязан быть штатной кнопкой с подписью:\n{body}"
-        );
-        for forbidden in [".w(px(BUTTON_WIDTH))", ".min_w(", ".max_w(", ".w_full("] {
-            assert!(
-                !body.contains(forbidden),
-                "`{name}` не фиксируется по ширине (`{forbidden}`): вкладка и тумблер растут по подписи"
-            );
-        }
-    }
-
-    // 4. Flex-кнопка нижней панели F1..F10: тот же штатный `Button` с центром и обрезкой.
-    let flex_btn = fn_body(&dialog, "pub(crate) fn theme_flex_button(");
-    for required in [
-        "Button::new(",
-        ".with_size(CONTROL_SIZE)",
-        ".flex_1()",
-        ".min_w(px(0.))",
-        ".overflow_hidden()",
-        ".justify_center()",
-        ".label(label)",
+        "pub(crate) fn theme_flex_button(",
     ] {
         assert!(
-            flex_btn.contains(required),
-            "`theme_flex_button` обязан содержать `{required}`:\n{flex_btn}"
+            !dialog.contains(local),
+            "локальный дубль `{local}` вернулся; его роль уже выполняет `gpui_kit_theme::controls`"
         );
     }
 
-    // 5. Кнопки подвала диалога строятся строго через `theme_button`, а `theme_flex_button`
-    //    вызывается только один раз во всём проекте — на нижней полосе `fbar-` в `gui/mod.rs`.
+    // 2. Кнопки подвала диалога строятся строго через фиксированный `dialog_button`.
     assert!(
-        dialog.contains("theme_button(\n                format!(\"dialog-choice-{}\"")
-            || dialog.contains("theme_button(format!(\"dialog-choice-{}\""),
-        "все кнопки диалогов (`dialog-choice-*`) обязаны строиться через фиксированный `theme_button`"
+        dialog.contains("dialog_button(") && dialog.contains("dialog-choice-{}"),
+        "все кнопки диалогов (`dialog-choice-*`) обязаны строиться через `dialog_button`"
     );
 
     const WIDTH_OR_ALIGN_OVERRIDES: &[&str] = &[
@@ -777,15 +699,15 @@ fn all_buttons_have_strict_fixed_equal_width_centered_label_and_never_expand() {
             if trimmed.starts_with("//") || trimmed.starts_with("use ") {
                 continue;
             }
-            if line.contains("theme_flex_button(") && !trimmed.starts_with("pub(crate) fn ") {
+            if line.contains("bar_flex_button(") && !trimmed.starts_with("pub(crate) fn ") {
                 flex_usages.push(format!("{name}:{}: {}", index + 1, trimmed));
             }
         }
 
-        // Проверяем цепочки вызовов на каждом месте использования `theme_button(` и
-        // `theme_icon_button(` (вне их объявления в `dialog.rs`): ни один вызывающий код не
-        // имеет права переопределить ширину, flex или выравнивание отдельной кнопки.
-        for ctor in ["theme_button(", "theme_icon_button("] {
+        // Проверяем цепочки вызовов на каждом месте использования `dialog_button(` и
+        // `icon_button(`: ни один вызывающий код не имеет права переопределить ширину,
+        // flex или выравнивание отдельной кнопки.
+        for ctor in ["dialog_button(", "icon_button("] {
             let mut search_from = 0usize;
             while let Some(rel) = source[search_from..].find(ctor) {
                 let pos = search_from + rel;
@@ -818,11 +740,11 @@ fn all_buttons_have_strict_fixed_equal_width_centered_label_and_never_expand() {
     assert_eq!(
         flex_usages.len(),
         1,
-        "`theme_flex_button` разрешён ровно в одном месте (нижняя панель F1..F10), найдено: {flex_usages:?}"
+        "`bar_flex_button` разрешён ровно в одном месте (нижняя панель F1..F10), найдено: {flex_usages:?}"
     );
     assert!(
         flex_usages[0].starts_with("gui/mod.rs:") && flex_usages[0].contains("fbar-"),
-        "`theme_flex_button` разрешён только для нижней панели `fbar-*` в `gui/mod.rs`, найдено: {}",
+        "`bar_flex_button` разрешён только для нижней панели `fbar-*` в `gui/mod.rs`, найдено: {}",
         flex_usages[0]
     );
 }
@@ -867,26 +789,20 @@ fn icon_buttons_use_theme_control_size_and_every_toolbar_button_carries_a_model_
         fs::read_to_string(root.join(file)).unwrap_or_else(|_| panic!("{file} читается"))
     };
 
-    // 1. Один размер — одна константа, и это 32 px.
+    // 1. Один размер — один контрол кита: `icon_button` держит `TOOLBAR_CONTROL`.
     let dialog = read("dialog.rs");
     assert!(
-        dialog.contains("pub(crate) fn theme_icon_button(")
-            && dialog.contains("TOOLBAR_CONTROL"),
-        "иконочная кнопка берёт размер контрола темы `TOOLBAR_CONTROL`, а не своё число"
+        dialog.contains("use gpui_kit_theme::controls::")
+            && dialog.contains("icon_button(")
+            && !dialog.contains("pub(crate) fn theme_icon_button("),
+        "иконочная кнопка приходит из `gpui_kit_theme::controls::icon_button`, а не живёт своей обёрткой"
     );
-    let icon_btn = fn_body(&dialog, "pub(crate) fn theme_icon_button(");
-    for required in [".w(TOOLBAR_CONTROL)", ".h(TOOLBAR_CONTROL)"] {
-        assert!(
-            icon_btn.contains(required),
-            "`theme_icon_button` обязан брать размер из токена темы: нет `{required}`"
-        );
-    }
 
     // 2. Тулбар: штатные иконочные кнопки, высота полосы — из той же сетки, подсказка из модели.
     let gui = read("gui/mod.rs");
     let toolbar = fn_body(&gui, "fn toolbar(&self");
     assert!(
-        toolbar.contains("theme_icon_button("),
+        toolbar.contains("icon_button("),
         "тулбар рисуется штатными иконочными кнопками темы, а не `div`-ами"
     );
     assert!(
@@ -909,7 +825,7 @@ fn icon_buttons_use_theme_control_size_and_every_toolbar_button_carries_a_model_
     // 3. Закрытие диалога — та же кнопка 32 px и та же дверь подсказки.
     let header = fn_body(&dialog, "fn header_bar<");
     assert!(
-        header.contains("theme_icon_button(\"dialog-close\""),
+        header.contains("icon_button(\"dialog-close\""),
         "закрытие диалога — штатная иконочная кнопка"
     );
     assert!(
@@ -967,18 +883,18 @@ fn text_and_markdown_share_one_line_component_with_caret_and_selection() {
     );
 }
 
-/// Подложка меню — не кнопка: она закрывает меню и не пропускает клик/колесо к содержимому.
+/// Подложка меню — из `gpui_kit_theme::menu::dropdown_layer`, а не самодельная в `dropdown.rs`.
 #[test]
 fn dropdown_backdrop_blocks_input_and_closes_the_menu() {
     let source = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/dropdown.rs")).unwrap();
-    let layer = source.split("pub(crate) fn dropdown_layer").nth(1).unwrap()
-        .split("pub(crate) fn dropdown<").next().unwrap();
-    assert!(layer.contains(".occlude()"));
-    assert!(layer.contains(".on_mouse_down("));
-    assert!(layer.contains("on_close(this, cx)"));
-    assert!(layer.contains(".on_scroll("));
-    assert!(layer.matches("cx.stop_propagation()").count() >= 2);
-    assert!(layer.contains(".child(content)"));
+    assert!(
+        source.contains("pub(crate) use gpui_kit_theme::menu::{dropdown_layer, dropdown_row_px};"),
+        "подложка меню должна приходить напрямую из `gpui_kit_theme::menu::dropdown_layer`"
+    );
+    assert!(
+        !source.contains("fn dropdown_layer"),
+        "`dropdown.rs` не должен дублировать `dropdown_layer` локально"
+    );
 }
 
 /// Трек общий для F3/F4; границы берутся после раскладки, а не из высоты строки.
@@ -1212,17 +1128,17 @@ fn the_dialog_and_reading_density_stay_one_compact_step() {
             .unwrap_or_else(|_| panic!("{name}: значение не число"))
     };
 
-    for (name, step) in [
-        ("DIALOG_PAD_X", value(&dialog, "DIALOG_PAD_X")),
-        ("DIALOG_PAD_Y", value(&dialog, "DIALOG_PAD_Y")),
-        ("DIALOG_GAP", value(&dialog, "DIALOG_GAP")),
-        ("OVERLAY_PAD", value(&dialog, "OVERLAY_PAD")),
-    ] {
-        assert!(
-            (1.0..=8.0).contains(&step),
-            "{name} = {step}: плотность диалога — шаг 4–8 px, как у панелей, а не воздух страницы"
-        );
-    }
+    assert!(
+        dialog.contains("DIALOG_GAP")
+            && dialog.contains("DIALOG_PAD_X")
+            && dialog.contains("DIALOG_PAD_Y")
+            && dialog.contains("DIALOG_OVERLAY_PAD")
+            && !dialog.contains("const DIALOG_GAP: f32 =")
+            && !dialog.contains("const DIALOG_PAD_X: f32 =")
+            && !dialog.contains("const DIALOG_PAD_Y: f32 =")
+            && !dialog.contains("const OVERLAY_PAD: f32 ="),
+        "шаг строк, боковой, вертикальный и внешний отступы диалога должны приходить из токенов `gpui-kit-theme`, а не из своих констант"
+    );
     for (name, limit, step) in [
         (
             "READING_SIDE_PADDING",
@@ -1241,12 +1157,17 @@ fn the_dialog_and_reading_density_stay_one_compact_step() {
         );
     }
 
-    // Тело карточки, шапка, палитра, экран клавиш и прогресс берут одну плотность константами:
+    // Тело карточки, палитра и экран клавиш берут одну плотность токенами кита:
     // литерал в этих местах снова разводит экраны по разным отступам.
-    let pad_x_sites = dialog.matches(".px(px(DIALOG_PAD_X))").count();
+    let pad_x_sites = dialog.matches(".px(DIALOG_PAD_X)").count();
     assert!(
-        pad_x_sites >= 5,
-        "боковой отступ диалога взят константой только {pad_x_sites} раз(а): шапка, тело, палитра, клавиши и прогресс живут одной плотностью"
+        pad_x_sites >= 4,
+        "боковой отступ диалога взят токеном только {pad_x_sites} раз(а): карточка, палитра и клавиши живут одной плотностью"
+    );
+    let pad_y_sites = dialog.matches(".py(DIALOG_PAD_Y)").count();
+    assert!(
+        pad_y_sites >= 3,
+        "вертикальный отступ диалога взят токеном только {pad_y_sites} раз(а): карточка, палитра и клавиши живут одной плотностью"
     );
     for literal in [".p_4()", ".px_3()", ".py_2p5()"] {
         assert!(

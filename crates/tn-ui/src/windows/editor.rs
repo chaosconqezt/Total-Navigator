@@ -664,12 +664,13 @@ impl Render for EditorWindow {
                 chrome_bar(palette)
                     .children(reading.then(|| chrome_title(palette, title, dirty)))
                     .child(
-                        theme_toggle_button(
-                            "editor-reading",
-                            if reading { "Выйти (F11)" } else { "Читать (F11)" },
+                        toggle_look(
+                            toolbar_button(
+                                "editor-reading",
+                                if reading { "Выйти (F11)" } else { "Читать (F11)" },
+                            ),
+                            reading,
                         )
-                        .ghost()
-                        .selected(reading)
                         .tooltip(tn_core::menu::tooltip("Режим чтения", Some("F11")))
                         .on_click(cx.listener(|this, _, _window, cx| {
                             this.root.update(cx, |root, cx| {
@@ -680,7 +681,7 @@ impl Render for EditorWindow {
                         })),
                     )
                     .child(
-                        theme_toggle_button("editor-paper", format!("Бумага: {}", paper.label()))
+                        toolbar_button("editor-paper", format!("Бумага: {}", paper.label()))
                             .ghost()
                             .tooltip(tn_core::menu::tooltip(
                                 tn_core::menu::title(Command::CycleTextPaper),
@@ -701,12 +702,13 @@ impl Render for EditorWindow {
                             .child(
                                 chrome_actions()
                                     .child({
-                                        let button = theme_toggle_button(
-                                            "editor-readonly",
-                                            if read_only { "RO" } else { "RW" },
+                                        let button = toggle_look(
+                                            toolbar_button(
+                                                "editor-readonly",
+                                                if read_only { "RO" } else { "RW" },
+                                            ),
+                                            read_only,
                                         )
-                                        .ghost()
-                                .selected(read_only)
                                 // Название — из реестра команд, а клавиша — **окна**:
                                 // у `ToggleReadOnly` привязки в карте нет вовсе, а в окне
                                 // Правки `Ctrl+R` значит именно это.
@@ -719,7 +721,11 @@ impl Render for EditorWindow {
                                             .unwrap_or_else(|| "Ctrl+R".to_string()),
                                     ),
                                 ));
-                                let button = if read_only { button.danger() } else { button };
+                                let button = if read_only {
+                                    button.danger().outline()
+                                } else {
+                                    button
+                                };
                                 button.on_click(cx.listener(|this, _, _window, cx| {
                                     this.root.update(cx, |root, cx| {
                                         root.editor_toggle_read_only();
@@ -730,7 +736,7 @@ impl Render for EditorWindow {
                             })
                             // Кодировка и концы строк — подписями со значением.
                             .child(
-                                theme_toggle_button("editor-encoding", encoding.to_string())
+                                toolbar_button("editor-encoding", encoding.to_string())
                                     .ghost()
                                     .tooltip(tn_core::menu::tooltip(
                                         &format!("Кодировка · {encoding}"),
@@ -757,7 +763,7 @@ impl Render for EditorWindow {
                                 })),
                             )
                             .child(
-                                theme_toggle_button("editor-eol", line_ending.to_string())
+                                toolbar_button("editor-eol", line_ending.to_string())
                                     .ghost()
                                     .tooltip(tn_core::menu::tooltip(
                                         &format!("Концы строк · {line_ending}"),
@@ -781,7 +787,7 @@ impl Render for EditorWindow {
                     })
                     .when(!reading, |this| this.child(div().flex_1()))
                     .children(reading.then(|| {
-                        theme_icon_button("editor-close-reading", IconName::Close)
+                        icon_button("editor-close-reading", IconName::Close)
                             .ghost()
                             .tooltip(tn_core::menu::tooltip("Закрыть", Some(tn_core::menu::CLOSE_KEY)))
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -808,7 +814,7 @@ impl Render for EditorWindow {
             .children(external.then(|| {
                 external_banner(palette)
                     .child(
-                        theme_button("editor-ext-reload", "Перечитать")
+                        dialog_button("editor-ext-reload", "Перечитать")
                             .outline()
                             .on_click(cx.listener(|this, _, _window, cx| {
                                 this.root.update(cx, |root, cx| {
@@ -819,7 +825,7 @@ impl Render for EditorWindow {
                             })),
                     )
                     .child(
-                        theme_button("editor-ext-overwrite", "Перезаписать")
+                        dialog_button("editor-ext-overwrite", "Перезаписать")
                             .danger()
                             .outline()
                             .on_click(cx.listener(|this, _, _window, cx| {
@@ -831,7 +837,7 @@ impl Render for EditorWindow {
                             })),
                     )
                     .child(
-                        theme_button("editor-ext-ignore", "Игнорировать")
+                        dialog_button("editor-ext-ignore", "Игнорировать")
                             .outline()
                             .on_click(cx.listener(|this, _, _window, cx| {
                                 this.root.update(cx, |root, cx| {
@@ -1280,14 +1286,12 @@ fn editor_toolbar_bar(
         }
         prev_group = Some(item.group);
         let id = item.id;
-        let mut button = theme_icon_button(format!("editor-tb-{id}"), editor_toolbar_icon(item.icon))
-            .tooltip(item.tooltip)
+        let mut button = toggle_look(
+            icon_button(format!("editor-tb-{id}"), editor_toolbar_icon(item.icon)),
+            item.checked,
+        )
+        .tooltip(item.tooltip)
         .disabled(!item.enabled);
-        button = if item.checked {
-            button.outline().selected(true)
-        } else {
-            button.ghost()
-        };
         if item.enabled {
             button = button.on_click(cx.listener(move |this, _, _window, cx| {
                 this.root.update(cx, |root, cx| {
@@ -1319,6 +1323,7 @@ fn color_strip(
         .enumerate()
         .map(|(index, color)| {
             let swatch = hex_color(&color.hex).unwrap_or(palette.text);
+            let hover_bg = gpui_kit_theme::roles::hover_background(&palette);
             let root = root.clone();
             div()
                 .id(format!("editor-color-{index}"))
@@ -1328,7 +1333,7 @@ fn color_strip(
                 .gap_2()
                 .px_2()
                 .h(ROW_HEIGHT)
-                .hover(move |this| this.bg(fade(palette.accent, crate::gui::SOFT_ACCENT_FILL)))
+                .hover(move |this| this.bg(hover_bg))
                 .on_mouse_down(
                     gpui_kit::MouseButton::Left,
                     cx.listener(move |_this, _: &gpui_kit::MouseDownEvent, _window, cx| {
@@ -1388,6 +1393,7 @@ pub fn open_viewer(
         CHILD_WINDOW_WIDTH,
         CHILD_WINDOW_HEIGHT,
         (560.0, 360.0),
+        CHILD_WINDOW_INSET,
         "Total Navigator — просмотр",
         cx,
     );
@@ -1409,6 +1415,7 @@ pub fn open_editor(
         CHILD_WINDOW_WIDTH,
         CHILD_WINDOW_HEIGHT,
         (560.0, 360.0),
+        CHILD_WINDOW_INSET,
         "Total Navigator — правка",
         cx,
     );

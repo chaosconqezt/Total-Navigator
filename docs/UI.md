@@ -122,19 +122,19 @@ touched_rows}`; дверь `answer apply` отвечает `error: nothing-to-ap
 `state.dialog.rows/row/dirty` показывает то же без окна.
 
 **У нас про центр:** модальный диалог центрируется раскладкой — `dialog_layer` в
-`crates/tn-ui/src/dialog.rs` (слой `theme.overlay` на всё окно, карточка посередине), ширина — одна
-константа `DIALOG_WIDTH`, не авто-размер от содержимого. Отступы карточки — константы плотности
-`DIALOG_PAD_X` (6), `DIALOG_PAD_Y` (4), `DIALOG_GAP` (3), подложка модального слоя — `OVERLAY_PAD`
-(4): диалог дышит как панель, а не как страница. Опциональный текст (`изм.`, длинное имя)
+`crates/tn-ui/src/dialog.rs` (слой `theme.overlay` на всё окно, карточка посередине), ширина — токен
+`gpui_kit_theme::DIALOG_WIDTH`, не авто-размер от содержимого. Карточка, шапка и подвал берутся из
+`gpui_kit_theme::dialog`, отступы — токены `DIALOG_PAD_X`, `DIALOG_PAD_Y` и `DIALOG_OVERLAY_PAD`,
+между строками — местный `DIALOG_GAP` (3): диалог дышит как панель, а не как страница.
+Опциональный текст (`изм.`, длинное имя)
 занимает заранее отведённое место (`MARKER_WIDTH`) и обрезается внутри, поэтому соседние контролы
 и футер не сдвигаются. Отдельные окна `F3`/`F4` центрируются
-по прямоугольнику и монитору родительского окна — `ParentWindow::of` + `view::centered_in_parent` в
-`crates/tn-ui/src/windows/mod.rs` (`open_options`), с поджатием к рамке родителя, если он меньше
+по прямоугольнику и монитору родительского окна — `ParentWindow::of` + `gpui_kit_theme::window::child_placement` в
+`crates/tn-ui/src/windows/mod.rs` (`open_options`), с поджатием начального и минимального размера к рамке родителя, если он меньше
 `CHILD_WINDOW_WIDTH`×`CHILD_WINDOW_HEIGHT`, и передачей `display_id` в `WindowOptions`. Инструменты живут своими окнами ОС
 по тому же `open_options`; внутри — тот же `dialog_layer`, карточка центрируется окном инструмента.
 
 **Проверка:** `ui_rules::child_windows_center_on_parent_not_primary_display`,
-`view::tests::child_window_rect_centers_on_parent_and_clamps_inside_smaller_parent`,
 `dialog_width::the_card_has_one_fixed_width_and_the_changed_marker_slot_is_reserved`, `protocol`
 (`answer apply`, `toggle`), смотрит человек — «можно ли нажать главное действие, когда делать
 нечего», «не прыгает ли окно от `изм.`» и «куда вернулся фокус после `Esc`».
@@ -181,7 +181,7 @@ touched_rows}`; дверь `answer apply` отвечает `error: nothing-to-ap
 
 ### 7а. Выделение текста и курсор мыши
 
-Выделение в тексте — **цвет акцента**, а не новая краска: `selection_bg` — непрозрачный композит
+Выделение в тексте — **цвет акцента**, а не новая краска: `gpui_kit_theme::roles::text_selection_background` — непрозрачный композит
 `palette.accent` плотности 0.45 над фоном окна; прозрачная плашка проигрывала бы фонам спанов
 (инлайн-код в разметке). Каретка — плашка под знаком тем же акцентом в полную
 силу, поэтому выделение читается фоном, а каретка точкой; они не спорят за одно место. Подсветка одна
@@ -225,7 +225,7 @@ touched_rows}`; дверь `answer apply` отвечает `error: nothing-to-ap
 своя арифметика, а у второй своя.
 
 Полоса панели живёт **рядом** с панелью, а не поверх неё: клик по полосе не должен доходить до строки
-под мышью и ставить курсор. Место под неё (`PANEL_SCROLLBAR_WIDTH = 10`) занято **всегда**, даже когда
+под мышью и ставить курсор. Место под неё (`gpui_kit_theme::SCROLLBAR_WIDTH = 10`) занято **всегда**, даже когда
 список короче окна, — иначе панели прыгали бы на её ширину при каждом длинном каталоге. Ширина трека
 приходит после раскладки (`on_children_prepainted`), поэтому первый кадр ползунка может быть без
 размера; при смене высоты окно просит следующий кадр через `defer`, а не правит модель в `render`.
@@ -285,25 +285,24 @@ touched_rows}`; дверь `answer apply` отвечает `error: nothing-to-ap
 отличается **рамкой** `palette.border`, а не только заливкой: `control` рядом с `panel` почти не
 читается (скилл §3).
 
-**У нас:** все кнопки в приложении — штатные `gpui_kit::component::button::Button` размера
-`CONTROL_SIZE` из `crates/tn-ui/src/dialog.rs`:
-- все кнопки диалогов и все текстовые кнопки окон (`theme_button`) имеют **строго одну фиксированную
-  ширину** `BUTTON_WIDTH` (`.w` / `.min_w` / `.max_w` + `.flex_none()` + `.overflow_hidden()`),
-  центрированный текст (`.justify_center()`) и обрезку многоточием внутри `Button` — длинная подпись
-  никогда не расширяет кнопку;
-- иконочные кнопки шапок окон, тулбара и закрытия диалога (`theme_icon_button`) имеют
-  фиксированный квадрат `ICON_BUTTON_SIZE` = **32 px** (высота полосы считается от него:
-  тулбар `TOOLBAR_HEIGHT`, шапки `F3`/`F4` — `CHROME_BAR_HEIGHT`), а подсказка каждой кнопки —
+**У нас:** все кнопки в приложении — штатные контролы `gpui_kit_theme::controls`:
+- все кнопки диалогов (`dialog_button`) имеют **строго одну фиксированную ширину**
+  `DIALOG_BUTTON_WIDTH`, центрированный текст и обрезку внутри `Button` — длинная подпись
+  никогда не расширяет кнопку; ширина и обрезка живут в ките, а не во вьюхе;
+- иконочные кнопки шапок окон, тулбара и закрытия диалога (`icon_button`) имеют
+  фиксированный квадрат `TOOLBAR_CONTROL`; текстовая кнопка полосы заголовка — `toolbar_button`,
+  вкладки и тумблеры по подписи — `text_button` (`.flex_none()` сохраняет их ширину в ряду); подсказка
+  каждой кнопки —
   `tn_core::menu::tooltip(menu::title(command), KeyMap::primary_label(command))`: название и клавиша
   приходят из модели, поэтому переназначение в `Ctrl+Shift+K` меняет подсказку без перезапуска, а
   кнопка без клавиши остаётся без скобок и хвоста — сторожит
-  `ui_rules::icon_buttons_are_32px_and_every_toolbar_button_carries_a_model_tooltip`. Полоса
+  `ui_rules::icon_buttons_use_theme_control_size_and_every_toolbar_button_carries_a_model_tooltip`. Полоса
   кнопок окна правки `F4` (`tn-core/src/toolbar.rs`, `Shell::editor_toolbar`) строится теми же
   кнопками по 10 группам; заглушки (`Найти в файлах`, `Вставить символ`, `Шрифт`) — серые с `✗`;
-- единственное исключение с `.flex_1()` — нижняя панель клавиш `F1..F10` (`theme_flex_button`), где
-  те же штатные `Button` делят строку поровну с центрированным текстом и обрезкой;
+- единственное исключение с `.flex_1()` — нижняя панель клавиш `F1..F10` (`gpui_kit_theme::controls::bar_flex_button`), где
+  `text_button` делит строку поровну с центрированным текстом и обрезкой;
 - галочки свойств — `Checkbox` (`.checked(...)`, `.indeterminate(...)`), полоса кнопок диалога —
-  `DialogFooter::new()`. В протоколе то же состояние видно символами — `( Применить )` недоступна,
+  `gpui_kit_theme::dialog::footer`. В протоколе то же состояние видно символами — `( Применить )` недоступна,
   `[ Применить ]` после правки (`render_frame`), дверь `frame`.
 
 **Проверка:** `ui_rules::dialogs_controls_and_buttons_come_strictly_from_gpui_kit_and_theme`,
@@ -402,9 +401,10 @@ touched_rows}`; дверь `answer apply` отвечает `error: nothing-to-ap
 
 Слой виден **затемнением и рамкой**, а не тенью: все модальные диалоги, палитра команд и экран клавиш
 строятся модулем `crates/tn-ui/src/dialog.rs` — подложка во всё окно `theme.overlay`, карточка
-`bg(palette.panel)` со скруглением `theme.radius_lg`, шапка `DialogHeader` на ступени `palette.chrome`,
-рамка `border_1()` цветом `palette.border` по всему периметру и однострочные поля ввода в рамке
-`theme.input` (`palette.accent` в фокусе). Меню и выпадающие списки (`dropdown.rs`) затемнение
+`gpui_kit_theme::dialog::card` (`palette.panel`, скругление поверхности, рамка `palette.border`),
+шапка `gpui_kit_theme::dialog::header` на ступени `palette.chrome`, подвал
+`gpui_kit_theme::dialog::footer` и однострочные поля ввода `controls::field_frame` (рамка
+`palette.input`, `palette.accent` в фокусе). Меню и выпадающие списки (`dropdown.rs`) затемнение
 `overlay` не получают. Внешний край окна — роль `window_border` темы: её ставит `apply` вместе с
 заголовком через DWM (`DWMWA_BORDER_COLOR`), окна открываются `TitleBar::title_bar_options()` и
 `..TitleBar::window_options()` в `crates/tn-app/src/main.rs` и `crates/tn-ui/src/windows/mod.rs`,

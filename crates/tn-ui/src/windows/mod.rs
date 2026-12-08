@@ -6,7 +6,6 @@
 
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::component::Selectable as _;
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{IconName, TitleBar};
@@ -14,21 +13,20 @@ use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyWindowHandle, Bounds, CursorStyle, FocusHandle, HighlightStyle, Hsla, KeyDownEvent,
-    ObjectFit, Rems, Rgba, SharedString, StrikethroughStyle, StyledText, Window, WindowBounds,
+    ObjectFit, Rems, SharedString, StrikethroughStyle, StyledText, Window, WindowBounds,
     WindowOptions, div, img, px, size,
 };
-use gpui_kit_theme::roles::title_bar_look;
+use gpui_kit_theme::controls::{dialog_button, icon_button, toggle_look, toolbar_button};
+use gpui_kit_theme::roles::{text_selection_background as selection_bg, title_bar_look};
+use gpui_kit_theme::window as theme_window;
 use gpui_kit_theme::{
-    RADIUS_CONTROL, ROW_HEIGHT, TEXT, TITLE_BAR_HEIGHT, TOOLBAR_CONTROL, TextToken as _,
+    MENU_MIN_WIDTH, RADIUS_CONTROL, ROW_HEIGHT, SCROLLBAR_WIDTH, TEXT, TITLE_BAR_HEIGHT,
+    TOOLBAR_CONTROL, TextToken as _,
 };
 
-use crate::dialog::{
-    dialog_layer, progress_layer, theme_button, theme_icon_button, theme_toggle_button,
-};
+use crate::dialog::{dialog_layer, progress_layer};
 use crate::dropdown::{dropdown, dropdown_height, dropdown_layer, dropdown_row_px, menu_bar};
-use crate::gui::{
-    MENU_MIN_WIDTH, NavigatorRoot, Palette, ansi_color, class_color, fade, hex_color, wheel_rows,
-};
+use crate::gui::{NavigatorRoot, Palette, ansi_color, class_color, fade, hex_color, wheel_rows};
 use crate::input::{Press, chord_text, editor_key_text_with_char, layout_char};
 use tn_core::command::Command;
 
@@ -239,23 +237,6 @@ pub(crate) fn readable_on(palette: &Palette, color: Hsla) -> Hsla {
     Hsla { l, ..color }
 }
 
-/// Плотность акцента под выделением: каретка — тот же цвет в полную силу, поэтому
-/// выделение видно как «фон», а каретка как «точка» (одна палитра, два оттенка).
-const SELECTION_ALPHA: f32 = 0.45;
-
-/// Выделение — непрозрачный композит акцента над фоном окна. Полупрозрачная
-/// плашка проигрывала фонам спанов (инлайн-код в разметке): непрозрачный
-/// кусок `panel` перекрывал выделение, а поверх кода цвет смешивался.
-pub(crate) fn selection_bg(palette: &Palette) -> Hsla {
-    let fg = Rgba::from(fade(palette.accent, SELECTION_ALPHA));
-    let bg = Rgba::from(palette.window);
-    Hsla::from(Rgba {
-        r: fg.r * fg.a + bg.r * (1.0 - fg.a),
-        g: fg.g * fg.a + bg.g * (1.0 - fg.a),
-        b: fg.b * fg.a + bg.b * (1.0 - fg.a),
-        a: 1.0,
-    })
-}
 /// Толщина каретки в окнах `F3`/`F4`: тонкая черта, а не плашка на знаке.
 const CARET_WIDTH: f32 = 2.0;
 /// Вхождения слова из двойного клика: мягче выделения, чтобы не спорить с ним.
@@ -876,8 +857,6 @@ const GUTTER_WIDTH: f32 = 64.0;
 const STATUS_FACT_WIDTH: f32 = 220.0;
 /// Полоса HEX-палитры справа от текста в правке.
 const COLOR_STRIP_WIDTH: f32 = 140.0;
-/// Ширина вертикального скроллбара.
-const SCROLLBAR_WIDTH: f32 = 10.0;
 /// Пределы кегля: те же, что у таблицы шагов в модели (`tn-shell`,
 /// `TEXT_ZOOM_STEPS`). Окно их не выбирает — оно только не рисует за ними,
 /// если число пришло откуда-то ещё.
@@ -1271,11 +1250,11 @@ fn window_menu<V: MenuHost>(
 }
 
 
-/// Геометрия окна: своё окно на весь экран не нужно, но и крошечным его делать
 /// Базовый размер отдельных окон просмотра (`F3`) и правки (`F4`). Если родительское окно
-/// компактнее, дочернее поджимается к его рамке (`view::centered_in_parent`).
+/// компактнее, дочернее поджимается к его рамке (`gpui_kit_theme::window::child_placement`).
 const CHILD_WINDOW_WIDTH: f32 = 900.0;
 const CHILD_WINDOW_HEIGHT: f32 = 620.0;
+const CHILD_WINDOW_INSET: f32 = 32.0;
 
 /// Геометрия и монитор родительского окна (`Window::bounds()` + `Window::display()`), чтобы
 /// дочерние окна `F3`/`F4` открывались строго по центру родителя на его мониторе, а не на
@@ -1300,36 +1279,35 @@ fn open_options(
     width: f32,
     height: f32,
     min_size: (f32, f32),
+    inset: f32,
     title: &str,
     cx: &mut gpui_kit::App,
 ) -> WindowOptions {
-    let parent_width = f32::from(parent.bounds.size.width);
-    let parent_height = f32::from(parent.bounds.size.height);
-    let bounds = if parent_width > 0.0 && parent_height > 0.0 {
-        let rect = crate::view::centered_in_parent(
-            crate::view::WindowRect {
-                x: f32::from(parent.bounds.origin.x),
-                y: f32::from(parent.bounds.origin.y),
-                width: parent_width,
-                height: parent_height,
-            },
-            width,
-            height,
-        );
-        Bounds {
-            origin: gpui_kit::point(px(rect.x), px(rect.y)),
-            size: size(px(rect.width), px(rect.height)),
-        }
+    let desired = size(px(width), px(height));
+    let minimum = size(px(min_size.0), px(min_size.1));
+    let placement = theme_window::child_placement(
+        parent.bounds,
+        parent.display_id,
+        minimum,
+        desired,
+        px(inset),
+    );
+    let (bounds, resolved_min, display_id) = if let Some(placement) = placement {
+        (placement.bounds, placement.min_size, placement.display_id)
     } else {
-        Bounds::centered(parent.display_id, size(px(width), px(height)), cx)
+        (
+            Bounds::centered(parent.display_id, desired, cx),
+            minimum,
+            parent.display_id,
+        )
     };
     let mut titlebar = TitleBar::title_bar_options();
     titlebar.title = Some(title.into());
     WindowOptions {
         titlebar: Some(titlebar),
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        window_min_size: Some(size(px(min_size.0), px(min_size.1))),
-        display_id: parent.display_id,
+        window_min_size: Some(resolved_min),
+        display_id,
         ..TitleBar::window_options()
     }
 }

@@ -104,6 +104,15 @@ pub enum FileId {
 }
 
 impl FileId {
+    pub(crate) fn identifies_entry(&self) -> bool {
+        match self {
+            Self::Inode { .. } => true,
+            #[cfg(windows)]
+            Self::Windows { .. } => true,
+            Self::Path(_) | Self::Fallback { .. } => false,
+        }
+    }
+
     /// Windows-индекс переживает `rename` и не зависит от пути. У inode время рождения
     /// остаётся второй линией: inode может быть переиспользован после удаления.
     fn survives_rename_without_birth_time(&self) -> bool {
@@ -995,22 +1004,19 @@ pub struct CopyPair {
 /// Что лежало в назначении, когда сравнение составляло список.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PairExpect {
-    pub size: u64,
-    /// Время изменения назначения; `None` — файловая система его не отдала,
-    /// тогда сверяется только размер.
+    /// Размер файла; `None` — сравнивалась ссылка, а не обычный файл.
+    pub size: Option<u64>,
+    /// Время изменения назначения, если файловая система его отдала.
     pub modified_ms: Option<u64>,
-    /// Идентичность назначения в момент сравнения; `None` — не снята, тогда
-    /// сверяются только размер и время. Без неё подмена с теми же метками
-    /// проходила бы как «то же самое назначение».
+    /// Без идентификатора записи перезапись запрещена.
     pub id: Option<FileId>,
 }
 
 /// Копирование выбранных по сравнению пар. Отметка в списке сравнения — согласие
 /// на перезапись именно отмеченных изменённых файлов, поэтому политики конфликта
 /// здесь нет: изменённые пары перезаписываются, новые создаются без затирания.
-/// Назначение, разошедшееся с моментом сравнения, останавливает работу ошибкой
-/// с именем — молчаливой перезаписи чужого не происходит. Защита от занятых
-/// файлов (`refuse_busy`) и проверка копии — как у обычного копирования.
+/// Назначение сверяется до записи и перед публикацией. Сверка не атомарна с заменой;
+/// ограничения названы в `FS-SAFETY.md`. Защита занятых файлов — как у обычной копии.
 pub fn copy_pairs(
     pairs: &[CopyPair],
     control: &dyn Control,
@@ -1047,16 +1053,20 @@ fn copy_pair(
     verify: VerifyMode,
     report: &mut OpReport,
 ) -> Result<(), FsError> {
-    // Страховка момента сравнения: назначение сверяется до записи первого байта.
-    match &pair.expected {
+    let seen = match &pair.expected {
         None => {
-            if std::fs::symlink_metadata(&pair.target).is_ok() {
-                return Err(FsError::Io {
-                    path: Some(pair.target.clone()),
-                    message: "назначение появилось после сравнения; ничего не заменено"
-                        .to_string(),
-                });
+            match std::fs::symlink_metadata(&pair.target) {
+                Ok(_) => {
+                    return Err(FsError::Io {
+                        path: Some(pair.target.clone()),
+                        message: "назначение появилось после сравнения; ничего не заменено"
+                            .to_string(),
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(FsError::from_io(&error, &pair.target)),
             }
+            None
         }
         Some(expected) => {
             let meta = std::fs::symlink_metadata(&pair.target)
@@ -1066,34 +1076,43 @@ fn copy_pair(
                 .ok()
                 .and_then(|when| when.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_millis() as u64);
-            let same_time = match (expected.modified_ms, actual_ms) {
-                (Some(want), Some(got)) => want == got,
-                _ => true,
+            let same_time = expected
+                .modified_ms
+                .is_none_or(|want| actual_ms == Some(want));
+            let same_size = match expected.size {
+                Some(size) => meta.is_file() && meta.len() == size,
+                None => meta.file_type().is_symlink(),
             };
-            let same_id = match &expected.id {
-                Some(want) => snapshot_from_metadata(&pair.target, &meta).id == *want,
-                None => true,
-            };
-            if meta.len() != expected.size || !same_time || !same_id {
+            let current = snapshot_from_metadata(&pair.target, &meta);
+            let same_id = expected
+                .id
+                .as_ref()
+                .is_some_and(|want| want.identifies_entry() && current.id == *want);
+            if !same_size || !same_time || !same_id || !current.still_same() {
                 return Err(FsError::Io {
                     path: Some(pair.target.clone()),
-                    message: "назначение изменилось после сравнения; ничего не заменено"
-                        .to_string(),
+                    message:
+                        "назначение изменилось или его личность неизвестна; ничего не заменено"
+                            .to_string(),
                 });
             }
+            Some(current)
         }
-    }
+    };
     if let Some(parent) = pair.target.parent() {
         std::fs::create_dir_all(parent).map_err(|error| FsError::from_io(&error, parent))?;
     }
-    let allow_overwrite = pair.expected.is_some();
+    let facts = RootFacts {
+        seen: seen.as_ref(),
+        ours_root: false,
+    };
     if !copy_tree(
         &pair.source,
         &pair.target,
         control,
         report,
-        allow_overwrite,
-        None,
+        seen.is_some(),
+        Some(&facts),
         verify,
         0,
     )? {
@@ -4888,7 +4907,7 @@ mod tests {
         let expect = |path: &Path| {
             let meta = std::fs::metadata(path).expect("метаданные назначения");
             PairExpect {
-                size: meta.len(),
+                size: Some(meta.len()),
                 modified_ms: meta
                     .modified()
                     .ok()
@@ -4926,6 +4945,24 @@ mod tests {
             b"tampered-longer"
         );
 
+        // Подмена с теми же размером и временем отличается идентификатором.
+        let target = dst.join("root/sub/b.txt");
+        let saved = dst.join("root/sub/saved.txt");
+        let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        std::fs::write(&target, b"old").expect("цель");
+        set_mtime_of(&target, when);
+        let guarded = CopyPair {
+            source: src.join("root/sub/b.txt"),
+            target: target.clone(),
+            expected: Some(expect(&target)),
+        };
+        std::fs::rename(&target, &saved).expect("сохранили оригинал");
+        std::fs::write(&target, b"alt").expect("подмена");
+        set_mtime_of(&target, when);
+        assert!(copy_pairs(&[guarded], &CancelToken::new(), VerifyMode::Off).is_err());
+        assert_eq!(std::fs::read(&target).expect("подмена цела"), b"alt");
+        assert_eq!(std::fs::read(&saved).expect("оригинал цел"), b"old");
+
         // Новое назначение появилось после сравнения — тоже отказ.
         let appeared = CopyPair {
             source: src.join("root/a.txt"),
@@ -4943,6 +4980,100 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn a_pair_without_destination_identity_must_not_overwrite() {
+        let dir = temp_dir("copy-pair-no-identity");
+        let source = dir.join("source");
+        let target = dir.join("target");
+        std::fs::write(&source, b"new").expect("источник");
+        std::fs::write(&target, b"old").expect("назначение");
+        let meta = std::fs::symlink_metadata(&target).expect("метаданные");
+        let weak_ids = [
+            None,
+            Some(FileId::Path(target.clone())),
+            Some(FileId::Fallback {
+                created: meta.created().ok(),
+                size: meta.len(),
+                modified: meta.modified().ok(),
+            }),
+        ];
+        for id in weak_ids {
+            let pair = CopyPair {
+                source: source.clone(),
+                target: target.clone(),
+                expected: Some(PairExpect {
+                    size: Some(meta.len()),
+                    modified_ms: meta
+                        .modified()
+                        .ok()
+                        .and_then(|when| when.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|time| time.as_millis() as u64),
+                    id,
+                }),
+            };
+            assert!(copy_pairs(&[pair], &CancelToken::new(), VerifyMode::Off).is_err());
+            assert_eq!(std::fs::read(&target).expect("назначение цело"), b"old");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn a_pair_does_not_replace_a_target_swapped_while_copying() {
+        struct Swap {
+            target: PathBuf,
+            saved: PathBuf,
+            when: std::time::SystemTime,
+            done: AtomicBool,
+        }
+        impl Control for Swap {
+            fn is_cancelled(&self) -> bool {
+                false
+            }
+            fn start_file(&self, _: &Path, _: u64) {
+                if !self.done.swap(true, Ordering::SeqCst) {
+                    std::fs::rename(&self.target, &self.saved).expect("прежнее назначение");
+                    std::fs::write(&self.target, b"alt").expect("подмена");
+                    set_mtime_of(&self.target, self.when);
+                }
+            }
+        }
+        let dir = temp_dir("copy-pair-swap");
+        let source = dir.join("source");
+        let target = dir.join("target");
+        let saved = dir.join("saved");
+        std::fs::write(&source, b"new").expect("источник");
+        std::fs::write(&target, b"old").expect("назначение");
+        let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        set_mtime_of(&target, when);
+        let shot = snapshot(&target).expect("снимок");
+        let pair = CopyPair {
+            source,
+            target: target.clone(),
+            expected: Some(PairExpect {
+                size: Some(shot.size),
+                modified_ms: Some(
+                    when.duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis() as u64,
+                ),
+                id: Some(shot.id),
+            }),
+        };
+        let control = Swap {
+            target: target.clone(),
+            saved: saved.clone(),
+            when,
+            done: AtomicBool::new(false),
+        };
+        let result = copy_pairs(&[pair], &control, VerifyMode::Off);
+        assert!(control.done.load(Ordering::SeqCst));
+        assert!(
+            !result.as_ref().is_ok_and(|report| report.error.is_none()),
+            "{result:?}"
+        );
+        assert_eq!(std::fs::read(&target).expect("подмена цела"), b"alt");
+        assert_eq!(std::fs::read(&saved).expect("прежнее цело"), b"old");
+        let _ = std::fs::remove_dir_all(dir);
+    }
     #[cfg(unix)]
     #[test]
     fn bounded_text_reader_refuses_links_and_fifos_before_reading() {

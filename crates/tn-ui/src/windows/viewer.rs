@@ -536,8 +536,9 @@ impl Render for ViewerWindow {
         // Перечитывание, а не копия, как в общей карте;.
         let refresh_key = shell.text_window_key(Command::ReloadViewer, "f5");
 
-        let window_border = cx.theme().window_border;
-        // Радиусы углов окна — как у главного окна: ОС округляет углы, рамка идёт по дуге.
+        // Рамку окна рисует ОС (DWM, роль `window_border`), а не клиент: своя линия
+        // легла бы второй поверх системной и пропала бы на дугах скругления.
+        // Радиусы оставляем — ими срезается угол клиентской области.
         let radii = gpui_kit::component::window_corner_radii(window, cx);
         div()
             .id("viewer-window-body")
@@ -546,8 +547,6 @@ impl Render for ViewerWindow {
             .flex_col()
             .size_full()
             .bg(palette.content)
-            .border_1()
-            .border_color(window_border)
             .rounded_tl(radii.top_left)
             .rounded_tr(radii.top_right)
             .rounded_bl(radii.bottom_left)

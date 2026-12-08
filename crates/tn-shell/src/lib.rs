@@ -755,7 +755,7 @@ struct MassRenameInput {
     /// Идентичность показанных записей; план не даёт права переименовывать подмены.
     snapshots: Vec<tn_fs::ops::Snapshot>,
     /// Имена соседей как есть, включая сами выбранные элементы: складывает уже план.
-    existing: std::collections::HashSet<String>,
+    existing: std::collections::HashSet<std::ffi::OsString>,
     /// Чувствительность регистра каталога по API места назначения:
     /// снята один раз при открытии формы; preview и применение используют её же.
     sensitivity: tn_fs::massrename::CaseSensitivity,

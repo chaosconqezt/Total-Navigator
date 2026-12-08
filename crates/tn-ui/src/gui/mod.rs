@@ -1936,7 +1936,8 @@ impl NavigatorRoot {
             .px_2()
             .gap_1()
             .bg(palette.chrome)
-            .border_t_1()
+            // Верхнюю линию рисует сама полоса заголовка из общей темы: своя
+            // линия здесь давала бы две подряд и расходилась бы с другими окнами.
             .border_b_1()
             .border_color(palette.border);
 
@@ -3493,18 +3494,17 @@ impl Render for NavigatorRoot {
                 })
             });
 
-        let window_border = cx.theme().window_border;
-        // Углы окна округляет ОС (DWM; радиус зеркалит тема `window.radius` в ките),
-        // и рамка корня округляется теми же радиусами — квадратную ОС срезает на дугах
-        // углов. У развёрнутого окна радиусы нулевые сами (`window_corner_radii` смотрит tiling).
+        // Рамку окна рисует ОС: `window_border` pinned в DWM теме
+        // (`DWMWA_BORDER_COLOR`), один пиксель по реальному контуру, включая дуги.
+        // Своя рамка здесь была бы второй поверх системной и обрывалась бы на
+        // скруглениях. Радиусы остаются: ими клиентская область срезается под ту же дугу,
+        // а у развёрнутого окна они нулевые сами (`window_corner_radii` смотрит tiling).
         let radii = gpui_kit::component::window_corner_radii(window, cx);
         div()
             .flex()
             .flex_col()
             .size_full()
             .bg(palette.content)
-            .border_1()
-            .border_color(window_border)
             .rounded_tl(radii.top_left)
             .rounded_tr(radii.top_right)
             .rounded_bl(radii.bottom_left)

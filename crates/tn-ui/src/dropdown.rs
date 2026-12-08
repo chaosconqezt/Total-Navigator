@@ -23,15 +23,15 @@ use tn_core::menu::{self, MenuLine};
 use crate::gui::{MENU_MIN_WIDTH, Palette, fade};
 
 /// Высота строки выпадающего меню: плотнее панельной сетки — пункты стоят ближе
-/// друг к другу, как в нативных меню (28 px при rem 16).
-const DROPDOWN_ROW: Rems = rems(1.75);
+/// друг к другу, как в нативных меню (24 px при rem 16).
+const DROPDOWN_ROW: Rems = rems(1.5);
 
 /// Высота строки выпадашки в пикселях при базовой сетке `rem_base`.
 pub(crate) fn dropdown_row_px(rem_base: f32) -> f32 {
     DROPDOWN_ROW_REMS * rem_base
 }
 
-const DROPDOWN_ROW_REMS: f32 = 1.75;
+const DROPDOWN_ROW_REMS: f32 = 1.5;
 
 /// Полоса разделов меню: разделы идут слева подряд, а `RIGHT_SECTIONS` («Справка») прижаты к
 /// правому краю, как в TC — между ними распорка на всю оставшуюся ширину. `open` — индекс

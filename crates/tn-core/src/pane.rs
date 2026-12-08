@@ -342,11 +342,11 @@ impl Pane {
     /// Все имена каталога — без учёта скрытых, фильтра, исключений и «только отмеченные»:
     /// это материал каталога, а не его проекция. Нужно там, где вопрос звучит «имя занято?»
     /// (массовое переименование, проверка коллизий), а не «что видно в списке».
-    pub fn all_names(&self) -> Vec<String> {
+    pub fn all_names(&self) -> Vec<std::ffi::OsString> {
         self.entries
             .iter()
             .filter(|entry| entry.kind() != EntryKind::Parent)
-            .map(|entry| entry.display().to_string())
+            .map(|entry| entry.name().to_os_string())
             .collect()
     }
 

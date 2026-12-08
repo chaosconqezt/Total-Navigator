@@ -748,6 +748,48 @@ fn mass_rename_preview_sees_names_the_pane_does_not_show() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn mass_rename_blocks_a_target_with_the_same_non_utf8_bytes_before_any_change() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = work_dir("mass-rename-raw-collision");
+    let first = dir.join("a.txt");
+    let second = dir.join(std::ffi::OsStr::from_bytes(b"b\xFF.txt"));
+    let occupied = dir.join(std::ffi::OsStr::from_bytes(b"n-b\xFF.txt"));
+    for (path, contents) in [
+        (&first, b"first".as_slice()),
+        (&second, b"second"),
+        (&occupied, b"occupied"),
+    ] {
+        std::fs::write(path, contents).expect("файл");
+    }
+    let mut shell = Shell::new(&dir).expect("оболочка");
+    shell.settle_scans();
+    assert!(shell.pane_mut(Side::Left).toggle_mark_path(&first));
+    assert!(shell.pane_mut(Side::Left).toggle_mark_path(&second));
+    assert!(matches!(shell.open_mass_rename(), Outcome::Question(_)));
+    assert_eq!(shell.dialog_type("n-"), Outcome::Done);
+    let prompt = shell.dialog().expect("форма").prompt.clone();
+    assert!(prompt.contains("занято или недопустимо: 1"), "{prompt}");
+    assert_eq!(
+        shell.dialog_accept(),
+        Outcome::Error("rename-blocked".to_string())
+    );
+    assert_eq!(
+        std::fs::read(&first).expect("первый не переименован"),
+        b"first"
+    );
+    assert_eq!(
+        std::fs::read(&second).expect("второй не переименован"),
+        b"second"
+    );
+    assert_eq!(
+        std::fs::read(&occupied).expect("занятая цель цела"),
+        b"occupied"
+    );
+    assert!(!dir.join("n-a.txt").exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
 #[test]
 fn mass_rename_form_moves_between_fields_with_tab_and_keeps_what_was_typed() {
     // `Tab` идёт по полям правила (а не по кнопкам), и набранное не теряется:

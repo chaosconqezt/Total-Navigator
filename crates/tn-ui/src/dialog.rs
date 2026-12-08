@@ -18,7 +18,7 @@ use gpui_kit::component::theme::ActiveTheme as _;
 use gpui_kit::component::{Disableable as _, Icon, IconName, Selectable as _, Sizable as _};
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, Entity, Focusable as _, IntoElement, MouseButton, MouseDownEvent, SharedString, Window, div, px};
-use gpui_kit_theme::roles::{hover_background, title_bar_look};
+use gpui_kit_theme::roles::{hover_background, title_bar_background, title_bar_look};
 use gpui_kit_theme::{
     CONTROL_SIZE, Palette, RADIUS_CONTROL, RADIUS_SURFACE, ROW_HEIGHT, TEXT, TITLE_BAR_HEIGHT,
     TOOLBAR_CONTROL, TextToken as _,
@@ -395,7 +395,7 @@ fn header_bar<V: 'static>(
     DialogHeader::new()
         .h(TITLE_BAR_HEIGHT)
         .px(px(DIALOG_PAD_X))
-        .bg(look.background)
+        .bg(title_bar_background(&look))
         .border_b_1()
         .border_color(palette.border)
         .child(row)

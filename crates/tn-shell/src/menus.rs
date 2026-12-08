@@ -803,7 +803,7 @@ impl Shell {
         // Имена соседей передаются как есть. Чувствительность регистра спрашиваем у каталога
         // по API: где API не отвечает, preview честно предупреждает о возможной
         // коллизии по регистру; применение защищено переименованием без замены.
-        let existing: std::collections::HashSet<String> = pane.all_names().into_iter().collect();
+        let existing = pane.all_names().into_iter().collect();
         let mut snapshots = Vec::with_capacity(sources.len());
         for source in &sources {
             match ops::snapshot(&source.path) {

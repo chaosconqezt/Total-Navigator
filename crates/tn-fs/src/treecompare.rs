@@ -64,10 +64,16 @@ pub struct CompareRow {
 }
 
 impl CompareRow {
-    /// Можно ли выбрать строку для копирования. `DestOnly` и отказы — нельзя:
-    /// первые нечего копировать, вторые не проверены.
+    /// Изменённая строка доступна только с идентификатором записи назначения.
     pub fn selectable(&self) -> bool {
-        matches!(self.status, CompareStatus::New | CompareStatus::Changed)
+        match self.status {
+            CompareStatus::New => true,
+            CompareStatus::Changed => self
+                .target_id
+                .as_ref()
+                .is_some_and(crate::ops::FileId::identifies_entry),
+            _ => false,
+        }
     }
 
     /// Строка для экрана и отчёта: путь, статус и размеры с обеих сторон.
@@ -118,7 +124,7 @@ impl TreeCompareReport {
                 let expected = match row.status {
                     CompareStatus::New => None,
                     CompareStatus::Changed => Some(crate::ops::PairExpect {
-                        size: row.target_size.unwrap_or_default(),
+                        size: row.target_size,
                         modified_ms: row.target_modified_ms,
                         id: row.target_id.clone(),
                     }),
@@ -227,92 +233,145 @@ fn failed_row(rel: PathBuf, why: String) -> CompareRow {
     }
 }
 
-/// Сравнить пару файлов с обеих сторон. `None` — совпали (или совпадение решает
-/// режим), строка — расхождение или отказ.
-#[allow(clippy::too_many_arguments)]
+fn compared_target(path: &Path, kind: Kind) -> Result<crate::ops::Snapshot, FsError> {
+    let metadata =
+        std::fs::symlink_metadata(path).map_err(|error| FsError::from_io(&error, path))?;
+    let same_kind = match kind {
+        Kind::File => metadata.is_file(),
+        Kind::Link => metadata.file_type().is_symlink(),
+        _ => false,
+    };
+    if !same_kind {
+        return Err(FsError::ElementChanged {
+            path: path.to_path_buf(),
+        });
+    }
+    let shot = crate::ops::snapshot_from_metadata(path, &metadata);
+    if !shot.id.identifies_entry() {
+        return Err(FsError::Io {
+            path: Some(path.to_path_buf()),
+            message: "не удалось получить идентификатор назначения".to_string(),
+        });
+    }
+    if !shot.still_same() {
+        return Err(FsError::ElementChanged {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(shot)
+}
+
+fn fast_difference(
+    source_size: u64,
+    target_size: u64,
+    source_ms: Option<u64>,
+    target_ms: Option<u64>,
+) -> Result<Option<&'static str>, &'static str> {
+    let size_diff = source_size != target_size;
+    let time_diff = matches!((source_ms, target_ms), (Some(a), Some(b)) if a != b);
+    match (size_diff, time_diff) {
+        (false, false) if source_ms.is_none() || target_ms.is_none() => {
+            Err("время изменения неизвестно")
+        }
+        (false, false) => Ok(None),
+        (true, true) => Ok(Some("размер и время")),
+        (true, false) => Ok(Some("размер")),
+        (false, true) => Ok(Some("время")),
+    }
+}
+
+/// `None` — совпали; строка — расхождение или отказ.
 fn classify_file_pair(
     rel: PathBuf,
     source: &Path,
     target: &Path,
     source_size: u64,
-    target_size: u64,
     source_ms: Option<u64>,
-    target_ms: Option<u64>,
     mode: CompareMode,
     control: &dyn Control,
 ) -> Result<Option<CompareRow>, FsError> {
-    let target_id = std::fs::symlink_metadata(target)
-        .ok()
-        .map(|meta| crate::ops::snapshot_from_metadata(target, &meta).id);
-    let changed = |why: &str| CompareRow {
-        rel: rel.clone(),
+    let shot = match compared_target(target, Kind::File) {
+        Ok(shot) => shot,
+        Err(error) => return Ok(Some(failed_row(rel, error.to_string()))),
+    };
+    let target_ms = shot
+        .modified
+        .and_then(|when| when.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis() as u64);
+    let difference = match mode {
+        CompareMode::Fast => match fast_difference(source_size, shot.size, source_ms, target_ms) {
+            Ok(difference) => difference,
+            Err(why) => return Ok(Some(failed_row(rel, why.to_string()))),
+        },
+        CompareMode::Content => match crate::compare::compare_files_with(source, target, control) {
+            Ok(report) => (!report.same).then_some("содержимое"),
+            Err(FsError::Canceled) => return Err(FsError::Canceled),
+            Err(error) => return Ok(Some(failed_row(rel, error.to_string()))),
+        },
+    };
+    if !shot.still_same() {
+        return Ok(Some(failed_row(
+            rel,
+            FsError::ElementChanged {
+                path: target.to_path_buf(),
+            }
+            .to_string(),
+        )));
+    }
+    Ok(difference.map(|why| CompareRow {
+        rel,
         status: CompareStatus::Changed,
         why: why.to_string(),
         source: Some(source.to_path_buf()),
         target: Some(target.to_path_buf()),
         source_size: Some(source_size),
-        target_size: Some(target_size),
+        target_size: Some(shot.size),
         target_modified_ms: target_ms,
-        target_id: target_id.clone(),
-    };
-    match mode {
-        CompareMode::Fast => {
-            let size_diff = source_size != target_size;
-            let time_diff = matches!((source_ms, target_ms), (Some(a), Some(b)) if a != b);
-            // Неизвестное время — не доказательство равенства: равный размер при
-            // недоступной метке времени пара не проверена, а не совпала.
-            let time_unknown = source_ms.is_none() || target_ms.is_none();
-            Ok(match (size_diff, time_diff) {
-                (false, false) if time_unknown => {
-                    Some(failed_row(rel, "время изменения неизвестно".to_string()))
-                }
-                (false, false) => None,
-                (true, true) => Some(changed("размер и время")),
-                (true, false) => Some(changed("размер")),
-                (false, true) => Some(changed("время")),
-            })
-        }
-        CompareMode::Content => match crate::compare::compare_files_with(source, target, control) {
-            Ok(report) if report.same => Ok(None),
-            Ok(_) => Ok(Some(changed("содержимое"))),
-            Err(FsError::Canceled) => Err(FsError::Canceled),
-            Err(error) => Ok(Some(failed_row(rel, error.to_string()))),
-        },
-    }
+        target_id: Some(shot.id),
+    }))
 }
 
 /// Пара ссылок: равны, если равны цели.
-fn classify_link_pair(
-    rel: PathBuf,
-    source: &Path,
-    target: &Path,
-) -> Option<CompareRow> {
-    let target_id = std::fs::symlink_metadata(target)
-        .ok()
-        .map(|meta| crate::ops::snapshot_from_metadata(target, &meta).id);
-    let row = |why: String, status: CompareStatus| CompareRow {
-        rel: rel.clone(),
-        status,
-        why,
+fn classify_link_pair(rel: PathBuf, source: &Path, target: &Path) -> Option<CompareRow> {
+    let shot = match compared_target(target, Kind::Link) {
+        Ok(shot) => shot,
+        Err(error) => return Some(failed_row(rel, error.to_string())),
+    };
+    let different = match (std::fs::read_link(source), std::fs::read_link(target)) {
+        (Ok(a), Ok(b)) => a != b,
+        (Err(error), _) => {
+            return Some(failed_row(
+                rel,
+                FsError::from_io(&error, source).to_string(),
+            ));
+        }
+        (_, Err(error)) => {
+            return Some(failed_row(
+                rel,
+                FsError::from_io(&error, target).to_string(),
+            ));
+        }
+    };
+    if !shot.still_same() {
+        return Some(failed_row(
+            rel,
+            FsError::ElementChanged {
+                path: target.to_path_buf(),
+            }
+            .to_string(),
+        ));
+    }
+    different.then_some(CompareRow {
+        rel,
+        status: CompareStatus::Changed,
+        why: "цель ссылки".to_string(),
         source: Some(source.to_path_buf()),
         target: Some(target.to_path_buf()),
         source_size: None,
         target_size: None,
         target_modified_ms: None,
-        target_id: target_id.clone(),
-    };
-    match (std::fs::read_link(source), std::fs::read_link(target)) {
-        (Ok(a), Ok(b)) if a == b => None,
-        (Ok(_), Ok(_)) => Some(row("цель ссылки".to_string(), CompareStatus::Changed)),
-        (Err(error), _) => Some(row(
-            FsError::from_io(&error, source).to_string(),
-            CompareStatus::Failed,
-        )),
-        (_, Err(error)) => Some(row(
-            FsError::from_io(&error, target).to_string(),
-            CompareStatus::Failed,
-        )),
-    }
+        target_id: Some(shot.id),
+    })
 }
 
 /// Один источник против одноимённого назначения (файл, ссылка или пустой каталог).
@@ -367,20 +426,19 @@ fn classify_single(
             // Тип только что прочитался, а метаданные уже не читаются (файл убрали
             // или закрыли доступ) — пара не проверена. Ноль вместо размера врал бы
             // совпадением с обеих сторон.
-            let (Some(s_meta), Some(t_meta)) = (meta(source), meta(target)) else {
-                rows.push(failed_row(rel, "метаданные не прочитались".to_string()));
+            let Some(s_meta) = meta(source).filter(std::fs::Metadata::is_file) else {
+                rows.push(failed_row(
+                    rel,
+                    "метаданные источника не прочитались".to_string(),
+                ));
                 return Ok(());
             };
-            let (s_size, t_size) = (s_meta.len(), t_meta.len());
-            let (s_ms, t_ms) = (modified_ms(&s_meta), modified_ms(&t_meta));
             if let Some(row) = classify_file_pair(
                 rel,
                 source,
                 target,
-                s_size,
-                t_size,
-                s_ms,
-                t_ms,
+                s_meta.len(),
+                modified_ms(&s_meta),
                 mode,
                 control,
             )? {
@@ -563,9 +621,7 @@ fn classify_dir(
                         &src_path,
                         &dst_path,
                         src.size,
-                        dst.size,
                         src.modified_ms,
-                        dst.modified_ms,
                         mode,
                         control,
                     )? {
@@ -671,32 +727,106 @@ mod tests {
 
     #[test]
     fn fast_mode_does_not_call_unknown_time_equal() {
-        let classify = |s_size: u64, t_size: u64, s_ms: Option<u64>, t_ms: Option<u64>| {
-            classify_file_pair(
-                PathBuf::from("root/a.txt"),
-                Path::new("/tn-no-src"),
-                Path::new("/tn-no-dst"),
-                s_size,
-                t_size,
-                s_ms,
-                t_ms,
-                CompareMode::Fast,
-                &CancelToken::new(),
-            )
-            .expect("классификация")
-        };
-        // Равные размер и время — совпадение.
-        assert!(classify(10, 10, Some(5), Some(5)).is_none());
-        // Равный размер, но время неизвестно хотя бы с одной стороны — не проверено.
+        assert_eq!(fast_difference(10, 10, Some(5), Some(5)), Ok(None));
         for (s_ms, t_ms) in [(Some(5), None), (None, Some(5)), (None, None)] {
-            let row = classify(10, 10, s_ms, t_ms).expect("непроверенная пара видна");
-            assert_eq!(row.status, CompareStatus::Failed, "{s_ms:?}/{t_ms:?}");
+            assert!(
+                fast_difference(10, 10, s_ms, t_ms).is_err(),
+                "{s_ms:?}/{t_ms:?}"
+            );
         }
-        // Разный размер доказан сам по себе, время для вердикта не нужно.
-        let row = classify(10, 11, Some(5), None).expect("размер различается");
-        assert_eq!(row.status, CompareStatus::Changed);
+        assert_eq!(fast_difference(10, 11, Some(5), None), Ok(Some("размер")));
     }
 
+    #[test]
+    fn vanished_target_cannot_produce_a_copyable_changed_row() {
+        let base = dir("missing-target-id");
+        let source = base.join("source");
+        let target = base.join("target");
+        write(&source, b"new content");
+        write(&target, b"old");
+        let source_meta = std::fs::symlink_metadata(&source).expect("источник");
+        std::fs::remove_file(&target).expect("назначение исчезло после обхода");
+        let rel = PathBuf::from("target");
+        let row = classify_file_pair(
+            rel.clone(),
+            &source,
+            &target,
+            source_meta.len(),
+            modified_ms(&source_meta),
+            CompareMode::Fast,
+            &CancelToken::new(),
+        )
+        .expect("сравнение")
+        .expect("отказ виден");
+        write(&target, b"new occupant");
+        assert_eq!(row.status, CompareStatus::Failed);
+        assert!(!row.selectable());
+        let mut incomplete = row.clone();
+        incomplete.status = CompareStatus::Changed;
+        incomplete.source = Some(source);
+        incomplete.target = Some(target.clone());
+        assert!(!incomplete.selectable());
+        assert!(
+            TreeCompareReport {
+                rows: vec![row, incomplete],
+                notes: vec![]
+            }
+            .pairs(&[rel])
+            .is_empty()
+        );
+        assert_eq!(
+            std::fs::read(&target).expect("новое назначение"),
+            b"new occupant"
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn target_swapped_during_content_comparison_is_not_copyable() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Swap {
+            target: PathBuf,
+            saved: PathBuf,
+            when: SystemTime,
+            done: AtomicBool,
+        }
+        impl Control for Swap {
+            fn is_cancelled(&self) -> bool {
+                false
+            }
+            fn start_file(&self, _: &Path, _: u64) {
+                if !self.done.swap(true, Ordering::SeqCst) {
+                    std::fs::rename(&self.target, &self.saved).expect("прежнее назначение");
+                    std::fs::write(&self.target, b"xxxx").expect("подмена");
+                    set_mtime(&self.target, self.when);
+                }
+            }
+        }
+        let base = dir("content-target-swap");
+        let source = base.join("src/a.txt");
+        let target = base.join("dst/a.txt");
+        let saved = base.join("saved");
+        write(&source, b"aaaa");
+        write(&target, b"bbbb");
+        let when = secs(1_600_000_000);
+        set_mtime(&target, when);
+        let control = Swap {
+            target: target.clone(),
+            saved: saved.clone(),
+            when,
+            done: AtomicBool::new(false),
+        };
+        let report = compare_trees(&[source], &base.join("dst"), CompareMode::Content, &control)
+            .expect("сравнение");
+        let row = rows_at(&report, "a.txt").expect("отказ показан");
+        assert!(control.done.load(Ordering::SeqCst));
+        assert_eq!(row.status, CompareStatus::Failed);
+        assert!(!row.selectable());
+        assert!(report.pairs(&[PathBuf::from("a.txt")]).is_empty());
+        assert_eq!(std::fs::read(target).expect("подмена цела"), b"xxxx");
+        assert_eq!(std::fs::read(saved).expect("прежнее цело"), b"bbbb");
+        let _ = std::fs::remove_dir_all(base);
+    }
     #[test]
     fn new_files_and_empty_dir_are_listed_but_parent_dir_is_not() {
         let base = dir("new");
@@ -920,6 +1050,16 @@ mod tests {
         assert_eq!(
             rows_at(&report, "root/new-link").expect("новая ссылка").status,
             CompareStatus::New
+        );
+        let pairs = report.pairs(&[PathBuf::from("root/moved-link")]);
+        assert_eq!(pairs.len(), 1);
+        let copied =
+            crate::ops::copy_pairs(&pairs, &CancelToken::new(), crate::ops::VerifyMode::Off)
+                .expect("копирование ссылки");
+        assert!(copied.error.is_none(), "{:?}", copied.error);
+        assert_eq!(
+            std::fs::read_link(dst.join("root/moved-link")).expect("ссылка"),
+            PathBuf::from("other.txt")
         );
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -178,7 +178,11 @@ impl RenamePlan {
 /// Строит план с неизвестной чувствительностью регистра: процесс не делает вывод о свойствах
 /// каталога только из `cfg!(windows)`. Превью показывает точные совпадения, а пользователь получает
 /// предупреждение, что возможны case-fold коллизии; применение использует no-replace.
-pub fn plan(sources: &[RenameSource], existing: &HashSet<String>, rule: &RenameRule) -> RenamePlan {
+pub fn plan(
+    sources: &[RenameSource],
+    existing: &HashSet<std::ffi::OsString>,
+    rule: &RenameRule,
+) -> RenamePlan {
     plan_for(sources, existing, CaseSensitivity::Unknown, rule)
 }
 
@@ -194,19 +198,13 @@ pub fn case_sensitivity_of(dir: &Path) -> CaseSensitivity {
 /// факт, а не выводить его из типа ОС; `Unknown` сравнивает только точное написание.
 pub fn plan_for(
     sources: &[RenameSource],
-    existing: &HashSet<String>,
+    existing: &HashSet<std::ffi::OsString>,
     sensitivity: CaseSensitivity,
     rule: &RenameRule,
 ) -> RenamePlan {
-    let existing: HashSet<String> = existing
+    let existing: HashSet<Vec<u8>> = existing
         .iter()
-        .map(|name| fold(name, sensitivity))
-        .collect();
-    // Байтовые цели сверяются по байтам: lossy-строка не-UTF8 имени сливает
-    // разные имена в одно («p�.txt») и даёт ложное Taken.
-    let existing_bytes: HashSet<Vec<u8>> = existing
-        .iter()
-        .map(|name| fold_bytes(&crate::names::name_key(std::ffi::OsStr::new(name)), sensitivity))
+        .map(|name| collision_key(name, sensitivity))
         .collect();
 
     let mut items: Vec<RenamePlanItem> = sources
@@ -244,14 +242,10 @@ pub fn plan_for(
         if !item.is_change() {
             continue;
         }
-        let taken = match &item.to_raw {
-            Some(_) => existing_bytes.contains(&target_key(item, sensitivity)),
-            None => existing.contains(&fold(&item.to, sensitivity)),
-        };
-        item.status = if counts.get(&target_key(item, sensitivity)).copied().unwrap_or_default() > 1
-        {
+        let key = target_key(item, sensitivity);
+        item.status = if counts.get(&key).copied().unwrap_or_default() > 1 {
             RenameStatus::Duplicate
-        } else if taken {
+        } else if existing.contains(&key) {
             RenameStatus::Taken
         } else {
             RenameStatus::Change
@@ -379,23 +373,24 @@ fn is_unchanged(from: &str, to: &str, sensitivity: CaseSensitivity) -> bool {
             && fold(from, sensitivity) == fold(to, sensitivity))
 }
 
-/// При неизвестном правиле сравниваем только точное написание: расхождения показываются как
-/// возможная коллизия в предупреждении, но не выдаются за занятое имя. No-replace остаётся защитой
-/// при применении. Известное нечувствительное правило использует Unicode lower-case key.
-/// Ключ цели для сверки коллизий: байтовое имя — по байтам, строковое — по строке.
-fn target_key(item: &RenamePlanItem, sensitivity: CaseSensitivity) -> Vec<u8> {
-    match &item.to_raw {
-        Some(raw) => fold_bytes(&crate::names::name_key(raw), sensitivity),
-        None => fold(&item.to, sensitivity).into_bytes(),
+/// Неизвестное правило оставляет имена как есть. Для нечувствительного каталога Unicode-имена
+/// сворачиваются по тексту, нечитаемые — только по ASCII; no-replace остаётся защитой от гонки.
+fn collision_key(name: &std::ffi::OsStr, sensitivity: CaseSensitivity) -> Vec<u8> {
+    if sensitivity == CaseSensitivity::Insensitive {
+        return match name.to_str() {
+            Some(text) => text.to_lowercase().into_bytes(),
+            None => name
+                .as_encoded_bytes()
+                .iter()
+                .map(u8::to_ascii_lowercase)
+                .collect(),
+        };
     }
+    name.as_encoded_bytes().to_vec()
 }
 
-fn fold_bytes(bytes: &[u8], sensitivity: CaseSensitivity) -> Vec<u8> {
-    if sensitivity == CaseSensitivity::Insensitive {
-        bytes.iter().map(u8::to_ascii_lowercase).collect()
-    } else {
-        bytes.to_vec()
-    }
+fn target_key(item: &RenamePlanItem, sensitivity: CaseSensitivity) -> Vec<u8> {
+    collision_key(&item.target_name(), sensitivity)
 }
 
 fn fold(name: &str, sensitivity: CaseSensitivity) -> String {
@@ -494,8 +489,8 @@ mod tests {
         }
     }
 
-    fn existing(names: &[&str]) -> HashSet<String> {
-        names.iter().map(|name| name.to_lowercase()).collect()
+    fn existing(names: &[&str]) -> HashSet<std::ffi::OsString> {
+        names.iter().map(std::ffi::OsString::from).collect()
     }
 
     #[test]
@@ -731,11 +726,33 @@ mod tests {
             prefix: "new-".to_string(),
             ..RenameRule::default()
         };
-        let built = plan(&[source], &existing(&["new-p\u{fffd}.txt"]), &rule);
+        let built = plan(
+            std::slice::from_ref(&source),
+            &existing(&["new-p\u{fffd}.txt"]),
+            &rule,
+        );
         assert_eq!(
             built.items[0].status,
             RenameStatus::Change,
             "байты new-p\\xFF.txt не равны буквальным new-p\u{fffd}.txt"
+        );
+        let different = HashSet::from([std::ffi::OsString::from_vec(b"new-p\xFE.txt".to_vec())]);
+        assert_eq!(
+            plan(std::slice::from_ref(&source), &different, &rule).items[0].status,
+            RenameStatus::Change
+        );
+        let same_ignoring_ascii_case =
+            HashSet::from([std::ffi::OsString::from_vec(b"NEW-P\xFF.txt".to_vec())]);
+        assert_eq!(
+            plan_for(
+                &[source],
+                &same_ignoring_ascii_case,
+                CaseSensitivity::Insensitive,
+                &rule
+            )
+            .items[0]
+                .status,
+            RenameStatus::Taken
         );
     }
 
@@ -843,7 +860,7 @@ mod tests {
     fn a_taken_name_is_judged_by_the_case_rules_of_the_volume() {
         let source = source("notes.txt");
         let mut existing = HashSet::new();
-        existing.insert("Readme.txt".to_string());
+        existing.insert(std::ffi::OsString::from("Readme.txt"));
         let rule = RenameRule {
             find: "notes".to_string(),
             replace: "README".to_string(),

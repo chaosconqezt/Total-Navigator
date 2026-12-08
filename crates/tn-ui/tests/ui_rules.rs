@@ -404,6 +404,57 @@ fn the_title_bar_uses_the_theme_path() {
 /// 3) число сырых `.on_mouse_down(` в каждом файле жёстко ограничено только строками списков и
 ///    холстом текста — любая попытка слепить кликабельный `div` вместо `Button`/`Checkbox`
 ///    немедленно краснит сборку.
+/// Рамка окна и шов под капшеном — темы, а не вьюхи.
+///
+/// Рамку окна рисует Windows: тема пинит её в `DWMWA_BORDER_COLOR` ролью
+/// `window_border`, один пиксель по реальному контуру, включая дуги. Своя
+/// клиентская рамка ложится второй поверх системной, а на скруглениях её
+/// срезает клип — окно получает «жирный» край без углов.
+///
+/// Линию под полосой заголовка рисует сама полоса из `gpui-kit-theme`
+/// (`border_b_1` в роли `border`): своя линия в баре даёт две подряд и
+/// расходится с `F3`/`F4`, где шапка идёт сразу за капшеном.
+///
+/// Проверяется по исходникам: `window_border` в TN не встречается нигде, а у
+/// полосы инструментов главного окна нет своей верхней линии.
+#[test]
+fn the_window_frame_and_the_seam_under_the_caption_are_the_themes() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut violations: Vec<String> = Vec::new();
+    for path in sources() {
+        let name = path
+            .strip_prefix(&root)
+            .unwrap_or(&path)
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        let source = fs::read_to_string(&path).expect("исходник читается");
+        for (index, line) in source.lines().enumerate() {
+            // Комментарий объясняет правило, а не нарушает его.
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            if line.contains("window_border") {
+                violations.push(format!(
+                    "{name}:{}: своя рамка окна — её рисует ОС, роль `window_border` живёт в теме",
+                    index + 1
+                ));
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "Рамка окна снова в вьюхе (UI.md §1):\n{}",
+        violations.join("\n")
+    );
+
+    let gui = fs::read_to_string(root.join("gui/mod.rs")).expect("gui/mod.rs читается");
+    assert!(
+        !fn_body(&gui, "fn toolbar(").contains("border_t_1()"),
+        "у полосы инструментов снова своя линия под капшеном: её рисует полоса заголовка из темы"
+    );
+}
+
 #[test]
 fn dialogs_controls_and_buttons_come_strictly_from_gpui_kit_and_theme() {
     const FORBIDDEN_SURROGATES: &[(&str, &str)] = &[

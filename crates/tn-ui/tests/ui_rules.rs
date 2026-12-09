@@ -31,6 +31,7 @@ const TEXT_SIZE_FORMS: &[&str] = &[
     "text_size(px(FONT_SIZE))",
     "text_size(px(CHROME_SIZE))",
     "text_size(text_size)",
+    "text_size(px(text_size.as_f32() * scale))",
 ];
 
 /// Семейство шрифта берётся из темы: `theme.mono_font_family`, а не литерал.
@@ -310,7 +311,7 @@ fn the_window_menus_are_the_same_dropdown_as_the_panels() {
     };
     let windows = [source("windows/mod.rs"), source("windows/viewer.rs"), source("windows/editor.rs")].join("\n");
     assert!(
-        windows.contains("use crate::dropdown::{dropdown, dropdown_height, dropdown_layer, menu_bar};"),
+        windows.contains("use crate::dropdown::{dropdown, dropdown_height, dropdown_layer, dropdown_row_px, menu_bar};"),
         "окна должны рисовать полосу и раскрывашку общим модулем `dropdown`"
     );
     assert!(
@@ -592,7 +593,7 @@ fn has_numeric_px_radius(line: &str) -> bool {
 
 #[test]
 fn child_windows_center_on_parent_not_primary_display() {
-    // `.agents/skills/ui/SKILL.md` §5: отдельные окна `F3`/`F4` открываются строго над
+    // `../gpui-kit-theme/skills/ui/SKILL.md` §5: отдельные окна `F3`/`F4` открываются строго над
     // родительским окном на его мониторе через `ParentWindow` и `gpui_kit_theme::window::child_placement`,
     // а не `Bounds::centered(None, …)` посередине основного монитора системы.
     for path in sources() {
@@ -818,8 +819,8 @@ fn icon_buttons_use_theme_control_size_and_every_toolbar_button_carries_a_model_
         "в тулбаре не должно быть клавиш, написанных строкой"
     );
     assert!(
-        gui.contains("fn toolbar_px(") && gui.contains("TOOLBAR_CONTROL"),
-        "высота полосы тулбара считается из токена `TOOLBAR_CONTROL`, а не литералом"
+        gui.contains("fn toolbar_px(") && gui.contains("BAND_HEIGHT"),
+        "высота полосы тулбара считается из токена `BAND_HEIGHT`, а не литералом"
     );
 
     // 3. Закрытие диалога — та же кнопка 32 px и та же дверь подсказки.
@@ -836,9 +837,9 @@ fn icon_buttons_use_theme_control_size_and_every_toolbar_button_carries_a_model_
     // 4. Шапки окон `F3`/`F4` стоят на высоте контрола темы: полоса не ниже кнопки.
     let windows = [read("windows/mod.rs"), read("windows/viewer.rs"), read("windows/editor.rs")].join("\n");
     assert!(
-        windows.contains("const CHROME_BAR_REMS: Rems = TOOLBAR_CONTROL;")
+        windows.contains("const CHROME_BAR_REMS: Rems = BAND_HEIGHT;")
             && fn_body(&windows, "fn chrome_bar(").contains("CHROME_BAR_REMS"),
-        "шапка окна — высота `TOOLBAR_CONTROL` через `CHROME_BAR_REMS`"
+        "шапка окна — высота `BAND_HEIGHT` через `CHROME_BAR_REMS`"
     );
     assert!(
         !windows.contains("fn chrome_hint(") && windows.contains("tn_core::menu::tooltip("),
@@ -966,11 +967,11 @@ fn the_chrome_of_a_text_window_grows_with_the_zoom() {
         "и растёт вместе с текстом — иначе при 200 % она вдвое меньше строки: {inside}"
     );
 
-    // Меню окна (`F10`) стоит наверху окна, и его высота считается от системного кегля (`row_px`),
+    // Меню окна (`F10`) стоит наверху окна, и его высота считается от системного кегля (`dropdown_row_px`),
     // а не от `zoom`: оно не текст.
     let menu = slice(&source, "fn window_menu<", "\n}");
     assert!(
-        menu.contains("row_px(window)") && !menu.contains("zoom"),
+        menu.contains("dropdown_row_px(f32::from(window.rem_size()))") && !menu.contains("zoom"),
         "у меню окна свой расчёт высоты, без зума"
     );
 
@@ -1088,7 +1089,7 @@ fn the_text_windows_open_a_context_menu_from_the_model() {
 
     let layer = slice(&source, "pub(crate) fn text_menu_layer", "dropdown_layer(0.0, bar_height");
     assert!(
-        layer.contains("dropdown_height(&lines, row_px(window))"),
+        layer.contains("dropdown_height(&lines, dropdown_row_px(f32::from(window.rem_size())))"),
         "высота попапа считается по строкам, как у меню панелей: {layer}"
     );
     assert!(

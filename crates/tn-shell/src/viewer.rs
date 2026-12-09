@@ -21,6 +21,14 @@ pub struct ViewerRow {
     pub runs: Vec<tn_core::markdown::Run>,
 }
 
+/// Prefix sums of visual rows for the current Markdown layout.
+struct MarkdownLayout {
+    cols: usize,
+    wrap: bool,
+    /// `starts[i]` is the visual index of source line i; the last entry is the total.
+    starts: Vec<usize>,
+}
+
 /// Открытый просмотр файла.
 /// Текст читает `tn_fs::read_text_file` (кодировка, концы строк, предел), тон строк —
 /// `tn_core::highlight`, двоичный файл — hex-дамп `tn_core::preview` через `PagedFile`.
@@ -32,6 +40,10 @@ pub struct Viewer {
     classes: Vec<tn_core::highlight::LineClass>,
     /// Разбор `.md`: показ берёт из него готовую строку, исходник остаётся в `lines`.
     markup: Option<Vec<tn_core::markdown::MarkdownLine>>,
+    /// Visible fragment of `fragment_line` at the top, in visual rows.
+    fragment_line: usize,
+    top_fragment: usize,
+    markdown_layout: std::cell::RefCell<Option<MarkdownLayout>>,
     /// Показывать исходник вместо разметки: переключатель «Разметка / Исходник».
     raw: bool,
     bytes: u64,
@@ -311,6 +323,9 @@ impl ViewerData {
             lines: self.lines,
             classes: self.classes,
             markup: self.markup,
+            fragment_line: 0,
+            top_fragment: 0,
+            markdown_layout: std::cell::RefCell::new(None),
             raw: false,
             bytes: self.bytes,
             binary: self.binary,
@@ -352,6 +367,9 @@ impl Viewer {
             lines: Vec::new(),
             classes: Vec::new(),
             markup: None,
+            fragment_line: 0,
+            top_fragment: 0,
+            markdown_layout: std::cell::RefCell::new(None),
             raw: false,
             bytes: 0,
             binary: false,
@@ -680,7 +698,10 @@ impl Viewer {
     /// Подпись счётчика для футера: `слово foo: 3`. `None` — слово не выделено.
     pub fn word_label(&self) -> Option<String> {
         let word = self.window.word.as_deref()?;
-        Some(tn_core::textwin::word_label(word, self.window.word_matches.len()))
+        Some(tn_core::textwin::word_label(
+            word,
+            self.window.word_matches.len(),
+        ))
     }
 
     /// Строки (с нуля) для рисок на треке полосы: совпадения поиска, без повторов.
@@ -709,10 +730,13 @@ impl Viewer {
             // Замыкание берёт поля по отдельности: `self.shown_line` занял бы
             // всё окно целиком и не дал бы мутабельного займа на `refresh`.
             let count = self.line_count();
-            self.window.refresh_word_iter(word, (0..count).map(|row| {
-                Self::shown_text_line(&self.lines, self.markup.as_deref(), self.raw, row)
-                    .unwrap_or_default()
-            }));
+            self.window.refresh_word_iter(
+                word,
+                (0..count).map(|row| {
+                    Self::shown_text_line(&self.lines, self.markup.as_deref(), self.raw, row)
+                        .unwrap_or_default()
+                }),
+            );
         }
     }
 
@@ -1003,6 +1027,7 @@ impl Viewer {
             return false;
         }
         self.raw = !self.raw;
+        self.top_fragment = 0;
         true
     }
 
@@ -1011,6 +1036,7 @@ impl Viewer {
             return false;
         }
         self.raw = raw;
+        self.top_fragment = 0;
         true
     }
 
@@ -1035,8 +1061,111 @@ impl Viewer {
 
     /// Строка и колонка текущего совпадения с нуля.
     pub fn hit_position(&self) -> Option<(usize, usize)> {
-        self.window.current
+        self.window
+            .current
             .and_then(|index| self.window.matches.get(index).copied())
+    }
+
+    /// Cache visual row boundaries separately from source-line positions.
+    /// Search, outline and displayed source line numbers continue to use source rows.
+    fn ensure_markdown_layout(&self, wrap: bool, cols: usize) {
+        let cols = cols.max(1);
+        let cache = self.markdown_layout.borrow();
+        if cache
+            .as_ref()
+            .is_some_and(|layout| layout.cols == cols && layout.wrap == wrap)
+        {
+            return;
+        }
+        drop(cache);
+        let Some(markup) = self.markup.as_ref() else {
+            return;
+        };
+        let mut starts = Vec::with_capacity(markup.len() + 1);
+        starts.push(0usize);
+        for line in markup {
+            let height = match &line.kind {
+                tn_core::markdown::MarkdownKind::TableRow {
+                    cells,
+                    widths,
+                    header,
+                } => tn_core::markdown::render_table_row_fit(cells, widths, *header, cols).len(),
+                tn_core::markdown::MarkdownKind::TableRule { .. } => 1,
+                _ if wrap => tn_core::markdown::render(line)
+                    .text
+                    .chars()
+                    .count()
+                    .div_ceil(cols)
+                    .max(1),
+                _ => 1,
+            };
+            starts.push(
+                starts
+                    .last()
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(height.max(1)),
+            );
+        }
+        *self.markdown_layout.borrow_mut() = Some(MarkdownLayout { cols, wrap, starts });
+    }
+
+    fn markdown_top_fragment(&self, line: usize) -> usize {
+        if self.fragment_line == line {
+            self.top_fragment
+        } else {
+            0
+        }
+    }
+
+    fn visual_metrics(&self, wrap: bool, cols: usize) -> (usize, usize) {
+        if self.raw || self.markup.is_none() {
+            return (self.line_count(), self.window.scroll());
+        }
+        self.ensure_markdown_layout(wrap, cols);
+        let cache = self.markdown_layout.borrow();
+        let Some(layout) = cache.as_ref() else {
+            return (self.line_count(), self.window.scroll());
+        };
+        let total = layout.starts.last().copied().unwrap_or(0);
+        let line = self
+            .window
+            .scroll()
+            .min(layout.starts.len().saturating_sub(2));
+        let start = layout.starts.get(line).copied().unwrap_or(0);
+        let height = layout
+            .starts
+            .get(line + 1)
+            .copied()
+            .unwrap_or(start + 1)
+            .saturating_sub(start);
+        let fragment = self
+            .markdown_top_fragment(line)
+            .min(height.saturating_sub(1));
+        (total, start.saturating_add(fragment))
+    }
+
+    fn set_visual_top(&mut self, visual: usize, visible: usize, wrap: bool, cols: usize) {
+        self.ensure_markdown_layout(wrap, cols);
+        let cache = self.markdown_layout.borrow();
+        let Some(layout) = cache.as_ref() else {
+            return;
+        };
+        let total = layout.starts.last().copied().unwrap_or(0);
+        if total == 0 {
+            return;
+        }
+        let visual = visual.min(total.saturating_sub(visible.max(1)));
+        let line = layout
+            .starts
+            .partition_point(|start| *start <= visual)
+            .saturating_sub(1)
+            .min(layout.starts.len().saturating_sub(2));
+        let fragment = visual - layout.starts[line];
+        drop(cache);
+        self.window.set_scroll(line);
+        self.fragment_line = line;
+        self.top_fragment = fragment;
     }
 
     /// Видимые строки — **как их видно**: при переносе логическая строка ломается по
@@ -1072,7 +1201,27 @@ impl Viewer {
                 runs: Vec::new(),
             }];
         }
-        let end = (self.window.scroll() + visible.min(self.lines.len())).min(self.lines.len());
+        let top_line = self.window.scroll();
+        let top_fragment = if self.markup.is_some() && !self.raw {
+            self.ensure_markdown_layout(wrap, cols);
+            let cache = self.markdown_layout.borrow();
+            let height = cache
+                .as_ref()
+                .and_then(|layout| {
+                    Some(
+                        layout
+                            .starts
+                            .get(top_line + 1)?
+                            .saturating_sub(*layout.starts.get(top_line)?),
+                    )
+                })
+                .unwrap_or(1);
+            self.markdown_top_fragment(top_line)
+                .min(height.saturating_sub(1))
+        } else {
+            0
+        };
+        let end = (top_line + visible.min(self.lines.len())).min(self.lines.len());
         let mut rows: Vec<ViewerRow> = (self.window.scroll()..end)
             .map(|index| {
                 let class = self.classes.get(index).copied().unwrap_or_default();
@@ -1086,22 +1235,19 @@ impl Viewer {
                 if let Some(markup) = self.markup.as_ref().filter(|_| !self.raw)
                     && let Some(line) = markup.get(index)
                 {
-                    let fitted: Option<Vec<tn_core::markdown::RenderedLine>> =
-                        match &line.kind {
-                            tn_core::markdown::MarkdownKind::TableRow {
-                                cells,
-                                widths,
-                                header,
-                            } => Some(tn_core::markdown::render_table_row_fit(
-                                cells, widths, *header, cols,
-                            )),
-                            tn_core::markdown::MarkdownKind::TableRule { widths } => {
-                                Some(vec![tn_core::markdown::render_table_rule_fit(
-                                    widths, cols,
-                                )])
-                            }
-                            _ => None,
-                        };
+                    let fitted: Option<Vec<tn_core::markdown::RenderedLine>> = match &line.kind {
+                        tn_core::markdown::MarkdownKind::TableRow {
+                            cells,
+                            widths,
+                            header,
+                        } => Some(tn_core::markdown::render_table_row_fit(
+                            cells, widths, *header, cols,
+                        )),
+                        tn_core::markdown::MarkdownKind::TableRule { widths } => {
+                            Some(vec![tn_core::markdown::render_table_rule_fit(widths, cols)])
+                        }
+                        _ => None,
+                    };
                     if let Some(fitted) = fitted {
                         return fitted
                             .into_iter()
@@ -1140,7 +1286,11 @@ impl Viewer {
                 // ширине окна, сдвиг срезает начало. Номер строки — только у первого куска:
                 // продолжение принадлежит той же строке файла.
                 if wrap {
-                    let mut folded = tn_core::textwin::fold_limited(&text, cols, visible);
+                    let mut folded = tn_core::textwin::fold_limited(
+                        &text,
+                        cols,
+                        visible.saturating_add(top_fragment),
+                    );
                     let mut parts = Vec::with_capacity(folded.len());
                     // `fold` режет строку подряд кусками по `cols` знаков, поэтому диапазон
                     // каждой части известен: куски разметки нарезаются по тем же границам и
@@ -1172,8 +1322,14 @@ impl Viewer {
                 }
             })
             .flatten()
+            .skip(top_fragment)
             .take(visible)
             .collect();
+        if top_fragment > 0
+            && let Some(first) = rows.first_mut()
+        {
+            first.number = format!("{:>6}", top_line + 1);
+        }
         // Пояснение о неполном файле — только если в окне есть свободная строка:
         // иначе строк стало бы `visible + 1`, и окно считало бы высоту неверно.
         if self.window.truncated() && end == self.lines.len() && rows.len() < visible {
@@ -1296,6 +1452,23 @@ impl Viewer {
     fn scroll_to(&mut self, line: usize, visible: usize) {
         // Найденная строка встаёт в середину окна: сверху и снизу остаётся
         // контекст, как в первой версии.
+        self.top_fragment = 0;
+        if self.markup.is_some() && !self.raw {
+            let position = {
+                let cache = self.markdown_layout.borrow();
+                cache.as_ref().and_then(|layout| {
+                    layout
+                        .starts
+                        .get(line.saturating_sub(1))
+                        .copied()
+                        .map(|target| (target, layout.wrap, layout.cols))
+                })
+            };
+            if let Some((target, wrap, cols)) = position {
+                self.set_visual_top(target.saturating_sub(visible / 2), visible, wrap, cols);
+                return;
+            }
+        }
         let count = self.line_count();
         self.window.scroll_to(line, visible, count);
     }
@@ -1419,12 +1592,19 @@ impl Shell {
 
     /// `Ctrl+Home`/`Ctrl+End` в просмотре: в начало или в конец файла.
     pub fn viewer_to_edge(&mut self, end: bool) -> Outcome {
-        let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Viewer);
+        let kind = tn_core::winmenu::WindowKind::Viewer;
+        let visible = self.text_rows_count(kind);
+        let cols = self.text_cols_count(kind);
+        let wrap = self.text_wrap;
         let Some(viewer) = self.viewer.as_mut() else {
             return Outcome::Error("no-viewer".to_string());
         };
-        let line = if end { viewer.line_count() } else { 1 };
-        viewer.scroll_to(line, visible);
+        if viewer.markup.is_some() && !viewer.raw {
+            viewer.set_visual_top(if end { usize::MAX } else { 0 }, visible, wrap, cols);
+        } else {
+            let line = if end { viewer.line_count() } else { 1 };
+            viewer.scroll_to(line, visible);
+        }
         Outcome::Done
     }
 
@@ -1833,6 +2013,11 @@ impl Shell {
                 Err(outcome) => return outcome,
             },
         };
+        // Markdown is a reading format: wrap prose on first opening. The existing
+        // toggle remains available; it is the shared text-window setting.
+        if data.markup.is_some() {
+            self.text_wrap = true;
+        }
         self.viewer = Some(data.into_viewer(path));
         // История просмотренных — для «Переключить файл»: последний открытый первым.
         self.view_history.retain(|seen| seen != path);
@@ -2126,7 +2311,13 @@ impl Shell {
             .viewer
             .as_ref()
             .is_some_and(|viewer| viewer.cursor_on());
-        if self.text_wrap && !turning_off {
+        if self.text_wrap
+            && !turning_off
+            && !self
+                .viewer
+                .as_ref()
+                .is_some_and(|viewer| viewer.markup.is_some() && !viewer.raw)
+        {
             return Outcome::Error("wrap-on".to_string());
         }
         let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Viewer);
@@ -2154,7 +2345,12 @@ impl Shell {
     /// `Ctrl+A` в просмотре: выделить весь текст. Каретка включается сама — иначе
     /// выделение было бы нечем снять и не от чего тянуть.
     pub fn viewer_select_all(&mut self) -> Outcome {
-        if self.text_wrap {
+        if self.text_wrap
+            && !self
+                .viewer
+                .as_ref()
+                .is_some_and(|viewer| viewer.markup.is_some() && !viewer.raw)
+        {
             return Outcome::Error("wrap-on".to_string());
         }
         let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Viewer);
@@ -2183,7 +2379,12 @@ impl Shell {
     /// `1` клик ставит точку, `2` берёт слово, `3` — логическую строку. Разряд запоминается
     /// для протяжки: иначе мышью в `F3` можно было выделить только по знаку.
     pub fn viewer_pointer_click(&mut self, row: usize, col: usize, clicks: usize) -> Outcome {
-        if self.text_wrap {
+        if self.text_wrap
+            && !self
+                .viewer
+                .as_ref()
+                .is_some_and(|viewer| viewer.markup.is_some() && !viewer.raw)
+        {
             return Outcome::Error("wrap-on".to_string());
         }
         self.text_granularity = tn_core::edit::Granularity::from_clicks(clicks);
@@ -2195,10 +2396,14 @@ impl Shell {
         if !viewer.pointer_down(row, col, granularity) {
             // Картинка и пустая строка: каретка встала (или её нет вовсе) — это не ошибка
             // клика, выделения просто нет.
-            viewer.follow_cursor(visible);
+            if viewer.raw || viewer.markup.is_none() {
+                viewer.follow_cursor(visible);
+            }
             return Outcome::Done;
         }
-        viewer.follow_cursor(visible);
+        if viewer.raw || viewer.markup.is_none() {
+            viewer.follow_cursor(visible);
+        }
         Outcome::Done
     }
 
@@ -2211,7 +2416,9 @@ impl Shell {
             return Outcome::Error("no-viewer".to_string());
         };
         viewer.pointer_drag(row, col, granularity);
-        viewer.follow_cursor(visible);
+        if viewer.raw || viewer.markup.is_none() {
+            viewer.follow_cursor(visible);
+        }
         Outcome::Done
     }
 
@@ -2465,6 +2672,132 @@ impl Shell {
         Some((viewer.path(), info))
     }
 
+    /// The first visible fragment within its source line.
+    pub fn viewer_top_fragment(&self) -> usize {
+        let kind = tn_core::winmenu::WindowKind::Viewer;
+        let Some(viewer) = self.viewer.as_ref() else {
+            return 0;
+        };
+        if viewer.raw || viewer.markup.is_none() {
+            return 0;
+        }
+        viewer.ensure_markdown_layout(self.text_wrap, self.text_cols_count(kind));
+        let cache = viewer.markdown_layout.borrow();
+        let line = viewer.scroll();
+        let height = cache
+            .as_ref()
+            .and_then(|layout| {
+                Some(
+                    layout
+                        .starts
+                        .get(line + 1)?
+                        .saturating_sub(*layout.starts.get(line)?),
+                )
+            })
+            .unwrap_or(1);
+        viewer
+            .markdown_top_fragment(line)
+            .min(height.saturating_sub(1))
+    }
+
+    /// Map displayed character boundaries to the full rendered source row.
+    pub fn viewer_fragment_columns(&self, source: usize, fragment: usize) -> Vec<usize> {
+        let kind = tn_core::winmenu::WindowKind::Viewer;
+        let cols = self.text_cols_count(kind).max(1);
+        let Some(viewer) = self.viewer.as_ref() else {
+            return Vec::new();
+        };
+        let Some(line) = viewer
+            .markup
+            .as_ref()
+            .filter(|_| !viewer.raw)
+            .and_then(|m| m.get(source))
+        else {
+            return Vec::new();
+        };
+        if let tn_core::markdown::MarkdownKind::TableRow {
+            cells,
+            widths,
+            header,
+        } = &line.kind
+        {
+            let parts = tn_core::markdown::render_table_row_fit(cells, widths, *header, cols);
+            let mut offsets = vec![0usize; widths.len()];
+            let mut base = vec![0usize; widths.len()];
+            let mut pos = 2usize;
+            for (i, width) in widths.iter().enumerate() {
+                base[i] = pos;
+                pos += width + 3;
+            }
+            for (part_no, part) in parts.iter().enumerate().take(fragment.saturating_add(1)) {
+                let mut map = vec![base.first().copied().unwrap_or(0); 2];
+                let mut last = 0usize;
+                for (i, run) in part.runs.iter().skip(1).step_by(2).enumerate() {
+                    if i >= widths.len() {
+                        break;
+                    }
+                    let cell = cells.get(i).map(String::as_str).unwrap_or("");
+                    let piece = run.text.trim_end();
+                    let remainder: String = cell.chars().skip(offsets[i]).collect();
+                    let advance = if piece.is_empty() {
+                        0
+                    } else {
+                        remainder
+                            .find(piece)
+                            .map(|byte| remainder[..byte].chars().count())
+                            .unwrap_or(0)
+                    };
+                    let start = offsets[i].saturating_add(advance).min(cell.chars().count());
+                    let piece_len = piece.chars().count();
+                    let len = run.text.chars().count();
+                    for col in 0..len {
+                        map.push(base[i] + (start + col.min(piece_len)).min(cell.chars().count()));
+                    }
+                    last = base[i] + (start + piece_len).min(cell.chars().count());
+                    offsets[i] = (start + piece_len).min(cell.chars().count());
+                    let sep = if i + 1 == widths.len() { 2 } else { 3 };
+                    for _ in 0..sep {
+                        map.push(last);
+                    }
+                }
+                map.push(last);
+                if part_no == fragment {
+                    return map;
+                }
+            }
+            return Vec::new();
+        }
+        let text = tn_core::markdown::render(line).text;
+        let len = text.chars().count();
+        let start = if self.text_wrap {
+            fragment.saturating_mul(cols).min(len)
+        } else {
+            viewer.hscroll().min(len)
+        };
+        let visible = if self.text_wrap {
+            cols.min(len - start)
+        } else {
+            len - start
+        };
+        (start..=start + visible).collect()
+    }
+
+    /// Kind of a source row, for the GUI's native table presentation.
+    pub fn viewer_markdown_kind(
+        &self,
+        source_line: usize,
+    ) -> Option<&tn_core::markdown::MarkdownKind> {
+        let viewer = self.viewer.as_ref()?;
+        if viewer.raw {
+            return None;
+        }
+        viewer
+            .markup
+            .as_ref()?
+            .get(source_line)
+            .map(|line| &line.kind)
+    }
+
     pub fn viewer_rows(&self) -> Vec<ViewerRow> {
         match self.viewer.as_ref() {
             Some(viewer) => {
@@ -2566,28 +2899,69 @@ impl Shell {
     }
 
     pub fn viewer_scroll(&mut self, delta: isize) -> Outcome {
-        let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Viewer);
+        let kind = tn_core::winmenu::WindowKind::Viewer;
+        let visible = self.text_rows_count(kind);
+        let cols = self.text_cols_count(kind);
+        let wrap = self.text_wrap;
         match self.viewer.as_mut() {
             Some(viewer) => {
-                viewer.scroll_by(delta, visible);
+                if viewer.markup.is_some() && !viewer.raw {
+                    let (_, top) = viewer.visual_metrics(wrap, cols);
+                    let next = top.saturating_add_signed(delta);
+                    viewer.set_visual_top(next, visible, wrap, cols);
+                } else {
+                    viewer.scroll_by(delta, visible);
+                }
                 Outcome::Done
             }
             None => Outcome::Error("no-viewer".to_string()),
         }
     }
 
+    /// Total visual rows and visual top for the scrollbar; source positions are unchanged.
+    pub fn viewer_visual_metrics(&self) -> (usize, usize) {
+        let kind = tn_core::winmenu::WindowKind::Viewer;
+        self.viewer
+            .as_ref()
+            .map(|viewer| viewer.visual_metrics(self.text_wrap, self.text_cols_count(kind)))
+            .unwrap_or((0, 0))
+    }
+
+    /// Map a zero-based source line to its first visual row for scrollbar marks.
+    pub fn viewer_visual_line(&self, line: usize) -> usize {
+        let kind = tn_core::winmenu::WindowKind::Viewer;
+        let Some(viewer) = self.viewer.as_ref() else {
+            return line;
+        };
+        if viewer.raw || viewer.markup.is_none() {
+            return line;
+        }
+        viewer.ensure_markdown_layout(self.text_wrap, self.text_cols_count(kind));
+        let cache = viewer.markdown_layout.borrow();
+        cache
+            .as_ref()
+            .and_then(|layout| layout.starts.get(line).copied())
+            .unwrap_or(line)
+    }
+
     /// Положение ползунка: доля его хода от нуля до единицы.
     pub fn viewer_scroll_fraction(&mut self, fraction: f64) -> Outcome {
-        let visible = self.text_rows_count(tn_core::winmenu::WindowKind::Viewer);
+        let kind = tn_core::winmenu::WindowKind::Viewer;
+        let visible = self.text_rows_count(kind);
+        let cols = self.text_cols_count(kind);
+        let wrap = self.text_wrap;
         let Some(viewer) = self.viewer.as_mut() else {
             return Outcome::Error("no-viewer".to_string());
         };
-        let Some(top) =
-            tn_core::textwin::scroll_for_fraction(viewer.line_count(), visible, fraction)
-        else {
+        let (total, _) = viewer.visual_metrics(wrap, cols);
+        let Some(top) = tn_core::textwin::scroll_for_fraction(total, visible, fraction) else {
             return Outcome::Error("invalid-scroll-fraction".to_string());
         };
-        viewer.window.set_scroll(top);
+        if viewer.markup.is_some() && !viewer.raw {
+            viewer.set_visual_top(top, visible, wrap, cols);
+        } else {
+            viewer.window.set_scroll(top);
+        }
         Outcome::Done
     }
 
@@ -2840,7 +3214,9 @@ impl Shell {
             }
             if !query.is_empty() {
                 viewer.search(&query);
-                if let (Some(index), Some(last)) = (current, viewer.window.matches.len().checked_sub(1)) {
+                if let (Some(index), Some(last)) =
+                    (current, viewer.window.matches.len().checked_sub(1))
+                {
                     viewer.window.current = Some(index.min(last));
                 }
             }
@@ -3543,6 +3919,182 @@ mod tests {
         );
     }
 
+    #[test]
+    fn markdown_table_uses_the_viewer_width_not_a_fixed_default() {
+        let dir = work_dir("viewer-md-width");
+        let file = dir.join("width.md");
+        std::fs::write(&file, "| Имя | Описание |\n| --- | --- |\n| значение | очень длинное описание для проверки ширины таблицы |\n").expect("файл");
+        let mut shell = Shell::new(&dir).expect("оболочка");
+        assert!(matches!(shell.open_view_path(&file), Outcome::Done));
+        shell.set_viewer_rows(Some(30));
+        let kind = tn_core::winmenu::WindowKind::Viewer;
+        shell.set_text_cols(kind, Some(30));
+        let narrow = shell.viewer_rows();
+        shell.set_text_cols(kind, Some(100));
+        let wide = shell.viewer_rows();
+        assert!(narrow.len() > wide.len(), "в узком окне больше переносов");
+        assert!(narrow.iter().all(|row| row.text.chars().count() <= 30));
+        assert!(
+            wide.iter()
+                .any(|row| row.text.contains("очень длинное описание"))
+        );
+    }
+
+    #[test]
+    fn markdown_wrapped_fragments_map_mouse_selection_to_rendered_text() {
+        let dir = work_dir("viewer-md-selection-wrap");
+        let file = dir.join("selection.md");
+        std::fs::write(&file, "abcdefghijklmno\n").expect("file");
+        let mut shell = Shell::new(&dir).expect("shell");
+        assert_eq!(shell.open_view_path(&file), Outcome::Done);
+        shell.set_text_cols(tn_core::winmenu::WindowKind::Viewer, Some(5));
+        let map = shell.viewer_fragment_columns(0, 1);
+        assert_eq!(map, vec![5, 6, 7, 8, 9, 10]);
+        assert_eq!(shell.viewer_pointer_click(0, map[1], 1), Outcome::Done);
+        assert_eq!(shell.viewer_pointer_drag(0, map[4]), Outcome::Done);
+        assert_eq!(
+            shell.viewer().and_then(|v| v.selected_text()).as_deref(),
+            Some("ghi")
+        );
+        assert_eq!(shell.viewer_select_all(), Outcome::Done);
+        assert_eq!(
+            shell.viewer().and_then(|v| v.selected_text()).as_deref(),
+            Some("abcdefghijklmno")
+        );
+    }
+
+    #[test]
+    fn table_fragment_maps_to_the_matching_cell_substring() {
+        let dir = work_dir("viewer-md-selection-table");
+        let file = dir.join("selection.md");
+        std::fs::write(
+            &file,
+            "| A | B |\n| --- | --- |\n| x | alpha bravo charlie delta |\n",
+        )
+        .expect("file");
+        let mut shell = Shell::new(&dir).expect("shell");
+        assert_eq!(shell.open_view_path(&file), Outcome::Done);
+        shell.set_text_cols(tn_core::winmenu::WindowKind::Viewer, Some(16));
+        let viewer = shell.viewer().expect("viewer");
+        let lines = viewer.rows(30, true, 16);
+        let target = lines
+            .iter()
+            .find(|line| line.text.contains("bravo"))
+            .expect("fragment");
+        let first = lines
+            .iter()
+            .position(|line| line.number.trim() == "3")
+            .expect("source row");
+        let index = lines
+            .iter()
+            .position(|line| std::ptr::eq(line, target))
+            .expect("index");
+        let fragment = index - first;
+        let column = target
+            .text
+            .chars()
+            .collect::<String>()
+            .find("bravo")
+            .expect("word");
+        let column = target.text[..column].chars().count();
+        let map = shell.viewer_fragment_columns(2, fragment);
+        assert_eq!(shell.viewer_pointer_click(2, map[column], 1), Outcome::Done);
+        assert_eq!(shell.viewer_pointer_drag(2, map[column + 5]), Outcome::Done);
+        assert_eq!(
+            shell.viewer().and_then(|v| v.selected_text()).as_deref(),
+            Some("bravo")
+        );
+    }
+
+    #[test]
+    fn markdown_opens_wrapped_and_exposes_source_table_kinds() {
+        let dir = work_dir("viewer-md-default-wrap");
+        let file = dir.join("table.md");
+        std::fs::write(&file, "Long paragraph that must be broken into several rows.\n\n| A | B |\n| --- | --- |\n| x | y |\n").expect("file");
+        let mut shell = Shell::new(&dir).expect("shell");
+        assert!(matches!(shell.open_view_path(&file), Outcome::Done));
+        assert!(shell.wrap_enabled());
+        shell.set_text_cols(tn_core::winmenu::WindowKind::Viewer, Some(15));
+        let rows = shell.viewer_rows();
+        assert!(rows.len() > 1 && rows[1].number.is_empty());
+        assert!(matches!(
+            shell.viewer_markdown_kind(2),
+            Some(tn_core::markdown::MarkdownKind::TableRow { header: true, .. })
+        ));
+        assert!(matches!(
+            shell.viewer_markdown_kind(3),
+            Some(tn_core::markdown::MarkdownKind::TableRule { .. })
+        ));
+        assert!(matches!(shell.viewer_set_raw(true), Outcome::Done));
+        assert!(shell.viewer_markdown_kind(2).is_none());
+    }
+
+    #[test]
+    fn a_table_row_taller_than_the_viewport_can_be_scrolled_to_the_end_and_back() {
+        let dir = work_dir("viewer-md-tall-row");
+        let file = dir.join("table.md");
+        let body = (0..30)
+            .map(|i| format!("word{i:02}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        std::fs::write(
+            &file,
+            format!("| Name | Description |\n| --- | --- |\n| long | {body} |\n"),
+        )
+        .expect("file");
+        let mut shell = Shell::new(&dir).expect("shell");
+        assert!(matches!(shell.open_view_path(&file), Outcome::Done));
+        shell.set_viewer_rows(Some(4));
+        shell.set_text_cols(tn_core::winmenu::WindowKind::Viewer, Some(24));
+        let (total, _) = shell.viewer_visual_metrics();
+        assert!(total > 4);
+        let mut seen = String::new();
+        for _ in 0..total {
+            let rows = shell.viewer_rows();
+            for row in rows {
+                seen.push_str(&row.text);
+                seen.push(' ');
+            }
+            shell.viewer_scroll(1);
+        }
+        assert!(seen.contains("word00"), "first fragment: {seen}");
+        assert!(seen.contains("word29"), "last fragment: {seen}");
+        let (_, bottom) = shell.viewer_visual_metrics();
+        assert_eq!(bottom, total.saturating_sub(4));
+        assert_eq!(shell.viewer_scroll_fraction(0.0), Outcome::Done);
+        assert_eq!(shell.viewer_visual_metrics().1, 0);
+        assert_eq!(shell.viewer_scroll_fraction(1.0), Outcome::Done);
+        assert_eq!(shell.viewer_visual_metrics().1, bottom);
+        let rows = shell.viewer_rows();
+        assert_eq!(
+            rows[0].number.trim(),
+            "3",
+            "continuation maps to the source row"
+        );
+        assert_eq!(shell.viewer_set_raw(true), Outcome::Done);
+        assert_eq!(shell.viewer_visual_metrics().0, 3);
+    }
+
+    #[test]
+    fn changing_width_clamps_a_table_fragment_and_keeps_rows_visible() {
+        let dir = work_dir("viewer-md-resize");
+        let file = dir.join("table.md");
+        std::fs::write(
+            &file,
+            format!("| A | B |\n| - | - |\n| x | {} |\n", "words ".repeat(90)),
+        )
+        .expect("file");
+        let mut shell = Shell::new(&dir).expect("shell");
+        assert!(matches!(shell.open_view_path(&file), Outcome::Done));
+        shell.set_viewer_rows(Some(4));
+        let kind = tn_core::winmenu::WindowKind::Viewer;
+        shell.set_text_cols(kind, Some(20));
+        shell.viewer_scroll_fraction(1.0);
+        shell.set_text_cols(kind, Some(200));
+        assert!(!shell.viewer_rows().is_empty());
+        assert!(shell.viewer_visual_metrics().1 < shell.viewer_visual_metrics().0);
+    }
+
     /// Разметка тоже выделяется: при каретке окно показывает её строками модели,
     /// и `Ctrl+C` копирует текст без маркеров — то, что видно.
     #[test]
@@ -3641,7 +4193,10 @@ mod tests {
             rows.iter().map(|row| row.text.clone()).collect::<Vec<_>>()
         );
         let joined: String = rows.iter().map(|row| row.text.as_str()).collect();
-        assert!(joined.contains("Заголовок"), "заголовок цел после переноса: {joined}");
+        assert!(
+            joined.contains("Заголовок"),
+            "заголовок цел после переноса: {joined}"
+        );
         // Таблица при ширине окна 10 знаков перерисовывается под него: части
         // строки таблицы — с границами на месте, а не куски готовой строки.
         assert!(
@@ -4601,7 +5156,11 @@ mod tests {
         // Окно `F3` открывается с кареткой через эту дверь (`apply_windows`), и это не
         // нажатие `F6` за человека: повторный вызов ничего не гасит.
         assert_eq!(shell.viewer_set_cursor(true), Outcome::Done);
-        assert_eq!(shell.viewer_cursor(), Some((0, 0)), "дверь включает каретку");
+        assert_eq!(
+            shell.viewer_cursor(),
+            Some((0, 0)),
+            "дверь включает каретку"
+        );
         assert_eq!(shell.viewer_set_cursor(true), Outcome::Done);
         assert_eq!(
             shell.viewer_cursor(),
@@ -4674,8 +5233,7 @@ mod tests {
             let dir = work_dir(&format!("viewer-dump-read-error-{mode}"));
             let path = dir.join("dump.bin");
             std::fs::write(&path, (0u8..=63).collect::<Vec<_>>()).expect("файл");
-            let mut shell =
-                Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
+            let mut shell = Shell::with_scans(&dir, &dir, ScanPool::default()).expect("оболочка");
             shell.settle_scans();
             assert!(matches!(shell.open_view_path(&path), Outcome::Done));
             assert_eq!(shell.viewer_set_mode(mode), Outcome::Done);

@@ -2,6 +2,85 @@ use super::*;
 use crate::gui::wheel_rows_accumulated;
 use crate::titlebar::title_bar;
 
+/// Table borders are UI geometry, not box-drawing glyphs. The shell still provides
+/// a textual representation to headless/TUI consumers and for selection.
+fn markdown_table_line(
+    palette: Palette,
+    runs: &[tn_core::markdown::Run],
+    char_width: f32,
+    rule: bool,
+    header: bool,
+    caret: Option<usize>,
+    selected: Option<(usize, usize)>,
+    marks: &[LineMark],
+) -> gpui_kit::Div {
+    if rule {
+        return div()
+            .w_full()
+            .h_full()
+            .border_b_1()
+            .border_color(palette.border);
+    }
+    let cells: Vec<_> = runs.iter().skip(1).step_by(2).collect();
+    let count = cells.len();
+    let mut line = div()
+        .flex()
+        .flex_row()
+        .h_full()
+        .border_b_1()
+        .border_color(palette.border)
+        .when(header, |this| this.bg(palette.panel));
+    let mut offset = 2usize;
+    for (index, cell) in cells.into_iter().enumerate() {
+        let width = (cell.text.chars().count() + 3) as f32 * char_width;
+        let content: tn_core::markdown::Run = (*cell).clone();
+        let len = content.text.chars().count();
+        let cell_caret =
+            caret.and_then(|col| (col >= offset && col <= offset + len).then(|| col - offset));
+        let cell_selection = selected.and_then(|(start, end)| {
+            let start = start.saturating_sub(offset).min(len);
+            let end = end.saturating_sub(offset).min(len);
+            (start < end).then_some((start, end))
+        });
+        let cell_marks: Vec<LineMark> = marks
+            .iter()
+            .filter_map(|mark| {
+                let start = mark.start.saturating_sub(offset).min(len);
+                let end = mark.end.saturating_sub(offset).min(len);
+                (start < end).then_some(LineMark {
+                    start,
+                    end,
+                    color: mark.color,
+                })
+            })
+            .collect();
+        let mut element = div()
+            .w(px(width))
+            .h_full()
+            .flex_shrink_0()
+            .pl(px(char_width * 2.0))
+            .border_l_1()
+            .border_color(palette.border)
+            .overflow_hidden()
+            .child(text_line(
+                palette,
+                &content.text,
+                cell_caret,
+                cell_selection,
+                &cell_marks,
+                std::slice::from_ref(&content),
+                char_width,
+                false,
+            ));
+        offset += len + 3;
+        if index + 1 == count {
+            element = element.border_r_1().border_color(palette.border);
+        }
+        line = line.child(element);
+    }
+    line
+}
+
 /// Раздел меню окна, из которого собирается меню правой кнопки.
 /// Подписи и клавиши берутся из модели — окно своих строк не пишет.
 const VIEWER_CONTEXT_SECTION: &str = "edit";
@@ -198,7 +277,11 @@ impl Render for ViewerWindow {
         let dialog_closed = self.modal_was_open && !modal_open;
         self.modal_was_open = modal_open;
         if dialog_closed
-            || crate::input::should_focus_root(self.focus.is_focused(window), self.focus_initialized, modal_open)
+            || crate::input::should_focus_root(
+                self.focus.is_focused(window),
+                self.focus_initialized,
+                modal_open,
+            )
         {
             window.focus(&self.focus, cx);
         }
@@ -250,20 +333,30 @@ impl Render for ViewerWindow {
             (
                 shell.dialog().cloned(),
                 root.dialog_gen(),
-                shell.dialog().is_some_and(|dialog| !dialog.is_tool_window())
+                shell
+                    .dialog()
+                    .is_some_and(|dialog| !dialog.is_tool_window())
                     && shell.dialog_owner()
                         == tn_shell::DialogOwner::Window(tn_core::winmenu::WindowKind::Viewer),
             )
         };
         let dialog_open = if own_dialog {
             active_dialog.as_ref().map(|dialog| {
-                dialog_layer(dialog, dialog_gen, palette, window, cx, false, |this: &mut Self, action, cx| {
-                    this.root.update(cx, |root, cx| {
-                        root.apply_dialog_action(action);
+                dialog_layer(
+                    dialog,
+                    dialog_gen,
+                    palette,
+                    window,
+                    cx,
+                    false,
+                    |this: &mut Self, action, cx| {
+                        this.root.update(cx, |root, cx| {
+                            root.apply_dialog_action(action);
+                            cx.notify();
+                        });
                         cx.notify();
-                    });
-                    cx.notify();
-                })
+                    },
+                )
             })
         } else {
             None
@@ -429,12 +522,44 @@ impl Render for ViewerWindow {
         } else {
             shell.viewer_rows()
         };
+        // Own these flags before the render closure borrows `cx` mutably.
+        let mut source_row = shell.viewer().map(|viewer| viewer.scroll()).unwrap_or(0);
+        let table_rows: Vec<Option<(bool, bool)>> = rows
+            .iter()
+            .map(|row| {
+                if let Ok(number) = row.number.trim().parse::<usize>() {
+                    source_row = number.saturating_sub(1);
+                }
+                match shell.viewer_markdown_kind(source_row) {
+                    Some(tn_core::markdown::MarkdownKind::TableRow { header, .. }) => {
+                        Some((false, *header))
+                    }
+                    Some(tn_core::markdown::MarkdownKind::TableRule { .. }) => Some((true, false)),
+                    _ => None,
+                }
+            })
+            .collect();
+        let mut map_source = shell.viewer().map(|viewer| viewer.scroll()).unwrap_or(0);
+        let mut fragment = shell.viewer_top_fragment();
+        let column_maps: Vec<Vec<usize>> = rows
+            .iter()
+            .enumerate()
+            .map(|(index, row)| {
+                if let Ok(number) = row.number.trim().parse::<usize>() {
+                    let source = number.saturating_sub(1);
+                    if index != 0 || source != map_source {
+                        fragment = 0;
+                    }
+                    map_source = source;
+                } else if index != 0 {
+                    fragment += 1;
+                }
+                shell.viewer_fragment_columns(map_source, fragment)
+            })
+            .collect();
         // Сдвиг окна по горизонтали (`Alt+←`/`Alt+→`): модель помнит число, окно
         // срезает его с начала строки. При переносе сдвига нет.
-        let width_shift = shell
-            .viewer()
-            .map(|viewer| viewer.hscroll())
-            .unwrap_or(0);
+        let width_shift = shell.viewer().map(|viewer| viewer.hscroll()).unwrap_or(0);
         let (position, mode, line_count, scroll) = match shell.viewer() {
             Some(viewer) => (
                 (viewer.scroll() + 1).min(viewer.line_count().max(1)),
@@ -468,11 +593,13 @@ impl Render for ViewerWindow {
             .map(|(text, _)| text.chars().count())
             .unwrap_or(0);
         let word_hits: Vec<(usize, usize)> = word.map(|(_, hits)| hits).unwrap_or_default();
+        let (visual_total, visual_top) = shell.viewer_visual_metrics();
+        let known_cols = shell.text_cols(tn_core::winmenu::WindowKind::Viewer);
         // Риски на треке: строки совпадений без повторов — их считает модель.
         let track_marks: Vec<(usize, Hsla)> = shell
             .viewer_track_lines()
             .into_iter()
-            .map(|line| (line, palette.accent))
+            .map(|line| (shell.viewer_visual_line(line), palette.accent))
             .collect();
         // ANSI первой версии: кнопка есть только там, где в файле есть цвета.
         let ansi = shell.viewer_ansi_enabled();
@@ -512,7 +639,12 @@ impl Render for ViewerWindow {
         } else if shell.viewer().is_some_and(|viewer| viewer.binary()) {
             vec!["hex".to_string(), position_text.clone(), file_size]
         } else {
-            let mut parts = vec![position_text.clone(), file_size, encoding_label.to_string(), eol_label.to_string()];
+            let mut parts = vec![
+                position_text.clone(),
+                file_size,
+                encoding_label.to_string(),
+                eol_label.to_string(),
+            ];
             if cut_short {
                 parts.push("показано начало".to_string());
             }
@@ -525,7 +657,10 @@ impl Render for ViewerWindow {
         // Части файла (размер, кодировка, концы строк) в этом режиме не нужны: их видно
         // кнопками шапки, а чтению они не помогают.
         let fact_parts: Vec<String> = if reading {
-            vec![format!("строка {position} из {line_count} · {} %", zoom.percent())]
+            vec![format!(
+                "строка {position} из {line_count} · {} %",
+                zoom.percent()
+            )]
         } else {
             // `position_text` уже уехал в части (hex-ветка), поэтому копия: `clone` здесь
             // дешевле, чем держать вторую переменную ради одной строки.
@@ -559,28 +694,31 @@ impl Render for ViewerWindow {
             // «Правка» в меню окна, только открывается там, где щёлкнули.
             .on_mouse_down(
                 gpui_kit::MouseButton::Right,
-                cx.listener(
-                    |this, event: &gpui_kit::MouseDownEvent, _window, cx| {
-                        this.context_menu = Some(TextMenu::at(
-                            f32::from(event.position.x),
-                            f32::from(event.position.y),
-                        ));
-                        cx.notify();
-                    },
-                ),
-            )
-            .on_mouse_move(cx.listener(move |this, event: &gpui_kit::MouseMoveEvent, _window, cx| {
-                scroll_pointer_move(this, event, line_count, rows_visible, scroll, cx);
-            }))
-            .on_mouse_up(gpui_kit::MouseButton::Left, cx.listener(|this, _, _window, cx| {
-                this.scroll_pointer.grab.set(None);
-                // Кнопка отпущена — протяжка кончилась: иначе модель ждала бы движения
-                // и прокручивала бы окно мышью без кнопки.
-                this.root.update(cx, |root, cx| {
-                    root.text_drag_end();
+                cx.listener(|this, event: &gpui_kit::MouseDownEvent, _window, cx| {
+                    this.context_menu = Some(TextMenu::at(
+                        f32::from(event.position.x),
+                        f32::from(event.position.y),
+                    ));
                     cx.notify();
-                });
-            }))
+                }),
+            )
+            .on_mouse_move(cx.listener(
+                move |this, event: &gpui_kit::MouseMoveEvent, _window, cx| {
+                    scroll_pointer_move(this, event, visual_total, rows_visible, visual_top, cx);
+                },
+            ))
+            .on_mouse_up(
+                gpui_kit::MouseButton::Left,
+                cx.listener(|this, _, _window, cx| {
+                    this.scroll_pointer.grab.set(None);
+                    // Кнопка отпущена — протяжка кончилась: иначе модель ждала бы движения
+                    // и прокручивала бы окно мышью без кнопки.
+                    this.root.update(cx, |root, cx| {
+                        root.text_drag_end();
+                        cx.notify();
+                    });
+                }),
+            )
             // Колесо листает файл так же, как `wheel down 3` в протоколе: строки считает модель, окно только
             // пересылает. С `Ctrl` колесо делает то же, что `Ctrl+±`: кегль текста, а не прокрутка.
             // Разметка листается так же, как текст: строки у обоих режимов одни и те же.
@@ -618,7 +756,11 @@ impl Render for ViewerWindow {
                         toggle_look(
                             toolbar_button(
                                 "viewer-reading",
-                                if reading { "Выйти (F11)" } else { "Читать (F11)" },
+                                if reading {
+                                    "Выйти (F11)"
+                                } else {
+                                    "Читать (F11)"
+                                },
                             ),
                             reading,
                         )
@@ -660,90 +802,98 @@ impl Render for ViewerWindow {
                                                 "Найти",
                                                 shell.shortcut_label(Command::FindText).as_deref(),
                                             ))
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.root.update(cx, |root, cx| {
-                                        root.viewer_search("");
-                                        cx.notify();
-                                    });
-                                    this.search = Some(String::new());
-                                    cx.notify();
-                                }))
-                            }))
-                            // Колонка оглавления: своя кнопка (знак книги), видна только там,
-                            // где заголовки вообще есть. Флаг ставит модель — та же дверь, что
-                            // у протокола `view outline-column`.
-                            .children(has_outline.then(|| {
-                                toggle_look(
-                                    icon_button("viewer-outline", IconName::BookOpen),
-                                    outline_column,
-                                )
-                                .tooltip(tn_core::menu::tooltip(
-                                    if outline_column {
-                                        "Оглавление колонкой включено"
-                                    } else {
-                                        "Оглавление колонкой"
-                                    },
-                                    None,
-                                ))
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.root.update(cx, |root, cx| {
-                                        root.viewer_outline_toggle();
-                                        cx.notify();
-                                    });
-                                    cx.notify();
-                                }))
-                            }))
-                            .children(has_markup.then(|| {
-                                toggle_look(
-                                    toolbar_button(
-                                        "viewer-raw",
-                                        tn_core::menu::bottom_title(Command::ToggleViewerRaw),
-                                    ),
-                                    raw,
-                                )
-                                .tooltip(tn_core::menu::tooltip(
-                                    "Исходник",
-                                    shell
-                                        .shortcut_label(Command::ToggleViewerRaw)
-                                        .as_deref(),
-                                ))
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.root.update(cx, |root, cx| {
-                                        root.viewer_toggle_raw();
-                                        cx.notify();
-                                    });
-                                    cx.notify();
-                                }))
-                            }))
-                            .child(
-                                toggle_look(toolbar_button("viewer-wrap", "Перенос"), wrap)
-                                    .tooltip(tn_core::menu::tooltip(
-                                        "Перенос строк",
-                                        shell.shortcut_label(Command::ToggleWrap).as_deref(),
-                                    ))
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.wrap_toggle(cx);
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.root.update(cx, |root, cx| {
+                                                    root.viewer_search("");
+                                                    cx.notify();
+                                                });
+                                                this.search = Some(String::new());
+                                                cx.notify();
+                                            }))
+                                    }))
+                                    // Колонка оглавления: своя кнопка (знак книги), видна только там,
+                                    // где заголовки вообще есть. Флаг ставит модель — та же дверь, что
+                                    // у протокола `view outline-column`.
+                                    .children(has_outline.then(|| {
+                                        toggle_look(
+                                            icon_button("viewer-outline", IconName::BookOpen),
+                                            outline_column,
+                                        )
+                                        .tooltip(tn_core::menu::tooltip(
+                                            if outline_column {
+                                                "Оглавление колонкой включено"
+                                            } else {
+                                                "Оглавление колонкой"
+                                            },
+                                            None,
+                                        ))
+                                        .on_click(
+                                            cx.listener(|this, _, _window, cx| {
+                                                this.root.update(cx, |root, cx| {
+                                                    root.viewer_outline_toggle();
+                                                    cx.notify();
+                                                });
+                                                cx.notify();
+                                            }),
+                                        )
+                                    }))
+                                    .children(has_markup.then(|| {
+                                        toggle_look(
+                                            toolbar_button(
+                                                "viewer-raw",
+                                                tn_core::menu::bottom_title(
+                                                    Command::ToggleViewerRaw,
+                                                ),
+                                            ),
+                                            raw,
+                                        )
+                                        .tooltip(tn_core::menu::tooltip(
+                                            "Исходник",
+                                            shell
+                                                .shortcut_label(Command::ToggleViewerRaw)
+                                                .as_deref(),
+                                        ))
+                                        .on_click(
+                                            cx.listener(|this, _, _window, cx| {
+                                                this.root.update(cx, |root, cx| {
+                                                    root.viewer_toggle_raw();
+                                                    cx.notify();
+                                                });
+                                                cx.notify();
+                                            }),
+                                        )
+                                    }))
+                                    .child(
+                                        toggle_look(toolbar_button("viewer-wrap", "Перенос"), wrap)
+                                            .tooltip(tn_core::menu::tooltip(
+                                                "Перенос строк",
+                                                shell
+                                                    .shortcut_label(Command::ToggleWrap)
+                                                    .as_deref(),
+                                            ))
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.wrap_toggle(cx);
+                                            })),
+                                    )
+                                    .children(has_ansi.then(|| {
+                                        toggle_look(toolbar_button("viewer-ansi", "ANSI"), ansi)
+                                            .tooltip(tn_core::menu::tooltip(
+                                                if ansi {
+                                                    "Цвета файла включены"
+                                                } else {
+                                                    "Цвета файла выключены"
+                                                },
+                                                None,
+                                            ))
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.root.update(cx, |root, cx| {
+                                                    root.viewer_toggle_ansi();
+                                                    cx.notify();
+                                                });
+                                                cx.notify();
+                                            }))
                                     })),
                             )
-                            .children(has_ansi.then(|| {
-                                toggle_look(toolbar_button("viewer-ansi", "ANSI"), ansi)
-                                    .tooltip(tn_core::menu::tooltip(
-                                        if ansi {
-                                            "Цвета файла включены"
-                                        } else {
-                                            "Цвета файла выключены"
-                                        },
-                                        None,
-                                    ))
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.root.update(cx, |root, cx| {
-                                            root.viewer_toggle_ansi();
-                                            cx.notify();
-                                        });
-                                        cx.notify();
-                                    }))
-                            })),
-                    )
                     })
                     .when(!reading, |this| {
                         this.child(div().flex_1())
@@ -752,7 +902,10 @@ impl Render for ViewerWindow {
                     .children(reading.then(|| {
                         icon_button("viewer-close-reading", IconName::Close)
                             .ghost()
-                            .tooltip(tn_core::menu::tooltip("Закрыть", Some(tn_core::menu::CLOSE_KEY)))
+                            .tooltip(tn_core::menu::tooltip(
+                                "Закрыть",
+                                Some(tn_core::menu::CLOSE_KEY),
+                            ))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let closed = this.root.update(cx, |root, cx| {
                                     root.close_viewer();
@@ -814,267 +967,400 @@ impl Render for ViewerWindow {
                     // Границы поля текста: по ним понимаем, что протяжка вышла за край и где начинается строка.
                     let body_measured = std::rc::Rc::clone(&self.body.bounds);
                     let body_origin_x = std::rc::Rc::clone(&self.body.origin_x);
-                    text_column = text_column.on_children_prepainted(move |bounds, _window, _cx| {
-                        body_measured.set(bounds.first().zip(bounds.last()).map(|(first, last)| {
-                            let top = f32::from(first.origin.y);
-                            let bottom = f32::from(last.origin.y) + f32::from(last.size.height);
-                            (top, (bottom - top).max(0.0))
-                        }));
+                    let width_root = self.root.clone();
+                    let gutter = viewer_gutter(reading, markdown_mode, zoom);
+                    text_column = text_column.on_children_prepainted(move |bounds, _window, cx| {
+                        body_measured.set(bounds.first().zip(bounds.last()).map(
+                            |(first, last)| {
+                                let top = f32::from(first.origin.y);
+                                let bottom = f32::from(last.origin.y) + f32::from(last.size.height);
+                                (top, (bottom - top).max(0.0))
+                            },
+                        ));
                         body_origin_x.set(bounds.first().map(|bounds| f32::from(bounds.origin.x)));
+                        // The model fits tables and wraps using text_cols. Report the
+                        // actual laid-out row, not the 80-column headless default;
+                        // this also reacts to resize, reading mode, outline and zoom.
+                        if let Some(first) = bounds.first()
+                            && char_width.is_finite()
+                            && char_width > 0.0
+                        {
+                            // Each line has `px_2()` on both sides (8 px per side).
+                            let width = (f32::from(first.size.width) - gutter - 16.0).max(0.0);
+                            let cols = ((width / char_width).floor() as usize).clamp(1, 500);
+                            if cols != known_cols {
+                                let root = width_root.clone();
+                                cx.defer(move |cx| {
+                                    root.update(cx, |root, cx| {
+                                        let kind = tn_core::winmenu::WindowKind::Viewer;
+                                        if root.shell().viewer().is_some()
+                                            && root.shell().text_cols(kind) != cols
+                                        {
+                                            root.set_viewer_cols(cols);
+                                            cx.notify();
+                                        }
+                                    });
+                                });
+                            }
+                        }
                     });
                     // Строки собираем сразу: `cx.listener` ниже берёт `cx` на время вызова,
                     // и ленивый итератор утащил бы ссылку в замыкание, а футер снова берёт `cx`.
                     let mut last_row_abs = scroll;
-                    text_column = text_column.children(rows.iter().enumerate().map(|(index, row)| {
-                        let matched = hit.is_some_and(|line| row.number.trim() == line.to_string());
-                        // Заголовок разметки: крупнее основного текста и цветом
-                        // основного текста. Токен `folder` на светлой бумаге —
-                        // бледный и читается хуже тела; размер здесь значит
-                        // больше цвета, а контраст даёт сам `text`.
-                        let heading_scale = if markdown_mode {
-                            match row.class {
-                                tn_core::highlight::LineClass::Heading(level) => {
-                                    Some(heading_factor(level))
-                                }
-                                _ => None,
-                            }
-                        } else {
-                            None
-                        };
-                        let color = if heading_scale.is_some() {
-                            palette.text
-                        } else {
-                            class_color(palette, row.class).unwrap_or(palette.text)
-                        };
-                        // Номер строки в файле: при переносе продолжение строки имеет пустой
-                        // номер — наследуем последний разобранный логический номер.
-                        let row_abs = if let Ok(n) = row.number.trim().parse::<usize>() {
-                            let abs = n.saturating_sub(1);
-                            last_row_abs = abs;
-                            abs
-                        } else if wrap {
-                            last_row_abs
-                        } else {
-                            let abs = scroll + index;
-                            last_row_abs = abs;
-                            abs
-                        };
-                        let mut line = div().flex().flex_row().w_full().px_2();
-                        if wrap {
-                            // Перенос: высота строки свободная, иначе вторая
-                            // половина логической строки обрезалась бы.
-                            line = line.items_start();
-                            // В чтении дополнительный межстрочный воздух уже в `line_height × 1.25`
-                            // и наружных отступах колонки; не прибавляем ещё 8 px к каждой строке.
-                            if !reading {
-                                line = line.py_1();
-                            }
-                        } else if let Some(scale) = heading_scale {
-                            line = line
-                                .h(px(row_height.as_f32() * scale))
-                                .items_center();
-                        } else {
-                            line = line.h(row_height).items_center();
-                        }
-                        if matched {
-                            line = line.bg(fade(palette.accent, 0.7));
-                        }
-                        // Клик ставит каретку (1), берёт слово (2) или строку (3): число
-                        // кликов приходит из события окна, а разряд выбирает модель.
-                        // Протяжка с нажатой левой тянет выделение от якоря до точки.
-                        line = line
-                            .on_mouse_down(
-                                gpui_kit::MouseButton::Left,
-                                cx.listener(
-                                    move |this,
-                                          event: &gpui_kit::MouseDownEvent,
-                                          _window,
-                                          cx| {
-                                        this.scroll_pointer.grab.set(None);
-                                        this.click_text(
-                                            row_abs,
-                                            f32::from(event.position.x),
-                                            width_shift,
-                                            char_width,
-                                            event.click_count,
-                                            cx,
-                                        );
-                                    },
-                                ),
-                            )
-                            // Правая кнопка по строке — каретка туда, где щёлкнули (как
-                            // выделение строки в панелях), и меню у мыши. Разряд — знак:
-                            // щелчок правой не бывает двойным.
-                            .on_mouse_down(
-                                gpui_kit::MouseButton::Right,
-                                cx.listener(
-                                    move |this,
-                                          event: &gpui_kit::MouseDownEvent,
-                                          _window,
-                                          cx| {
-                                        this.click_text(
-                                            row_abs,
-                                            f32::from(event.position.x),
-                                            width_shift,
-                                            char_width,
-                                            1,
-                                            cx,
-                                        );
-                                        this.context_menu = Some(TextMenu::at(
-                                            f32::from(event.position.x),
-                                            f32::from(event.position.y),
-                                        ));
-                                        cx.notify();
-                                    },
-                                ),
-                            )
-                            .on_mouse_move(cx.listener(
-                                move |this,
-                                      event: &gpui_kit::MouseMoveEvent,
-                                      _window,
-                                      cx| {
-                                    if this.scroll_pointer.grab.get().is_none()
-                                        && event.pressed_button == Some(gpui_kit::MouseButton::Left)
-                                    {
-                                        this.drag_text(
-                                            row_abs,
-                                            f32::from(event.position.x),
-                                            width_shift,
-                                            char_width,
-                                            cx,
-                                        );
-                                        // За верхом или низом поля — окно едет на строку,
-                                        // выделение тянется дальше: строку выбирает модель.
-                                        if let Some((top, height)) = this.body.bounds.get() {
-                                            let y = f32::from(event.position.y);
-                                            if y < top {
-                                                this.root.update(cx, |root, cx| {
-                                                    root.viewer_auto_scroll(-1);
-                                                    cx.notify();
-                                                });
-                                            } else if y > top + height {
-                                                this.root.update(cx, |root, cx| {
-                                                    root.viewer_auto_scroll(1);
-                                                    cx.notify();
-                                                });
-                                            }
+                    text_column = text_column.children(
+                        rows.iter()
+                            .enumerate()
+                            .map(|(index, row)| {
+                                let matched =
+                                    hit.is_some_and(|line| row.number.trim() == line.to_string());
+                                // Заголовок разметки: крупнее основного текста и цветом
+                                // основного текста. Токен `folder` на светлой бумаге —
+                                // бледный и читается хуже тела; размер здесь значит
+                                // больше цвета, а контраст даёт сам `text`.
+                                let heading_scale = if markdown_mode {
+                                    match row.class {
+                                        tn_core::highlight::LineClass::Heading(level) => {
+                                            Some(heading_factor(level))
                                         }
+                                        _ => None,
                                     }
-                                },
-                            ));
-                        // Сдвиг по горизонтали: окно показывает строку с
-                        // Модель уже сдвинула строку на `width_shift`; повторно срезать
-                        // здесь нельзя — это уводит текст относительно каретки и мыши.
-                        let raw_text = row.text.clone();
-                        // ANSI-коды не занимают экранные колонки: модельный курсор и выделение
-                        // используют stripped text, а не байты управляющих последовательностей.
-                        let visible_text = if ansi && has_ansi {
-                            tn_core::highlight::strip_ansi(&raw_text)
-                        } else {
-                            raw_text.clone()
-                        };
-                        let visible_len = visible_text.chars().count();
-                        let caret = cursor.and_then(|(row, col)| {
-                            (row == row_abs && col >= width_shift)
-                                .then_some((col - width_shift).min(visible_len))
-                        });
-                        let selected = selection.and_then(|selection| {
-                            if row_abs < selection.start.0 || row_abs > selection.end.0 {
-                                return None;
-                            }
-                            let start = if row_abs == selection.start.0 {
-                                selection.start.1
-                            } else {
-                                0
-                            };
-                            let end = if row_abs == selection.end.0 {
-                                selection.end.1
-                            } else {
-                                row.text.chars().count()
-                            };
-                            let start = start.saturating_sub(width_shift).min(visible_len);
-                            let end = end.saturating_sub(width_shift).min(visible_len);
-                            (start < end).then_some((start, end))
-                        });
-                        // Вхождения слова в этой строке — те же колонки, что у модели,
-                        // срезанные на горизонтальный сдвиг: при `Alt+→` подсветка
-                        // обязана ехать вместе с текстом.
-                        let marks: Vec<LineMark> = word_hits
-                            .iter()
-                            .filter(|(line, _)| *line == row_abs)
-                            .filter_map(|(_, col)| {
-                                let start = col.saturating_sub(width_shift);
-                                let end = (col + word_shown)
-                                    .saturating_sub(width_shift)
-                                    .min(visible_len);
-                                (start < end && start < visible_len).then_some(LineMark {
-                                    start,
-                                    end,
-                                    color: fade(palette.accent, WORD_ALPHA),
-                                })
-                            })
-                            .collect();
-                        let body = div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .overflow_hidden()
-                            .when(wrap, |this| this.whitespace_normal())
-                            .when(!wrap, |this| this.whitespace_nowrap())
-                            .text_color(color)
-                            // Заголовок крупнее тела: кегль и высота строки своей
-                            // строки растут вместе, иначе крупные буквы налезают
-                            // на соседей (межстрочный интервал задан колонкой).
-                            .when(heading_scale.is_some(), |this| {
-                                let scale = heading_scale.unwrap_or(1.0);
-                                this.text_size(px(text_size.as_f32() * scale))
-                                    .line_height(px(row_height.as_f32() * scale))
-                            })
-                            // Цвета файла: модель отдаёт строку как есть, а куски
-                            // и оттенки раскладывает окно. Без этого
-                            // `Ctrl+Shift+A` показывал бы сырые `\x1b[31m`.
-                            // Каретка и выделение перебивают цвета файла: их видно всегда.
-                            // Но они — в координатах **исходной** строки, а `runs`
-                            // уже без маркеров (таблица — с паддингом и `│`): в разметке они
-                            // встали бы не на те знаки. Поэтому строка с кареткой/выделением
-                            // рисуется сырым текстом, как до `dea6f32`.
-                            .child(if caret.is_some() || selected.is_some() || !marks.is_empty() {
-                                let md_runs: &[tn_core::markdown::Run] =
-                                    if markdown_mode && !row.runs.is_empty() && width_shift == 0 {
-                                        &row.runs
+                                } else {
+                                    None
+                                };
+                                let color = if heading_scale.is_some() {
+                                    palette.text
+                                } else {
+                                    class_color(palette, row.class).unwrap_or(palette.text)
+                                };
+                                // Номер строки в файле: при переносе продолжение строки имеет пустой
+                                // номер — наследуем последний разобранный логический номер.
+                                let row_abs = if let Ok(n) = row.number.trim().parse::<usize>() {
+                                    let abs = n.saturating_sub(1);
+                                    last_row_abs = abs;
+                                    abs
+                                } else if wrap || markdown_mode {
+                                    last_row_abs
+                                } else {
+                                    let abs = scroll + index;
+                                    last_row_abs = abs;
+                                    abs
+                                };
+                                let mut line = div().flex().flex_row().w_full().px_2();
+                                if table_rows[index].is_some() {
+                                    line = line.h(row_height).items_center();
+                                } else if let Some(scale) = heading_scale {
+                                    line = line.h(px(row_height.as_f32() * scale)).items_center();
+                                } else {
+                                    line = line.h(row_height).items_center();
+                                }
+                                if matched {
+                                    line = line.bg(fade(palette.accent, 0.7));
+                                }
+                                let click_map = column_maps[index].clone();
+                                let right_map = click_map.clone();
+                                let drag_map = click_map.clone();
+                                // Клик ставит каретку (1), берёт слово (2) или строку (3): число
+                                // кликов приходит из события окна, а разряд выбирает модель.
+                                // Протяжка с нажатой левой тянет выделение от якоря до точки.
+                                line = line
+                                    .on_mouse_down(
+                                        gpui_kit::MouseButton::Left,
+                                        cx.listener(
+                                            move |this,
+                                                  event: &gpui_kit::MouseDownEvent,
+                                                  _window,
+                                                  cx| {
+                                                this.scroll_pointer.grab.set(None);
+                                                if click_map.is_empty() {
+                                                    this.click_text(
+                                                        row_abs,
+                                                        f32::from(event.position.x),
+                                                        width_shift,
+                                                        char_width,
+                                                        event.click_count,
+                                                        cx,
+                                                    );
+                                                } else {
+                                                    let x = f32::from(event.position.x)
+                                                        - this.body.origin_x.get().unwrap_or(0.0);
+                                                    let col = column_at_with(
+                                                        x,
+                                                        0,
+                                                        char_width,
+                                                        this.pointer_gutter(cx),
+                                                    );
+                                                    let mapped =
+                                                        click_map.get(col).copied().unwrap_or_else(
+                                                            || *click_map.last().unwrap_or(&0),
+                                                        );
+                                                    this.pointer_click(
+                                                        row_abs,
+                                                        mapped,
+                                                        event.click_count,
+                                                        cx,
+                                                    );
+                                                }
+                                            },
+                                        ),
+                                    )
+                                    // Правая кнопка по строке — каретка туда, где щёлкнули (как
+                                    // выделение строки в панелях), и меню у мыши. Разряд — знак:
+                                    // щелчок правой не бывает двойным.
+                                    .on_mouse_down(
+                                        gpui_kit::MouseButton::Right,
+                                        cx.listener(
+                                            move |this,
+                                                  event: &gpui_kit::MouseDownEvent,
+                                                  _window,
+                                                  cx| {
+                                                if right_map.is_empty() {
+                                                    this.click_text(
+                                                        row_abs,
+                                                        f32::from(event.position.x),
+                                                        width_shift,
+                                                        char_width,
+                                                        1,
+                                                        cx,
+                                                    );
+                                                } else {
+                                                    let x = f32::from(event.position.x)
+                                                        - this.body.origin_x.get().unwrap_or(0.0);
+                                                    let col = column_at_with(
+                                                        x,
+                                                        0,
+                                                        char_width,
+                                                        this.pointer_gutter(cx),
+                                                    );
+                                                    let mapped =
+                                                        right_map.get(col).copied().unwrap_or_else(
+                                                            || *right_map.last().unwrap_or(&0),
+                                                        );
+                                                    this.pointer_click(row_abs, mapped, 1, cx);
+                                                }
+                                                this.context_menu = Some(TextMenu::at(
+                                                    f32::from(event.position.x),
+                                                    f32::from(event.position.y),
+                                                ));
+                                                cx.notify();
+                                            },
+                                        ),
+                                    )
+                                    .on_mouse_move(cx.listener(
+                                        move |this,
+                                              event: &gpui_kit::MouseMoveEvent,
+                                              _window,
+                                              cx| {
+                                            if this.scroll_pointer.grab.get().is_none()
+                                                && event.pressed_button
+                                                    == Some(gpui_kit::MouseButton::Left)
+                                            {
+                                                if drag_map.is_empty() {
+                                                    this.drag_text(
+                                                        row_abs,
+                                                        f32::from(event.position.x),
+                                                        width_shift,
+                                                        char_width,
+                                                        cx,
+                                                    );
+                                                } else {
+                                                    let x = f32::from(event.position.x)
+                                                        - this.body.origin_x.get().unwrap_or(0.0);
+                                                    let col = column_at_with(
+                                                        x,
+                                                        0,
+                                                        char_width,
+                                                        this.pointer_gutter(cx),
+                                                    );
+                                                    let mapped =
+                                                        drag_map.get(col).copied().unwrap_or_else(
+                                                            || *drag_map.last().unwrap_or(&0),
+                                                        );
+                                                    this.pointer_drag(row_abs, mapped, cx);
+                                                }
+                                                // За верхом или низом поля — окно едет на строку,
+                                                // выделение тянется дальше: строку выбирает модель.
+                                                if let Some((top, height)) = this.body.bounds.get()
+                                                {
+                                                    let y = f32::from(event.position.y);
+                                                    if y < top {
+                                                        this.root.update(cx, |root, cx| {
+                                                            root.viewer_auto_scroll(-1);
+                                                            cx.notify();
+                                                        });
+                                                    } else if y > top + height {
+                                                        this.root.update(cx, |root, cx| {
+                                                            root.viewer_auto_scroll(1);
+                                                            cx.notify();
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    ));
+                                // Сдвиг по горизонтали: окно показывает строку с
+                                // Модель уже сдвинула строку на `width_shift`; повторно срезать
+                                // здесь нельзя — это уводит текст относительно каретки и мыши.
+                                let raw_text = row.text.clone();
+                                // ANSI-коды не занимают экранные колонки: модельный курсор и выделение
+                                // используют stripped text, а не байты управляющих последовательностей.
+                                let visible_text = if ansi && has_ansi {
+                                    tn_core::highlight::strip_ansi(&raw_text)
+                                } else {
+                                    raw_text.clone()
+                                };
+                                let visible_len = visible_text.chars().count();
+                                let map = &column_maps[index];
+                                let to_visible = |col: usize| -> usize {
+                                    if map.is_empty() {
+                                        col.saturating_sub(width_shift).min(visible_len)
                                     } else {
-                                        &[]
+                                        map.iter()
+                                            .position(|value| *value >= col)
+                                            .unwrap_or(visible_len)
+                                            .min(visible_len)
+                                    }
+                                };
+                                let caret = cursor.and_then(|(row, col)| {
+                                    if row != row_abs {
+                                        return None;
+                                    }
+                                    if !map.is_empty() && !map.iter().any(|value| *value == col) {
+                                        return None;
+                                    }
+                                    (col >= width_shift || !map.is_empty())
+                                        .then_some(to_visible(col))
+                                });
+                                let selected = selection.and_then(|selection| {
+                                    if row_abs < selection.start.0 || row_abs > selection.end.0 {
+                                        return None;
+                                    }
+                                    let start = if row_abs == selection.start.0 {
+                                        selection.start.1
+                                    } else {
+                                        0
                                     };
-                                text_line(
-                                    palette,
-                                    &visible_text,
-                                    caret,
-                                    selected,
-                                    &marks,
-                                    md_runs,
-                                    char_width,
-                                    wrap,
-                                )
-                            } else if markdown_mode && !row.runs.is_empty() && width_shift == 0 {
-                                markdown_line(palette, &row.runs, char_width, wrap)
-                            } else {
-                                ansi_line(palette, &raw_text, wrap)
-                            });
-                        // В режиме чтения и в разметке поле номеров скрыто (`0.0`).
-                        let gutter_w = viewer_gutter(reading, markdown_mode, zoom);
-                        line.when(gutter_w > 0.0, |this| {
-                            this.child(
-                                div()
-                                    .w(px(gutter_w))
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .justify_end()
-                                    .pr_2()
-                                    .text_color(palette.text_muted)
-                                    .child(row.number.clone()),
-                            )
-                        })
-                        .child(body)
-                    }).collect::<Vec<_>>());
+                                    let end = if row_abs == selection.end.0 {
+                                        selection.end.1
+                                    } else {
+                                        usize::MAX
+                                    };
+                                    if map.is_empty() {
+                                        let start = to_visible(start);
+                                        let end = to_visible(end);
+                                        return (start < end).then_some((start, end));
+                                    }
+                                    let first = (0..visible_len).find(|i| {
+                                        map.get(*i).is_some_and(|col| *col >= start && *col < end)
+                                    })?;
+                                    let last = (first..visible_len).rfind(|i| {
+                                        map.get(*i).is_some_and(|col| *col >= start && *col < end)
+                                    })?;
+                                    Some((first, last + 1))
+                                });
+                                let marks: Vec<LineMark> = word_hits
+                                    .iter()
+                                    .filter(|(line, _)| *line == row_abs)
+                                    .filter_map(|(_, col)| {
+                                        if map.is_empty() {
+                                            let start = to_visible(*col);
+                                            let end = to_visible(col.saturating_add(word_shown));
+                                            return (start < end).then_some(LineMark {
+                                                start,
+                                                end,
+                                                color: fade(palette.accent, WORD_ALPHA),
+                                            });
+                                        }
+                                        let end_col = col.saturating_add(word_shown);
+                                        let start = (0..visible_len).find(|i| {
+                                            map.get(*i).is_some_and(|v| *v >= *col && *v < end_col)
+                                        })?;
+                                        let end = (start..visible_len).rfind(|i| {
+                                            map.get(*i).is_some_and(|v| *v >= *col && *v < end_col)
+                                        })? + 1;
+                                        Some(LineMark {
+                                            start,
+                                            end,
+                                            color: fade(palette.accent, WORD_ALPHA),
+                                        })
+                                    })
+                                    .collect();
+                                let body = div()
+                                    .flex_1()
+                                    .when(table_rows[index].is_some(), |this| this.h_full())
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .when(wrap, |this| this.whitespace_normal())
+                                    .when(!wrap, |this| this.whitespace_nowrap())
+                                    .text_color(color)
+                                    // Заголовок крупнее тела: кегль и высота строки своей
+                                    // строки растут вместе, иначе крупные буквы налезают
+                                    // на соседей (межстрочный интервал задан колонкой).
+                                    .when(heading_scale.is_some(), |this| {
+                                        let scale = heading_scale.unwrap_or(1.0);
+                                        this.text_size(px(text_size.as_f32() * scale))
+                                            .line_height(px(row_height.as_f32() * scale))
+                                    })
+                                    // Цвета файла: модель отдаёт строку как есть, а куски
+                                    // и оттенки раскладывает окно. Без этого
+                                    // `Ctrl+Shift+A` показывал бы сырые `\x1b[31m`.
+                                    // Каретка и выделение перебивают цвета файла: их видно всегда.
+                                    // Но они — в координатах **исходной** строки, а `runs`
+                                    // уже без маркеров (таблица — с паддингом и `│`): в разметке они
+                                    // встали бы не на те знаки. Поэтому строка с кареткой/выделением
+                                    // рисуется сырым текстом, как до `dea6f32`.
+                                    .child(if let Some((rule, header)) = table_rows[index] {
+                                        markdown_table_line(
+                                            palette, &row.runs, char_width, rule, header, caret,
+                                            selected, &marks,
+                                        )
+                                    } else if caret.is_some()
+                                        || selected.is_some()
+                                        || !marks.is_empty()
+                                    {
+                                        let md_runs: &[tn_core::markdown::Run] = if markdown_mode
+                                            && !row.runs.is_empty()
+                                            && width_shift == 0
+                                        {
+                                            &row.runs
+                                        } else {
+                                            &[]
+                                        };
+                                        text_line(
+                                            palette,
+                                            &visible_text,
+                                            caret,
+                                            selected,
+                                            &marks,
+                                            md_runs,
+                                            char_width,
+                                            wrap,
+                                        )
+                                    } else if markdown_mode
+                                        && !row.runs.is_empty()
+                                        && width_shift == 0
+                                    {
+                                        markdown_line(palette, &row.runs, char_width, wrap)
+                                    } else {
+                                        ansi_line(palette, &raw_text, wrap)
+                                    });
+                                // В режиме чтения и в разметке поле номеров скрыто (`0.0`).
+                                let gutter_w = viewer_gutter(reading, markdown_mode, zoom);
+                                line.when(gutter_w > 0.0, |this| {
+                                    this.child(
+                                        div()
+                                            .w(px(gutter_w))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .justify_end()
+                                            .pr_2()
+                                            .text_color(palette.text_muted)
+                                            .child(row.number.clone()),
+                                    )
+                                })
+                                .child(body)
+                            })
+                            .collect::<Vec<_>>(),
+                    );
                     // Колонка оглавления слева от текста: заголовки, отступ по уровню,
                     // клик ведёт окно на строку той же дверью, что `view goto`.
                     let active_outline = outline_rows
@@ -1138,9 +1424,9 @@ impl Render for ViewerWindow {
                         .child(scroll_bar(
                             "viewer-scrollbar",
                             palette,
-                            line_count,
+                            visual_total,
                             rows_visible,
-                            scroll,
+                            visual_top,
                             // Совпадения `Ctrl+F` — акцентом; ошибки проверки у просмотра нет.
                             &track_marks,
                             self.scroll_pointer.clone(),
@@ -1150,9 +1436,11 @@ impl Render for ViewerWindow {
                 }
             }))
             // Картинка: файл целиком, вписанный в окно — тело из `preview.rs`.
-            .children(backend.image().map(|(path, caption)| {
-                preview_image(palette, path.to_path_buf(), caption)
-            }))
+            .children(
+                backend
+                    .image()
+                    .map(|(path, caption)| preview_image(palette, path.to_path_buf(), caption)),
+            )
             // Строка поиска — над футером, как в первой версии.
             .children(self.search.as_ref().map(|query| {
                 let (matches, current) = search_counts;
@@ -1168,10 +1456,9 @@ impl Render for ViewerWindow {
                             .children(fact_parts.into_iter().map(status_fact))
                             .children((!reading).then_some(word_fact).flatten().map(status_fact)),
                     )
-                    .children((!reading).then(|| {
-                        status_hints()
-                            .child(format!("{} %", zoom.percent()))
-                    })),
+                    .children(
+                        (!reading).then(|| status_hints().child(format!("{} %", zoom.percent()))),
+                    ),
             )
             // Раскрывашка меню и модальный диалог — поверх файла и футера;
             // прогресс операции — под диалогом, но поверх текста: иначе долгая

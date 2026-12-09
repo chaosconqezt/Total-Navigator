@@ -31,7 +31,9 @@ pub enum MarkdownKind {
         header: bool,
     },
     /// Линия под шапкой таблицы.
-    TableRule { widths: Vec<usize> },
+    TableRule {
+        widths: Vec<usize>,
+    },
 }
 
 /// Инлайн-фрагмент строки.
@@ -321,44 +323,68 @@ fn fit_cells(mut cells: Vec<String>, columns: usize) -> Vec<String> {
 /// Ячейки строки таблицы: без крайних `|`, с обрезанными пробелами.
 /// Разделитель `|` внутри обратных кавычек или экранированный `\|` не режет ячейку.
 fn table_cells(line: &str) -> Option<Vec<String>> {
-    let trimmed = line.trim();
-    if !trimmed.contains('|') {
-        return None;
-    }
-    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
-    let inner = if inner.ends_with('|') && !inner.ends_with("\\|") {
-        &inner[..inner.len() - 1]
-    } else {
-        inner
-    };
+    let chars: Vec<char> = line.trim().chars().collect();
     let mut cells = Vec::new();
-    let mut current = String::new();
-    let mut chars = inner.chars().peekable();
-    let mut in_code = false;
-    while let Some(ch) = chars.next() {
-        if ch == '\\' && chars.peek() == Some(&'|') && !in_code {
-            current.push('|');
-            chars.next();
+    let mut cell = String::new();
+    let mut index = 0;
+    let mut code_ticks = 0;
+    let mut separators = 0;
+
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\\' && code_ticks == 0 && index + 1 < chars.len() {
+            // Keep the escape for the inline parser. In particular, an even
+            // number of backslashes does not escape the next separator.
+            cell.push(ch);
+            cell.push(chars[index + 1]);
+            index += 2;
             continue;
         }
         if ch == '`' {
-            in_code = !in_code;
-            current.push(ch);
+            let count = chars[index..].iter().take_while(|ch| **ch == '`').count();
+            if code_ticks == count {
+                code_ticks = 0;
+            } else if code_ticks == 0 {
+                // An unmatched opening run is literal, not an unclosed code
+                // span that swallows every following table separator.
+                let mut after = index + count;
+                while after < chars.len() {
+                    if chars[after] != '`' {
+                        after += 1;
+                        continue;
+                    }
+                    let next = chars[after..].iter().take_while(|ch| **ch == '`').count();
+                    if next == count {
+                        code_ticks = count;
+                        break;
+                    }
+                    after += next;
+                }
+            }
+            cell.extend(std::iter::repeat_n('`', count));
+            index += count;
             continue;
         }
-        if ch == '|' && !in_code {
-            cells.push(current.trim().to_string());
-            current.clear();
+        if ch == '|' && code_ticks == 0 {
+            separators += 1;
+            if index != 0 {
+                cells.push(cell.trim().to_string());
+                cell.clear();
+            }
+            index += 1;
+            if index == chars.len() {
+                return Some(cells);
+            }
             continue;
         }
-        current.push(ch);
+        cell.push(ch);
+        index += 1;
     }
-    cells.push(current.trim().to_string());
-    if cells.is_empty() {
-        None
-    } else {
-        Some(cells)
+    if separators == 0 {
+        return None;
     }
+    cells.push(cell.trim().to_string());
+    Some(cells)
 }
 
 /// Линия `| --- | :---: |`: только дефисы и двоеточия, хотя бы один дефис.
@@ -639,8 +665,17 @@ fn next_span(text: &str, prev_char: Option<char>) -> Option<(MarkdownSpan, usize
             let end = search_from + pos;
             let after_end = &rest[end + ticks..];
             if !after_end.starts_with('`') && end > 0 {
-                let inner = rest[..end].trim();
-                let code = if inner.is_empty() { &rest[..end] } else { inner };
+                // CommonMark removes exactly one surrounding space only when
+                // both sides have one and the contents are not all spaces.
+                let inner = &rest[..end];
+                let code = if inner.starts_with(' ')
+                    && inner.ends_with(' ')
+                    && inner.chars().any(|ch| ch != ' ')
+                {
+                    &inner[1..inner.len() - 1]
+                } else {
+                    inner
+                };
                 return Some((MarkdownSpan::Code(code.to_string()), ticks + end + ticks));
             }
             let skip = rest[end..].chars().take_while(|ch| *ch == '`').count();
@@ -1196,6 +1231,21 @@ mod tests {
     }
 
     #[test]
+    fn inline_code_keeps_significant_spaces_and_matching_tick_lengths() {
+        let parsed = parse(&[String::from("``  a ` b  `` and ` x ` and `   `")]);
+        assert_eq!(
+            parsed[0].spans,
+            vec![
+                MarkdownSpan::Code(" a ` b ".to_string()),
+                MarkdownSpan::Text(" and ".to_string()),
+                MarkdownSpan::Code("x".to_string()),
+                MarkdownSpan::Text(" and ".to_string()),
+                MarkdownSpan::Code("   ".to_string()),
+            ]
+        );
+    }
+
+    #[test]
     fn parses_inline_links_and_keeps_unmatched_markers() {
         let parsed = parse(&[String::from("[docs](./README.md) **open")]);
 
@@ -1325,7 +1375,10 @@ mod tests {
             rule.chars().count(),
             "строка и линия одной ширины: {row:?} / {rule:?}"
         );
-        assert!(row.contains(&long), "длинная ячейка показана целиком: {row}");
+        assert!(
+            row.contains(&long),
+            "длинная ячейка показана целиком: {row}"
+        );
         assert!(!row.contains('…'), "текст не обрезан: {row}");
     }
 
@@ -1378,11 +1431,12 @@ mod tests {
             "ячейка перенесена внутри колонки: {fitted:?}"
         );
         assert!(
+            fitted.iter().all(|line| line.text.chars().count() <= 40),
+            "строка в бюджете окна: {:?}",
             fitted
                 .iter()
-                .all(|line| line.text.chars().count() <= 40),
-            "строка в бюджете окна: {:?}",
-            fitted.iter().map(|line| line.text.clone()).collect::<Vec<_>>()
+                .map(|line| line.text.clone())
+                .collect::<Vec<_>>()
         );
         assert!(
             fitted
@@ -1450,7 +1504,11 @@ mod tests {
         use super::MD_MARKS;
         for mark in MD_MARKS {
             let sample = mark.sample();
-            assert!(!sample.trim().is_empty(), "у маркера {} нет образца", mark.id());
+            assert!(
+                !sample.trim().is_empty(),
+                "у маркера {} нет образца",
+                mark.id()
+            );
             // Образец в обратных кавычках не должен содержать их внутри: иначе
             // разбор закроет кусок раньше времени и шпаргалка поедет.
             if sample.starts_with('`') && sample.ends_with('`') && sample.len() > 2 {
@@ -1504,11 +1562,36 @@ mod tests {
         ));
         assert_eq!(document[0].kind, MarkdownKind::Code);
         assert_eq!(document[1].kind, MarkdownKind::Code);
-        assert_eq!(document[1].spans, vec![MarkdownSpan::Text("```".to_string())]);
+        assert_eq!(
+            document[1].spans,
+            vec![MarkdownSpan::Text("```".to_string())]
+        );
         assert_eq!(document[2].kind, MarkdownKind::Code);
         assert!(matches!(
             &document[5].kind,
             MarkdownKind::TableRow { cells, .. } if cells == &vec!["a|b".to_string(), "x|y".to_string()]
         ));
+    }
+    #[test]
+    fn table_code_delimiters_and_escaped_pipes_are_split_without_losing_cells() {
+        let document = parse(&lines(
+            "| A | B | C |\n| --- | --- | --- |\n| ``x`|y`` | a\\|b | two\\\\|tail |\n",
+        ));
+        let MarkdownKind::TableRow { cells, .. } = &document[2].kind else {
+            panic!("not a table row: {:?}", document[2]);
+        };
+        assert_eq!(cells[0], "x`|y");
+        assert_eq!(cells[1], "a|b");
+        assert_eq!(cells[2], "two\\ | tail");
+        assert_eq!(document.len(), 4);
+    }
+
+    #[test]
+    fn unmatched_code_delimiter_does_not_hide_the_next_separator() {
+        let document = parse(&lines("| A | B |\n| - | - |\n| `open | second |\n"));
+        assert!(
+            matches!(&document[2].kind, MarkdownKind::TableRow { cells, .. }
+            if cells == &vec!["`open".to_string(), "second".to_string()])
+        );
     }
 }

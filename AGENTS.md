@@ -53,7 +53,7 @@
 ## 2. Что читать всегда
 
 Всегда этот файл. Остальное — только по адресу: один раздел по карте §8, один раз на задачу.
-Правка окна/диалога/строки — сначала `.agents/skills/ui/SKILL.md`, потом `docs/UI.md` (§9).
+Правка окна/диалога/строки — сначала `../gpui-kit-theme/skills/ui/SKILL.md`, потом `docs/UI.md` (§9).
 
 ## 3. Задача от человека
 
@@ -86,7 +86,7 @@
    последствий и приватных деталей реализации мало полезны.
 7. **Документы — один вопрос на файл.** Процесс — здесь, факты — в одном справочнике, дубли
    запрещены (карта «Одна правда» — §8). Лимита строк нет.
-8. **API — из навыка, не из исходников:** `.agents/skills/` по маршруту §9 → точечно сайт →
+8. **API — из навыка, не из исходников:** `../gpui-kit-theme/skills/` по маршруту §9 → точечно сайт →
    человек. `~/.cargo/registry/**`, `target/**`, `vendor/**` не открывать и не вендорить; API
    не выдумывать. Обновление навыков — §9.
 9. **Тесты — контракт.** Красный тест — факт о коде. Менять можно, только если задача называет
@@ -176,7 +176,7 @@ cargo clippy -q --all-targets
 
 Не читать целиком `crates/**`, справочники-эталоны и приёмку (`GUI.md`/`SMOKE.md`) — заменяется
 адресом из задачи и разделом по якорю `##`. Не читать `~/.cargo/registry/**`, `target/**`,
-`vendor/**`, `.agents/skills/**`, чужие менеджеры (`../refs/**`) — §9 («Куда не лезть», маршрут).
+`vendor/**`, чужие менеджеры (`../refs/**`) — §9 («Куда не лезть», маршрут).
 
 ### Одна правда (не дублировать)
 
@@ -202,26 +202,27 @@ cargo clippy -q --all-targets
 
 ## 9. Скиллы, API и песочница
 
-### Скиллы GPUI Kit: что читать и когда
+### Единые скиллы в `../gpui-kit-theme/skills/` (один источник правды)
 
-Навыки — копии `longbridge/gpui-kit` (тег = `gpui-kit` в `Cargo.lock`) в `.agents/skills/`:
-вход — `gpui-kit/SKILL.md` и `gpui-kit-design-guides/SKILL.md`, детали — `references/` по
-маршруту ниже. Целиком (~10 000 строк) не читать.
+Локальной папки `.agents/skills/` в приложениях нет — все общие скиллы живут рядом с семейной
+темой в `../gpui-kit-theme/skills/`:
+
+- **`../gpui-kit-theme/skills/ui/SKILL.md` (`family-ui`)** и **`../gpui-kit-theme/PORTING.md`** —
+  единственный свод визуальных правил семьи (окно, полосы, диалог, кнопки, список, свойства, числа).
+  Дизайн-гайд апстрима (`gpui-kit-design-guides` / `design-guides.md`) отвергнут и удалён.
+- **`../gpui-kit-theme/skills/gpui-kit/SKILL.md`** (+ `references/` по маршруту ниже) — чисто
+  технический справочник по механике `gpui-kit` (API, `Entity`, события, фокус, виртуализация).
+  Целиком не читать.
 
 ### Оформление: два слоя
 
-Про «как выглядит» — не скиллы GPUI Kit, а, в этом порядке:
+1. `../gpui-kit-theme/skills/ui/SKILL.md` — общий закон оформления семьи: читать до первой вёрстки.
+2. `docs/UI.md` — как эти правила приземлены у нас: конкретные файлы, тесты `ui_rules` и двери протокола.
 
-1. `.agents/skills/ui/SKILL.md` — **наш** навык вкуса (окно, диалог, список, свойства, числа в
-   колонках): до первой вёрстки. Наших путей/крейтов/тестов в нём нет; апстрим его не
-   перезаписывает (обновление трогает только `gpui-kit` и `gpui-kit-design-guides`).
-2. `docs/UI.md` — те же §, но про нас: файлы, тесты, двери протокола.
+### Источники по механике GPUI Kit: порядок
 
-### Источники: порядок
-
-1. **Навык** по маршруту ниже — не отвечать по памяти, сигнатуры не выдумывать.
-2. **Точечно сайт** `https://gpui-kit.com/llms.txt` (гайды `coding-guides.md`,
-   `component/{name}.md`, `design-guides.md`); `llms-full.txt` — последнее средство.
+1. **Навык** `../gpui-kit-theme/skills/gpui-kit/` по маршруту ниже — не отвечать по памяти, сигнатуры не выдумывать.
+2. **Точечно сайт** `https://gpui-kit.com/llms.txt` (`coding-guides.md`, `component/{name}.md`, **не** `design-guides.md`); `llms-full.txt` — последнее средство.
 3. **Человек** — если нет и там. По исходникам не гадать.
 
 ### Куда не лезть
@@ -229,27 +230,25 @@ cargo clippy -q --all-targets
 - Исходники `gpui`/`gpui-kit`/`gpui-*` в `~/.cargo/registry/**`, `target/**`, `vendor/**` —
   не читать, не копировать, не вендорить.
 - `gpui` отдельно в манифесты не добавлять: единственная UI-зависимость — `gpui-kit = "0.12"`
-  (`tn-ui`/`tn-app` под фичей `gui`, `tn-gui-tests` с `test-support`).
-- Файлы навыка не править: это копии апстрима, правка ломает обновление.
+  (`tn-ui`/`tn-app` под фичей `gui`).
+- GUI-харнессы (`#[gpui_kit::test]`, `TestAppContext`, `VisualTestContext`) запрещены.
 - Вне области первой версии: WASM, JS-расширения, графики, Tree-sitter-редактор, dock-раскладка —
   сначала меняется документ (`ARCHITECTURE.md` §9, `GAPS.md` §3).
 
-### Маршрут по задачам
+### Маршрут по задачам (относительно `../gpui-kit-theme/skills/`)
 
 | Задача | Читать | Раздел / что искать |
 |---|---|---|
-| Архитектура, состояние, RenderOnce vs Entity, списки и большие данные | `references/coding-guides.md` + `gpui/element-patterns.md` | «Architecture at a glance», «State ownership», «Choose the right unit», «Lists, tables, and large data» (`VirtualList`/delegates) |
-| Выбор компонента, раскладка, плотность, состояния | `design-guides/SKILL.md` → `references/design-guides.md` | всегда до первой вёрстки |
-| Тема, стили, токены | `coding-guides.md` + `gpui/layout-style.md` | «Theme and styling», `cx.theme()` |
-| Тесты; ошибки на ревью; публичный API и имена | `coding-guides.md` (+ `gpui/test.md`, `test-examples.md`, `test-reference.md`) | разделы про тесты, «Common failure modes», «Public API design» |
-| Клавиши/действия; фокус; фон и отмена; события; ID | `gpui/action.md`, `focus-handle.md`, `async.md`, `event.md`, `element-id.md` | `actions!`/dispatch; trap фокуса; `cx.spawn`/`Task`; `cx.subscribe`/`DismissEvent`; домен ID вместо индекса |
-| Диалоги, попапы, оверлеи | `references/conventions.md` + `recipes.md` | overlay-слои, `open_dialog`, `Root` |
+| Оформление окна, выбор контролов, раскладка, плотность, состояния | `ui/SKILL.md` + `../PORTING.md` | всегда до первой вёрстки (вместо удалённого `design-guides`) |
+| Архитектура, состояние, RenderOnce vs Entity, списки и большие данные | `gpui-kit/references/coding-guides.md` + `gpui-kit/references/gpui/element-patterns.md` | «Architecture at a glance», «State ownership», «Choose the right unit», «Lists, tables, and large data» |
+| Тема, стили, токены | `ui/SKILL.md` + `gpui-kit/references/gpui/layout-style.md` | `gpui-kit-theme` (`active_palette`, `controls`, `dialog`, `list`) |
+| Ошибки на ревью; публичный API и имена | `gpui-kit/references/coding-guides.md` | «Common failure modes», «Public API design» |
+| Клавиши/действия; фокус; фон и отмена; события; ID | `gpui-kit/references/gpui/{action,focus-handle,async,event,element-id}.md` | `actions!`/dispatch; trap фокуса; `cx.spawn`/`Task`; `cx.subscribe`; домен ID вместо индекса |
+| Диалоги, попапы, оверлеи | `ui/SKILL.md` §6 + `gpui-kit/references/{conventions,recipes}.md` | `gpui_kit_theme::dialog`, overlay-слои, `open_dialog`, `Root` |
 
-### Обновление и новые навыки
+### Обновление навыков
 
-Обновлять навыки агент вправе сам: тег `v<версия>` из `Cargo.lock`, замена обоих в
-`.agents/skills/`, затем `grep -n '^## ' references/coding-guides.md` — поправить маршрут.
-Навык не из этого апстрима — сначала человек. В отчёте: что, откуда, версия, правки маршрута.
+Обновляется один раз в `../gpui-kit-theme/skills/gpui-kit` (по памятке в `../gpui-kit-theme/AGENTS.md`, без возврата `gpui-kit-design-guides` и `test*.md`).
 
 ### Песочница: таймер на всё
 

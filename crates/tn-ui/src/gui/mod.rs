@@ -9,11 +9,11 @@
 
 use std::time::Instant;
 
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::theme::ActiveTheme as _;
 use gpui_kit::component::{Disableable as _, Icon, IconName};
-use gpui_kit::component::WindowExt as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{Hsla, IntoElement, Keystroke, ObjectFit, SharedString, Window, div, img, px};
 
@@ -36,8 +36,8 @@ use gpui_kit_theme::roles::{
     soft_accent_background, title_bar_look,
 };
 use gpui_kit_theme::{
-    MENU_MIN_WIDTH, PANE_UNDERLINE, ROW_HEIGHT, SCROLLBAR_WIDTH as PANEL_SCROLLBAR_WIDTH,
-    TITLE_BAR_HEIGHT, TOOLBAR_CONTROL, TextToken as _,
+    BAND_HEIGHT, MENU_MIN_WIDTH, PANE_UNDERLINE, ROW_HEIGHT,
+    SCROLLBAR_WIDTH as PANEL_SCROLLBAR_WIDTH, TITLE_BAR_HEIGHT, TextToken as _,
 };
 
 /// Высота строки в пикселях — из токена темы и текущего `rem` окна. Одно число на отрисовку
@@ -49,12 +49,12 @@ fn row_px(window: &Window) -> f32 {
 /// Плотная высота строки файловой панели: доля токена `ROW_HEIGHT` с полом 18 px —
 /// при плотном токене темы (22 px) строка панели становится 18 px, ритм TC.
 fn panel_row_px(window: &Window) -> f32 {
-    (row_px(window) * 0.78).round().max(18.0)
+    gpui_kit_theme::panel_row_px(f32::from(window.rem_size()))
 }
 
-/// Высота полосы с контролом темы: меню, тулбар и вкладки стоят на одной сетке.
+/// Высота полосы тулбара — единый семейный токен `BAND_HEIGHT`.
 fn toolbar_px(window: &Window) -> f32 {
-    f32::from(TOOLBAR_CONTROL.to_pixels(window.rem_size()))
+    f32::from(BAND_HEIGHT.to_pixels(window.rem_size()))
 }
 
 /// Сколько строк панели видно в окне такой высоты. Хром считается из токенов темы и `rem`
@@ -233,10 +233,7 @@ fn row_element(
     // Эскизы: миниатюра слева от имени. Рисуем только там, где модель уже
     // посчитала эскиз (`row.thumb`), — значит, файл точно картинка, и строка
     // не ждёт ни декодера, ни отказа. Уменьшает картинку GPU (`ScaleDown`).
-    if thumbnails
-        && row.thumb.is_some()
-        && row.kind == tn_core::entry::EntryKind::File
-    {
+    if thumbnails && row.thumb.is_some() && row.kind == tn_core::entry::EntryKind::File {
         row_div = row_div.child(
             img(std::path::Path::new(&row.path))
                 .id(SharedString::from(format!("thumb-{id}")))
@@ -379,7 +376,11 @@ fn pane_columns(
             .h_full()
             .overflow_hidden()
             .whitespace_nowrap()
-            .text_color(if active { palette.accent } else { palette.text_muted })
+            .text_color(if active {
+                palette.accent
+            } else {
+                palette.text_muted
+            })
             .when(active, |this| this.bg(soft_accent_background(&palette)))
             .hover(move |this| this.bg(hover_bg))
             .child(div().overflow_hidden().whitespace_nowrap().child(label))
@@ -408,27 +409,29 @@ fn pane_columns(
         let edges_for_click = std::rc::Rc::clone(&col_edges);
         header = header.child(column.on_mouse_down(
             gpui_kit::MouseButton::Left,
-            cx.listener(move |this: &mut NavigatorRoot, event: &gpui_kit::MouseDownEvent, _window, cx| {
-                if this.shell.active() != side_for_click {
-                    this.shell.dispatch_switch(side_for_click);
-                }
-                let x = f32::from(event.position.x);
-                if !brief && let Some((size_x, date_x)) = edges_for_click.get() {
-                    if (x - size_x).abs() <= 6.0 {
-                        this.col_resizing = Some((ColResizeKind::Size, x, this.size_col_width));
-                        cx.notify();
-                        return;
+            cx.listener(
+                move |this: &mut NavigatorRoot, event: &gpui_kit::MouseDownEvent, _window, cx| {
+                    if this.shell.active() != side_for_click {
+                        this.shell.dispatch_switch(side_for_click);
                     }
-                    if (x - date_x).abs() <= 6.0 {
-                        this.col_resizing = Some((ColResizeKind::Date, x, this.date_col_width));
-                        cx.notify();
-                        return;
+                    let x = f32::from(event.position.x);
+                    if !brief && let Some((size_x, date_x)) = edges_for_click.get() {
+                        if (x - size_x).abs() <= 6.0 {
+                            this.col_resizing = Some((ColResizeKind::Size, x, this.size_col_width));
+                            cx.notify();
+                            return;
+                        }
+                        if (x - date_x).abs() <= 6.0 {
+                            this.col_resizing = Some((ColResizeKind::Date, x, this.date_col_width));
+                            cx.notify();
+                            return;
+                        }
                     }
-                }
-                let outcome = this.shell.sort_column(side_for_click, key);
-                this.status = status_text(&outcome);
-                cx.notify();
-            }),
+                    let outcome = this.shell.sort_column(side_for_click, key);
+                    this.status = status_text(&outcome);
+                    cx.notify();
+                },
+            ),
         ));
     }
     header
@@ -458,7 +461,8 @@ fn pane_tabs(
         .overflow_x_scroll();
     let tab_count = tabs.count();
     for index in 0..tab_count {
-        let label = tabs.path_at(index)
+        let label = tabs
+            .path_at(index)
             .and_then(|path| path.file_name())
             .map(|name| name.to_string_lossy().into_owned())
             .filter(|name| !name.is_empty())
@@ -466,18 +470,29 @@ fn pane_tabs(
             .unwrap_or_else(|| "Вкладка".to_string());
         let side_select = side;
         let selected = index == active;
-        let button = text_button(format!("tab-{}-{index}", side.id()), label).flex_none()
+        let button = text_button(format!("tab-{}-{index}", side.id()), label)
+            .flex_none()
             .ghost()
-            .text_color(if selected { palette.text } else { palette.text_muted })
-            .tooltip(tabs.path_at(index).map(|path| path.display().to_string()).unwrap_or_default())
-            .on_click(cx.listener(move |this: &mut NavigatorRoot, _, _window, cx| {
-                if this.shell.active() != side_select {
-                    this.shell.dispatch_switch(side_select);
-                }
-                let outcome = this.shell.tab_select(side_select, index);
-                this.status = status_text(&outcome);
-                cx.notify();
-            }));
+            .text_color(if selected {
+                palette.text
+            } else {
+                palette.text_muted
+            })
+            .tooltip(
+                tabs.path_at(index)
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default(),
+            )
+            .on_click(
+                cx.listener(move |this: &mut NavigatorRoot, _, _window, cx| {
+                    if this.shell.active() != side_select {
+                        this.shell.dispatch_switch(side_select);
+                    }
+                    let outcome = this.shell.tab_select(side_select, index);
+                    this.status = status_text(&outcome);
+                    cx.notify();
+                }),
+            );
         let mut tab_group = div()
             .id(format!("tab-group-{}-{index}", side.id()))
             .flex()
@@ -485,37 +500,52 @@ fn pane_tabs(
             .flex_row()
             .items_center()
             .h_full()
-            .bg(if selected { palette.panel } else { palette.chrome })
+            .bg(if selected {
+                palette.panel
+            } else {
+                palette.chrome
+            })
             .border_r_1()
-            .border_t_1()
-            .border_color(if selected { palette.accent } else { palette.border })
+            .border_color(palette.border)
+            .when(selected, |this| {
+                this.border_t_1().border_color(palette.accent)
+            })
             .on_mouse_up(
                 gpui_kit::MouseButton::Right,
-                cx.listener(move |this: &mut NavigatorRoot, event: &gpui_kit::MouseUpEvent, _window, cx| {
-                    let _ = this.shell.tab_select(side_select, index);
-                    this.shell.dispatch_switch(side_select);
-                    this.context_menu = Some(ContextMenu {
-                        kind: ContextMenuKind::Tab { side: side_select },
-                        x: f32::from(event.position.x),
-                        y: f32::from(event.position.y),
-                        selected: 0,
-                    });
-                    cx.notify();
-                    cx.stop_propagation();
-                }),
+                cx.listener(
+                    move |this: &mut NavigatorRoot, event: &gpui_kit::MouseUpEvent, _window, cx| {
+                        let _ = this.shell.tab_select(side_select, index);
+                        this.shell.dispatch_switch(side_select);
+                        this.context_menu = Some(ContextMenu {
+                            kind: ContextMenuKind::Tab { side: side_select },
+                            x: f32::from(event.position.x),
+                            y: f32::from(event.position.y),
+                            selected: 0,
+                        });
+                        cx.notify();
+                        cx.stop_propagation();
+                    },
+                ),
             )
             .on_mouse_up(
                 gpui_kit::MouseButton::Middle,
-                cx.listener(move |this: &mut NavigatorRoot, _event: &gpui_kit::MouseUpEvent, _window, cx| {
-                    if this.shell.tabs(side_select).count() > 1 {
-                        let _ = this.shell.tab_select(side_select, index);
-                        this.shell.dispatch_switch(side_select);
-                        let outcome = this.shell.dispatch_main(tn_core::command::Command::CloseTab);
-                        this.status = status_text(&outcome);
-                        cx.notify();
-                    }
-                    cx.stop_propagation();
-                }),
+                cx.listener(
+                    move |this: &mut NavigatorRoot,
+                          _event: &gpui_kit::MouseUpEvent,
+                          _window,
+                          cx| {
+                        if this.shell.tabs(side_select).count() > 1 {
+                            let _ = this.shell.tab_select(side_select, index);
+                            this.shell.dispatch_switch(side_select);
+                            let outcome = this
+                                .shell
+                                .dispatch_main(tn_core::command::Command::CloseTab);
+                            this.status = status_text(&outcome);
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                    },
+                ),
             );
         // Замок вкладки: полный `Lock`, частичный `LockKeyhole` — запрет закрытия без запрета ухода.
         match tabs.lock_at(index) {
@@ -544,21 +574,29 @@ fn pane_tabs(
     }
     let side_new = side;
     bar.child(
-        text_button(format!("tab-new-{}", side.id()), "+").flex_none()
+        text_button(format!("tab-new-{}", side.id()), "+")
+            .flex_none()
             .ghost()
             .tooltip("Новая вкладка")
-            .on_click(cx.listener(move |this: &mut NavigatorRoot, _, _window, cx| {
-                this.shell.dispatch_switch(side_new);
-                let outcome = this.shell.dispatch_main(tn_core::command::Command::NewTab);
-                this.status = status_text(&outcome);
-                cx.notify();
-            })),
+            .on_click(
+                cx.listener(move |this: &mut NavigatorRoot, _, _window, cx| {
+                    this.shell.dispatch_switch(side_new);
+                    let outcome = this.shell.dispatch_main(tn_core::command::Command::NewTab);
+                    this.status = status_text(&outcome);
+                    cx.notify();
+                }),
+            ),
     )
 }
 
 /// Компактный путь в стиле TC (`C:\vibecode\Total-Navigator`): сегменты кликабельны без веб-чипсов и `›`,
 /// длинный путь сохраняет корень и хвост, клик по пустому месту переводит в редактирование пути.
-fn pane_breadcrumbs(side: Side, path: &str, palette: Palette, cx: &mut Context<NavigatorRoot>) -> gpui_kit::Stateful<gpui_kit::Div> {
+fn pane_breadcrumbs(
+    side: Side,
+    path: &str,
+    palette: Palette,
+    cx: &mut Context<NavigatorRoot>,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
     let mut current = std::path::PathBuf::new();
     let mut items: Vec<(String, std::path::PathBuf)> = Vec::new();
     for component in std::path::Path::new(path).components() {
@@ -602,14 +640,17 @@ fn pane_breadcrumbs(side: Side, path: &str, palette: Palette, cx: &mut Context<N
         .on_click(
             cx.listener(move |this: &mut NavigatorRoot, _, _window, cx| {
                 this.shell.dispatch_switch(side);
-                let outcome = this.shell.dispatch_main(tn_core::command::Command::EditPath);
+                let outcome = this
+                    .shell
+                    .dispatch_main(tn_core::command::Command::EditPath);
                 this.status = status_text(&outcome);
                 cx.notify();
                 cx.stop_propagation();
             }),
         );
     for (index, (label, target)) in items.into_iter().enumerate() {
-        let needs_sep = index > 1 || (index == 1 && !path.starts_with('/') && !path.contains(":\\"));
+        let needs_sep =
+            index > 1 || (index == 1 && !path.starts_with('/') && !path.contains(":\\"));
         if needs_sep {
             bar = bar.child(div().flex_none().text_color(palette.text_muted).child(sep));
         }
@@ -660,14 +701,19 @@ fn pane_header(
             .shell
             .dialog()
             .is_some_and(|dialog| dialog.kind == tn_core::dialog::DialogKind::Path);
-    let header_body = if editing_here
-        && let Some(dialog) = root.shell.dialog()
-    {
+    let header_body = if editing_here && let Some(dialog) = root.shell.dialog() {
         let dialog_gen = root.dialog_gen();
-        let input_el = inline_path_input(dialog, dialog_gen, palette, window, cx, |this, action, cx| {
-            this.apply_dialog_action(action);
-            cx.notify();
-        });
+        let input_el = inline_path_input(
+            dialog,
+            dialog_gen,
+            palette,
+            window,
+            cx,
+            |this, action, cx| {
+                this.apply_dialog_action(action);
+                cx.notify();
+            },
+        );
         let path_bounds = std::rc::Rc::clone(&root.path_input_bounds);
         div()
             .flex_1()
@@ -719,17 +765,20 @@ fn pane_header(
             fade(palette.accent, 0.0)
         })
         .children((!editing_here).then(|| {
-            text_button(format!("drive-{}", side.id()), drive_label).flex_none()
+            text_button(format!("drive-{}", side.id()), drive_label)
+                .flex_none()
                 .ghost()
                 .border_r_1()
                 .border_color(palette.border)
                 .tooltip(drive_tooltip)
-                .on_click(cx.listener(move |this: &mut NavigatorRoot, _, _window, cx| {
-                    this.shell.dispatch_switch(side);
-                    let outcome = this.shell.open_drives(side);
-                    this.status = status_text(&outcome);
-                    cx.notify();
-                }))
+                .on_click(
+                    cx.listener(move |this: &mut NavigatorRoot, _, _window, cx| {
+                        this.shell.dispatch_switch(side);
+                        let outcome = this.shell.open_drives(side);
+                        this.status = status_text(&outcome);
+                        cx.notify();
+                    }),
+                )
         }))
         .child(header_body)
         // В шапке остаются только компактные пометки режима (ветка, фильтр, только отмеченные),
@@ -834,7 +883,9 @@ enum ContextMenuKind {
     /// действия над текущим каталогом, поэтому курсор панели
     /// этот щелчок не двигает.
     PanelEmpty,
-    Tab { side: Side },
+    Tab {
+        side: Side,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -934,7 +985,6 @@ pub struct NavigatorRoot {
 }
 
 impl NavigatorRoot {
-
     pub fn new(shell: Shell, cx: &mut Context<Self>) -> Self {
         // `Tab` перехватывается **до привязок**, а не в `on_key_down`.
         // `Root` из `gpui-base` вешает `tab`/`shift-tab` на переход фокуса, и событие, которое разобрала
@@ -949,7 +999,8 @@ impl NavigatorRoot {
                 .update(cx, |this: &mut Self, cx| {
                     let in_main = this.focus.contains_focused(window, cx);
                     if in_main {
-                        this.shell.set_dialog_focused(!this.focus.is_focused(window));
+                        this.shell
+                            .set_dialog_focused(!this.focus.is_focused(window));
                     }
                     (in_main, this.context_menu.is_some())
                 })
@@ -962,8 +1013,13 @@ impl NavigatorRoot {
             if context_menu_open {
                 return;
             }
-            let path_nav = !modifiers.control && !modifiers.alt && !modifiers.platform
-                && matches!(key_lower.as_str(), "tab" | "up" | "arrowup" | "down" | "arrowdown" | "enter");
+            let path_nav = !modifiers.control
+                && !modifiers.alt
+                && !modifiers.platform
+                && matches!(
+                    key_lower.as_str(),
+                    "tab" | "up" | "arrowup" | "down" | "arrowdown" | "enter"
+                );
             if path_nav {
                 let handled_path = weak
                     .update(cx, |this: &mut Self, cx| {
@@ -1017,7 +1073,11 @@ impl NavigatorRoot {
                                 true
                             }
                             "tab" => {
-                                let idx = this.path_comp_index.get().unwrap_or(0).min(completions.len() - 1);
+                                let idx = this
+                                    .path_comp_index
+                                    .get()
+                                    .unwrap_or(0)
+                                    .min(completions.len() - 1);
                                 let fill = format!(
                                     "{}{}",
                                     completions[idx].display(),
@@ -1044,11 +1104,7 @@ impl NavigatorRoot {
             }
             // `Tab` в форме/свойствах принадлежит модели, а не `Root`: иначе фокус
             // уезжает на кнопку шапки вместо следующего поля.
-            if key_lower == "tab"
-                && !modifiers.control
-                && !modifiers.alt
-                && !modifiers.platform
-            {
+            if key_lower == "tab" && !modifiers.control && !modifiers.alt && !modifiers.platform {
                 let input_focused = window.has_focused_input(cx);
                 let handled = weak
                     .update(cx, |this: &mut Self, cx| {
@@ -1204,11 +1260,7 @@ impl NavigatorRoot {
     fn quick_element(&self, palette: Palette) -> gpui_kit::AnyElement {
         let (title, note, lines) = match self.shell.quick_view() {
             Some(view) => (view.title(), view.note.clone(), view.lines.clone()),
-            None => (
-                "Быстрый просмотр".to_string(),
-                "…".to_string(),
-                Vec::new(),
-            ),
+            None => ("Быстрый просмотр".to_string(), "…".to_string(), Vec::new()),
         };
         let mut column = div()
             .flex()
@@ -1219,12 +1271,7 @@ impl NavigatorRoot {
             .p_1()
             .gap_1()
             .bg(palette.content)
-            .child(
-                div()
-                    .flex_none()
-                    .text_color(palette.accent)
-                    .child(title),
-            )
+            .child(div().flex_none().text_color(palette.accent).child(title))
             .child(
                 div()
                     .flex_none()
@@ -1287,7 +1334,9 @@ impl NavigatorRoot {
             .map(|(_, height)| height)
             .unwrap_or(0.0);
         let thumb = needed
-            .then(|| tn_core::textwin::ScrollTrack::new(f64::from(height), total, rows_visible, first))
+            .then(|| {
+                tn_core::textwin::ScrollTrack::new(f64::from(height), total, rows_visible, first)
+            })
             .flatten();
         let weak = cx.weak_entity();
         let mut bar = div()
@@ -1349,7 +1398,9 @@ impl NavigatorRoot {
                 cx.listener(
                     move |this: &mut Self, event: &gpui_kit::MouseDownEvent, _window, cx| {
                         this.panel_scroll[index].grab.set(None);
-                        let Some((height, total, visible, first)) = this.panel_geometry(side, visible_rows) else {
+                        let Some((height, total, visible, first)) =
+                            this.panel_geometry(side, visible_rows)
+                        else {
                             return;
                         };
                         let Some(track) =
@@ -1366,7 +1417,11 @@ impl NavigatorRoot {
                         };
                         this.panel_scroll[index].grab.set(Some(grab));
                         if let Some(fraction) = track.fraction(y, grab) {
-                            this.shell.panel_scroll_fraction_with_rows(side, fraction, visible_rows);
+                            this.shell.panel_scroll_fraction_with_rows(
+                                side,
+                                fraction,
+                                visible_rows,
+                            );
                             cx.notify();
                         }
                     },
@@ -1381,7 +1436,9 @@ impl NavigatorRoot {
                     let Some(grab) = this.panel_scroll[index].grab.get() else {
                         return;
                     };
-                    let Some((height, total, visible, first)) = this.panel_geometry(side, visible_rows) else {
+                    let Some((height, total, visible, first)) =
+                        this.panel_geometry(side, visible_rows)
+                    else {
                         return;
                     };
                     let Some(track) =
@@ -1394,7 +1451,8 @@ impl NavigatorRoot {
                     };
                     let y = f64::from(f32::from(event.position.y) - top);
                     if let Some(fraction) = track.fraction(y, grab) {
-                        this.shell.panel_scroll_fraction_with_rows(side, fraction, visible_rows);
+                        this.shell
+                            .panel_scroll_fraction_with_rows(side, fraction, visible_rows);
                         cx.notify();
                     }
                 },
@@ -1412,7 +1470,11 @@ impl NavigatorRoot {
 
     /// Геометрия трека панели по текущему состоянию модели: `(высота, всего, видимых, верх)`.
     /// Спрашивается и отрисовкой, и мышью — поэтому список и ползунок не расходятся.
-    fn panel_geometry(&self, side: Side, visible_rows: usize) -> Option<(f64, usize, usize, usize)> {
+    fn panel_geometry(
+        &self,
+        side: Side,
+        visible_rows: usize,
+    ) -> Option<(f64, usize, usize, usize)> {
         let index = match side {
             Side::Left => 0,
             Side::Right => 1,
@@ -1457,8 +1519,14 @@ impl NavigatorRoot {
         };
         let (first_visible, visible_len, total) = if tree_mode {
             let selected = tree_rows.iter().position(|row| row.selected).unwrap_or(0);
-            let start = selected.saturating_sub(rows_visible / 2).min(tree_rows.len().saturating_sub(rows_visible));
-            (start, rows_visible.min(tree_rows.len().saturating_sub(start)), tree_rows.len())
+            let start = selected
+                .saturating_sub(rows_visible / 2)
+                .min(tree_rows.len().saturating_sub(rows_visible));
+            (
+                start,
+                rows_visible.min(tree_rows.len().saturating_sub(start)),
+                tree_rows.len(),
+            )
         } else {
             (window_range.start, window_range.len(), model.rows.len())
         };
@@ -1472,7 +1540,12 @@ impl NavigatorRoot {
         let mut rows: Vec<gpui_kit::AnyElement> = Vec::new();
         if !quick_here {
             if tree_mode {
-                for (index, row) in tree_rows.iter().enumerate().skip(first_visible).take(visible_len) {
+                for (index, row) in tree_rows
+                    .iter()
+                    .enumerate()
+                    .skip(first_visible)
+                    .take(visible_len)
+                {
                     let selected = row.selected;
                     let expandable = row.expandable;
                     let path = row.path.clone();
@@ -1503,8 +1576,19 @@ impl NavigatorRoot {
                         );
                         line = line.hover(move |this| this.bg(hover));
                     }
-                    let twisty = if !expandable { " " } else if row.expanded { "▾" } else { "▸" };
-                    let label = row.path.file_name().unwrap_or(row.path.as_os_str()).to_string_lossy().into_owned();
+                    let twisty = if !expandable {
+                        " "
+                    } else if row.expanded {
+                        "▾"
+                    } else {
+                        "▸"
+                    };
+                    let label = row
+                        .path
+                        .file_name()
+                        .unwrap_or(row.path.as_os_str())
+                        .to_string_lossy()
+                        .into_owned();
                     let toggle_path = path.clone();
                     let toggle_color = if selected {
                         list::row_foreground(tree_look, &palette)
@@ -1529,17 +1613,20 @@ impl NavigatorRoot {
                         .justify_center()
                         .text_color(toggle_color)
                         .child(twisty)
-                        .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |this: &mut Self, _, _window, cx| {
-                            if expandable {
-                                let outcome = this.shell.tree_toggle_node(side_for_toggle, &toggle_path);
-                                this.status = status_text(&outcome);
-                                cx.notify();
-                            }
-                            cx.stop_propagation();
-                        }));
+                        .on_mouse_down(
+                            gpui_kit::MouseButton::Left,
+                            cx.listener(move |this: &mut Self, _, _window, cx| {
+                                if expandable {
+                                    let outcome =
+                                        this.shell.tree_toggle_node(side_for_toggle, &toggle_path);
+                                    this.status = status_text(&outcome);
+                                    cx.notify();
+                                }
+                                cx.stop_propagation();
+                            }),
+                        );
                     rows.push(
-                        line
-                            .child(div().flex_none().w(px((row.depth as f32 * 14.0).min(280.))))
+                        line.child(div().flex_none().w(px((row.depth as f32 * 14.0).min(280.))))
                             .child(toggle)
                             .child(
                                 div()
@@ -1555,7 +1642,14 @@ impl NavigatorRoot {
                     );
                 }
                 if tree_rows.is_empty() {
-                    rows.push(div().px_2().py_1().text_color(palette.text_muted).child("дерево пусто").into_any_element());
+                    rows.push(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .text_color(palette.text_muted)
+                            .child("дерево пусто")
+                            .into_any_element(),
+                    );
                 }
             } else {
                 for offset in 0..visible_len {
@@ -1620,7 +1714,15 @@ impl NavigatorRoot {
                     .px_1()
                     .bg(palette.chrome)
                     .text_color(palette.text_muted)
-                    .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(label))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(label),
+                    )
                     .child(
                         icon_button(format!("filter-clear-{}", side.id()), IconName::Close)
                             .ghost()
@@ -1651,158 +1753,171 @@ impl NavigatorRoot {
             .bg(palette.content)
             .on_mouse_up(
                 gpui_kit::MouseButton::Right,
-                cx.listener(move |this: &mut Self, event: &gpui_kit::MouseUpEvent, _w, cx| {
-                    if this.shell.active() != side {
-                        this.shell.dispatch_switch(side);
-                    }
-                    // Щелчок по строке — меню этой строки (курсор ставится на неё). Щелчок мимо
-                    // строки (ниже последней, по пустому месту) и щелчок в быстром просмотре —
-                    // меню каталога: строки под мышью нет, и двигать курсор нечем и незачем.
-                    let mut on_row = false;
-                    if !quick_here && let Some(list_top) = top_right.get() {
-                        let y = f32::from(event.position.y - list_top);
-                        if y >= 0.0
-                            && let Some(row) = crate::input::click_row(
-                                y,
-                                row_height,
-                                first_visible,
-                                rows_visible,
-                                total,
-                            )
-                        {
-                            on_row = true;
-                            if tree_mode {
-                                if let Some(tree_row) = tree_rows_right.get(row) {
-                                    let outcome = this.shell.tree_select(side, &tree_row.path);
-                                    this.status = status_text(&outcome);
+                cx.listener(
+                    move |this: &mut Self, event: &gpui_kit::MouseUpEvent, _w, cx| {
+                        if this.shell.active() != side {
+                            this.shell.dispatch_switch(side);
+                        }
+                        // Щелчок по строке — меню этой строки (курсор ставится на неё). Щелчок мимо
+                        // строки (ниже последней, по пустому месту) и щелчок в быстром просмотре —
+                        // меню каталога: строки под мышью нет, и двигать курсор нечем и незачем.
+                        let mut on_row = false;
+                        if !quick_here && let Some(list_top) = top_right.get() {
+                            let y = f32::from(event.position.y - list_top);
+                            if y >= 0.0
+                                && let Some(row) = crate::input::click_row(
+                                    y,
+                                    row_height,
+                                    first_visible,
+                                    rows_visible,
+                                    total,
+                                )
+                            {
+                                on_row = true;
+                                if tree_mode {
+                                    if let Some(tree_row) = tree_rows_right.get(row) {
+                                        let outcome = this.shell.tree_select(side, &tree_row.path);
+                                        this.status = status_text(&outcome);
+                                    }
+                                } else {
+                                    let _ = this.shell.click_at(side, row + 1);
                                 }
-                            } else {
-                                let _ = this.shell.click_at(side, row + 1);
+                                this.context_menu = Some(ContextMenu {
+                                    kind: ContextMenuKind::Row,
+                                    x: f32::from(event.position.x),
+                                    y: f32::from(event.position.y),
+                                    selected: 0,
+                                });
                             }
+                        }
+                        if !on_row {
                             this.context_menu = Some(ContextMenu {
-                                kind: ContextMenuKind::Row,
+                                kind: ContextMenuKind::PanelEmpty,
                                 x: f32::from(event.position.x),
                                 y: f32::from(event.position.y),
                                 selected: 0,
                             });
                         }
-                    }
-                    if !on_row {
-                        this.context_menu = Some(ContextMenu {
-                            kind: ContextMenuKind::PanelEmpty,
-                            x: f32::from(event.position.x),
-                            y: f32::from(event.position.y),
-                            selected: 0,
-                        });
-                    }
-                    cx.notify();
-                }),
+                        cx.notify();
+                    },
+                ),
             )
             .on_mouse_down(
                 gpui_kit::MouseButton::Left,
-                cx.listener(move |this: &mut Self, event: &gpui_kit::MouseDownEvent, _w, cx| {
-                    if this.shell.active() != side {
-                        this.shell.dispatch_switch(side);
-                    }
-                    // В панели быстрого просмотра нет списка: клик только делает
-                    // её активной, строку под мышью искать негде.
-                    if quick_here {
-                        this.status.clear();
-                        cx.notify();
-                        return;
-                    }
-                    // Строка под мышью: от верха списка, который записала
-                    // отрисовка, шагами по высоте строки. Клик по заголовку
-                    // панели строку не двигает — там списка ещё нет.
-                    let Some(list_top) = top.get() else {
-                        cx.notify();
-                        return;
-                    };
-                    let y = f32::from(event.position.y - list_top);
-                    if y < 0.0 {
-                        this.status.clear();
-                        cx.notify();
-                        return;
-                    }
-                    let Some(row) = crate::input::click_row(
-                        y,
-                        row_height,
-                        first_visible,
-                        rows_visible,
-                        total,
-                    ) else {
-                        cx.notify();
-                        return;
-                    };
-                    if debug_input() {
-                        eprintln!(
-                            "tn: клик {side:?} x={} y={} -> строка {}",
-                            f32::from(event.position.x),
-                            f32::from(event.position.y),
-                            row + 1
-                        );
-                    }
-                    // `click_row` считает с нуля, протокол — с единицы.
-                    let (outcome, allow_double_click) = if tree_mode {
-                        match tree_rows.get(row) {
-                            Some(tree_row) => (this.shell.tree_select(side, &tree_row.path), true),
-                            None => (Outcome::Error("tree-row-not-visible".to_string()), false),
+                cx.listener(
+                    move |this: &mut Self, event: &gpui_kit::MouseDownEvent, _w, cx| {
+                        if this.shell.active() != side {
+                            this.shell.dispatch_switch(side);
                         }
-                    } else {
-                        click_row_with_modifiers(
-                            &mut this.shell,
-                            side,
-                            row + 1,
-                            event.modifiers,
-                        )
-                    };
-                    this.status = status_text(&outcome);
-                    if !allow_double_click {
-                        this.last_click = None;
+                        // В панели быстрого просмотра нет списка: клик только делает
+                        // её активной, строку под мышью искать негде.
+                        if quick_here {
+                            this.status.clear();
+                            cx.notify();
+                            return;
+                        }
+                        // Строка под мышью: от верха списка, который записала
+                        // отрисовка, шагами по высоте строки. Клик по заголовку
+                        // панели строку не двигает — там списка ещё нет.
+                        let Some(list_top) = top.get() else {
+                            cx.notify();
+                            return;
+                        };
+                        let y = f32::from(event.position.y - list_top);
+                        if y < 0.0 {
+                            this.status.clear();
+                            cx.notify();
+                            return;
+                        }
+                        let Some(row) = crate::input::click_row(
+                            y,
+                            row_height,
+                            first_visible,
+                            rows_visible,
+                            total,
+                        ) else {
+                            cx.notify();
+                            return;
+                        };
+                        if debug_input() {
+                            eprintln!(
+                                "tn: клик {side:?} x={} y={} -> строка {}",
+                                f32::from(event.position.x),
+                                f32::from(event.position.y),
+                                row + 1
+                            );
+                        }
+                        // `click_row` считает с нуля, протокол — с единицы.
+                        let (outcome, allow_double_click) = if tree_mode {
+                            match tree_rows.get(row) {
+                                Some(tree_row) => {
+                                    (this.shell.tree_select(side, &tree_row.path), true)
+                                }
+                                None => (Outcome::Error("tree-row-not-visible".to_string()), false),
+                            }
+                        } else {
+                            click_row_with_modifiers(
+                                &mut this.shell,
+                                side,
+                                row + 1,
+                                event.modifiers,
+                            )
+                        };
+                        this.status = status_text(&outcome);
+                        if !allow_double_click {
+                            this.last_click = None;
+                            cx.notify();
+                            return;
+                        }
+                        // Сверяем не только индекс, но и путь: после фонового перечитывания на той же
+                        // строке может стоять уже другой файл.
+                        let clicked_path = if tree_mode {
+                            tree_rows.get(row).map(|entry| entry.path.clone())
+                        } else {
+                            this.shell
+                                .pane(side)
+                                .rows()
+                                .get(row)
+                                .map(|entry| entry.path().to_path_buf())
+                        };
+                        let now = Instant::now();
+                        let previous = this.last_click.as_ref().and_then(
+                            |(last_side, last_path, last_row, at)| {
+                                (*last_side == side && Some(last_path) == clicked_path.as_ref())
+                                    .then(|| {
+                                        (*last_row, now.duration_since(*at).as_millis() as u64)
+                                    })
+                            },
+                        );
+                        let previous_row = previous.map(|(last_row, _)| last_row);
+                        let elapsed = previous.map_or(u64::MAX, |(_, elapsed)| elapsed);
+                        if clicked_path.is_some()
+                            && crate::input::is_double_click(previous_row, row, elapsed)
+                        {
+                            this.last_click = None;
+                            let opened = this.shell.press_main("enter");
+                            this.status = status_text(&opened);
+                        } else if let Some(path) = clicked_path {
+                            this.last_click = Some((side, path, row, now));
+                        } else {
+                            this.last_click = None;
+                        }
                         cx.notify();
-                        return;
-                    }
-                    // Сверяем не только индекс, но и путь: после фонового перечитывания на той же
-                    // строке может стоять уже другой файл.
-                    let clicked_path = if tree_mode {
-                        tree_rows.get(row).map(|entry| entry.path.clone())
-                    } else {
-                        this.shell
-                            .pane(side)
-                            .rows()
-                            .get(row)
-                            .map(|entry| entry.path().to_path_buf())
-                    };
-                    let now = Instant::now();
-                    let previous = this.last_click.as_ref().and_then(|(last_side, last_path, last_row, at)| {
-                        (*last_side == side && Some(last_path) == clicked_path.as_ref()).then(|| {
-                            (*last_row, now.duration_since(*at).as_millis() as u64)
-                        })
-                    });
-                    let previous_row = previous.map(|(last_row, _)| last_row);
-                    let elapsed = previous.map_or(u64::MAX, |(_, elapsed)| elapsed);
-                    if clicked_path.is_some()
-                        && crate::input::is_double_click(previous_row, row, elapsed)
-                    {
-                        this.last_click = None;
-                        let opened = this.shell.press_main("enter");
-                        this.status = status_text(&opened);
-                    } else if let Some(path) = clicked_path {
-                        this.last_click = Some((side, path, row, now));
-                    } else {
-                        this.last_click = None;
-                    }
-                    cx.notify();
-                }),
+                    },
+                ),
             )
             .child(content)
             // Колесо идёт тем же путём, что `wheel down 3` в протоколе: считает
             // строки панель, а не вьюха, поэтому окно у TUI и окна одно и то же.
-            .on_scroll(
-                cx.listener(move |this: &mut Self, event: &gpui_kit::ScrollEvent, _window, cx| {
-                    let rows = wheel_rows_accumulated(event, row_height, &mut this.wheel_remainder[index]);
+            .on_scroll(cx.listener(
+                move |this: &mut Self, event: &gpui_kit::ScrollEvent, _window, cx| {
+                    let rows =
+                        wheel_rows_accumulated(event, row_height, &mut this.wheel_remainder[index]);
                     if debug_input() {
-                        eprintln!("tn: колесо {side:?} дельта={:?} -> строк {}", event.delta, rows);
+                        eprintln!(
+                            "tn: колесо {side:?} дельта={:?} -> строк {}",
+                            event.delta, rows
+                        );
                     }
                     if rows == 0 {
                         return;
@@ -1812,8 +1927,8 @@ impl NavigatorRoot {
                     }
                     this.shell.scroll(rows);
                     cx.notify();
-                }),
-            );
+                },
+            ));
         div()
             .flex()
             .flex_col()
@@ -1824,7 +1939,15 @@ impl NavigatorRoot {
             .overflow_hidden()
             .bg(palette.content)
             .child(pane_tabs(side, &self.shell, palette, cx))
-            .child(pane_header(self, &model, side, palette, &header_summary(&self.shell, side), window, cx))
+            .child(pane_header(
+                self,
+                &model,
+                side,
+                palette,
+                &header_summary(&self.shell, side),
+                window,
+                cx,
+            ))
             .when(!tree_mode, |this| {
                 this.child(pane_columns(
                     side,
@@ -1854,9 +1977,16 @@ impl NavigatorRoot {
     /// Любое действие мыши в диалоге идёт через модель (`tn-shell`), без второго состояния во вьюхе.
     pub(crate) fn apply_dialog_action(&mut self, action: DialogAction) {
         let outcome = match action {
-            DialogAction::InputChanged { target, text, caret, selection } => match target {
+            DialogAction::InputChanged {
+                target,
+                text,
+                caret,
+                selection,
+            } => match target {
                 DialogInputTarget::Text => self.shell.dialog_input_changed(text, caret, selection),
-                DialogInputTarget::FormField(index) => self.shell.dialog_field_changed(index, text, caret, selection),
+                DialogInputTarget::FormField(index) => self
+                    .shell
+                    .dialog_field_changed(index, text, caret, selection),
                 DialogInputTarget::DateRow { index, id } => {
                     let _ = self.shell.dialog_focus_row(index);
                     self.shell.dialog_date_changed(&id, &text)
@@ -2038,11 +2168,7 @@ impl NavigatorRoot {
         )
     }
 
-    fn path_completions(
-        &self,
-        input: &str,
-        cx: &mut Context<Self>,
-    ) -> Vec<std::path::PathBuf> {
+    fn path_completions(&self, input: &str, cx: &mut Context<Self>) -> Vec<std::path::PathBuf> {
         {
             let mut cache = self.path_comp_cache.borrow_mut();
             if cache.0 == input {
@@ -2246,11 +2372,7 @@ impl NavigatorRoot {
                 cx.notify();
             },
         );
-        let both = div()
-            .absolute()
-            .inset_0()
-            .child(content)
-            .child(fly_el);
+        let both = div().absolute().inset_0().child(content).child(fly_el);
         Some(dropdown_layer(
             0.0,
             f32::from(TITLE_BAR_HEIGHT),
@@ -2368,7 +2490,12 @@ impl NavigatorRoot {
     /// Диалог главного окна: рисуется общим модулем `dialog` из компонентов `gpui-kit` и темы.
     /// Если открыто отдельное окно `F3`/`F4`, диалог рисуется поверх него, а не за его спиной.
     /// `DialogKind::Path` рисуется прямо в шапке активной панели (`pane_header`).
-    fn dialog_panel(&self, palette: Palette, window: &mut Window, cx: &mut Context<Self>) -> Option<gpui_kit::Stateful<gpui_kit::Div>> {
+    fn dialog_panel(
+        &self,
+        palette: Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::Stateful<gpui_kit::Div>> {
         // Диалог принадлежит тому окну, которое его открыло. Дочернего окна уже нет —
         // значит, владельца больше нет и карточка возвращается в главное окно.
         let owner_here = match self.shell.dialog_owner() {
@@ -2393,10 +2520,18 @@ impl NavigatorRoot {
             return None;
         }
         let dialog_gen = self.dialog_gen();
-        Some(dialog_layer(dialog, dialog_gen, palette, window, cx, false, |this, action, cx| {
-            this.apply_dialog_action(action);
-            cx.notify();
-        }))
+        Some(dialog_layer(
+            dialog,
+            dialog_gen,
+            palette,
+            window,
+            cx,
+            false,
+            |this, action, cx| {
+                this.apply_dialog_action(action);
+                cx.notify();
+            },
+        ))
     }
 
     /// Клик по HEX-палитре в окне правки: та же команда, что у протокола.
@@ -2669,6 +2804,12 @@ impl NavigatorRoot {
         self.shell.set_viewer_rows(Some(rows));
     }
 
+    /// Реальная ширина поля просмотра в символах для переноса и таблиц.
+    pub(crate) fn set_viewer_cols(&mut self, cols: usize) {
+        self.shell
+            .set_text_cols(tn_core::winmenu::WindowKind::Viewer, Some(cols));
+    }
+
     /// Высота окна правки — своя, не общая с просмотром (`text_rows[2]`).
     pub(crate) fn set_editor_rows(&mut self, rows: usize) {
         self.shell
@@ -2768,9 +2909,7 @@ impl NavigatorRoot {
             .tool_windows
             .iter()
             .all(|(open_id, _)| desired_tools.contains(open_id));
-        if (viewer_matches && editor_matches && tools_match)
-            || self.windows_queued
-        {
+        if (viewer_matches && editor_matches && tools_match) || self.windows_queued {
             return;
         }
         self.windows_queued = true;
@@ -2847,13 +2986,7 @@ fn apply_theme(root: &gpui_kit::Entity<NavigatorRoot>, cx: &mut gpui_kit::App) {
         let watch_documents = documents.clone();
         new_watch = handle
             .update(cx, move |_, window, cx| {
-                let _ = gpui_kit_theme::apply(
-                    preference,
-                    &documents,
-                    &overrides,
-                    Some(window),
-                    cx,
-                );
+                let _ = gpui_kit_theme::apply(preference, &documents, &overrides, Some(window), cx);
                 gpui_kit_theme::watch(preference, watch_documents, overrides, window, cx)
             })
             .ok();
@@ -2924,7 +3057,10 @@ fn apply_windows(
             cx.notify();
         });
         viewer_window = crate::windows::open_viewer(cx, root.clone(), parent);
-        eprintln!("tn: apply_windows viewer opened = {:?}", viewer_window.is_some());
+        eprintln!(
+            "tn: apply_windows viewer opened = {:?}",
+            viewer_window.is_some()
+        );
         if viewer_window.is_none() {
             viewer_failed = true;
             status = Some("окно просмотра не открылось".to_string());
@@ -3072,10 +3208,17 @@ impl Render for NavigatorRoot {
         } else {
             usize::from(filter_row_count > 0)
         };
-        let status_line_visible = !(self.shell.dialog().is_some() && self.status.starts_with("вопрос:"))
-            && (!self.status.is_empty() || !self.shell.hint_line().is_empty() || job_progress.is_some());
+        let status_line_visible = !(self.shell.dialog().is_some()
+            && self.status.starts_with("вопрос:"))
+            && (!self.status.is_empty()
+                || !self.shell.hint_line().is_empty()
+                || job_progress.is_some());
         let reserved_px = filter_rows_reserved as f32 * row_px(window)
-            + if status_line_visible { row_px(window) } else { 0.0 };
+            + if status_line_visible {
+                row_px(window)
+            } else {
+                0.0
+            };
         // Слои `F3`/`F4` открываются своими окнами — синхронизируем до раскладки,
         // чтобы кадр и окна не расходились.
         self.sync_windows(window, cx);
@@ -3118,19 +3261,25 @@ impl Render for NavigatorRoot {
             .cursor_col_resize()
             .hover(move |this| this.bg(fade(palette.accent, 0.25)))
             .child(div().w(px(1.)).h_full().bg(palette.border))
-            .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|this: &mut Self, _, _window, cx| {
-                let now = Instant::now();
-                if this.split_last_click.is_some_and(|last| now.duration_since(last).as_millis() <= 450) {
-                    this.split_last_click = None;
-                    this.split_dragging = false;
-                    let outcome = this.shell.set_panel_split(0.5);
-                    this.status = status_text(&outcome);
-                } else {
-                    this.split_last_click = Some(now);
-                    this.split_dragging = true;
-                }
-                cx.notify();
-            }));
+            .on_mouse_down(
+                gpui_kit::MouseButton::Left,
+                cx.listener(|this: &mut Self, _, _window, cx| {
+                    let now = Instant::now();
+                    if this
+                        .split_last_click
+                        .is_some_and(|last| now.duration_since(last).as_millis() <= 450)
+                    {
+                        this.split_last_click = None;
+                        this.split_dragging = false;
+                        let outcome = this.shell.set_panel_split(0.5);
+                        this.status = status_text(&outcome);
+                    } else {
+                        this.split_last_click = Some(now);
+                        this.split_dragging = true;
+                    }
+                    cx.notify();
+                }),
+            );
         let pane_rows = if layout.stacked && !layout.hide_inactive {
             (rows_visible / 2).max(1)
         } else {
@@ -3212,53 +3361,73 @@ impl Render for NavigatorRoot {
                 ))
         };
         let panes = panes
-            .on_mouse_move(cx.listener(move |this: &mut Self, event: &gpui_kit::MouseMoveEvent, _window, cx| {
-                if event.pressed_button != Some(gpui_kit::MouseButton::Left) {
+            .on_mouse_move(cx.listener(
+                move |this: &mut Self, event: &gpui_kit::MouseMoveEvent, _window, cx| {
+                    if event.pressed_button != Some(gpui_kit::MouseButton::Left) {
+                        this.panel_scroll[0].grab.set(None);
+                        this.panel_scroll[1].grab.set(None);
+                        this.split_dragging = false;
+                        this.col_resizing = None;
+                        return;
+                    }
+                    if let Some((kind, start_x, start_width)) = this.col_resizing {
+                        let delta = start_x - f32::from(event.position.x);
+                        match kind {
+                            ColResizeKind::Size => {
+                                this.size_col_width = (start_width + delta).clamp(64.0, 220.0);
+                            }
+                            ColResizeKind::Date => {
+                                this.date_col_width = (start_width + delta).clamp(96.0, 260.0);
+                            }
+                        }
+                        cx.notify();
+                    }
+                    if this.split_dragging && split_width > 0.0 {
+                        let fraction =
+                            ((f32::from(event.position.x) - PANEL_SCROLLBAR_WIDTH - 3.0)
+                                / split_width)
+                                .clamp(0.2, 0.8);
+                        let outcome = this.shell.set_panel_split(f64::from(fraction));
+                        this.status = status_text(&outcome);
+                        cx.notify();
+                    }
+                    for side in [Side::Left, Side::Right] {
+                        let index = if side == Side::Left { 0 } else { 1 };
+                        let Some(grab) = this.panel_scroll[index].grab.get() else {
+                            continue;
+                        };
+                        let Some((height, total, visible, first)) =
+                            this.panel_geometry(side, pane_rows)
+                        else {
+                            continue;
+                        };
+                        let Some(track) =
+                            tn_core::textwin::ScrollTrack::new(height, total, visible, first)
+                        else {
+                            continue;
+                        };
+                        let Some((top, _)) = this.panel_scroll[index].bounds.get() else {
+                            continue;
+                        };
+                        let y = f64::from(f32::from(event.position.y) - top);
+                        if let Some(fraction) = track.fraction(y, grab) {
+                            this.shell
+                                .panel_scroll_fraction_with_rows(side, fraction, pane_rows);
+                            cx.notify();
+                        }
+                    }
+                },
+            ))
+            .on_mouse_up(
+                gpui_kit::MouseButton::Left,
+                cx.listener(|this: &mut Self, _, _window, cx| {
                     this.panel_scroll[0].grab.set(None);
                     this.panel_scroll[1].grab.set(None);
                     this.split_dragging = false;
                     this.col_resizing = None;
-                    return;
-                }
-                if let Some((kind, start_x, start_width)) = this.col_resizing {
-                    let delta = start_x - f32::from(event.position.x);
-                    match kind {
-                        ColResizeKind::Size => {
-                            this.size_col_width = (start_width + delta).clamp(64.0, 220.0);
-                        }
-                        ColResizeKind::Date => {
-                            this.date_col_width = (start_width + delta).clamp(96.0, 260.0);
-                        }
-                    }
                     cx.notify();
-                }
-                if this.split_dragging && split_width > 0.0 {
-                    let fraction = ((f32::from(event.position.x) - PANEL_SCROLLBAR_WIDTH - 3.0) / split_width)
-                        .clamp(0.2, 0.8);
-                    let outcome = this.shell.set_panel_split(f64::from(fraction));
-                    this.status = status_text(&outcome);
-                    cx.notify();
-                }
-                for side in [Side::Left, Side::Right] {
-                    let index = if side == Side::Left { 0 } else { 1 };
-                    let Some(grab) = this.panel_scroll[index].grab.get() else { continue };
-                    let Some((height, total, visible, first)) = this.panel_geometry(side, pane_rows) else { continue };
-                    let Some(track) = tn_core::textwin::ScrollTrack::new(height, total, visible, first) else { continue };
-                    let Some((top, _)) = this.panel_scroll[index].bounds.get() else { continue };
-                    let y = f64::from(f32::from(event.position.y) - top);
-                    if let Some(fraction) = track.fraction(y, grab) {
-                        this.shell.panel_scroll_fraction_with_rows(side, fraction, pane_rows);
-                        cx.notify();
-                    }
-                }
-            }))
-            .on_mouse_up(gpui_kit::MouseButton::Left, cx.listener(|this: &mut Self, _, _window, cx| {
-                this.panel_scroll[0].grab.set(None);
-                this.panel_scroll[1].grab.set(None);
-                this.split_dragging = false;
-                this.col_resizing = None;
-                cx.notify();
-            }));
+                }),
+            );
         // Полоса заголовка — первый ребёнок корня: меню панелей переехало в неё
         // слева, а кнопки окна заняли правый край. В корне остаются
         // `toolbar → panes`, как и было.
@@ -3275,25 +3444,34 @@ impl Render for NavigatorRoot {
         // Нижняя полоса клавиш — штатные flex-кнопки `gpui-kit` одинаковой доли
         // ширины на всю строку с центрированной подписью и тонкими разделителями.
         let bottom_items = self.shell.bottom_bar();
-        let bottom_count = bottom_items.len();
-        let bottom_cells: Vec<gpui_kit::AnyElement> = bottom_items
+        let mut bottom_cells: Vec<gpui_kit::AnyElement> =
+            Vec::with_capacity(bottom_items.len() * 2);
+        for (index, (hint, command)) in bottom_items
             .into_iter()
             .zip(menu::bottom_bar_commands().iter().copied())
             .enumerate()
-            .map(|(index, (hint, command))| {
+        {
+            if index > 0 {
+                bottom_cells.push(
+                    div()
+                        .w(px(1.))
+                        .h(px(14.))
+                        .flex_none()
+                        .bg(palette.border)
+                        .into_any_element(),
+                );
+            }
+            bottom_cells.push(
                 bar_flex_button(format!("fbar-{index}"), hint)
-                    .when(index + 1 < bottom_count, |this| {
-                        this.border_r_1().border_color(palette.border)
-                    })
                     .text_color(palette.text)
                     .on_click(cx.listener(move |this: &mut Self, _, _w, cx| {
                         let outcome = this.shell.dispatch_main(command);
                         this.status = status_text(&outcome);
                         cx.notify();
                     }))
-                    .into_any_element()
-            })
-            .collect();
+                    .into_any_element(),
+            );
+        }
         // Строка состояния = итог последнего действия + сводка сессии (отметки,
         // отмена, счёт) + прогресс задачи, если он есть.
         let mut status = self.status.clone();
@@ -3448,16 +3626,18 @@ impl Render for NavigatorRoot {
                                 .text_color(if active { palette.accent } else { palette.text })
                                 .when(active, |this| this.bg(soft_accent_background(&palette)))
                                 .when(!active, |this| this.hover(move |this| this.bg(hover_bg)))
-                                .on_click(cx.listener(move |this: &mut NavigatorRoot, _, _w, cx| {
-                                    this.apply_dialog_action(DialogAction::InputChanged {
-                                        target: DialogInputTarget::Text,
-                                        text: fill.clone(),
-                                        caret,
-                                        selection: None,
-                                    });
-                                    cx.notify();
-                                    cx.stop_propagation();
-                                }))
+                                .on_click(cx.listener(
+                                    move |this: &mut NavigatorRoot, _, _w, cx| {
+                                        this.apply_dialog_action(DialogAction::InputChanged {
+                                            target: DialogInputTarget::Text,
+                                            text: fill.clone(),
+                                            caret,
+                                            selection: None,
+                                        });
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    },
+                                ))
                                 .child(display)
                         })),
                 )
@@ -3530,85 +3710,96 @@ impl Render for NavigatorRoot {
             // Кегль — токен семейной темы: окно не держит своего размера и не спорит с `rem`.
             .text_body()
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
-                this.shell
-                    .set_dialog_focused(!this.focus.is_focused(window));
-                if let Some(menu) = this.context_menu {
-                    let key = event.keystroke.key.to_lowercase();
-                    match key.as_str() {
-                        "escape" => {
-                            this.context_menu = None;
-                            cx.notify();
-                            return;
-                        }
-                        "up" | "arrowup" | "down" | "arrowdown" => {
-                            let count = this.context_menu_commands(menu.kind).len();
-                            if count > 0 {
-                                let next = if matches!(key.as_str(), "up" | "arrowup") {
-                                    menu.selected.saturating_sub(1)
-                                } else {
-                                    (menu.selected + 1).min(count - 1)
-                                };
-                                this.context_menu = Some(ContextMenu { selected: next, ..menu });
+            .on_key_down(
+                cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    this.shell
+                        .set_dialog_focused(!this.focus.is_focused(window));
+                    if let Some(menu) = this.context_menu {
+                        let key = event.keystroke.key.to_lowercase();
+                        match key.as_str() {
+                            "escape" => {
+                                this.context_menu = None;
+                                cx.notify();
+                                return;
                             }
-                            cx.notify();
-                            return;
-                        }
-                        "enter" => {
-                            let commands = this.context_menu_commands(menu.kind);
-                            this.context_menu = None;
-                            if let Some(command) = commands.get(menu.selected).copied() {
-                                let outcome = this.shell.dispatch_main(command);
-                                this.status = status_text(&outcome);
+                            "up" | "arrowup" | "down" | "arrowdown" => {
+                                let count = this.context_menu_commands(menu.kind).len();
+                                if count > 0 {
+                                    let next = if matches!(key.as_str(), "up" | "arrowup") {
+                                        menu.selected.saturating_sub(1)
+                                    } else {
+                                        (menu.selected + 1).min(count - 1)
+                                    };
+                                    this.context_menu = Some(ContextMenu {
+                                        selected: next,
+                                        ..menu
+                                    });
+                                }
+                                cx.notify();
+                                return;
                             }
-                            cx.notify();
-                            return;
+                            "enter" => {
+                                let commands = this.context_menu_commands(menu.kind);
+                                this.context_menu = None;
+                                if let Some(command) = commands.get(menu.selected).copied() {
+                                    let outcome = this.shell.dispatch_main(command);
+                                    this.status = status_text(&outcome);
+                                }
+                                cx.notify();
+                                return;
+                            }
+                            _ => {
+                                // Не выпускаем клавиши из локального меню в файловую панель.
+                                cx.stop_propagation();
+                                return;
+                            }
                         }
-                        _ => {
-                            // Не выпускаем клавиши из локального меню в файловую панель.
+                    }
+                    // Настоящий GPUI Kit Input уже сам обработает набор, каретку, выделение и
+                    // Backspace/Delete. Не пропускаем эти нажатия ещё раз в модель поверх поля.
+                    if window.has_focused_input(cx) {
+                        let key = event.keystroke.key.trim().to_ascii_lowercase();
+                        let modifiers = event.keystroke.modifiers;
+                        let dialog = this.shell.dialog();
+                        let main_dialog = this.shell.dialog_owner() == tn_shell::DialogOwner::Main;
+                        let model_navigation = main_dialog
+                            && dialog.is_some_and(|dialog| {
+                                (dialog.kind
+                                    == tn_core::dialog::DialogKind::Name(
+                                        tn_core::dialog::NameAction::Rename,
+                                    )
+                                    && key == "f6"
+                                    && modifiers.shift)
+                                    || (dialog.kind == tn_core::dialog::DialogKind::Properties
+                                        && matches!(
+                                            key.as_str(),
+                                            "up" | "arrowup" | "down" | "arrowdown"
+                                        ))
+                            });
+                        if key == "escape" || model_navigation {
+                            this.handle_press(&event.keystroke);
+                            cx.notify();
                             cx.stop_propagation();
-                            return;
                         }
+                        return;
                     }
-                }
-                // Настоящий GPUI Kit Input уже сам обработает набор, каретку, выделение и
-                // Backspace/Delete. Не пропускаем эти нажатия ещё раз в модель поверх поля.
-                if window.has_focused_input(cx) {
-                    let key = event.keystroke.key.trim().to_ascii_lowercase();
+                    // `Tab` уже разобран перехватом (`new`): здесь он был бы вторым
+                    // переключением панели — «нажал, и ничего не произошло».
                     let modifiers = event.keystroke.modifiers;
-                    let dialog = this.shell.dialog();
-                    let main_dialog = this.shell.dialog_owner() == tn_shell::DialogOwner::Main;
-                    let model_navigation = main_dialog
-                        && dialog.is_some_and(|dialog| {
-                            (dialog.kind == tn_core::dialog::DialogKind::Name(
-                                tn_core::dialog::NameAction::Rename,
-                            ) && key == "f6" && modifiers.shift)
-                                || (dialog.kind == tn_core::dialog::DialogKind::Properties
-                                    && matches!(key.as_str(), "up" | "arrowup" | "down" | "arrowdown"))
-                        });
-                    if key == "escape" || model_navigation {
-                        this.handle_press(&event.keystroke);
-                        cx.notify();
-                        cx.stop_propagation();
+                    if crate::input::is_pane_switch(
+                        &event.keystroke.key,
+                        modifiers.control,
+                        modifiers.alt,
+                        modifiers.shift,
+                        modifiers.platform,
+                    ) {
+                        return;
                     }
-                    return;
-                }
-                // `Tab` уже разобран перехватом (`new`): здесь он был бы вторым
-                // переключением панели — «нажал, и ничего не произошло».
-                let modifiers = event.keystroke.modifiers;
-                if crate::input::is_pane_switch(
-                    &event.keystroke.key,
-                    modifiers.control,
-                    modifiers.alt,
-                    modifiers.shift,
-                    modifiers.platform,
-                ) {
-                    return;
-                }
-                if this.handle_press(&event.keystroke).is_some() {
-                    cx.notify();
-                }
-            }))
+                    if this.handle_press(&event.keystroke).is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
             .child(titlebar)
             .child(toolbar)
             .child(panes)
@@ -3625,7 +3816,11 @@ impl Render for NavigatorRoot {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .text_color(if status_error { palette.danger } else { palette.text_muted })
+                    .text_color(if status_error {
+                        palette.danger
+                    } else {
+                        palette.text_muted
+                    })
                     .child(status)
             }))
             .child(

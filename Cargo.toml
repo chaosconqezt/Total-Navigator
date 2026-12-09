@@ -8,13 +8,8 @@ members = [
     "crates/tn-tui",
     "crates/tn-ui",
     "crates/tn-app",
-    # Тесты настоящего окна: им нужен GPU-стек и системные библиотеки, поэтому
-    # они не входят в обычный прогон (`cargo test` в корне) и запускаются явно:
-    # `cargo test -p tn-gui-tests`.
-    "crates/tn-gui-tests",
 ]
 
-# Обычный прогон — без GPU-стека: тесты окна запускаются по имени пакета.
 default-members = [
     "crates/tn-core",
     "crates/tn-fs",

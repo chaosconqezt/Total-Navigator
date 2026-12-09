@@ -21,7 +21,7 @@ use gpui_kit_theme::roles::{text_selection_background as selection_bg, title_bar
 use gpui_kit_theme::window as theme_window;
 use gpui_kit_theme::{
     MENU_MIN_WIDTH, RADIUS_CONTROL, ROW_HEIGHT, SCROLLBAR_WIDTH, TEXT, TITLE_BAR_HEIGHT,
-    TOOLBAR_CONTROL, TextToken as _,
+    BAND_HEIGHT, TextToken as _,
 };
 
 use crate::dialog::{dialog_layer, progress_layer};
@@ -823,7 +823,7 @@ fn scroll_bar<V: ScrollHost>(
 /// Ширина одна: колонка не тянется мышью, потому что своей ручки у неё нет.
 const OUTLINE_WIDTH: f32 = 180.0;
 /// Шапка и тулбар — ровно высота иконочной кнопки темы: полоса не может быть ниже контрола.
-const CHROME_BAR_REMS: Rems = TOOLBAR_CONTROL;
+const CHROME_BAR_REMS: Rems = BAND_HEIGHT;
 
 /// Высота полосы шапки/футера/тулбара **при том же масштабе**, что и текст.
 ///

@@ -1,6 +1,6 @@
 //! Единый слой модальных диалогов и кнопок из темы (`gpui-kit` + `gpui-kit-theme`).
 //!
-//! Правило проекта (`AGENTS.md` §5, `.agents/skills/ui/SKILL.md` §3, §5, §6, §8, `docs/UI.md` §4–§8):
+//! Правило проекта (`AGENTS.md` §5, `../gpui-kit-theme/skills/ui/SKILL.md` §3, §5, §6, §8, `docs/UI.md` §4–§8):
 //! никаких самодельных `div`-кнопок, символьных `[ ]`/`[x]`/`>` из текстового протокола и угловых
 //! плашек `top(24)/left(24)`. Любой диалог главного окна, просмотра (`F3`) и правки (`F4`) рисуется
 //! этим модулем: затемнение `theme.overlay`, карточка и полосы из `gpui_kit_theme::dialog`,
@@ -208,7 +208,7 @@ fn dialog_input<V: 'static>(
         holder.syncing.set(false);
     });
     let input = state.read(cx).input.clone();
-    frameless_input(&input).h(ROW_HEIGHT)
+    frameless_input(&input)
 }
 
 /// Шапка диалога — семейная полоса заголовка из `gpui_kit_theme::dialog`: цвета
@@ -321,7 +321,7 @@ fn choice_row<V: 'static>(
         .items_center()
         .justify_between()
         .gap_2()
-        .min_h(ROW_HEIGHT)
+        .h_6()
         .px_2()
         .rounded(radius_control)
         .border_1()
